@@ -217,4 +217,26 @@ XUM_EXPORT int64_t xum_port_img_save_jpeg_file(const char *path, const uint8_t *
 XUM_EXPORT int64_t xum_port_stdin_to_file(const char *path);
 XUM_EXPORT int64_t xum_port_file_to_stdout(const char *path);
 
+// Y-plane-only & single-keyframe helpers for cross-platform metrics and thumbnails.
+XUM_EXPORT void   *xum_pvdec_create_y(int64_t codec_id, int64_t src_w, int64_t src_h,
+                                      const uint8_t *extradata, int64_t extra_len,
+                                      int64_t out_w, int64_t out_h);
+XUM_EXPORT int64_t xum_pvdec_pop_y(void *handle, uint8_t *dst_y, int64_t cap, int64_t *out_pts);
+XUM_EXPORT int64_t xum_pvdec_keyframe_rgb24(int64_t codec_id, int64_t src_w, int64_t src_h,
+                                            const uint8_t *extradata, int64_t extra_len,
+                                            const uint8_t *pkt, int64_t pkt_len,
+                                            int64_t dst_w, int64_t dst_h, uint8_t *out_rgb);
+
+// Hardware-accelerated (ARMv8 Crypto SHA2 / C11) streaming & one-shot SHA-256 (ctx >= 128 bytes).
+XUM_EXPORT void    xum_port_sha256_init(void *ctx);
+XUM_EXPORT void    xum_port_sha256_update(void *ctx, const uint8_t *data, int64_t len);
+XUM_EXPORT int64_t xum_port_sha256_final_hex(void *ctx, char *out_hex65);
+XUM_EXPORT int64_t xum_port_sha256_hex(const uint8_t *data, int64_t len, char *out_hex65);
+
+// SIMD (NEON / SSE2 / C11) 8x8 window SSIM block-row evaluator for [r0, r1).
+// Stores each block-row's f64 SSIM sum at offset (by * 16 + 8) inside row_res_stride16.
+XUM_EXPORT int64_t xum_port_ssim_8x8_rows(const uint8_t *ref_y, const uint8_t *dist_y,
+                                          int64_t w, int64_t r0, int64_t r1,
+                                          uint8_t *row_res_stride16);
+
 #endif

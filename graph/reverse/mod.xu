@@ -93,8 +93,8 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum reverse: requires <input> and -o <output>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum reverse: Apple Metal/VideoToolbox unavailable")
+    if !hw.apple_available() && !hw.portable_video_available() {
+        >> errors.new("xum reverse: neither Apple Metal/VideoToolbox nor portable video bridge available")
     }
 
     $m := mmap.open(opts.input_path + "") >>>
@@ -164,81 +164,206 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
         out_col.explicit = true
     }
 
-    vdat_path := opts.output_path + ".xum_revv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $nle := hw.open_nle_pipe(dst_codec_p, w, h, out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-        close_m_r($&m)
-        >> errors.new(err.msg())
+    if !hw.apple_available() {
+        caps := hw.portable_video_codec_caps()
+        if dst_codec == media.CODEC_PRORES || (dst_codec == media.CODEC_HEVC && (caps & hw.VCAP_HEVC_ENC) == 0) {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+            out_col = color.bt709()
+        }
     }
 
-    // 100% Zero-Copy O(1-GOP) NV12 IOSurface Reversal (0 CPU video copies!)
+    vdat_path := opts.output_path + ".xum_revv_" + strconv.itoa(os.getpid()) + ".tmp"
     $max_gop := 0
     $pts := 0
     $frames_out := 0
-    $loop_err := ""
-
-    // Pass A (only for --boomerang): forward playback
-    if opts.boomerang {
-        for gi in 0:gop_s.len {
-            em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, false, false, pts, dur_tick) >>> (err) {
-                loop_err = err.msg()
-                <-
-            }
-            if em > max_gop { max_gop = em }
-            pts += em * dur_tick
-            frames_out += em
-        }
-    }
-
-    // Pass B: Walk GOPs in reverse order (O(1-GOP) VRAM IOSurfaces, 0 CPU pixels!)
-    if loop_err.len == 0 {
-        $gi := gop_s.len - 1
-        $skip_first_rev := opts.boomerang
-        while gi >= 0 {
-            em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, true, skip_first_rev, pts, dur_tick) >>> (err) {
-                loop_err = err.msg()
-                <-
-            }
-            $gop_cnt := em
-            if skip_first_rev { gop_cnt += 1 skip_first_rev = false }
-            if gop_cnt > max_gop { max_gop = gop_cnt }
-            pts += em * dur_tick
-            frames_out += em
-            gi -= 1
-        }
-    }
-    close_m_r($&m)
-
-    if loop_err.len > 0 {
-        nle.close()
-        rm_q_r(vdat_path + "")
-        >> errors.new("xum reverse: " + loop_err)
-    }
-
-    nle.finish() >>> (err) {
-        nle.close()
-        rm_q_r(vdat_path + "")
-        >> errors.new(err.msg())
-    }
-
-    ed := nle.extradata()
-    scnt := nle.sample_count()
-    fc := nle.stat(0)
-    zc := nle.stat(1)
+    $ed := []u8{}
     $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: nle.sample_field(i, 0),
-            size: nle.sample_field(i, 1),
-            pts: nle.sample_field(i, 2),
-            dts: nle.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: nle.sample_field(i, 5) != 0
-        })
+    $zc_pct := 0.0
+
+    if hw.apple_available() {
+        $nle := hw.open_nle_pipe(dst_codec_p, w, h, out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+            close_m_r($&m)
+            >> errors.new(err.msg())
+        }
+        $loop_err := ""
+
+        if opts.boomerang {
+            for gi in 0:gop_s.len {
+                em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, false, false, pts, dur_tick) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                if em > max_gop { max_gop = em }
+                pts += em * dur_tick
+                frames_out += em
+            }
+        }
+
+        if loop_err.len == 0 {
+            $gi := gop_s.len - 1
+            $skip_first_rev := opts.boomerang
+            while gi >= 0 {
+                em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, true, skip_first_rev, pts, dur_tick) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                $gop_cnt := em
+                if skip_first_rev { gop_cnt += 1 skip_first_rev = false }
+                if gop_cnt > max_gop { max_gop = gop_cnt }
+                pts += em * dur_tick
+                frames_out += em
+                gi -= 1
+            }
+        }
+        close_m_r($&m)
+
+        if loop_err.len > 0 {
+            nle.close()
+            rm_q_r(vdat_path + "")
+            >> errors.new("xum reverse: " + loop_err)
+        }
+
+        nle.finish() >>> (err) {
+            nle.close()
+            rm_q_r(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+
+        ed = nle.extradata()
+        scnt := nle.sample_count()
+        fc := nle.stat(0)
+        zc := nle.stat(1)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: nle.sample_field(i, 0),
+                size: nle.sample_field(i, 1),
+                pts: nle.sample_field(i, 2),
+                dts: nle.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: nle.sample_field(i, 5) != 0
+            })
+        }
+        nle.close()
+        zc_pct = 100.0
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+            close_m_r($&m)
+            >> errors.new(err.msg())
+        }
+        frame_bytes := w * h * 3
+        $loop_err := ""
+
+        if opts.boomerang {
+            for gi in 0:gop_s.len {
+                $pdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                $gf := [][]u8{}
+                $pts_t := 0
+                unsafe {
+                    base := m.raw_ptr()
+                    for si in gop_s[gi]:gop_e[gi] {
+                        ent := vs.samples[si]
+                        if ent.size > 0 { _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                        while pdec.ready() != 0 {
+                            $fb := []u8{}
+                            fb.resize_zero(frame_bytes)
+                            if pdec.pop_rgb24($&fb, $&pts_t) <= 0 { <- }
+                            gf.push(fb)
+                        }
+                    }
+                    _ := pdec.flush()
+                    while pdec.ready() != 0 {
+                        $fb := []u8{}
+                        fb.resize_zero(frame_bytes)
+                        if pdec.pop_rgb24($&fb, $&pts_t) <= 0 { <- }
+                        gf.push(fb)
+                    }
+                }
+                pdec.close()
+                if gf.len > max_gop { max_gop = gf.len }
+                for k in 0:gf.len {
+                    if pvenc.feed_rgb24(&gf[k], pts, dur_tick) < 0 { loop_err = "portable reverse encode failed" <- }
+                    pts += dur_tick
+                    frames_out += 1
+                }
+                if loop_err.len > 0 { <- }
+            }
+        }
+
+        if loop_err.len == 0 {
+            $gi := gop_s.len - 1
+            $skip_first_rev := opts.boomerang
+            while gi >= 0 {
+                $pdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                $gf := [][]u8{}
+                $pts_t := 0
+                unsafe {
+                    base := m.raw_ptr()
+                    for si in gop_s[gi]:gop_e[gi] {
+                        ent := vs.samples[si]
+                        if ent.size > 0 { _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                        while pdec.ready() != 0 {
+                            $fb := []u8{}
+                            fb.resize_zero(frame_bytes)
+                            if pdec.pop_rgb24($&fb, $&pts_t) <= 0 { <- }
+                            gf.push(fb)
+                        }
+                    }
+                    _ := pdec.flush()
+                    while pdec.ready() != 0 {
+                        $fb := []u8{}
+                        fb.resize_zero(frame_bytes)
+                        if pdec.pop_rgb24($&fb, $&pts_t) <= 0 { <- }
+                        gf.push(fb)
+                    }
+                }
+                pdec.close()
+                if gf.len > max_gop { max_gop = gf.len }
+                $k := gf.len - 1
+                if skip_first_rev { k -= 1 skip_first_rev = false }
+                while k >= 0 {
+                    if pvenc.feed_rgb24(&gf[k], pts, dur_tick) < 0 { loop_err = "portable reverse encode failed" <- }
+                    pts += dur_tick
+                    frames_out += 1
+                    k -= 1
+                }
+                if loop_err.len > 0 { <- }
+                gi -= 1
+            }
+        }
+        close_m_r($&m)
+
+        if loop_err.len > 0 {
+            pvenc.close()
+            rm_q_r(vdat_path + "")
+            >> errors.new("xum reverse: " + loop_err)
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
+        zc_pct = 0.0
     }
-    nle.close()
-    $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

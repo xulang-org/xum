@@ -1054,17 +1054,67 @@ static int ensure_metal_initialized(XumApplePipe *p) {
 
 // ============== Public C ABI ==============
 
+static void pipe_cleanup_partial(XumApplePipe *p) {
+    if (!p) return;
+    if (p->dec_session) {
+        VTDecompressionSessionInvalidate(p->dec_session);
+        CFRelease(p->dec_session);
+    }
+    if (p->enc_session) {
+        VTCompressionSessionInvalidate(p->enc_session);
+        CFRelease(p->enc_session);
+    }
+    if (p->av1_enc) g_av1.enc_destroy(p->av1_enc);
+    if (p->src_fmt) CFRelease(p->src_fmt);
+    if (p->vt_transfer) {
+        VTPixelTransferSessionInvalidate(p->vt_transfer);
+        CFRelease(p->vt_transfer);
+    }
+    if (p->dst_pool) CVPixelBufferPoolRelease(p->dst_pool);
+    if (p->tex_cache) CFRelease(p->tex_cache);
+    if (p->out_fp) fclose(p->out_fp);
+    pthread_mutex_destroy(&p->out_lock);
+    pthread_mutex_destroy(&p->reorder_lock);
+    free(p->saved_msl);
+    free(p);
+}
+
 int64_t xum_apple_available(void) {
-#if defined(__APPLE__) && defined(__aarch64__)
-    // Apple Silicon (arm64) always includes VideoToolbox H.264/HEVC hardware decode;
-    // skipping the cold VTIsHardwareDecodeSupported RPC saves ~22ms per CLI startup.
-    return 1;
-#else
-    // Probe VideoToolbox HW decode availability without triggering eager
-    // Metal GPU driver init (~40ms) on VideoToolbox-only commands (-vframes 1, thumb, frames).
-    // Metal pipelines lazily initialize xum_shared_mtl_device() via dispatch_once on demand.
-    return (VTIsHardwareDecodeSupported(kCMVideoCodecType_H264) || xum_shared_mtl_device() != nil) ? 1 : 0;
-#endif
+    const char *force_port = getenv("XUM_FORCE_PORTABLE");
+    if (force_port && force_port[0] == '1') return 0;
+
+    static dispatch_once_t once_tok;
+    static int64_t s_avail = 0;
+    dispatch_once(&once_tok, ^{
+        @autoreleasepool {
+            if (xum_shared_mtl_device() == nil) {
+                s_avail = 0;
+                return;
+            }
+            if (!VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)) {
+                s_avail = 0;
+                return;
+            }
+            NSDictionary *pbAttrs = @{
+                (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                (__bridge NSString *)kCVPixelBufferWidthKey : @16,
+                (__bridge NSString *)kCVPixelBufferHeightKey : @16,
+                (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey : @{},
+                (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey : @YES
+            };
+            CVPixelBufferRef pb = NULL;
+            CVReturn rc = CVPixelBufferCreate(kCFAllocatorDefault, 16, 16,
+                                              kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                                              (__bridge CFDictionaryRef)pbAttrs, &pb);
+            if (rc == kCVReturnSuccess && pb != NULL && CVPixelBufferGetIOSurface(pb) != NULL) {
+                s_avail = 1;
+            } else {
+                s_avail = 0;
+            }
+            if (pb) CVPixelBufferRelease(pb);
+        }
+    });
+    return s_avail;
 }
 
 int64_t xum_apple_device_name(char *dst, int64_t cap) {
@@ -1146,11 +1196,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
                     (__bridge CFDictionaryRef)pbAttrs, &p->dst_pool);
                 if (pool_rc != kCVReturnSuccess || !p->dst_pool) {
                     if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "CVPixelBufferPoolCreate failed");
-                    VTPixelTransferSessionInvalidate(p->vt_transfer);
-                    CFRelease(p->vt_transfer);
-                    if (p->out_fp) fclose(p->out_fp);
-                    free(p->saved_msl);
-                    free(p);
+                    pipe_cleanup_partial(p);
                     return NULL;
                 }
             }
@@ -1158,8 +1204,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             p->mtl_device = xum_shared_mtl_device();
             if (!p->mtl_device) {
                 if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "no Metal device available");
-                if (p->out_fp) fclose(p->out_fp);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
             p->mtl_queue = [p->mtl_device newCommandQueue];
@@ -1167,8 +1212,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             // Compile (or load cached binary archive for) Pure-Xu generated fused MSL compute shader
             p->mtl_pso = xum_compile_cached_pso(p->mtl_device, msl_source, msl_len, "xum_fused_kernel", err_buf, err_cap);
             if (!p->mtl_pso) {
-                if (p->out_fp) fclose(p->out_fp);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
 
@@ -1272,8 +1316,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             CVReturn tc_rc = CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, p->mtl_device, NULL, &p->tex_cache);
             if (tc_rc != kCVReturnSuccess || !p->tex_cache) {
                 if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "CVMetalTextureCacheCreate failed");
-                if (p->out_fp) fclose(p->out_fp);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
 
@@ -1301,9 +1344,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
                 (__bridge CFDictionaryRef)pbAttrs, &p->dst_pool);
             if (pool_rc != kCVReturnSuccess || !p->dst_pool) {
                 if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "CVPixelBufferPoolCreate failed");
-                CFRelease(p->tex_cache);
-                if (p->out_fp) fclose(p->out_fp);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
         }
@@ -1312,9 +1353,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             ensure_av1_plugin();
             if (!g_av1.loaded) {
                 if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "SVT-AV1 dynamic plugin unavailable");
-                CVPixelBufferPoolRelease(p->dst_pool);
-                CFRelease(p->tex_cache);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
             int64_t bd = (cfg->dst_pix_fmt == XUM_PIX_P010) ? 10 : 8;
@@ -1327,9 +1366,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
                 cfg->dst_primaries, cfg->dst_transfer, cfg->dst_matrix, cfg->dst_full_range,
                 out_vdat_path, err_buf, err_cap);
             if (!p->av1_enc) {
-                CVPixelBufferPoolRelease(p->dst_pool);
-                CFRelease(p->tex_cache);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
         } else {
@@ -1346,10 +1383,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
                 enc_output_cb, p, &p->enc_session);
             if (est != noErr || !p->enc_session) {
                 if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "VTCompressionSessionCreate failed (%d)", (int)est);
-                CVPixelBufferPoolRelease(p->dst_pool);
-                CFRelease(p->tex_cache);
-                if (p->out_fp) fclose(p->out_fp);
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
 
@@ -1410,12 +1444,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
                                       src_extradata, (int32_t)src_extradata_len);
         if (!p->src_fmt) {
             if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "CMVideoFormatDescriptionCreate failed");
-            if (p->enc_session) { VTCompressionSessionInvalidate(p->enc_session); CFRelease(p->enc_session); }
-            if (p->av1_enc) g_av1.enc_destroy(p->av1_enc);
-            CVPixelBufferPoolRelease(p->dst_pool);
-            CFRelease(p->tex_cache);
-            if (p->out_fp) fclose(p->out_fp);
-            free(p);
+            pipe_cleanup_partial(p);
             return NULL;
         }
         OSType src_cv_fmt;
@@ -1443,15 +1472,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             (__bridge CFDictionaryRef)decDst, &cbRec, &p->dec_session);
         if (dst != noErr || !p->dec_session) {
             if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "VTDecompressionSessionCreate failed (%d)", (int)dst);
-            CFRelease(p->src_fmt);
-            if (p->enc_session) { VTCompressionSessionInvalidate(p->enc_session); CFRelease(p->enc_session); }
-            if (p->av1_enc) g_av1.enc_destroy(p->av1_enc);
-            if (p->vt_transfer) { VTPixelTransferSessionInvalidate(p->vt_transfer); CFRelease(p->vt_transfer); }
-            if (p->dst_pool) CVPixelBufferPoolRelease(p->dst_pool);
-            if (p->tex_cache) CFRelease(p->tex_cache);
-            if (p->out_fp) fclose(p->out_fp);
-            free(p->saved_msl);
-            free(p);
+            pipe_cleanup_partial(p);
             return NULL;
         }
 

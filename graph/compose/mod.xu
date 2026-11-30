@@ -350,44 +350,96 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
         pip_radius: u_pr, pip_opacity: f32(opts.pip_opacity)
     }
 
-    msl := codegen.emit_dual_compose_msl()
     vdat_path := opts.output_path + ".xum_compv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $dp := hw.open_dual_pipe(&dcfg, &va.extradata, &vb.extradata, &msl, vdat_path + "") >>> (err) {
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
-        >> errors.new(err.msg())
-    }
+    $enc_extra := []u8{}
+    $samples := []media.SampleEntry{}
+    $frames_comp := 0
+    $zc_frames := 0
+    $gpu_ns := 0
 
-    $ts_a := 1000
-    if va.timebase.is_valid() && va.timebase.num == 1 && va.timebase.den > 0 { ts_a = va.timebase.den }
-    $ts_b := 1000
-    if vb.timebase.is_valid() && vb.timebase.num == 1 && vb.timebase.den > 0 { ts_b = vb.timebase.den }
+    if hw.apple_available() {
+        msl := codegen.emit_dual_compose_msl()
+        $dp := hw.open_dual_pipe(&dcfg, &va.extradata, &vb.extradata, &msl, vdat_path + "") >>> (err) {
+            close_m_quiet($&mb)
+            close_m_quiet($&ma)
+            >> errors.new(err.msg())
+        }
 
-    na := va.samples.len
-    nb := vb.samples.len
-    $fa := 0
-    $fb := 0
-    $flushed_a := false
-    $flushed_b := false
-    prefetch := 8
-    $out_pts := 0
+        $ts_a := 1000
+        if va.timebase.is_valid() && va.timebase.num == 1 && va.timebase.den > 0 { ts_a = va.timebase.den }
+        $ts_b := 1000
+        if vb.timebase.is_valid() && vb.timebase.num == 1 && vb.timebase.den > 0 { ts_b = vb.timebase.den }
 
-    if is_trans_mode(mid) {
-        $tf := int(opts.trans_sec * fps + 0.5)
-        if tf < 2 { tf = 2 }
-        if tf > na / 2 { tf = na / 2 }
-        if tf > nb / 2 { tf = nb / 2 }
-        if tf < 1 { tf = 1 }
-        lead_a := na - tf
-        total_f := lead_a + nb
+        na := va.samples.len
+        nb := vb.samples.len
+        $fa := 0
+        $fb := 0
+        $flushed_a := false
+        $flushed_b := false
+        prefetch := 8
+        $out_pts := 0
 
-        unsafe {
-            base_a := ma.raw_ptr()
-            base_b := mb.raw_ptr()
-            for fi in 0:total_f {
-                need_a := fi < na
-                need_b := fi >= lead_a
-                if need_a {
+        if is_trans_mode(mid) {
+            $tf := int(opts.trans_sec * fps + 0.5)
+            if tf < 2 { tf = 2 }
+            if tf > na / 2 { tf = na / 2 }
+            if tf > nb / 2 { tf = nb / 2 }
+            if tf < 1 { tf = 1 }
+            lead_a := na - tf
+            total_f := lead_a + nb
+
+            unsafe {
+                base_a := ma.raw_ptr()
+                base_b := mb.raw_ptr()
+                for fi in 0:total_f {
+                    need_a := fi < na
+                    need_b := fi >= lead_a
+                    if need_a {
+                        while fa < na && fa < fi + prefetch {
+                            ea := va.samples[fa]
+                            if ea.size > 0 {
+                                _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts, ea.duration, ts_a) >>> (err) { <- }
+                            }
+                            fa += 1
+                        }
+                        if fa >= na && !flushed_a {
+                            _ := dp.flush_dec(0)
+                            flushed_a = true
+                        }
+                    }
+                    if need_b {
+                        bi_cur := fi - lead_a
+                        while fb < nb && fb < bi_cur + prefetch {
+                            eb := vb.samples[fb]
+                            if eb.size > 0 {
+                                _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, ts_b) >>> (err) { <- }
+                            }
+                            fb += 1
+                        }
+                        if fb >= nb && !flushed_b {
+                            _ := dp.flush_dec(1)
+                            flushed_b = true
+                        }
+                    }
+                    $bt := f32(0.0)
+                    if need_a && need_b {
+                        u := f64(fi - lead_a) / f64(tf)
+                        bt = f32(u * u * (3.0 - 2.0 * u))
+                    } else if need_b {
+                        bt = f32(1.0)
+                    }
+                    rc := dp.step(need_a, need_b, bt, out_pts, frame_dur)
+                    if rc != 0 { <- }
+                    out_pts += frame_dur
+                }
+            }
+        } else {
+            $total_f := na
+            if mid != MODE_PIP && nb < total_f { total_f = nb }
+            unsafe {
+                base_a := ma.raw_ptr()
+                base_b := mb.raw_ptr()
+                for fi in 0:total_f {
                     while fa < na && fa < fi + prefetch {
                         ea := va.samples[fa]
                         if ea.size > 0 {
@@ -395,102 +447,302 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                         }
                         fa += 1
                     }
-                    if fa >= na && !flushed_a {
-                        _ := dp.flush_dec(0)
-                        flushed_a = true
-                    }
-                }
-                if need_b {
-                    bi_cur := fi - lead_a
-                    while fb < nb && fb < bi_cur + prefetch {
+                    if fa >= na && !flushed_a { _ := dp.flush_dec(0) flushed_a = true }
+
+                    while fb < nb && fb < fi + prefetch {
                         eb := vb.samples[fb]
                         if eb.size > 0 {
                             _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, ts_b) >>> (err) { <- }
                         }
                         fb += 1
                     }
-                    if fb >= nb && !flushed_b {
-                        _ := dp.flush_dec(1)
-                        flushed_b = true
-                    }
+                    if fb >= nb && !flushed_b { _ := dp.flush_dec(1) flushed_b = true }
+
+                    rc := dp.step(true, true, f32(0.5), out_pts, frame_dur)
+                    if rc != 0 { <- }
+                    out_pts += frame_dur
                 }
-                $bt := f32(0.0)
-                if need_a && need_b {
-                    u := f64(fi - lead_a) / f64(tf)
-                    // Cubic smoothstep easing for silky broadcast transitions
-                    bt = f32(u * u * (3.0 - 2.0 * u))
-                } else if need_b {
-                    bt = f32(1.0)
-                }
-                rc := dp.step(need_a, need_b, bt, out_pts, frame_dur)
-                if rc != 0 { <- }
-                out_pts += frame_dur
             }
         }
-    } else {
-        // Simultaneous dual-stream modes: PiP, HStack, VStack
-        $total_f := na
-        if mid != MODE_PIP && nb < total_f { total_f = nb }
-        unsafe {
-            base_a := ma.raw_ptr()
-            base_b := mb.raw_ptr()
-            for fi in 0:total_f {
-                while fa < na && fa < fi + prefetch {
-                    ea := va.samples[fa]
-                    if ea.size > 0 {
-                        _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts, ea.duration, ts_a) >>> (err) { <- }
-                    }
-                    fa += 1
-                }
-                if fa >= na && !flushed_a { _ := dp.flush_dec(0) flushed_a = true }
 
-                while fb < nb && fb < fi + prefetch {
-                    eb := vb.samples[fb]
-                    if eb.size > 0 {
-                        _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, ts_b) >>> (err) { <- }
-                    }
-                    fb += 1
-                }
-                if fb >= nb && !flushed_b { _ := dp.flush_dec(1) flushed_b = true }
-
-                rc := dp.step(true, true, f32(0.5), out_pts, frame_dur)
-                if rc != 0 { <- }
-                out_pts += frame_dur
-            }
+        dp.finish() >>> (err) {
+            dp.close()
+            rm_quiet(vdat_path + "")
+            close_m_quiet($&mb)
+            close_m_quiet($&ma)
+            >> errors.new(err.msg())
         }
-    }
-
-    dp.finish() >>> (err) {
+        enc_extra = dp.extradata()
+        n_smp := dp.sample_count()
+        samples.reserve(n_smp)
+        for i in 0:n_smp {
+            samples.push(media.SampleEntry{
+                offset: dp.sample_field(i, 0),
+                size: dp.sample_field(i, 1),
+                pts: dp.sample_field(i, 2),
+                dts: dp.sample_field(i, 3),
+                duration: frame_dur,
+                is_key: dp.sample_field(i, 5) != 0
+            })
+        }
+        frames_comp = dp.stat(0)
+        zc_frames = dp.stat(1)
+        gpu_ns = dp.stat(2)
         dp.close()
-        rm_quiet(vdat_path + "")
+    } else if hw.portable_video_available() {
+        caps := hw.portable_video_codec_caps()
+        dst_hdr = 0
+        if dst_codec == media.CODEC_PRORES || (dst_codec == media.CODEC_HEVC && (caps & hw.VCAP_HEVC_ENC) == 0) {
+            dst_codec = media.CODEC_H264
+        }
+        $aw := dst_w
+        $ah := dst_h
+        $bw := dst_w
+        $bh := dst_h
+        if mid == MODE_HSTACK {
+            aw = round_even(dst_w / 2)
+            bw = dst_w - aw
+        } else if mid == MODE_VSTACK {
+            ah = round_even(dst_h / 2)
+            bh = dst_h - ah
+        } else if mid == MODE_PIP {
+            bw = round_even(int(pip_w + 0.5))
+            bh = round_even(int(pip_h + 0.5))
+            if bw > dst_w { bw = dst_w }
+            if bh > dst_h { bh = dst_h }
+        }
+        $deca := hw.open_portable_video_decoder(va.codec, va.width, va.height, &va.extradata, aw, ah) >>> (err) {
+            close_m_quiet($&mb) close_m_quiet($&ma)
+            >> errors.new(err.msg())
+        }
+        $decb := hw.open_portable_video_decoder(vb.codec, vb.width, vb.height, &vb.extradata, bw, bh) >>> (err) {
+            deca.close() close_m_quiet($&mb) close_m_quiet($&ma)
+            >> errors.new(err.msg())
+        }
+        $fps_i := int(fps + 0.5)
+        if fps_i < 1 { fps_i = 30 }
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $penc := hw.open_portable_video_encoder(dst_codec, dst_w, dst_h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+            decb.close() deca.close() close_m_quiet($&mb) close_m_quiet($&ma)
+            >> errors.new(err.msg())
+        }
+
+        $buf_a := []u8{}
+        buf_a.resize_zero(aw * ah * 3)
+        $buf_b := []u8{}
+        buf_b.resize_zero(bw * bh * 3)
+        $canvas := []u8{}
+        canvas.resize_zero(dst_w * dst_h * 3)
+
+        na := va.samples.len
+        nb := vb.samples.len
+        $fa := 0
+        $fb := 0
+        $fl_a := false
+        $fl_b := false
+        $pts_tmp := 0
+        $out_pts := 0
+
+        if is_trans_mode(mid) {
+            $tf := int(opts.trans_sec * fps + 0.5)
+            if tf < 2 { tf = 2 }
+            if tf > na / 2 { tf = na / 2 }
+            if tf > nb / 2 { tf = nb / 2 }
+            if tf < 1 { tf = 1 }
+            lead_a := na - tf
+            total_f := lead_a + nb
+            unsafe {
+                base_a := ma.raw_ptr()
+                base_b := mb.raw_ptr()
+                for fi in 0:total_f {
+                    need_a := fi < na
+                    need_b := fi >= lead_a
+                    $ok_a := true
+                    $ok_b := true
+                    if need_a {
+                        while deca.ready() == 0 && fa < na {
+                            ea := va.samples[fa]
+                            fa += 1
+                            if ea.size > 0 { _ := deca.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
+                        }
+                        if deca.ready() == 0 && !fl_a { fl_a = true _ := deca.flush() }
+                        ok_a = deca.pop_rgb24($&buf_a, $&pts_tmp) > 0
+                    }
+                    if need_b {
+                        while decb.ready() == 0 && fb < nb {
+                            eb := vb.samples[fb]
+                            fb += 1
+                            if eb.size > 0 { _ := decb.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
+                        }
+                        if decb.ready() == 0 && !fl_b { fl_b = true _ := decb.flush() }
+                        ok_b = decb.pop_rgb24($&buf_b, $&pts_tmp) > 0
+                    }
+                    if (need_a && !ok_a) || (need_b && !ok_b) { <- }
+                    if need_a && !need_b {
+                        ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&buf_a), dst_w * dst_h * 3)
+                    } else if !need_a && need_b {
+                        ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&buf_b), dst_w * dst_h * 3)
+                    } else {
+                        u := f64(fi - lead_a) / f64(tf)
+                        w_b := int(u * u * (3.0 - 2.0 * u) * 256.0 + 0.5)
+                        w_a := 256 - w_b
+                        if mid == MODE_WIPE {
+                            split_x := int(u * f64(dst_w))
+                            for y in 0:dst_h {
+                                ro := y * dst_w * 3
+                                if split_x > 0 {
+                                    ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&canvas), ro), ffi.offset(ffi.bytes_ptr(&buf_b), ro), split_x * 3)
+                                }
+                                if split_x < dst_w {
+                                    bo := ro + split_x * 3
+                                    ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&canvas), bo), ffi.offset(ffi.bytes_ptr(&buf_a), bo), (dst_w - split_x) * 3)
+                                }
+                            }
+                        } else {
+                            tot_b := dst_w * dst_h * 3
+                            for k in 0:tot_b {
+                                canvas[k] = u8((int(buf_a[k]) * w_a + int(buf_b[k]) * w_b) >> 8)
+                            }
+                        }
+                    }
+                    if penc.feed_rgb24(&canvas, out_pts, frame_dur) < 0 { <- }
+                    out_pts += frame_dur
+                    frames_comp += 1
+                }
+            }
+        } else {
+            $total_f := na
+            if mid != MODE_PIP && nb < total_f { total_f = nb }
+            $px_i := int(pip_x + 0.5)
+            $py_i := int(pip_y + 0.5)
+            if px_i < 0 { px_i = 0 }
+            if py_i < 0 { py_i = 0 }
+            if px_i + bw > dst_w { px_i = dst_w - bw }
+            if py_i + bh > dst_h { py_i = dst_h - bh }
+            $op_w := int(opts.pip_opacity * 256.0 + 0.5)
+            if op_w < 0 { op_w = 0 }
+            if op_w > 256 { op_w = 256 }
+            cbcr_k := parse_key_cbcr(&opts.key_color)
+            k_cb := cbcr_k[0]
+            k_cr := cbcr_k[1]
+            $sim_sq := opts.key_similarity * opts.key_similarity
+            if sim_sq <= 0.0001 { sim_sq = 0.0784 }
+
+            unsafe {
+                base_a := ma.raw_ptr()
+                base_b := mb.raw_ptr()
+                for fi in 0:total_f {
+                    while deca.ready() == 0 && fa < na {
+                        ea := va.samples[fa]
+                        fa += 1
+                        if ea.size > 0 { _ := deca.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
+                    }
+                    if deca.ready() == 0 && !fl_a { fl_a = true _ := deca.flush() }
+                    if deca.pop_rgb24($&buf_a, $&pts_tmp) <= 0 { <- }
+
+                    $got_b := false
+                    if fb < nb || !fl_b || decb.ready() != 0 {
+                        while decb.ready() == 0 && fb < nb {
+                            eb := vb.samples[fb]
+                            fb += 1
+                            if eb.size > 0 { _ := decb.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
+                        }
+                        if decb.ready() == 0 && !fl_b { fl_b = true _ := decb.flush() }
+                        got_b = decb.pop_rgb24($&buf_b, $&pts_tmp) > 0
+                    }
+                    if !got_b && mid != MODE_PIP { <- }
+
+                    if mid == MODE_HSTACK {
+                        for y in 0:dst_h {
+                            ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&canvas), y * dst_w * 3), ffi.offset(ffi.bytes_ptr(&buf_a), y * aw * 3), aw * 3)
+                            ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&canvas), (y * dst_w + aw) * 3), ffi.offset(ffi.bytes_ptr(&buf_b), y * bw * 3), bw * 3)
+                        }
+                    } else if mid == MODE_VSTACK {
+                        ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&buf_a), dst_w * ah * 3)
+                        ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&canvas), dst_w * ah * 3), ffi.bytes_ptr(&buf_b), dst_w * bh * 3)
+                    } else if mid == MODE_PIP {
+                        ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&buf_a), dst_w * dst_h * 3)
+                        if got_b {
+                            for y in 0:bh {
+                                dy := py_i + y
+                                if dy >= 0 && dy < dst_h {
+                                    if op_w >= 256 {
+                                        ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&canvas), (dy * dst_w + px_i) * 3), ffi.offset(ffi.bytes_ptr(&buf_b), y * bw * 3), bw * 3)
+                                    } else {
+                                        for x in 0:bw {
+                                            doff := (dy * dst_w + px_i + x) * 3
+                                            soff := (y * bw + x) * 3
+                                            for c in 0:3 {
+                                                canvas[doff + c] = u8((int(canvas[doff + c]) * (256 - op_w) + int(buf_b[soff + c]) * op_w) >> 8)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if mid == MODE_CHROMAKEY {
+                        tot_px := dst_w * dst_h
+                        for p in 0:tot_px {
+                            o := p * 3
+                            rf := f64(int(buf_a[o])) / 255.0
+                            gf := f64(int(buf_a[o + 1])) / 255.0
+                            bf := f64(int(buf_a[o + 2])) / 255.0
+                            cb := -0.114572 * rf - 0.385428 * gf + 0.500000 * bf
+                            cr := 0.500000 * rf - 0.454153 * gf - 0.045847 * bf
+                            dcb := cb - k_cb
+                            dcr := cr - k_cr
+                            if dcb * dcb + dcr * dcr <= sim_sq {
+                                canvas[o] = buf_b[o]
+                                canvas[o + 1] = buf_b[o + 1]
+                                canvas[o + 2] = buf_b[o + 2]
+                            } else {
+                                canvas[o] = buf_a[o]
+                                canvas[o + 1] = buf_a[o + 1]
+                                canvas[o + 2] = buf_a[o + 2]
+                            }
+                        }
+                    } else {
+                        tot_b := dst_w * dst_h * 3
+                        for k in 0:tot_b {
+                            canvas[k] = u8((int(buf_a[k]) + int(buf_b[k])) >> 1)
+                        }
+                    }
+                    if penc.feed_rgb24(&canvas, out_pts, frame_dur) < 0 { <- }
+                    out_pts += frame_dur
+                    frames_comp += 1
+                }
+            }
+        }
+
+        _ := penc.flush()
+        enc_extra = penc.extradata()
+        n_smp := penc.sample_count()
+        samples.reserve(n_smp)
+        for i in 0:n_smp {
+            samples.push(media.SampleEntry{
+                offset: penc.sample_field(i, 0),
+                size: penc.sample_field(i, 1),
+                pts: penc.sample_field(i, 2),
+                dts: penc.sample_field(i, 3),
+                duration: frame_dur,
+                is_key: penc.sample_field(i, 5) != 0
+            })
+        }
+        penc.close()
+        decb.close()
+        deca.close()
+    } else {
         close_m_quiet($&mb)
         close_m_quiet($&ma)
-        >> errors.new(err.msg())
+        >> errors.new("xum compose: neither Apple Metal nor portable video bridge is available")
     }
-    enc_extra := dp.extradata()
-    n_smp := dp.sample_count()
-    $samples := []media.SampleEntry{}
-    samples.reserve(n_smp)
-    for i in 0:n_smp {
-        samples.push(media.SampleEntry{
-            offset: dp.sample_field(i, 0),
-            size: dp.sample_field(i, 1),
-            pts: dp.sample_field(i, 2),
-            dts: dp.sample_field(i, 3),
-            duration: frame_dur,
-            is_key: dp.sample_field(i, 5) != 0
-        })
-    }
-    frames_comp := dp.stat(0)
-    zc_frames := dp.stat(1)
-    gpu_ns := dp.stat(2)
-    dp.close()
 
     if samples.len == 0 {
         rm_quiet(vdat_path + "")
         close_m_quiet($&mb)
         close_m_quiet($&ma)
-        >> errors.new("xum compose: hardware encoder produced 0 frames")
+        >> errors.new("xum compose: video encoder produced 0 frames")
     }
 
     $out_v := media.empty_stream(1)

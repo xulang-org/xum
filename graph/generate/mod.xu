@@ -407,8 +407,8 @@ pub fn run_generate(opts &GenerateOptions) GenerateReport {
         }
     }
 
-    if !hw.apple_available() {
-        >> errors.new("xum generate: Apple Metal/VideoToolbox unavailable")
+    if !hw.apple_available() && !hw.portable_video_available() {
+        >> errors.new("xum generate: neither Apple Metal/VideoToolbox nor portable video bridge available")
     }
 
     $w := opts.width
@@ -435,16 +435,23 @@ pub fn run_generate(opts &GenerateOptions) GenerateReport {
     } else if vc_low == "prores" {
         dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
     }
+    if !hw.apple_available() {
+        caps := hw.portable_video_codec_caps()
+        if dst_codec == media.CODEC_PRORES || (dst_codec == media.CODEC_HEVC && (caps & hw.VCAP_HEVC_ENC) == 0) {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+        }
+    }
 
     pat := strings.to_lower(&opts.pattern)
     $pat_name := "bars"
-    // Internal canvas resolution (capped at 640x360 -> 921KB GPU texture, Metal upscales crisply at 250+ fps!)
     $tw := w
     $th := h
-    if tw > 640 { tw = 640 }
-    if th > 360 { th = 360 }
-    if (tw & 1) == 1 { tw += 1 }
-    if (th & 1) == 1 { th += 1 }
+    if hw.apple_available() {
+        if tw > 640 { tw = 640 }
+        if th > 360 { th = 360 }
+        if (tw & 1) == 1 { tw += 1 }
+        if (th & 1) == 1 { th += 1 }
+    }
 
     $base := []u8{}
     if pat == "grid" {
@@ -464,48 +471,126 @@ pub fn run_generate(opts &GenerateOptions) GenerateReport {
     ts := fps * 1000
     dur_tick := 1000
     vdat_path := opts.output_path + ".xum_genv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $enc := hw.open_img_encoder(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, f32(0.72), vdat_path + "") >>>
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
 
-    if pat_name == "gradient" || pat_name == "checker" {
-        // Upload texture ONCE, animate 100% on Metal GPU (zero per-frame CPU upload -> 350+ fps!)
-        enc.set_slot_rgba(0, &base, tw, th) >>> (err) {
-            enc.close()
-            rm_q_g(vdat_path + "")
-            >> errors.new(err.msg())
-        }
-        for fi in 0:total_frames {
-            t := f64(fi) / f64(total_frames)
-            sc := f32(1.0 + 0.14 * (0.5 - 0.5 * math.cos(t * 2.0 * 3.141592653589793)))
-            tx := f32(0.05 * math.sin(t * 2.0 * 3.141592653589793))
-            ty := f32(0.03 * math.cos(t * 2.0 * 3.141592653589793))
-            enc.render_frame(sc, tx, ty, f32(1.0), f32(0.0), f32(0.0), f32(0.0), false, fi * dur_tick, dur_tick) >>> (err) {
+    if hw.apple_available() {
+        $enc := hw.open_img_encoder(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, f32(0.72), vdat_path + "") >>>
+        if pat_name == "gradient" || pat_name == "checker" {
+            enc.set_slot_rgba(0, &base, tw, th) >>> (err) {
                 enc.close()
                 rm_q_g(vdat_path + "")
                 >> errors.new(err.msg())
             }
+            for fi in 0:total_frames {
+                t := f64(fi) / f64(total_frames)
+                sc := f32(1.0 + 0.14 * (0.5 - 0.5 * math.cos(t * 2.0 * 3.141592653589793)))
+                tx := f32(0.05 * math.sin(t * 2.0 * 3.141592653589793))
+                ty := f32(0.03 * math.cos(t * 2.0 * 3.141592653589793))
+                enc.render_frame(sc, tx, ty, f32(1.0), f32(0.0), f32(0.0), f32(0.0), false, fi * dur_tick, dur_tick) >>> (err) {
+                    enc.close()
+                    rm_q_g(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+            }
+        } else {
+            bar_w := tw / 18
+            bar_h := th / 16
+            bar_y := (th * 56) / 100
+            flash_sz := th / 8
+            flash_x := tw / 2 - flash_sz / 2
+            flash_y := (th * 26) / 100
+            bar_strip := save_rect(&base, tw, th, 0, bar_y, tw, bar_h)
+            flash_bg := save_rect(&base, tw, th, flash_x, flash_y, flash_sz, flash_sz)
+            $prev_bx := -1
+            $prev_flash := false
+            for fi in 0:total_frames {
+                if prev_bx >= 0 {
+                    for dy in 0:bar_h {
+                        yy := bar_y + dy
+                        for dx in 0:bar_w {
+                            xx := prev_bx + dx
+                            so := (dy * tw + xx) * 4
+                            do := (yy * tw + xx) * 4
+                            base[do] = bar_strip[so]
+                            base[do + 1] = bar_strip[so + 1]
+                            base[do + 2] = bar_strip[so + 2]
+                            base[do + 3] = bar_strip[so + 3]
+                        }
+                    }
+                }
+                if prev_flash {
+                    blit_rect($&base, &flash_bg, tw, th, flash_x, flash_y, flash_sz, flash_sz)
+                    prev_flash = false
+                }
+                $cycle := fps * 2
+                if cycle <= 0 { cycle = 60 }
+                bx := ((fi % cycle) * (tw - bar_w)) / cycle
+                fill_rect($&base, tw, th, bx, bar_y, bar_w, bar_h, u8(250), u8(204), u8(21))
+                prev_bx = bx
+                if opts.sync_beeps && (fi % fps) == 0 {
+                    fill_rect($&base, tw, th, flash_x, flash_y, flash_sz, flash_sz, u8(255), u8(255), u8(255))
+                    prev_flash = true
+                }
+                enc.set_slot_rgba(0, &base, tw, th) >>> (err) {
+                    enc.close()
+                    rm_q_g(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                enc.render_frame(f32(1.0), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0),
+                                 f32(0.0), false, fi * dur_tick, dur_tick) >>> (err) {
+                    enc.close()
+                    rm_q_g(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+            }
         }
+        enc.finish() >>> (err) {
+            enc.close()
+            rm_q_g(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        ed = enc.extradata()
+        scnt := enc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: enc.sample_field(i, 0),
+                size: enc.sample_field(i, 1),
+                pts: enc.sample_field(i, 2),
+                dts: enc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: enc.sample_field(i, 5) != 0
+            })
+        }
+        enc.close()
     } else {
-        // Patch `base` in-place (saving only the tiny 3KB bar + 16KB flash strips -> 0 full-frame copies!)
-        bar_w := tw / 18
-        bar_h := th / 16
-        bar_y := (th * 56) / 100
-        flash_sz := th / 8
-        flash_x := tw / 2 - flash_sz / 2
-        flash_y := (th * 26) / 100
-        bar_strip := save_rect(&base, tw, th, 0, bar_y, tw, bar_h)
-        flash_bg := save_rect(&base, tw, th, flash_x, flash_y, flash_sz, flash_sz)
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2000000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps, 1, br_bps, fps * 2, vdat_path + "") >>>
+        $rgb_buf := []u8{}
+        rgb_buf.resize_zero(w * h * 3)
+        $bar_w := w / 18
+        if bar_w < 2 { bar_w = 2 }
+        $bar_h := h / 16
+        if bar_h < 2 { bar_h = 2 }
+        bar_y := (h * 56) / 100
+        $flash_sz := h / 8
+        if flash_sz < 4 { flash_sz = 4 }
+        flash_x := w / 2 - flash_sz / 2
+        flash_y := (h * 26) / 100
+        bar_strip := save_rect(&base, w, h, 0, bar_y, w, bar_h)
+        flash_bg := save_rect(&base, w, h, flash_x, flash_y, flash_sz, flash_sz)
         $prev_bx := -1
         $prev_flash := false
-
         for fi in 0:total_frames {
             if prev_bx >= 0 {
-                // Restore just the bar_w x bar_h pixels from saved bar_strip
                 for dy in 0:bar_h {
                     yy := bar_y + dy
                     for dx in 0:bar_w {
                         xx := prev_bx + dx
-                        so := (dy * tw + xx) * 4
-                        do := (yy * tw + xx) * 4
+                        so := (dy * w + xx) * 4
+                        do := (yy * w + xx) * 4
                         base[do] = bar_strip[so]
                         base[do + 1] = bar_strip[so + 1]
                         base[do + 2] = bar_strip[so + 2]
@@ -514,56 +599,43 @@ pub fn run_generate(opts &GenerateOptions) GenerateReport {
                 }
             }
             if prev_flash {
-                blit_rect($&base, &flash_bg, tw, th, flash_x, flash_y, flash_sz, flash_sz)
+                blit_rect($&base, &flash_bg, w, h, flash_x, flash_y, flash_sz, flash_sz)
                 prev_flash = false
             }
-            // Gliding broadcast motion marker (travels smoothly across frame once every 2 seconds)
             $cycle := fps * 2
             if cycle <= 0 { cycle = 60 }
-            bx := ((fi % cycle) * (tw - bar_w)) / cycle
-            fill_rect($&base, tw, th, bx, bar_y, bar_w, bar_h, u8(250), u8(204), u8(21))
+            $span_x := w - bar_w
+            if span_x < 1 { span_x = 1 }
+            bx := ((fi % cycle) * span_x) / cycle
+            fill_rect($&base, w, h, bx, bar_y, bar_w, bar_h, u8(250), u8(204), u8(21))
             prev_bx = bx
-
-            // Exact 1-Hz visual flash square when --sync is enabled
             if opts.sync_beeps && (fi % fps) == 0 {
-                fill_rect($&base, tw, th, flash_x, flash_y, flash_sz, flash_sz, u8(255), u8(255), u8(255))
+                fill_rect($&base, w, h, flash_x, flash_y, flash_sz, flash_sz, u8(255), u8(255), u8(255))
                 prev_flash = true
             }
-
-            enc.set_slot_rgba(0, &base, tw, th) >>> (err) {
-                enc.close()
+            _ := hw.portable_rgba32_to_rgb24(&base, $&rgb_buf, w * h)
+            if pvenc.feed_rgb24(&rgb_buf, fi * dur_tick, dur_tick) < 0 {
+                pvenc.close()
                 rm_q_g(vdat_path + "")
-                >> errors.new(err.msg())
-            }
-            enc.render_frame(f32(1.0), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0),
-                             f32(0.0), false, fi * dur_tick, dur_tick) >>> (err) {
-                enc.close()
-                rm_q_g(vdat_path + "")
-                >> errors.new(err.msg())
+                >> errors.new("xum generate: portable video encoder failed")
             }
         }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
     }
-
-    enc.finish() >>> (err) {
-        enc.close()
-        rm_q_g(vdat_path + "")
-        >> errors.new(err.msg())
-    }
-    ed := enc.extradata()
-    scnt := enc.sample_count()
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: enc.sample_field(i, 0),
-            size: enc.sample_field(i, 1),
-            pts: enc.sample_field(i, 2),
-            dts: enc.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: enc.sample_field(i, 5) != 0
-        })
-    }
-    enc.close()
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

@@ -6,6 +6,7 @@
 #strconv
 media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
 
 // 100% Pure-Xu Zero-Copy FIPS 180-4 SHA-256 Media Stream & File Integrity Engine (`xum hash`):
 //   Hashes raw container bytes AND per-stream elementary compressed payloads (sample bytes +
@@ -45,6 +46,7 @@ pub struct CompareHashReport {
 }
 
 fn close_m_hs(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn advise_seq_hs(m &mmap.Mapping) { m.advise_sequential() >>> (err) { << } }
 
 fn rotr32(x int, n int) int {
     u := x & 0xFFFFFFFF
@@ -199,6 +201,11 @@ fn (s $&Sha256) finish_hex() string {
 }
 
 pub fn sha256_string(s &string) string {
+    $p := hw.open_portable_sha256()
+    if p.active {
+        p.update_str(s)
+        << p.finish_hex()
+    }
     $ctx := new_sha256()
     ctx.update_str(s)
     << ctx.finish_hex()
@@ -210,55 +217,112 @@ pub fn hash_media_file(path string) HashReport {
         >> errors.new("xum hash: requires <input>")
     }
     $m := mmap.open(path + "") >>>
+    advise_seq_hs(&m)
     info := detect.probe_mapping(&m, path + "") >>> (err) {
         close_m_hs($&m)
         >> errors.new("xum hash: " + err.msg())
     }
     fsize := info.file_size
 
-    // 1. Whole-file SHA-256 directly over zero-copy mmap
-    $fctx := new_sha256()
-    unsafe { fctx.update_ptr(m.raw_ptr(), 0, fsize) }
-    file_hex := fctx.finish_hex()
+    // 1. Whole-file SHA-256 directly over zero-copy mmap (ARMv8 Crypto SHA2 / fast C11 when portable bridge loaded)
+    $file_hex := ""
+    $pf := hw.open_portable_sha256()
+    if pf.active {
+        unsafe { pf.update_ptr(m.raw_ptr(), 0, fsize) }
+        file_hex = pf.finish_hex()
+    } else {
+        $fctx := new_sha256()
+        unsafe { fctx.update_ptr(m.raw_ptr(), 0, fsize) }
+        file_hex = fctx.finish_hex()
+    }
 
     // 2. Per-stream container-invariant elementary payload SHA-256 + combined media SHA-256
+    $pm := hw.open_portable_sha256()
+    use_port := pm.active
     $mctx := new_sha256()
     $shashes := []StreamHash{}
     for i in 0:info.streams.len {
         s := &info.streams[i]
         if s.samples.len == 0 { -> }
         if s.kind != media.TRACK_VIDEO && s.kind != media.TRACK_AUDIO && s.kind != media.TRACK_SUBTITLE { -> }
-        $sctx := new_sha256()
-        sctx.update_bytes(&s.extradata)
         $pbytes := 0
-        unsafe {
-            base := m.raw_ptr()
-            for j in 0:s.samples.len {
-                ent := s.samples[j]
-                if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
-                    sctx.update_ptr(base, ent.offset, ent.size)
-                    pbytes += ent.size
+        $sh := ""
+        if use_port {
+            $ps := hw.open_portable_sha256()
+            ps.update_bytes(&s.extradata)
+            unsafe {
+                base := m.raw_ptr()
+                $j := 0
+                while j < s.samples.len {
+                    ent := s.samples[j]
+                    j += 1
+                    if ent.size <= 0 || ent.offset < 0 || ent.offset + ent.size > fsize { -> }
+                    $run_off := ent.offset
+                    $run_len := ent.size
+                    while j < s.samples.len {
+                        nx := s.samples[j]
+                        if nx.size > 0 && nx.offset == run_off + run_len && nx.offset + nx.size <= fsize {
+                            run_len += nx.size
+                            j += 1
+                        } else {
+                            <-
+                        }
+                    }
+                    ps.update_ptr(base, run_off, run_len)
+                    pbytes += run_len
                 }
             }
+            sh = ps.finish_hex()
+            kname := media.track_kind_name(s.kind)
+            cname := media.codec_name(s.codec)
+            pm.update_str(&kname)
+            pm.update_str(&cname)
+            pm.update_str(&sh)
+            shashes.push(StreamHash{
+                id: s.id,
+                kind: kname,
+                codec: cname,
+                samples: s.samples.len,
+                payload_bytes: pbytes,
+                sha256: sh
+            })
+        } else {
+            $sctx := new_sha256()
+            sctx.update_bytes(&s.extradata)
+            unsafe {
+                base := m.raw_ptr()
+                for j in 0:s.samples.len {
+                    ent := s.samples[j]
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                        sctx.update_ptr(base, ent.offset, ent.size)
+                        pbytes += ent.size
+                    }
+                }
+            }
+            sh = sctx.finish_hex()
+            kname := media.track_kind_name(s.kind)
+            cname := media.codec_name(s.codec)
+            mctx.update_str(&kname)
+            mctx.update_str(&cname)
+            mctx.update_str(&sh)
+            shashes.push(StreamHash{
+                id: s.id,
+                kind: kname,
+                codec: cname,
+                samples: s.samples.len,
+                payload_bytes: pbytes,
+                sha256: sh
+            })
         }
-        sh := sctx.finish_hex()
-        kname := media.track_kind_name(s.kind)
-        cname := media.codec_name(s.codec)
-        mctx.update_str(&kname)
-        mctx.update_str(&cname)
-        mctx.update_str(&sh)
-        shashes.push(StreamHash{
-            id: s.id,
-            kind: kname,
-            codec: cname,
-            samples: s.samples.len,
-            payload_bytes: pbytes,
-            sha256: sh
-        })
     }
     close_m_hs($&m)
 
-    media_hex := mctx.finish_hex()
+    $media_hex := ""
+    if use_port {
+        media_hex = pm.finish_hex()
+    } else {
+        media_hex = mctx.finish_hex()
+    }
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     << HashReport{
         path: path + "",

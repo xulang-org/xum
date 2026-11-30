@@ -684,9 +684,12 @@ pub fn (p &ApplePipe) set_sub_style(font_size int, margin_bottom int) {
 
 pub unsafe fn decode_keyframe_rgb24_ptr(codec int, src_w int, src_h int, extradata &[]u8,
                                         pkt c_ptr, plen int, dst_w int, dst_h int, out_rgb c_ptr) int {
-    if !ensure_loaded() { << -1 }
-    << c_keyframe_rgb24(sym(SYM_KEYFRAME_RGB24), codec, src_w, src_h,
-                        ffi.bytes_ptr(extradata), extradata.len, pkt, plen, dst_w, dst_h, out_rgb)
+    if apple_available() && ensure_loaded() {
+        rc := c_keyframe_rgb24(sym(SYM_KEYFRAME_RGB24), codec, src_w, src_h,
+                               ffi.bytes_ptr(extradata), extradata.len, pkt, plen, dst_w, dst_h, out_rgb)
+        if rc == 0 { << 0 }
+    }
+    << portable_decode_keyframe_rgb24_ptr(codec, src_w, src_h, extradata, pkt, plen, dst_w, dst_h, out_rgb)
 }
 
 pub unsafe fn (p &ApplePipe) feed_packet_ptr(data c_ptr, size int, pts int, dts int, dur int) int {
@@ -792,39 +795,58 @@ fn (p $&ApplePipe) drop() {
 // Hardware VideoToolbox (+ dynamic dav1d AV1) Decoder for `xum quality`
 pub struct AppleDecoder {
     handle c_ptr
+    pts_slot c_ptr
+    is_portable bool
+    port_y_only bool
     active bool
 }
 
 pub fn open_apple_decoder(codec int, w int, h int, extradata &[]u8, has_bframes bool) AppleDecoder {
-    if !ensure_loaded() {
-        >> errors.new("hw/apple: libxum_apple_media.dylib unavailable")
+    if apple_available() && ensure_loaded() {
+        $bf := 0
+        if has_bframes { bf = 1 }
+        $dh := ffi.null()
+        unsafe {
+            dh = c_dec_create(sym(SYM_DEC_CREATE), codec, w, h, ffi.bytes_ptr(extradata), extradata.len, bf)
+        }
+        if !ffi.is_null(dh) {
+            << AppleDecoder{handle: dh, pts_slot: ffi.null(), is_portable: false, port_y_only: false, active: true}
+        }
     }
-    $bf := 0
-    if has_bframes { bf = 1 }
-    $dh := ffi.null()
+    $ph := ffi.null()
+    $ps := ffi.null()
     unsafe {
-        dh = c_dec_create(sym(SYM_DEC_CREATE), codec, w, h, ffi.bytes_ptr(extradata), extradata.len, bf)
+        ph = portable_pvdec_create_raw(codec, w, h, extradata, w, h, true)
+        if !ffi.is_null(ph) { ps = ffi.calloc(16) }
     }
-    if ffi.is_null(dh) {
-        >> errors.new("hw/apple: failed to create video decoder (codec=" + strconv.itoa(codec) + ")")
+    if !ffi.is_null(ph) {
+        << AppleDecoder{handle: ph, pts_slot: ps, is_portable: true, port_y_only: true, active: true}
     }
-    << AppleDecoder{handle: dh, active: true}
+    >> errors.new("hw/apple: failed to create video decoder (codec=" + strconv.itoa(codec) + ")")
 }
 
 pub fn open_apple_decoder_rgb24(codec int, w int, h int, extradata &[]u8, has_bframes bool, dst_w int, dst_h int) AppleDecoder {
-    if !ensure_loaded() {
-        >> errors.new("hw/apple: libxum_apple_media.dylib unavailable")
+    if apple_available() && ensure_loaded() {
+        $bf := 0
+        if has_bframes { bf = 1 }
+        $dh := ffi.null()
+        unsafe {
+            dh = c_dec_create_rgb24(sym(SYM_DEC_CREATE_RGB24), codec, w, h, ffi.bytes_ptr(extradata), extradata.len, bf, dst_w, dst_h)
+        }
+        if !ffi.is_null(dh) {
+            << AppleDecoder{handle: dh, pts_slot: ffi.null(), is_portable: false, port_y_only: false, active: true}
+        }
     }
-    $bf := 0
-    if has_bframes { bf = 1 }
-    $dh := ffi.null()
+    $ph := ffi.null()
+    $ps := ffi.null()
     unsafe {
-        dh = c_dec_create_rgb24(sym(SYM_DEC_CREATE_RGB24), codec, w, h, ffi.bytes_ptr(extradata), extradata.len, bf, dst_w, dst_h)
+        ph = portable_pvdec_create_raw(codec, w, h, extradata, dst_w, dst_h, false)
+        if !ffi.is_null(ph) { ps = ffi.calloc(16) }
     }
-    if ffi.is_null(dh) {
-        >> errors.new("hw/apple: failed to create RGB24 hardware video decoder (codec=" + strconv.itoa(codec) + ")")
+    if !ffi.is_null(ph) {
+        << AppleDecoder{handle: ph, pts_slot: ps, is_portable: true, port_y_only: false, active: true}
     }
-    << AppleDecoder{handle: dh, active: true}
+    >> errors.new("hw/apple: failed to create RGB24 video decoder (codec=" + strconv.itoa(codec) + ")")
 }
 
 pub fn open_apple_decoder_rgba(codec int, w int, h int, extradata &[]u8, has_bframes bool, dst_w int, dst_h int) AppleDecoder {
@@ -840,11 +862,18 @@ pub fn open_apple_decoder_rgba(codec int, w int, h int, extradata &[]u8, has_bfr
     if ffi.is_null(dh) {
         >> errors.new("hw/apple: failed to create RGBA hardware video decoder (codec=" + strconv.itoa(codec) + ")")
     }
-    << AppleDecoder{handle: dh, active: true}
+    << AppleDecoder{handle: dh, pts_slot: ffi.null(), is_portable: false, port_y_only: false, active: true}
 }
 
 pub unsafe fn (d &AppleDecoder) feed_ptr(data c_ptr, size int, pts int, dts int, dur int, timescale int) int {
     if !d.active { >> errors.new("hw/apple: decoder closed") }
+    if d.is_portable {
+        _ := dur
+        _ := timescale
+        rc := portable_pvdec_feed_raw(d.handle, data, size, pts, dts)
+        if rc < 0 { >> errors.new("hw/portable: decoder feed error " + strconv.itoa(rc)) }
+        << 0
+    }
     rc := c_dec_feed(sym(SYM_DEC_FEED), d.handle, data, size, pts, dts, dur, timescale)
     if rc != 0 { >> errors.new("hw/apple: decoder feed error " + strconv.itoa(rc)) }
     << 0
@@ -852,6 +881,9 @@ pub unsafe fn (d &AppleDecoder) feed_ptr(data c_ptr, size int, pts int, dts int,
 
 pub fn (d &AppleDecoder) flush() int {
     if !d.active { >> errors.new("hw/apple: decoder closed") }
+    if d.is_portable {
+        << portable_pvdec_flush_raw(d.handle)
+    }
     $rc := 0
     unsafe { rc = c_dec_flush(sym(SYM_DEC_FLUSH), d.handle) }
     << rc
@@ -859,36 +891,57 @@ pub fn (d &AppleDecoder) flush() int {
 
 pub fn (d &AppleDecoder) ready() bool {
     if !d.active { << false }
+    if d.is_portable {
+        << portable_pvdec_ready_raw(d.handle)
+    }
     unsafe { << c_dec_ready(sym(SYM_DEC_READY), d.handle) != 0 }
 }
 
 pub unsafe fn (d &AppleDecoder) pop_y_into(dst c_ptr, cap int) int {
     if !d.active { << 0 }
+    if d.is_portable {
+        << portable_pvdec_pop_raw(d.handle, dst, cap, d.pts_slot, d.port_y_only)
+    }
     << c_dec_pop_y(sym(SYM_DEC_POP_Y), d.handle, dst, cap)
 }
 
 pub fn (d &AppleDecoder) set_min_pts(min_pts int) bool {
     if !d.active { << false }
+    if d.is_portable {
+        << portable_pvdec_set_min_pts_raw(d.handle, min_pts)
+    }
     unsafe { << c_dec_set_min_pts(sym(SYM_DEC_SET_MIN_PTS), d.handle, min_pts) != 0 }
 }
 
 pub unsafe fn apple_save_rgb24_image_ptr(out_path string, rgb c_ptr, w int, h int, is_jpeg bool, quality int) int {
-    if !ensure_loaded() { << -1 }
-    cp := ffi.cstring(&out_path)
-    $jflag := 0
-    if is_jpeg { jflag = 1 }
-    rc := c_apple_save_img(sym(SYM_APPLE_SAVE_IMG), cp, rgb, w, h, jflag, quality)
-    ffi.free(cp)
-    << rc
+    if apple_available() && ensure_loaded() {
+        cp := ffi.cstring(&out_path)
+        $jflag := 0
+        if is_jpeg { jflag = 1 }
+        rc := c_apple_save_img(sym(SYM_APPLE_SAVE_IMG), cp, rgb, w, h, jflag, quality)
+        ffi.free(cp)
+        if rc == 0 { << 0 }
+    }
+    << -1
 }
 
 pub fn (d $&AppleDecoder) close() {
     if !d.active { << }
     h := d.handle
+    ps := d.pts_slot
+    is_port := d.is_portable
     d.handle = ffi.null()
+    d.pts_slot = ffi.null()
     d.active = false
+    if !ffi.is_null(ps) {
+        unsafe { ffi.free(ps) }
+    }
     if !ffi.is_null(h) {
-        unsafe { c_dec_destroy(sym(SYM_DEC_DESTROY), h) }
+        if is_port {
+            portable_pvdec_destroy_raw(h)
+        } else {
+            unsafe { c_dec_destroy(sym(SYM_DEC_DESTROY), h) }
+        }
     }
 }
 

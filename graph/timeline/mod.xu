@@ -330,8 +330,8 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
     if opts.clips.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum timeline: requires at least 1 clip and -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum timeline: Apple Metal/VideoToolbox unavailable")
+    if !hw.apple_available() && !hw.portable_video_available() {
+        >> errors.new("xum timeline: neither Apple Metal/VideoToolbox nor portable video bridge is available")
     }
 
     $w := opts.width
@@ -344,13 +344,20 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
     if fps <= 0 { fps = 30 }
     if fps > 120 { fps = 120 }
 
-    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when timeline starts from an HDR clip!
-    hdr_f := probe_first_hdr(opts.clips[0].src + "")
+    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when timeline starts from an HDR clip on Apple HW!
+    $hdr_f := 0
+    if hw.apple_available() { hdr_f = probe_first_hdr(opts.clips[0].src + "") }
     is_hdr := (hdr_f > 0)
     vc_low := strings.to_lower(&opts.vcodec)
     $dst_codec := media.CODEC_HEVC $ctag := "hvc1" $ebox := "hvcC"
     if !is_hdr && (vc_low == "h264" || vc_low == "avc") { dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" }
     else if vc_low == "prores" { dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" }
+    if !hw.apple_available() {
+        caps := hw.portable_video_codec_caps()
+        if dst_codec == media.CODEC_PRORES || (dst_codec == media.CODEC_HEVC && (caps & hw.VCAP_HEVC_ENC) == 0) {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+        }
+    }
     $dst_codec_p := dst_codec
     $out_col := color.bt709()
     if is_hdr {
@@ -366,66 +373,243 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
     ts := fps * 1000
     dur_tick := 1000
     vdat_path := opts.output_path + ".xum_tlv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $nle := hw.open_nle_pipe(dst_codec_p, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, 0.72, vdat_path + "") >>>
-
-    // 100% Zero-Copy Streaming Multi-Clip NLE:
-    //   Only holds `prev_tail_len` (~15 frames = 0.5s) NV12 IOSurface handles in VRAM — NEVER full clips in RAM!
-    $prev_tail_len := 0
     $master_pcm := []f32{}
     sr_a := 48000
     $frames_out := 0
     $trans_cnt := 0
-    $loop_err := ""
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
+    $zc_pct := 0.0
 
-    for ci in 0:opts.clips.len {
-        clip := &opts.clips[ci]
-        $cp := prepare_clip_stream(clip, fps) >>> (err) {
+    if hw.apple_available() {
+        $nle := hw.open_nle_pipe(dst_codec_p, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, 0.72, vdat_path + "") >>>
+        $prev_tail_len := 0
+        $loop_err := ""
+
+        for ci in 0:opts.clips.len {
+            clip := &opts.clips[ci]
+            $cp := prepare_clip_stream(clip, fps) >>> (err) {
+                nle.close() rm_q_tl(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            nf := cp.want_f
+
+            $tr_in := 0
+            tr_mode := transition_mode_id(&clip.transition)
+            if ci > 0 && prev_tail_len > 0 && tr_mode > 0 {
+                tr_in = prev_tail_len
+                if tr_in > nf / 2 { tr_in = nf / 2 }
+                if tr_in > 0 { trans_cnt += 1 }
+            }
+
+            $tr_out := 0
+            next_ci := ci + 1
+            if next_ci < opts.clips.len {
+                nxt := &opts.clips[next_ci]
+                if transition_mode_id(&nxt.transition) > 0 {
+                    $want_t := int(nxt.trans_sec * f64(fps) + 0.5)
+                    if want_t < 2 { want_t = 2 }
+                    if want_t > (nf - tr_in) / 2 { want_t = (nf - tr_in) / 2 }
+                    if want_t > 0 { tr_out = want_t }
+                }
+            }
+
+            if prev_tail_len > tr_in {
+                rem := prev_tail_len - tr_in
+                for pi in 0:rem {
+                    nle.timeline_op(1, pi, 0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                    frames_out += 1
+                }
+            }
+
+            if loop_err.len == 0 {
+                vidx := cp.vidx
+                vs := &cp.info.streams[vidx]
+                total_src := vs.samples.len
+                loop_err = try_open_nle_src(&nle, vs)
+                body_end := nf - tr_out
+                tail_off := prev_tail_len - tr_in
+                if loop_err.len == 0 {
+                    unsafe {
+                        base := cp.m.raw_ptr()
+                        $cur_src_idx := cp.idr - 1
+                        $spos := cp.idr
+                        $flushed := false
+                        $have_cur := false
+                        for oi in 0:nf {
+                            target_t := cp.s0 + f64(oi) / f64(fps)
+                            $need_src := int(target_t * cp.src_fps + 0.001)
+                            if need_src >= total_src { need_src = total_src - 1 }
+                            while cur_src_idx < need_src {
+                                while spos < total_src && spos < cur_src_idx + 10 {
+                                    ent := vs.samples[spos]
+                                    spos += 1
+                                    if ent.size > 0 {
+                                        nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, cp.src_ts) >>> (err) {
+                                            loop_err = err.msg()
+                                            <-
+                                        }
+                                    }
+                                }
+                                if loop_err.len > 0 { <- }
+                                if spos >= total_src && !flushed {
+                                    flushed = true
+                                    _ := nle.flush_src()
+                                }
+                                if !nle.pop_src() { <- }
+                                have_cur = true
+                                cur_src_idx += 1
+                            }
+                            if loop_err.len > 0 || !have_cur { <- }
+
+                            if oi < tr_in {
+                                u := f64(oi + 1) / f64(tr_in + 1)
+                                nle.timeline_op(2, tail_off + oi, tr_mode, u, frames_out * dur_tick, dur_tick) >>> (err) {
+                                    loop_err = err.msg()
+                                    <-
+                                }
+                                frames_out += 1
+                            } else if oi < body_end {
+                                nle.timeline_op(0, 0, 0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
+                                    loop_err = err.msg()
+                                    <-
+                                }
+                                frames_out += 1
+                            } else {
+                                nle.timeline_op(3, 0, 0, 0.0, 0, 0) >>> (err) {
+                                    loop_err = err.msg()
+                                    <-
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            close_m_tl($&cp.m)
+            if loop_err.len == 0 {
+                _ := nle.timeline_op(4, 0, 0, 0.0, 0, 0)
+                prev_tail_len = tr_out
+            }
+
+            clip_dur := f64(nf) / f64(fps)
+            cpcm := load_clip_audio_48k(clip.src + "", clip.start_sec, clip_dur)
+            cf_frames := cpcm.len / 2
+            if ci == 0 || tr_in <= 0 {
+                for k in 0:cpcm.len { master_pcm.push(cpcm[k]) }
+            } else {
+                $ov := (tr_in * sr_a) / fps
+                m_frames := master_pcm.len / 2
+                if ov > m_frames { ov = m_frames }
+                if ov > cf_frames { ov = cf_frames }
+                base_f := m_frames - ov
+                half_pi := 1.5707963267948966
+                for k in 0:ov {
+                    u := f64(k) / f64(ov)
+                    g_out := math.cos(u * half_pi)
+                    g_in := math.sin(u * half_pi)
+                    mo := (base_f + k) * 2
+                    master_pcm[mo] = f32(f64(master_pcm[mo]) * g_out + f64(cpcm[k * 2]) * g_in)
+                    master_pcm[mo + 1] = f32(f64(master_pcm[mo + 1]) * g_out + f64(cpcm[k * 2 + 1]) * g_in)
+                }
+                for k in ov:cf_frames {
+                    master_pcm.push(cpcm[k * 2])
+                    master_pcm.push(cpcm[k * 2 + 1])
+                }
+            }
+
+            if loop_err.len > 0 { <- }
+        }
+
+        if loop_err.len > 0 {
+            nle.close() rm_q_tl(vdat_path + "")
+            >> errors.new("xum timeline: " + loop_err)
+        }
+
+        nle.finish() >>> (err) {
             nle.close() rm_q_tl(vdat_path + "")
             >> errors.new(err.msg())
         }
-        nf := cp.want_f
-
-        $tr_in := 0
-        tr_mode := transition_mode_id(&clip.transition)
-        if ci > 0 && prev_tail_len > 0 && tr_mode > 0 {
-            tr_in = prev_tail_len
-            if tr_in > nf / 2 { tr_in = nf / 2 }
-            if tr_in > 0 { trans_cnt += 1 }
+        ed = nle.extradata()
+        scnt := nle.sample_count()
+        fc := nle.stat(0)
+        zc := nle.stat(1)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: nle.sample_field(i, 0),
+                size: nle.sample_field(i, 1),
+                pts: nle.sample_field(i, 2),
+                dts: nle.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: nle.sample_field(i, 5) != 0
+            })
         }
+        nle.close()
+        zc_pct = 100.0
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps, 1, br_bps, fps * 2, vdat_path + "") >>>
+        frame_bytes := w * h * 3
+        $prev_tail := [][]u8{}
+        $cur_rgb := []u8{}
+        cur_rgb.resize_zero(frame_bytes)
+        $blend_rgb := []u8{}
+        blend_rgb.resize_zero(frame_bytes)
+        $pts_tmp := 0
+        $loop_err := ""
 
-        $tr_out := 0
-        next_ci := ci + 1
-        if next_ci < opts.clips.len {
-            nxt := &opts.clips[next_ci]
-            if transition_mode_id(&nxt.transition) > 0 {
-                $want_t := int(nxt.trans_sec * f64(fps) + 0.5)
-                if want_t < 2 { want_t = 2 }
-                if want_t > (nf - tr_in) / 2 { want_t = (nf - tr_in) / 2 }
-                if want_t > 0 { tr_out = want_t }
+        for ci in 0:opts.clips.len {
+            clip := &opts.clips[ci]
+            $cp := prepare_clip_stream(clip, fps) >>> (err) {
+                pvenc.close() rm_q_tl(vdat_path + "")
+                >> errors.new(err.msg())
             }
-        }
-
-        // 1. Flush any un-overlapped frames from previous clip's NV12 IOSurface tail
-        if prev_tail_len > tr_in {
-            rem := prev_tail_len - tr_in
-            for pi in 0:rem {
-                nle.timeline_op(1, pi, 0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
-                    loop_err = err.msg()
-                    <-
+            nf := cp.want_f
+            $tr_in := 0
+            tr_mode := transition_mode_id(&clip.transition)
+            if ci > 0 && prev_tail.len > 0 && tr_mode > 0 {
+                tr_in = prev_tail.len
+                if tr_in > nf / 2 { tr_in = nf / 2 }
+                if tr_in > 0 { trans_cnt += 1 }
+            }
+            $tr_out := 0
+            next_ci := ci + 1
+            if next_ci < opts.clips.len {
+                nxt := &opts.clips[next_ci]
+                if transition_mode_id(&nxt.transition) > 0 {
+                    $want_t := int(nxt.trans_sec * f64(fps) + 0.5)
+                    if want_t < 2 { want_t = 2 }
+                    if want_t > (nf - tr_in) / 2 { want_t = (nf - tr_in) / 2 }
+                    if want_t > 0 { tr_out = want_t }
                 }
-                frames_out += 1
             }
-        }
+            if prev_tail.len > tr_in {
+                rem := prev_tail.len - tr_in
+                for pi in 0:rem {
+                    if pvenc.feed_rgb24(&prev_tail[pi], frames_out * dur_tick, dur_tick) < 0 {
+                        loop_err = "portable timeline encode failed"
+                        <-
+                    }
+                    frames_out += 1
+                }
+            }
 
-        // 2. Stream current clip's VideoToolbox NV12 IOSurfaces on-demand (0 CPU video copies!)
-        if loop_err.len == 0 {
-            vidx := cp.vidx
-            vs := &cp.info.streams[vidx]
-            total_src := vs.samples.len
-            loop_err = try_open_nle_src(&nle, vs)
-            body_end := nf - tr_out
-            tail_off := prev_tail_len - tr_in
+            $next_tail := [][]u8{}
             if loop_err.len == 0 {
+                vidx := cp.vidx
+                vs := &cp.info.streams[vidx]
+                total_src := vs.samples.len
+                $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, w, h) >>> (err) {
+                    close_m_tl($&cp.m) pvenc.close() rm_q_tl(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                body_end := nf - tr_out
+                tail_off := prev_tail.len - tr_in
                 unsafe {
                     base := cp.m.raw_ptr()
                     $cur_src_idx := cp.idr - 1
@@ -437,115 +621,122 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
                         $need_src := int(target_t * cp.src_fps + 0.001)
                         if need_src >= total_src { need_src = total_src - 1 }
                         while cur_src_idx < need_src {
-                            while spos < total_src && spos < cur_src_idx + 10 {
+                            while pdec.ready() == 0 && spos < total_src {
                                 ent := vs.samples[spos]
                                 spos += 1
                                 if ent.size > 0 {
-                                    nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, cp.src_ts) >>> (err) {
-                                        loop_err = err.msg()
-                                        <-
-                                    }
+                                    _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                                 }
                             }
-                            if loop_err.len > 0 { <- }
-                            if spos >= total_src && !flushed {
+                            if pdec.ready() == 0 && !flushed {
                                 flushed = true
-                                _ := nle.flush_src()
+                                _ := pdec.flush()
                             }
-                            if !nle.pop_src() { <- }
+                            if pdec.pop_rgb24($&cur_rgb, $&pts_tmp) <= 0 { <- }
                             have_cur = true
                             cur_src_idx += 1
                         }
-                        if loop_err.len > 0 || !have_cur { <- }
-
+                        if !have_cur { <- }
                         if oi < tr_in {
                             u := f64(oi + 1) / f64(tr_in + 1)
-                            nle.timeline_op(2, tail_off + oi, tr_mode, u, frames_out * dur_tick, dur_tick) >>> (err) {
-                                loop_err = err.msg()
+                            pidx := tail_off + oi
+                            prev_f := &prev_tail[pidx]
+                            if tr_mode == 2 {
+                                $gain := int((1.0 - u * 2.0) * 256.0)
+                                if u >= 0.5 {
+                                    gain = int((u - 0.5) * 2.0 * 256.0)
+                                    for bi in 0:frame_bytes { blend_rgb[bi] = u8((int(cur_rgb[bi]) * gain) >> 8) }
+                                } else {
+                                    for bi in 0:frame_bytes { blend_rgb[bi] = u8((int(prev_f[bi]) * gain) >> 8) }
+                                }
+                            } else {
+                                wb := int(u * 256.0 + 0.5)
+                                wa := 256 - wb
+                                for bi in 0:frame_bytes {
+                                    blend_rgb[bi] = u8((int(prev_f[bi]) * wa + int(cur_rgb[bi]) * wb) >> 8)
+                                }
+                            }
+                            if pvenc.feed_rgb24(&blend_rgb, frames_out * dur_tick, dur_tick) < 0 {
+                                loop_err = "portable timeline transition encode failed"
                                 <-
                             }
                             frames_out += 1
                         } else if oi < body_end {
-                            nle.timeline_op(0, 0, 0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
-                                loop_err = err.msg()
+                            if pvenc.feed_rgb24(&cur_rgb, frames_out * dur_tick, dur_tick) < 0 {
+                                loop_err = "portable timeline body encode failed"
                                 <-
                             }
                             frames_out += 1
                         } else {
-                            // Zero-copy CVPixelBufferRetain into next_tail for next clip's transition!
-                            nle.timeline_op(3, 0, 0, 0.0, 0, 0) >>> (err) {
-                                loop_err = err.msg()
-                                <-
-                            }
+                            $cp_f := []u8{}
+                            cp_f.resize_zero(frame_bytes)
+                            ffi.memcpy(ffi.bytes_mut_ptr($&cp_f), ffi.bytes_ptr(&cur_rgb), frame_bytes)
+                            next_tail.push(cp_f)
                         }
                     }
                 }
+                pdec.close()
+            }
+            close_m_tl($&cp.m)
+            prev_tail = next_tail
+
+            clip_dur := f64(nf) / f64(fps)
+            cpcm := load_clip_audio_48k(clip.src + "", clip.start_sec, clip_dur)
+            cf_frames := cpcm.len / 2
+            if ci == 0 || tr_in <= 0 {
+                for k in 0:cpcm.len { master_pcm.push(cpcm[k]) }
+            } else {
+                $ov := (tr_in * sr_a) / fps
+                m_frames := master_pcm.len / 2
+                if ov > m_frames { ov = m_frames }
+                if ov > cf_frames { ov = cf_frames }
+                base_f := m_frames - ov
+                half_pi := 1.5707963267948966
+                for k in 0:ov {
+                    u := f64(k) / f64(ov)
+                    g_out := math.cos(u * half_pi)
+                    g_in := math.sin(u * half_pi)
+                    mo := (base_f + k) * 2
+                    master_pcm[mo] = f32(f64(master_pcm[mo]) * g_out + f64(cpcm[k * 2]) * g_in)
+                    master_pcm[mo + 1] = f32(f64(master_pcm[mo + 1]) * g_out + f64(cpcm[k * 2 + 1]) * g_in)
+                }
+                for k in ov:cf_frames {
+                    master_pcm.push(cpcm[k * 2])
+                    master_pcm.push(cpcm[k * 2 + 1])
+                }
+            }
+            if loop_err.len > 0 { <- }
+        }
+        if loop_err.len == 0 && prev_tail.len > 0 {
+            for pi in 0:prev_tail.len {
+                if pvenc.feed_rgb24(&prev_tail[pi], frames_out * dur_tick, dur_tick) < 0 {
+                    loop_err = "portable timeline tail encode failed"
+                    <-
+                }
+                frames_out += 1
             }
         }
-        close_m_tl($&cp.m)
-        if loop_err.len == 0 {
-            _ := nle.timeline_op(4, 0, 0, 0.0, 0, 0)
-            prev_tail_len = tr_out
+        if loop_err.len > 0 {
+            pvenc.close() rm_q_tl(vdat_path + "")
+            >> errors.new("xum timeline: " + loop_err)
         }
-
-        // 3. Stitch synchronized 48kHz stereo audio with equal-power raised-cosine crossfade!
-        clip_dur := f64(nf) / f64(fps)
-        cpcm := load_clip_audio_48k(clip.src + "", clip.start_sec, clip_dur)
-        cf_frames := cpcm.len / 2
-        if ci == 0 || tr_in <= 0 {
-            for k in 0:cpcm.len { master_pcm.push(cpcm[k]) }
-        } else {
-            $ov := (tr_in * sr_a) / fps
-            m_frames := master_pcm.len / 2
-            if ov > m_frames { ov = m_frames }
-            if ov > cf_frames { ov = cf_frames }
-            base_f := m_frames - ov
-            half_pi := 1.5707963267948966
-            for k in 0:ov {
-                u := f64(k) / f64(ov)
-                g_out := math.cos(u * half_pi)
-                g_in := math.sin(u * half_pi)
-                mo := (base_f + k) * 2
-                master_pcm[mo] = f32(f64(master_pcm[mo]) * g_out + f64(cpcm[k * 2]) * g_in)
-                master_pcm[mo + 1] = f32(f64(master_pcm[mo + 1]) * g_out + f64(cpcm[k * 2 + 1]) * g_in)
-            }
-            for k in ov:cf_frames {
-                master_pcm.push(cpcm[k * 2])
-                master_pcm.push(cpcm[k * 2 + 1])
-            }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
         }
-
-        if loop_err.len > 0 { <- }
+        pvenc.close()
+        zc_pct = 0.0
     }
-
-    if loop_err.len > 0 {
-        nle.close() rm_q_tl(vdat_path + "")
-        >> errors.new("xum timeline: " + loop_err)
-    }
-
-    nle.finish() >>> (err) {
-        nle.close() rm_q_tl(vdat_path + "")
-        >> errors.new(err.msg())
-    }
-    ed := nle.extradata()
-    scnt := nle.sample_count()
-    fc := nle.stat(0)
-    zc := nle.stat(1)
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: nle.sample_field(i, 0),
-            size: nle.sample_field(i, 1),
-            pts: nle.sample_field(i, 2),
-            dts: nle.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: nle.sample_field(i, 5) != 0
-        })
-    }
-    nle.close()
-    $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

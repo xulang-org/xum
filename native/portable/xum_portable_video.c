@@ -535,6 +535,7 @@ typedef struct {
     int flushed;
     int has_min_pts;
     int64_t min_pts;
+    int y_only;
 } XumPvDecoder;
 
 static uint8_t *pvdec_alloc_buf(XumPvDecoder *d, size_t need) {
@@ -559,26 +560,6 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
 
     int32_t tw = (d->out_w > 0) ? d->out_w : fw;
     int32_t th = (d->out_h > 0) ? d->out_h : fh;
-    size_t src_bytes = (size_t)fw * (size_t)fh * 3u;
-    size_t dst_bytes = (size_t)tw * (size_t)th * 3u;
-
-    uint8_t *dst_rgb = pvdec_alloc_buf(d, dst_bytes);
-    if (!dst_rgb) return;
-
-    uint8_t *conv_target = dst_rgb;
-    int need_resize = (fw != tw || fh != th);
-    if (need_resize) {
-        if (src_bytes > d->scratch_cap) {
-            uint8_t *ns = (uint8_t *)realloc(d->scratch_rgb, src_bytes);
-            if (!ns) {
-                free(dst_rgb);
-                return;
-            }
-            d->scratch_rgb = ns;
-            d->scratch_cap = src_bytes;
-        }
-        conv_target = d->scratch_rgb;
-    }
 
     const uint8_t *p0 = (const uint8_t *)rd_ptr(frame, OFF_FRAME_DATA + 0);
     const uint8_t *p1 = (const uint8_t *)rd_ptr(frame, OFF_FRAME_DATA + 8);
@@ -587,28 +568,70 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
     int32_t ls1 = rd_i32(frame, OFF_FRAME_LINESIZE + 4);
     int32_t ls2 = rd_i32(frame, OFF_FRAME_LINESIZE + 8);
 
-    int ok = 0;
-    if (fmt == XUM_AV_PIX_FMT_NV12) {
-        if (p0 && p1 && xum_port_nv12_to_rgb24(p0, ls0, p1, ls1, fw, fh, conv_target) == 0) {
-            ok = 1;
+    uint8_t *dst_rgb = NULL;
+    if (d->y_only) {
+        if (!p0 || (fmt != XUM_AV_PIX_FMT_NV12 && fmt != XUM_AV_PIX_FMT_YUV420P && fmt != XUM_AV_PIX_FMT_YUVJ420P)) {
+            return;
         }
-    } else if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
-        if (p0 && p1 && p2) {
-            xum_port_yuv420p_to_rgb24_mt(p0, ls0, p1, ls1, p2, ls2, fw, fh,
-                                         (fmt == XUM_AV_PIX_FMT_YUVJ420P), conv_target);
-            ok = 1;
+        size_t dst_bytes = (size_t)tw * (size_t)th;
+        dst_rgb = pvdec_alloc_buf(d, dst_bytes);
+        if (!dst_rgb) return;
+        if (fw == tw && fh == th) {
+            if (ls0 == fw) {
+                memcpy(dst_rgb, p0, dst_bytes);
+            } else {
+                for (int32_t ry = 0; ry < fh; ry++) {
+                    memcpy(dst_rgb + (size_t)ry * (size_t)tw, p0 + (ptrdiff_t)ry * (ptrdiff_t)ls0, (size_t)tw);
+                }
+            }
+        } else {
+            xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, 0, 0, fw, fh, dst_rgb, tw, th, tw);
         }
-    }
+    } else {
+        size_t src_bytes = (size_t)fw * (size_t)fh * 3u;
+        size_t dst_bytes = (size_t)tw * (size_t)th * 3u;
 
-    if (!ok) {
-        free(dst_rgb);
-        return;
-    }
+        dst_rgb = pvdec_alloc_buf(d, dst_bytes);
+        if (!dst_rgb) return;
 
-    if (need_resize) {
-        if (xum_port_rgb24_resize(conv_target, fw, fh, dst_rgb, tw, th) != 0) {
+        uint8_t *conv_target = dst_rgb;
+        int need_resize = (fw != tw || fh != th);
+        if (need_resize) {
+            if (src_bytes > d->scratch_cap) {
+                uint8_t *ns = (uint8_t *)realloc(d->scratch_rgb, src_bytes);
+                if (!ns) {
+                    free(dst_rgb);
+                    return;
+                }
+                d->scratch_rgb = ns;
+                d->scratch_cap = src_bytes;
+            }
+            conv_target = d->scratch_rgb;
+        }
+
+        int ok = 0;
+        if (fmt == XUM_AV_PIX_FMT_NV12) {
+            if (p0 && p1 && xum_port_nv12_to_rgb24(p0, ls0, p1, ls1, fw, fh, conv_target) == 0) {
+                ok = 1;
+            }
+        } else if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
+            if (p0 && p1 && p2) {
+                xum_port_yuv420p_to_rgb24_mt(p0, ls0, p1, ls1, p2, ls2, fw, fh,
+                                             (fmt == XUM_AV_PIX_FMT_YUVJ420P), conv_target);
+                ok = 1;
+            }
+        }
+
+        if (!ok) {
             free(dst_rgb);
             return;
+        }
+
+        if (need_resize) {
+            if (xum_port_rgb24_resize(conv_target, fw, fh, dst_rgb, tw, th) != 0) {
+                free(dst_rgb);
+                return;
+            }
         }
     }
 
@@ -696,9 +719,9 @@ static int pv_apply_dec_extradata(void *ctx, const void *codec, const uint8_t *e
     return (pr < 0) ? -1 : 0;
 }
 
-XUM_EXPORT void *xum_pvdec_create(int64_t codec_id, int64_t src_w, int64_t src_h,
-                                  const uint8_t *extradata, int64_t extra_len,
-                                  int64_t out_w, int64_t out_h) {
+static void *pvdec_create_internal(int64_t codec_id, int64_t src_w, int64_t src_h,
+                                   const uint8_t *extradata, int64_t extra_len,
+                                   int64_t out_w, int64_t out_h, int y_only) {
     xum_call_once(&g_av_once, load_av_video_once);
     if (!g_av.loaded) return NULL;
 
@@ -713,7 +736,7 @@ XUM_EXPORT void *xum_pvdec_create(int64_t codec_id, int64_t src_w, int64_t src_h
         return NULL;
     }
 
-    (void)g_av.av_opt_set_int(ctx, "threads", 0, 0);
+    (void)g_av.av_opt_set_int(ctx, "threads", 2, 0);
 
     if (av_open2_locked(ctx, codec, NULL) < 0) {
         av_free_context_locked(&ctx);
@@ -736,7 +759,20 @@ XUM_EXPORT void *xum_pvdec_create(int64_t codec_id, int64_t src_w, int64_t src_h
     d->frame = frame;
     d->out_w = (out_w > 0) ? (int32_t)out_w : (int32_t)src_w;
     d->out_h = (out_h > 0) ? (int32_t)out_h : (int32_t)src_h;
+    d->y_only = y_only;
     return (void *)d;
+}
+
+XUM_EXPORT void *xum_pvdec_create(int64_t codec_id, int64_t src_w, int64_t src_h,
+                                  const uint8_t *extradata, int64_t extra_len,
+                                  int64_t out_w, int64_t out_h) {
+    return pvdec_create_internal(codec_id, src_w, src_h, extradata, extra_len, out_w, out_h, 0);
+}
+
+XUM_EXPORT void *xum_pvdec_create_y(int64_t codec_id, int64_t src_w, int64_t src_h,
+                                    const uint8_t *extradata, int64_t extra_len,
+                                    int64_t out_w, int64_t out_h) {
+    return pvdec_create_internal(codec_id, src_w, src_h, extradata, extra_len, out_w, out_h, 1);
 }
 
 XUM_EXPORT int64_t xum_pvdec_feed(void *handle, const uint8_t *data, int64_t size,
@@ -790,7 +826,7 @@ XUM_EXPORT int64_t xum_pvdec_pop_rgb24(void *handle, uint8_t *dst_rgb, int64_t c
     if (d->q_tail <= d->q_head) return 0;
 
     XumPvDecFrame f = d->queue[d->q_head++];
-    int64_t n = (int64_t)f.w * (int64_t)f.h * 3LL;
+    int64_t n = (int64_t)f.w * (int64_t)f.h * (d->y_only ? 1LL : 3LL);
     if (n > cap) n = cap;
     memcpy(dst_rgb, f.rgb, (size_t)n);
     if (out_pts) *out_pts = f.pts;
@@ -801,6 +837,36 @@ XUM_EXPORT int64_t xum_pvdec_pop_rgb24(void *handle, uint8_t *dst_rgb, int64_t c
         free(f.rgb);
     }
     return n;
+}
+
+XUM_EXPORT int64_t xum_pvdec_pop_y(void *handle, uint8_t *dst_y, int64_t cap, int64_t *out_pts) {
+    return xum_pvdec_pop_rgb24(handle, dst_y, cap, out_pts);
+}
+
+XUM_EXPORT int64_t xum_pvdec_keyframe_rgb24(int64_t codec_id, int64_t src_w, int64_t src_h,
+                                            const uint8_t *extradata, int64_t extra_len,
+                                            const uint8_t *pkt_data, int64_t pkt_len,
+                                            int64_t dst_w, int64_t dst_h, uint8_t *out_rgb) {
+    if (!pkt_data || pkt_len <= 0 || !out_rgb) return -1;
+    int64_t tw = (dst_w > 0) ? dst_w : src_w;
+    int64_t th = (dst_h > 0) ? dst_h : src_h;
+    if (tw <= 0 || th <= 0) return -2;
+    int64_t dst_cap = tw * th * 3LL;
+
+    void *dec = xum_pvdec_create(codec_id, src_w, src_h, extradata, extra_len, tw, th);
+    if (!dec) return -3;
+    int64_t frc = xum_pvdec_feed(dec, pkt_data, pkt_len, 0, 0);
+    if (frc < 0) {
+        xum_pvdec_destroy(dec);
+        return -4;
+    }
+    if (!xum_pvdec_ready(dec)) {
+        (void)xum_pvdec_flush(dec);
+    }
+    int64_t pts = 0;
+    int64_t n = xum_pvdec_pop_rgb24(dec, out_rgb, dst_cap, &pts);
+    xum_pvdec_destroy(dec);
+    return (n == dst_cap) ? 0 : -5;
 }
 
 XUM_EXPORT int64_t xum_pvdec_set_min_pts(void *handle, int64_t min_pts) {
@@ -1296,10 +1362,12 @@ static void pv_apply_encoder_opts(void *ctx, const char *enc_opts) {
                 *eq = '\0';
                 const char *k = kv;
                 const char *v = eq + 1;
-                if (strcmp(k, "refs") == 0 || strcmp(k, "crf") == 0 || strcmp(k, "cpu-used") == 0 || strcmp(k, "row-mt") == 0) {
-                    (void)g_av.av_opt_set_int(ctx, k, strtoll(v, NULL, 10), XUM_AV_OPT_SEARCH_CHILDREN);
-                } else {
-                    (void)g_av.av_opt_set(ctx, k, v, XUM_AV_OPT_SEARCH_CHILDREN);
+                if (strncmp(k, "xum_", 4) != 0) {
+                    if (strcmp(k, "refs") == 0 || strcmp(k, "crf") == 0 || strcmp(k, "cpu-used") == 0 || strcmp(k, "row-mt") == 0) {
+                        (void)g_av.av_opt_set_int(ctx, k, strtoll(v, NULL, 10), XUM_AV_OPT_SEARCH_CHILDREN);
+                    } else {
+                        (void)g_av.av_opt_set(ctx, k, v, XUM_AV_OPT_SEARCH_CHILDREN);
+                    }
                 }
             }
         }
@@ -1684,6 +1752,8 @@ typedef struct {
     size_t   rgb_src_cap;
     uint8_t *rgb_work;
     size_t   rgb_work_cap;
+    uint8_t *rgb_spatial;
+    size_t   rgb_spatial_cap;
     uint8_t *uv_u;
     size_t   uv_u_cap;
     uint8_t *uv_v;
@@ -1692,6 +1762,10 @@ typedef struct {
     int64_t  direct_yuv_frames;
     int64_t  graded_frames;
     int      dec_flushed;
+    int      flip_h;
+    int      flip_v;
+    int      rotate_deg;
+    int      reframe_mode;
 
     // Encoder state (encoder thread only until flush/join)
     void           *enc_ctx;
@@ -1928,7 +2002,9 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     const int32_t tw = p->dst_w;
     const int32_t th = p->dst_h;
 
-    const int is_direct_yuv_gray = (p->cfg.grade_active &&
+    const int has_spatial = (p->flip_h || p->flip_v || p->rotate_deg != 0 || p->reframe_mode != 0);
+    const int is_direct_yuv_gray = (!has_spatial &&
+                                    p->cfg.grade_active &&
                                     fabsf(p->cfg.saturation) < 1e-6f &&
                                     fabsf(p->cfg.sepia) <= 0.0001f &&
                                     p->cfg.blur_radius < 0.5f);
@@ -1939,7 +2015,7 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     }
     int px_ok = 0;
 
-    if (!p->cfg.grade_active) {
+    if (!p->cfg.grade_active && !has_spatial) {
         if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
             if (!p0 || !p1 || !p2) goto done_cleanup;
             xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, cx, cy, cw, ch, dy, tw, th, dys);
@@ -2013,18 +2089,133 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
         }
 
         uint8_t *work_rgb = p->rgb_src;
-        if (cx != 0 || cy != 0 || cw != fw || ch != fh || fw != tw || fh != th) {
-            if (ensure_buf(&p->rgb_work, &p->rgb_work_cap, dst_bytes) != 0) goto done_cleanup;
-            if (xum_port_rgb24_crop_scale(p->rgb_src, fw, fh, cx, cy, cw, ch, p->rgb_work, tw, th) != 0) {
-                goto done_cleanup;
+        if (!has_spatial) {
+            if (cx != 0 || cy != 0 || cw != fw || ch != fh || fw != tw || fh != th) {
+                if (ensure_buf(&p->rgb_work, &p->rgb_work_cap, dst_bytes) != 0) goto done_cleanup;
+                if (xum_port_rgb24_crop_scale(p->rgb_src, fw, fh, cx, cy, cw, ch, p->rgb_work, tw, th) != 0) {
+                    goto done_cleanup;
+                }
+                work_rgb = p->rgb_work;
             }
-            work_rgb = p->rgb_work;
+        } else {
+            int32_t cur_w = fw;
+            int32_t cur_h = fh;
+            uint8_t *cur_buf = p->rgb_src;
+            if (cx != 0 || cy != 0 || cw != fw || ch != fh) {
+                size_t crop_bytes = (size_t)cw * (size_t)ch * 3u;
+                if (ensure_buf(&p->rgb_work, &p->rgb_work_cap, crop_bytes) != 0) goto done_cleanup;
+                if (xum_port_rgb24_crop_scale(cur_buf, fw, fh, cx, cy, cw, ch, p->rgb_work, cw, ch) != 0) {
+                    goto done_cleanup;
+                }
+                cur_buf = p->rgb_work;
+                cur_w = cw;
+                cur_h = ch;
+            }
+            if (p->rotate_deg == 90 || p->rotate_deg == 180 || p->rotate_deg == 270) {
+                int32_t rw = (p->rotate_deg == 180) ? cur_w : cur_h;
+                int32_t rh = (p->rotate_deg == 180) ? cur_h : cur_w;
+                size_t rbytes = (size_t)rw * (size_t)rh * 3u;
+                if (ensure_buf(&p->rgb_spatial, &p->rgb_spatial_cap, rbytes) != 0) goto done_cleanup;
+                for (int32_t sy = 0; sy < cur_h; sy++) {
+                    const uint8_t *sr = cur_buf + (size_t)sy * (size_t)cur_w * 3u;
+                    for (int32_t sx = 0; sx < cur_w; sx++) {
+                        int32_t dx = sx, dy_r = sy;
+                        if (p->rotate_deg == 90) { dx = cur_h - 1 - sy; dy_r = sx; }
+                        else if (p->rotate_deg == 180) { dx = cur_w - 1 - sx; dy_r = cur_h - 1 - sy; }
+                        else { dx = sy; dy_r = cur_w - 1 - sx; }
+                        uint8_t *dp = p->rgb_spatial + ((size_t)dy_r * (size_t)rw + (size_t)dx) * 3u;
+                        dp[0] = sr[sx * 3];
+                        dp[1] = sr[sx * 3 + 1];
+                        dp[2] = sr[sx * 3 + 2];
+                    }
+                }
+                cur_buf = p->rgb_spatial;
+                cur_w = rw;
+                cur_h = rh;
+            }
+            if (p->flip_h) {
+                for (int32_t sy = 0; sy < cur_h; sy++) {
+                    uint8_t *row = cur_buf + (size_t)sy * (size_t)cur_w * 3u;
+                    for (int32_t sx = 0; sx < cur_w / 2; sx++) {
+                        int32_t ox = cur_w - 1 - sx;
+                        for (int c = 0; c < 3; c++) {
+                            uint8_t t = row[sx * 3 + c];
+                            row[sx * 3 + c] = row[ox * 3 + c];
+                            row[ox * 3 + c] = t;
+                        }
+                    }
+                }
+            }
+            if (p->flip_v) {
+                size_t row_bytes = (size_t)cur_w * 3u;
+                for (int32_t sy = 0; sy < cur_h / 2; sy++) {
+                    uint8_t *r0 = cur_buf + (size_t)sy * row_bytes;
+                    uint8_t *r1 = cur_buf + (size_t)(cur_h - 1 - sy) * row_bytes;
+                    for (size_t bi = 0; bi < row_bytes; bi++) {
+                        uint8_t t = r0[bi]; r0[bi] = r1[bi]; r1[bi] = t;
+                    }
+                }
+            }
+            uint8_t **out_slot = (cur_buf == p->rgb_work) ? &p->rgb_src : &p->rgb_work;
+            size_t *out_cap = (cur_buf == p->rgb_work) ? &p->rgb_src_cap : &p->rgb_work_cap;
+            if (p->reframe_mode == 1 || p->reframe_mode == 2) {
+                if (ensure_buf(out_slot, out_cap, dst_bytes) != 0) goto done_cleanup;
+                uint8_t *canvas = *out_slot;
+                double scale_fit = fmin((double)tw / (double)cur_w, (double)th / (double)cur_h);
+                int32_t fit_w = (int32_t)(cur_w * scale_fit + 0.5);
+                int32_t fit_h = (int32_t)(cur_h * scale_fit + 0.5);
+                if (fit_w < 2) fit_w = 2;
+                if (fit_h < 2) fit_h = 2;
+                if (fit_w > tw) fit_w = tw;
+                if (fit_h > th) fit_h = th;
+                int32_t ox = (tw - fit_w) / 2;
+                int32_t oy = (th - fit_h) / 2;
+                if (p->reframe_mode == 2 && (fit_w < tw || fit_h < th)) {
+                    double scale_cov = fmax((double)tw / (double)cur_w, (double)th / (double)cur_h);
+                    int32_t cov_w = (int32_t)((double)tw / scale_cov + 0.5);
+                    int32_t cov_h = (int32_t)((double)th / scale_cov + 0.5);
+                    if (cov_w < 1) cov_w = 1;
+                    if (cov_h < 1) cov_h = 1;
+                    if (cov_w > cur_w) cov_w = cur_w;
+                    if (cov_h > cur_h) cov_h = cur_h;
+                    int32_t cov_x = (cur_w - cov_w) / 2;
+                    int32_t cov_y = (cur_h - cov_h) / 2;
+                    (void)xum_port_rgb24_crop_scale(cur_buf, cur_w, cur_h, cov_x, cov_y, cov_w, cov_h, canvas, tw, th);
+                    (void)xum_port_rgb24_grade_fx(canvas, tw, th, -0.30f, 0.95f, 0.85f, 1.0f, 0.0f, 16.0f, 0.0f, 0.0f, 0, 0);
+                } else {
+                    memset(canvas, 0, dst_bytes);
+                }
+                size_t fit_bytes = (size_t)fit_w * (size_t)fit_h * 3u;
+                if (fit_w == tw && fit_h == th) {
+                    if (xum_port_rgb24_resize(cur_buf, cur_w, cur_h, canvas, tw, th) != 0) goto done_cleanup;
+                } else {
+                    uint8_t *fg_tmp = (uint8_t *)malloc(fit_bytes);
+                    if (!fg_tmp) goto done_cleanup;
+                    if (xum_port_rgb24_resize(cur_buf, cur_w, cur_h, fg_tmp, fit_w, fit_h) == 0) {
+                        for (int32_t fy = 0; fy < fit_h; fy++) {
+                            memcpy(canvas + ((size_t)(oy + fy) * (size_t)tw + (size_t)ox) * 3u,
+                                   fg_tmp + (size_t)fy * (size_t)fit_w * 3u,
+                                   (size_t)fit_w * 3u);
+                        }
+                    }
+                    free(fg_tmp);
+                }
+                work_rgb = canvas;
+            } else if (cur_w != tw || cur_h != th) {
+                if (ensure_buf(out_slot, out_cap, dst_bytes) != 0) goto done_cleanup;
+                if (xum_port_rgb24_resize(cur_buf, cur_w, cur_h, *out_slot, tw, th) != 0) goto done_cleanup;
+                work_rgb = *out_slot;
+            } else {
+                work_rgb = cur_buf;
+            }
         }
 
-        (void)xum_port_rgb24_grade_fx(work_rgb, tw, th,
-                                      p->cfg.exposure, p->cfg.contrast, p->cfg.saturation, p->cfg.gamma,
-                                      p->cfg.sharpen, p->cfg.blur_radius, p->cfg.vignette, p->cfg.sepia,
-                                      p->cfg.posterize_levels, p->cfg.invert);
+        if (p->cfg.grade_active) {
+            (void)xum_port_rgb24_grade_fx(work_rgb, tw, th,
+                                          p->cfg.exposure, p->cfg.contrast, p->cfg.saturation, p->cfg.gamma,
+                                          p->cfg.sharpen, p->cfg.blur_radius, p->cfg.vignette, p->cfg.sepia,
+                                          p->cfg.posterize_levels, p->cfg.invert);
+        }
         xum_port_rgb24_to_yuv420p_mt(work_rgb, tw, th, dy, dys, du, dus, dv, dvs);
         p->graded_frames++;
         px_ok = 1;
@@ -2125,6 +2316,30 @@ XUM_EXPORT void *xum_pvpipe_create_ex(const XumPvPipeConfig *cfg,
     p->dst_w = tw;
     p->dst_h = th;
     snprintf(p->enc_name, sizeof(p->enc_name), "%s", pipe_enc_name);
+    if (enc_opts && enc_opts[0] != '\0') {
+        const char *op = enc_opts;
+        while (*op != '\0') {
+            const char *semi = strchr(op, ';');
+            size_t olen = semi ? (size_t)(semi - op) : strlen(op);
+            if (olen > 4 && olen < 128) {
+                char okv[128];
+                memcpy(okv, op, olen);
+                okv[olen] = '\0';
+                char *oeq = strchr(okv, '=');
+                if (oeq) {
+                    *oeq = '\0';
+                    const char *ok = okv;
+                    const char *ov = oeq + 1;
+                    if (strcmp(ok, "xum_flip_h") == 0) p->flip_h = (atoi(ov) != 0);
+                    else if (strcmp(ok, "xum_flip_v") == 0) p->flip_v = (atoi(ov) != 0);
+                    else if (strcmp(ok, "xum_rot") == 0) p->rotate_deg = atoi(ov);
+                    else if (strcmp(ok, "xum_reframe") == 0) p->reframe_mode = atoi(ov);
+                }
+            }
+            if (!semi) break;
+            op = semi + 1;
+        }
+    }
     p->dec_ctx = dec_ctx;
     p->enc_ctx = enc_ctx;
     p->vdat_fp = fp;
@@ -2324,6 +2539,7 @@ XUM_EXPORT void xum_pvpipe_destroy(void *handle) {
 
     free(p->rgb_src);
     free(p->rgb_work);
+    free(p->rgb_spatial);
     free(p->uv_u);
     free(p->uv_v);
     free(p->extradata);
