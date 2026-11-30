@@ -1,0 +1,172 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#os
+#strconv
+#strings
+contract #"github.com/xulang-org/xum/agent/contract"
+
+// Practical FFmpeg CLI Compatibility Layer & Migration Translator (`xum --ffmpeg ...`).
+// Powered by `#flag` (`allow_unknown` + `allow_colon_fallback` + repeatable string lists + ordered events),
+// executing ~30 native Pure-Xu / GPU / C11 pipelines or printing equivalent commands with `--explain`.
+
+fn is_stream_protocol(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_prefix(&low, "http://") ||
+       strings.has_prefix(&low, "https://") ||
+       strings.has_prefix(&low, "rtmp://") ||
+       strings.has_prefix(&low, "rtmps://") ||
+       strings.has_prefix(&low, "rtsp://") ||
+       strings.has_prefix(&low, "rtsps://")
+}
+
+fn check_compat_guards(plan &FfPlan) int {
+    $pol := contract.default_guard_policy()
+    pol.sandbox_dir = plan.sandbox_dir + ""
+    pol.no_clobber = plan.no_clobber
+    pol.no_network = plan.no_network
+
+    if pol.sandbox_dir.len == 0 && !pol.no_clobber && !pol.no_network {
+        << 0
+    }
+
+    for i in 0:plan.inputs.len {
+        inp := &plan.inputs[i]
+        if plan.is_capture || inp.fmt == "lavfi" || is_pipe_input(&inp.path) {
+            ->
+        }
+        $check_p := inp.path + ""
+        if is_image_seq_path(&inp.path) {
+            $px := "" $sx := "" $pad := 0
+            _ := parse_seq_pattern(&inp.path, $&px, $&sx, $&pad)
+            check_p = format_seq_path(&px, &sx, pad, inp.start_number)
+        }
+        _ := contract.check_input_path(&pol, &check_p) >>> (err) {
+            eprintln("xum --ffmpeg: " + err.msg())
+            << 2
+        }
+    }
+
+    if plan.outputs.len > 0 {
+        for i in 0:plan.outputs.len {
+            outp := &plan.outputs[i]
+            if outp.is_null_out || outp.output_path.len == 0 || is_pipe_output(&outp.output_path) {
+                ->
+            }
+            $check_p := outp.output_path + ""
+            if is_image_seq_path(&outp.output_path) {
+                $px := "" $sx := "" $pad := 0
+                _ := parse_seq_pattern(&outp.output_path, $&px, $&sx, $&pad)
+                check_p = format_seq_path(&px, &sx, pad, outp.start_number)
+            }
+            _ := contract.check_output_path(&pol, &check_p) >>> (err) {
+                eprintln("xum --ffmpeg: " + err.msg())
+                << 2
+            }
+        }
+    } else if !plan.is_null_out && plan.output_path.len > 0 && !is_pipe_output(&plan.output_path) {
+        $check_p := plan.output_path + ""
+        if is_image_seq_path(&plan.output_path) {
+            $px := "" $sx := "" $pad := 0
+            _ := parse_seq_pattern(&plan.output_path, $&px, $&sx, $&pad)
+            check_p = format_seq_path(&px, &sx, pad, plan.start_number)
+        }
+        _ := contract.check_output_path(&pol, &check_p) >>> (err) {
+            eprintln("xum --ffmpeg: " + err.msg())
+            << 2
+        }
+    }
+    << 0
+}
+
+fn verify_dry_run_inputs(plan &FfPlan) int {
+    for i in 0:plan.inputs.len {
+        inp := &plan.inputs[i]
+        if plan.is_capture || inp.fmt == "lavfi" || is_pipe_input(&inp.path) || is_stream_protocol(&inp.path) {
+            ->
+        }
+        if is_image_seq_path(&inp.path) {
+            _ := expand_image_seq_input(inp) >>> (err) {
+                eprintln("xum --ffmpeg --dry-run: " + err.msg())
+                << 1
+            }
+            ->
+        }
+        _ := os.stat(inp.path + "") >>> (err) {
+            eprintln("xum --ffmpeg --dry-run: input not found '" + inp.path + "': " + err.msg())
+            << 1
+        }
+    }
+    << 0
+}
+
+pub fn run_ffmpeg_compat(args &[]string) int {
+    $plan := parse_ffmpeg_args(args)
+    if plan.help_requested {
+        println("xum --ffmpeg <ffmpeg args...> [--explain] [--dry-run] [--emit-workflow] [--strict] [--json] [--sandbox-dir <dir>] [--no-clobber] [--no-network]")
+        println("  Supports real execution for: remux (-c copy, mp4/mov/mkv/webm/ts/flv), cross-input -map, pipe:0/pipe:1, http(s):///HLS (.m3u8), multi-output 1-decode GPU fan-out,")
+        println("  generalized nested -filter_complex DAG (split/asplit, multi-hop merges, post-merge filters), multi-stage A/V pipelines (scale/crop/vfx -> reverse/speed/fps/animate -> master/audio-dsp),")
+        println("  subtitles (srt/vtt/ass conversion & burn-in), run (H.264/HEVC/AV1/VP9/VP8/MPEG-2 + -profile:v/-level/-tune/-refs/-pass 1/2),")
+        println("  trim (-ss/-t/-to/silenceremove), compose, concat, mux, tracks, tag, hls/dash, amix/audio-dsp (AAC/Opus/MP3/FLAC/ALAC/AC3/Vorbis/WAV),")
+        println("  gif, instant HW frames (-vframes 1 out.png), imgfx, speed, pitch, reverse, stabilize, fps, animate, loop, split, generate,")
+        println("  enhance, spatial, master, scopes, spectrogram, waveform, cropdetect, psnr/ssim, select=scene, anomalies, loudness, silence, visualizer, rtmp push, capture probe.")
+        << 0
+    }
+    if plan.parse_error.len > 0 {
+        eprintln(plan.parse_error)
+        << 2
+    }
+
+    // Check input/output requirements (null output, analysis modes, pass 1, and capture -list_devices allow omitting <output>)
+    no_out_ok := (plan.mode == "cropdetect" || plan.mode == "anomalies" || plan.mode == "loudness" ||
+                  plan.mode == "silence" || plan.mode == "quality" || plan.mode == "scenes" ||
+                  plan.is_null_out || plan.pass_num == 1 || (plan.is_capture && plan.list_devices))
+    no_in_ok := (plan.is_capture && plan.list_devices)
+    if (plan.inputs.len == 0 && !no_in_ok) || (plan.output_path.len == 0 && !no_out_ok) {
+        eprintln("xum --ffmpeg: requires -i <input> and <output>")
+        << 2
+    }
+
+    for i in 0:plan.warnings.len {
+        eprintln("xum --ffmpeg [warn]: " + plan.warnings[i])
+    }
+    if plan.strict && plan.warnings.len > 0 {
+        eprintln("xum --ffmpeg: aborted due to --strict (" + strconv.itoa(plan.warnings.len) + " warning(s))")
+        << 2
+    }
+
+    guard_rc := check_compat_guards(&plan)
+    if guard_rc != 0 {
+        << guard_rc
+    }
+
+    if plan.emit_workflow {
+        println(format_workflow_from_ffmpeg(&plan, args))
+        << 0
+    }
+
+    if plan.dry_run {
+        dry_rc := verify_dry_run_inputs(&plan)
+        if dry_rc != 0 {
+            << dry_rc
+        }
+        println(format_dry_run_json(&plan))
+        << 0
+    }
+
+    if plan.explain {
+        equiv := format_xum_equivalent(&plan)
+        if plan.as_json {
+            println(format_explain_json(&plan))
+        } else {
+            println("xum --ffmpeg --explain:")
+            println("  Equivalent modern command:")
+            println("    " + equiv)
+        }
+        << 0
+    }
+
+    << execute_compat($&plan) >>> (err) {
+        eprintln("xum --ffmpeg: " + err.msg())
+        << 1
+    }
+}

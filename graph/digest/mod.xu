@@ -1,0 +1,351 @@
+@"github.com/xulang-org/xum/graph/digest"
+
+#errors
+#ffi
+#os/mmap
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+metrics #"github.com/xulang-org/xum/metrics"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+visual #"github.com/xulang-org/xum/preview/visual"
+vision #"github.com/xulang-org/xum/graph/vision"
+sound_ai #"github.com/xulang-org/xum/dsp/sound_ai"
+
+// Multimodal AI / VLM Video Digest Engine (`xum digest` M36):
+//   Combines container probe, M:N hardware scene-cut detection, single-pass Apple Neural Engine
+//   Vision (Faces + Saliency + Fast Multilingual OCR + Hero Thumbnail scoring), ITU-R BS.1770-4
+//   broadcast loudness, Apple SoundAnalysis audio event classification (300+ classes), and an
+//   optional 3x2 VLM-ready PNG contact sheet into one compact structured report.
+
+pub struct DigestOptions {
+    pub input_path string
+    pub contact_sheet string
+    pub ocr_fps f64
+    pub max_ocr int
+    pub min_sound_conf f64
+}
+
+pub struct DigestReport {
+    pub input_path string
+    pub duration_sec f64
+    pub width int
+    pub height int
+    pub fps f64
+    pub vcodec string
+    pub hdr10 bool
+    pub lufs f64
+    pub true_peak_dbtp f64
+    pub scenes []metrics.SceneSpan
+    pub ocr_entries []vision.OcrEntry
+    pub audio_events []sound_ai.SoundEvent
+    pub faces_detected_pct f64
+    pub hero_time_sec f64
+    pub hero_score f64
+    pub contact_sheet string
+    pub elapsed_ms f64
+}
+
+pub fn default_digest_options() DigestOptions {
+    << DigestOptions{
+        input_path: "",
+        contact_sheet: "",
+        ocr_fps: 0.5,
+        max_ocr: 40,
+        min_sound_conf: 0.25
+    }
+}
+
+struct DigestVisionOut {
+    faces_detected_pct f64
+    hero_time_sec f64
+    hero_score f64
+}
+
+fn close_map_dg(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+
+fn empty_digest_vision() DigestVisionOut {
+    << DigestVisionOut{
+        faces_detected_pct: 0.0,
+        hero_time_sec: 0.0,
+        hero_score: 0.0
+    }
+}
+
+fn digest_has_str(arr &[]string, target &string) bool {
+    for i in 0:arr.len {
+        if arr[i] == *target { << true }
+    }
+    << false
+}
+
+fn try_detect_scenes_dg(path string) []metrics.SceneSpan {
+    rep := metrics.detect_scenes(path + "", 0.28, 0.5, 0, "") >>> (err) {
+        << []metrics.SceneSpan{}
+    }
+    $out := []metrics.SceneSpan{}
+    out.reserve(rep.scenes.len)
+    for i in 0:rep.scenes.len {
+        s := &rep.scenes[i]
+        out.push(metrics.SceneSpan{
+            id: s.id,
+            start_frame: s.start_frame,
+            end_frame: s.end_frame,
+            start_sec: s.start_sec,
+            end_sec: s.end_sec,
+            score: s.score,
+            thumb_path: s.thumb_path + ""
+        })
+    }
+    << out
+}
+
+fn try_loudness_dg(path string) loudness.LoudnessReport {
+    << loudness.analyze_file_loudness(path + "") >>> (err) {
+        << loudness.LoudnessReport{
+            path: "",
+            sample_rate: 0,
+            channels: 0,
+            duration_sec: 0.0,
+            integrated_lufs: -70.0,
+            lra_lu: 0.0,
+            sample_peak_dbfs: -120.0,
+            true_peak_dbtp: -120.0,
+            elapsed_ms: 0.0
+        }
+    }
+}
+
+fn try_sound_events_dg(path string, min_conf f64) []sound_ai.SoundEvent {
+    rep := sound_ai.analyze_file(path + "", min_conf, 1.5) >>> (err) {
+        << []sound_ai.SoundEvent{}
+    }
+    $out := []sound_ai.SoundEvent{}
+    out.reserve(rep.events.len)
+    for i in 0:rep.events.len {
+        ev := &rep.events[i]
+        out.push(sound_ai.SoundEvent{
+            label: ev.label + "",
+            start_sec: ev.start_sec,
+            end_sec: ev.end_sec,
+            confidence: ev.confidence
+        })
+    }
+    << out
+}
+
+fn run_digest_vision(path string, vs &media.StreamInfo, fps_val f64, ocr_fps f64, max_ocr int,
+                     ocr_out $&[]vision.OcrEntry) DigestVisionOut {
+    if !hw.vision_available() { << empty_digest_vision() }
+    if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 { << empty_digest_vision() }
+
+    $m := mmap.open(path + "") >>> (err) { << empty_digest_vision() }
+    $va := hw.open_vision_analyzer(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_dg($&m)
+        << empty_digest_vision()
+    }
+
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    $fps := fps_val
+    if fps <= 0.5 { fps = 30.0 }
+    $sfps := ocr_fps
+    if sfps <= 0.0 { sfps = 0.5 }
+    $fps_step := int(fps / sfps + 0.5)
+    if fps_step < 1 { fps_step = 1 }
+    max_samples := 24
+    $cap_step := (vs.samples.len + max_samples - 1) / max_samples
+    if cap_step < 1 { cap_step = 1 }
+    $step := fps_step
+    if cap_step > step { step = cap_step }
+    if step < 1 { step = 1 }
+
+    $ocr_cap := max_ocr
+    if ocr_cap <= 0 { ocr_cap = 40 }
+
+    vis_flags := hw.VIS_FLAG_FACES | hw.VIS_FLAG_SALIENCY | hw.VIS_FLAG_OCR | hw.VIS_FLAG_OCR_FAST | hw.VIS_FLAG_HERO
+    $seen_ocr := []string{}
+    $samples_taken := 0
+    $face_samples := 0
+    $best_hero_score := 0.0
+    $best_hero_time := 0.0
+    $fidx := 0
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while samples_taken < max_samples {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := va.flush()
+            }
+
+            do_sample := (fidx % step) == 0
+            $fl := hw.VIS_FLAG_SKIP
+            if do_sample { fl = vis_flags }
+            res := va.pop_step(fl)
+            if !res.ok { <- }
+
+            if do_sample {
+                samples_taken += 1
+                t_sec := f64(fidx) / fps
+                if res.num_faces > 0 { face_samples += 1 }
+                if samples_taken == 1 || res.hero_score > best_hero_score {
+                    best_hero_score = res.hero_score
+                    best_hero_time = t_sec
+                }
+                for oi in 0:res.ocr.len {
+                    if ocr_out.len >= ocr_cap { <- }
+                    item := &res.ocr[oi]
+                    txt := strings.trim_space(&item.text)
+                    if txt.len == 0 { -> }
+                    if !digest_has_str(&seen_ocr, &txt) {
+                        seen_ocr.push(txt + "")
+                        ocr_out.push(vision.OcrEntry{
+                            time_sec: t_sec,
+                            text: txt + "",
+                            conf: item.conf,
+                            x: item.x,
+                            y: item.y,
+                            w: item.w,
+                            h: item.h
+                        })
+                    }
+                }
+            }
+            fidx += 1
+        }
+    }
+
+    va.close()
+    close_map_dg($&m)
+
+    $faces_pct := 0.0
+    if samples_taken > 0 {
+        faces_pct = (f64(face_samples) * 100.0) / f64(samples_taken)
+    }
+
+    << DigestVisionOut{
+        faces_detected_pct: faces_pct,
+        hero_time_sec: best_hero_time,
+        hero_score: best_hero_score
+    }
+}
+
+pub fn run_digest(opts &DigestOptions) DigestReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum digest: requires <input>")
+    }
+
+    // 1. Container & stream probe
+    info := detect.probe_file(opts.input_path + "") >>>
+    $vidx := -1
+    $has_audio := false
+    for i in 0:info.streams.len {
+        st := &info.streams[i]
+        if st.kind == media.TRACK_VIDEO && st.samples.len > 0 && vidx < 0 {
+            vidx = i
+        } else if st.kind == media.TRACK_AUDIO && st.samples.len > 0 {
+            has_audio = true
+        }
+    }
+
+    $w := 0
+    $h := 0
+    $fps_val := 0.0
+    $vcodec := "none"
+    $is_hdr := false
+    $dur_sec := 0.0
+    if info.duration_ms > 0 { dur_sec = f64(info.duration_ms) / 1000.0 }
+
+    if vidx >= 0 {
+        vs := &info.streams[vidx]
+        w = vs.width
+        h = vs.height
+        fps_val = vs.fps.to_f64()
+        if fps_val <= 0.5 { fps_val = 30.0 }
+        vcodec = media.codec_name(vs.codec)
+        is_hdr = (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+        if dur_sec <= 0.0 {
+            if vs.duration_ms > 0 { dur_sec = f64(vs.duration_ms) / 1000.0 }
+            else if vs.samples.len > 0 { dur_sec = f64(vs.samples.len) / fps_val }
+        }
+    }
+
+    // 2. Hardware scene detection
+    $scenes := []metrics.SceneSpan{}
+    if vidx >= 0 {
+        scenes = try_detect_scenes_dg(opts.input_path + "")
+    }
+
+    // 3. Single-pass strided ANE Vision (Faces + Saliency + Fast OCR + Hero score)
+    $ocr_entries := []vision.OcrEntry{}
+    $vis_out := empty_digest_vision()
+    if vidx >= 0 {
+        vs := &info.streams[vidx]
+        vis_out = run_digest_vision(opts.input_path + "", vs, fps_val, opts.ocr_fps, opts.max_ocr, $&ocr_entries)
+    }
+
+    // 4. Broadcast Loudness (BS.1770-4) + ANE SoundAnalysis Audio Events
+    $lufs := -70.0
+    $tp_dbtp := -120.0
+    $audio_events := []sound_ai.SoundEvent{}
+    if has_audio {
+        lrep := try_loudness_dg(opts.input_path + "")
+        if lrep.sample_rate > 0 {
+            lufs = lrep.integrated_lufs
+            tp_dbtp = lrep.true_peak_dbtp
+            if dur_sec <= 0.0 && lrep.duration_sec > 0.0 { dur_sec = lrep.duration_sec }
+        }
+        $min_conf := opts.min_sound_conf
+        if min_conf <= 0.0 { min_conf = 0.25 }
+        audio_events = try_sound_events_dg(opts.input_path + "", min_conf)
+    }
+
+    // 5. Optional 3x2 VLM-ready PNG contact sheet (320px tiles)
+    $sheet_path := ""
+    if opts.contact_sheet.len > 0 && vidx >= 0 {
+        trep := visual.generate_contact_sheet(opts.input_path + "", opts.contact_sheet + "", 3, 2, 320) >>>
+        sheet_path = trep.output_path
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << DigestReport{
+        input_path: opts.input_path + "",
+        duration_sec: dur_sec,
+        width: w,
+        height: h,
+        fps: fps_val,
+        vcodec: vcodec,
+        hdr10: is_hdr,
+        lufs: lufs,
+        true_peak_dbtp: tp_dbtp,
+        scenes: scenes,
+        ocr_entries: ocr_entries,
+        audio_events: audio_events,
+        faces_detected_pct: vis_out.faces_detected_pct,
+        hero_time_sec: vis_out.hero_time_sec,
+        hero_score: vis_out.hero_score,
+        contact_sheet: sheet_path,
+        elapsed_ms: elapsed_ms
+    }
+}

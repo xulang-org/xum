@@ -1,0 +1,666 @@
+@"github.com/xulang-org/xum/format/ogg"
+
+#errors
+#os
+#os/mmap
+#strconv
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+
+// 100% Pure-Xu Zero-Copy Ogg (.ogg / .opus) Demuxer & Muxer (RFC 3533 / RFC 7845 / Vorbis).
+// - Demuxer: Parses OggS page headers, segment lacing tables, continued packets, OpusHead/OpusTags,
+//   and Vorbis identification/comment/setup headers; indexes media packets with granule-based PTS/DTS.
+// - Muxer: Emits OggS pages with exact Ogg CRC-32 (poly 0x04C11DB7, MSB-first, init 0, no final XOR),
+//   BOS OpusHead/Vorbis ID page, OpusTags/Vorbis comment+setup page, laced media pages, and EOS page.
+
+// Exact Ogg CRC-32 (polynomial 0x04C11DB7, MSB-first, init 0, no final XOR)
+fn ogg_crc32_update(crc_in int, data &[]u8) int {
+    $crc := crc_in & 0xffffffff
+    for i in 0:data.len {
+        crc = crc ^ (int(data[i]) << 24)
+        for b in 0:8 {
+            if (crc & 0x80000000) != 0 {
+                crc = ((crc << 1) ^ 0x04c11db7) & 0xffffffff
+            } else {
+                crc = (crc << 1) & 0xffffffff
+            }
+        }
+    }
+    << crc & 0xffffffff
+}
+
+fn rd_u32_le(m &mmap.Mapping, off int) int {
+    << m.u32_le(off) >>> (err) { << 0 }
+}
+
+fn rd_u64_le(m &mmap.Mapping, off int) int {
+    << m.u64_le(off) >>> (err) { << 0 }
+}
+
+fn rd_u8(m &mmap.Mapping, off int) int {
+    b := m.byte_at(off) >>> (err) { << 0 }
+    << int(b)
+}
+
+fn read_bytes_or_empty(m &mmap.Mapping, off int, n int) []u8 {
+    << m.read_bytes(off, n) >>> (err) { << []u8{} }
+}
+
+fn rd_str(m &mmap.Mapping, off int, n int) string {
+    << m.string_at(off, n) >>> (err) { << "" }
+}
+
+fn rescale_or(val int, src rational.Rational, dst rational.Rational, fallback int) int {
+    << rational.rescale(val, src, dst) >>> (err) { << fallback }
+}
+
+fn clone_u8(src &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+fn bytes_match_str(b &[]u8, off int, s string) bool {
+    if off + s.len > b.len { << false }
+    for i in 0:s.len {
+        if int(b[off + i]) != (s[i] & 255) { << false }
+    }
+    << true
+}
+
+fn is_vorbis_pkt(b &[]u8, ptype int) bool {
+    if b.len < 7 { << false }
+    << int(b[0]) == ptype && bytes_match_str(b, 1, "vorbis")
+}
+
+fn build_vorbis_xiph_extradata(id_pkt &[]u8, cmt_pkt &[]u8, setup_pkt &[]u8) []u8 {
+    $out := []u8{}
+    if id_pkt.len == 0 { << out }
+    out.push(u8(2))
+    $sz := id_pkt.len
+    while sz >= 255 {
+        out.push(u8(255))
+        sz -= 255
+    }
+    out.push(u8(sz))
+    $csz := cmt_pkt.len
+    while csz >= 255 {
+        out.push(u8(255))
+        csz -= 255
+    }
+    out.push(u8(csz))
+    for i in 0:id_pkt.len { out.push(id_pkt[i]) }
+    for i in 0:cmt_pkt.len { out.push(cmt_pkt[i]) }
+    for i in 0:setup_pkt.len { out.push(setup_pkt[i]) }
+    << out
+}
+
+// Parse an open mmap'd Ogg (.ogg / .opus) file into a ContainerInfo.
+pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 27 { >> errors.new("ogg: file too small") }
+    magic := rd_str(m, 0, 4)
+    if magic != "OggS" {
+        >> errors.new("ogg: invalid OggS magic")
+    }
+
+    $info := media.empty_container(path + "", "ogg", sz)
+    info.box_tree.push("OggS stream (" + strconv.itoa(sz) + "B)")
+
+    $s := media.empty_stream(1)
+    s.kind = media.TRACK_AUDIO
+    s.timebase = rational.make(1, 48000)
+
+    $target_serial := -1
+    $pre_skip := 0
+    $has_header := false
+    $vorbis_id := []u8{}
+    $vorbis_cmt := []u8{}
+    $vorbis_setup := []u8{}
+    $prev_granule := 0
+    $cur_pts := 0
+    $page_count := 0
+
+    // Reassembly buffer for continued packets across pages
+    $cont_buf := []u8{}
+    $cont_active := false
+    $cont_start_off := -1
+
+    $pos := 0
+    while pos + 27 <= sz {
+        pmagic := rd_str(m, pos, 4)
+        if pmagic != "OggS" { <- }
+        htype := rd_u8(m, pos + 5)
+        granule := rd_u64_le(m, pos + 6)
+        serial := rd_u32_le(m, pos + 14)
+        nseg := rd_u8(m, pos + 26)
+        seg_table_off := pos + 27
+        pay_off := seg_table_off + nseg
+        if pay_off > sz { <- }
+
+        $pay_len := 0
+        for i in 0:nseg {
+            pay_len += rd_u8(m, seg_table_off + i)
+        }
+        page_end := pay_off + pay_len
+        if page_end > sz { <- }
+        page_count += 1
+
+        if target_serial < 0 {
+            target_serial = serial
+        }
+        if serial != target_serial {
+            pos = page_end
+            ->
+        }
+
+        is_continued := (htype & 0x01) != 0
+        if !is_continued && cont_active {
+            cont_buf = []u8{}
+            cont_active = false
+            cont_start_off = -1
+        }
+
+        // Collect completed packets on this page
+        $pkt_offs := []int{}
+        $pkt_lens := []int{}
+        $pkt_is_hdr := []bool{}
+
+        $cur_off := pay_off
+        $pkt_start := pay_off
+        $pkt_len := 0
+        if cont_active {
+            pkt_start = cont_start_off
+        }
+
+        for si in 0:nseg {
+            lacing := rd_u8(m, seg_table_off + si)
+            if cont_active {
+                seg_bytes := read_bytes_or_empty(m, cur_off, lacing)
+                for k in 0:seg_bytes.len { cont_buf.push(seg_bytes[k]) }
+            }
+            pkt_len += lacing
+            cur_off += lacing
+
+            if lacing < 255 {
+                // Packet completed!
+                $pkt_bytes := []u8{}
+                if cont_active {
+                    pkt_bytes = clone_u8(&cont_buf)
+                    cont_buf = []u8{}
+                    cont_active = false
+                    cont_start_off = -1
+                } else if pkt_len > 0 && pkt_len <= 65536 {
+                    // Only read into memory for header inspection if needed
+                    if !has_header || s.codec == media.CODEC_UNKNOWN || pkt_len <= 64 {
+                        pkt_bytes = read_bytes_or_empty(m, pkt_start, pkt_len)
+                    } else {
+                        // Peek first 8 bytes for header detection (OpusTags / vorbis headers)
+                        $peek := 8
+                        if pkt_len < peek { peek = pkt_len }
+                        pkt_bytes = read_bytes_or_empty(m, pkt_start, peek)
+                    }
+                }
+
+                $is_hdr := false
+                if bytes_match_str(&pkt_bytes, 0, "OpusHead") && pkt_bytes.len >= 19 {
+                    is_hdr = true
+                    has_header = true
+                    s.codec = media.CODEC_OPUS
+                    s.codec_tag = "Opus"
+                    s.channels = int(pkt_bytes[9])
+                    pre_skip = int(pkt_bytes[10]) | (int(pkt_bytes[11]) << 8)
+                    s.sample_rate = 48000
+                    s.timebase = rational.make(1, 48000)
+                    s.extradata = clone_u8(&pkt_bytes)
+                    s.extradata_box = "OpusHead"
+                } else if bytes_match_str(&pkt_bytes, 0, "OpusTags") {
+                    is_hdr = true
+                } else if is_vorbis_pkt(&pkt_bytes, 1) && pkt_bytes.len >= 30 {
+                    is_hdr = true
+                    has_header = true
+                    s.codec = media.CODEC_VORBIS
+                    s.codec_tag = "vorb"
+                    s.channels = int(pkt_bytes[11])
+                    sr := int(pkt_bytes[12]) | (int(pkt_bytes[13]) << 8) | (int(pkt_bytes[14]) << 16) | (int(pkt_bytes[15]) << 24)
+                    if sr > 0 {
+                        s.sample_rate = sr
+                        s.timebase = rational.make(1, sr)
+                    } else {
+                        s.sample_rate = 48000
+                        s.timebase = rational.make(1, 48000)
+                    }
+                    vorbis_id = clone_u8(&pkt_bytes)
+                } else if is_vorbis_pkt(&pkt_bytes, 3) {
+                    is_hdr = true
+                    vorbis_cmt = clone_u8(&pkt_bytes)
+                } else if is_vorbis_pkt(&pkt_bytes, 5) {
+                    is_hdr = true
+                    vorbis_setup = clone_u8(&pkt_bytes)
+                    if vorbis_id.len > 0 {
+                        s.extradata = build_vorbis_xiph_extradata(&vorbis_id, &vorbis_cmt, &vorbis_setup)
+                        s.extradata_box = "vorb"
+                    }
+                }
+
+                if !is_hdr && pkt_len > 0 && pkt_start >= pay_off {
+                    pkt_offs.push(pkt_start)
+                    pkt_lens.push(pkt_len)
+                    pkt_is_hdr.push(false)
+                }
+
+                pkt_start = cur_off
+                pkt_len = 0
+            } else if si == nseg - 1 {
+                // Packet continues onto next page
+                if !cont_active {
+                    cont_active = true
+                    cont_start_off = pkt_start
+                    cont_buf = read_bytes_or_empty(m, pkt_start, cur_off - pkt_start)
+                }
+            }
+        }
+
+        // Compute PTS/DTS/duration from page granule_position delta
+        n_media := pkt_offs.len
+        if n_media > 0 {
+            $page_dur := n_media * 960
+            if granule != -1 && granule > prev_granule {
+                page_dur = granule - prev_granule
+                prev_granule = granule
+            }
+            $base_d := page_dur / n_media
+            $rem_d := page_dur % n_media
+            if base_d <= 0 { base_d = 960 rem_d = 0 }
+            for k in 0:n_media {
+                $d := base_d
+                if k == n_media - 1 { d += rem_d }
+                s.samples.push(media.SampleEntry{
+                    offset: pkt_offs[k],
+                    size: pkt_lens[k],
+                    pts: cur_pts,
+                    dts: cur_pts,
+                    duration: d,
+                    is_key: true
+                })
+                cur_pts += d
+            }
+        }
+
+        pos = page_end
+    }
+
+    info.box_tree.push("  Pages: " + strconv.itoa(page_count) + " total")
+    if s.codec == media.CODEC_UNKNOWN && s.samples.len == 0 {
+        >> errors.new("ogg: no supported Opus or Vorbis stream found")
+    }
+    if s.channels <= 0 { s.channels = 2 }
+    if s.sample_rate <= 0 { s.sample_rate = 48000 }
+    if s.codec == media.CODEC_OPUS && pre_skip > 0 && s.samples.len > 0 && s.duration_ticks == 0 {
+        // Keep exact sample timeline
+    }
+
+    media.analyze_stream_stats($&s)
+    info.streams.push(media.clone_stream(&s))
+    info.duration_ms = s.duration_ms
+    if info.duration_ms > 0 && sz > 0 {
+        info.bitrate_bps = rational.mul_div(sz * 8, 1000, info.duration_ms) >>> (err) { << info }
+    }
+    << info
+}
+
+// ==================== Ogg Muxer ====================
+
+fn push_u16_le(buf $&[]u8, v int) {
+    buf.push(u8(v & 255))
+    buf.push(u8((v >> 8) & 255))
+}
+
+fn push_u32_le(buf $&[]u8, v int) {
+    buf.push(u8(v & 255))
+    buf.push(u8((v >> 8) & 255))
+    buf.push(u8((v >> 16) & 255))
+    buf.push(u8((v >> 24) & 255))
+}
+
+fn push_u64_le(buf $&[]u8, v int) {
+    push_u32_le(buf, v & 0xffffffff)
+    push_u32_le(buf, (v >> 32) & 0xffffffff)
+}
+
+fn write_all_u8(f &os.File, data &[]u8) int {
+    if data.len == 0 { << 0 }
+    $s := make_string(data.len)
+    for i in 0:data.len { s[i] = int(data[i]) }
+    << f.write(s) >>>
+}
+
+fn close_file_quiet(f $&os.File) {
+    f.close() >>> (err) { << }
+}
+
+fn build_opus_head(s &media.StreamInfo) []u8 {
+    ed := &s.extradata
+    if ed.len >= 19 && bytes_match_str(ed, 0, "OpusHead") {
+        $cp := []u8{}
+        for i in 0:ed.len { cp.push(ed[i]) }
+        << cp
+    }
+    if ed.len >= 11 && ed[0] == u8(0) {
+        // Convert MP4 dOps (BE) -> RFC 7845 OpusHead (LE)
+        $out := []u8{}
+        magic := "OpusHead"
+        for i in 0:8 { out.push(u8(magic[i] & 255)) }
+        out.push(u8(1))
+        out.push(ed[1]) // channels
+        out.push(ed[3]) out.push(ed[2]) // pre_skip
+        out.push(ed[7]) out.push(ed[6]) out.push(ed[5]) out.push(ed[4]) // input_sample_rate
+        out.push(ed[9]) out.push(ed[8]) // gain
+        out.push(ed[10]) // mapping family
+        << out
+    }
+    // Synthesize valid 19-byte OpusHead (pre_skip=312, sr=48000)
+    $ch := s.channels
+    if ch <= 0 { ch = 2 }
+    $out := []u8{}
+    magic := "OpusHead"
+    for i in 0:8 { out.push(u8(magic[i] & 255)) }
+    out.push(u8(1))       // version = 1
+    out.push(u8(ch))      // channel count
+    push_u16_le($&out, 312)
+    push_u32_le($&out, 48000)
+    push_u16_le($&out, 0) // output gain = 0
+    out.push(u8(0))       // channel mapping family = 0
+    << out
+}
+
+fn build_opus_tags() []u8 {
+    $out := []u8{}
+    magic := "OpusTags"
+    for i in 0:8 { out.push(u8(magic[i] & 255)) }
+    vendor := "xum"
+    push_u32_le($&out, vendor.len)
+    for i in 0:vendor.len { out.push(u8(vendor[i] & 255)) }
+    push_u32_le($&out, 0) // 0 comments
+    << out
+}
+
+fn unpack_vorbis_xiph(ed &[]u8) [][]u8 {
+    $res := [][]u8{}
+    if ed.len < 4 { << res }
+    if ed[0] != u8(2) { << res }
+    $pos := 1
+    $lens := []int{}
+    for k in 0:2 {
+        $sz := 0
+        while pos < ed.len {
+            b := int(ed[pos])
+            pos += 1
+            sz += b
+            if b < 255 { <- }
+        }
+        lens.push(sz)
+    }
+    if pos + lens[0] + lens[1] > ed.len { << res }
+    $p0 := []u8{}
+    for i in 0:lens[0] { p0.push(ed[pos + i]) }
+    pos += lens[0]
+    $p1 := []u8{}
+    for i in 0:lens[1] { p1.push(ed[pos + i]) }
+    pos += lens[1]
+    $p2 := []u8{}
+    for i in pos:ed.len { p2.push(ed[i]) }
+    res.push(p0)
+    res.push(p1)
+    res.push(p2)
+    << res
+}
+
+fn build_ogg_header(header_type int, granule int, serial int, seq int, segs &[]u8) []u8 {
+    $hdr := []u8{}
+    hdr.reserve(27 + segs.len)
+    magic := "OggS"
+    for i in 0:4 { hdr.push(u8(magic[i] & 255)) }
+    hdr.push(u8(0)) // stream_structure_version = 0
+    hdr.push(u8(header_type & 255))
+    push_u64_le($&hdr, granule)
+    push_u32_le($&hdr, serial)
+    push_u32_le($&hdr, seq)
+    push_u32_le($&hdr, 0) // CRC placeholder at 22..25
+    hdr.push(u8(segs.len & 255))
+    for i in 0:segs.len { hdr.push(segs[i]) }
+    << hdr
+}
+
+fn patch_hdr_crc(hdr $&[]u8, crc int) {
+    hdr[22] = u8(crc & 255)
+    hdr[23] = u8((crc >> 8) & 255)
+    hdr[24] = u8((crc >> 16) & 255)
+    hdr[25] = u8((crc >> 24) & 255)
+}
+
+fn write_mem_ogg_page(fout &os.File, header_type int, granule int, serial int, seq int, pkts &[][]u8) int {
+    $segs := []u8{}
+    $total_pay := 0
+    for pi in 0:pkts.len {
+        plen := pkts[pi].len
+        total_pay += plen
+        $rem := plen
+        while rem >= 255 {
+            segs.push(u8(255))
+            rem -= 255
+        }
+        segs.push(u8(rem))
+    }
+    $hdr := build_ogg_header(header_type, granule, serial, seq, &segs)
+    $crc := ogg_crc32_update(0, &hdr)
+    for pi in 0:pkts.len {
+        crc = ogg_crc32_update(crc, &pkts[pi])
+    }
+    patch_hdr_crc($&hdr, crc)
+    $written := write_all_u8(fout, &hdr) >>>
+    for pi in 0:pkts.len {
+        written += write_all_u8(fout, &pkts[pi]) >>>
+    }
+    << written
+}
+
+fn pkt_seg_count(sz int) int {
+    << (sz / 255) + 1
+}
+
+// Write an Ogg (.ogg / .opus) audio file, streaming media packets via mmap/file.
+pub fn write_ogg(m &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    $a_idx := -1
+    for i in 0:streams.len {
+        s := &streams[i]
+        if s.samples.len == 0 { -> }
+        if s.kind == media.TRACK_AUDIO &&
+           (s.codec == media.CODEC_OPUS || s.codec == media.CODEC_VORBIS) &&
+           a_idx < 0 {
+            a_idx = i
+        }
+    }
+    if a_idx < 0 {
+        >> errors.new("ogg mux: no Ogg-compatible audio stream (Opus or Vorbis)")
+    }
+
+    au := &streams[a_idx]
+    serial := 0x58554D01 // "XUM\x01"
+    $fout := os.create(out_path + "") >>>
+    $total_written := 0
+    $seq := 0
+
+    // Page 0 (BOS) & Page 1 (Tags/Setup)
+    if au.codec == media.CODEC_OPUS {
+        head := build_opus_head(au)
+        tags := build_opus_tags()
+        p0 := [head]
+        p1 := [tags]
+        total_written += write_mem_ogg_page(&fout, 0x02, 0, serial, seq, &p0) >>> (err) {
+            close_file_quiet($&fout)
+            >> errors.new(err.msg())
+        }
+        seq += 1
+        total_written += write_mem_ogg_page(&fout, 0x00, 0, serial, seq, &p1) >>> (err) {
+            close_file_quiet($&fout)
+            >> errors.new(err.msg())
+        }
+        seq += 1
+    } else {
+        vpkts := unpack_vorbis_xiph(&au.extradata)
+        if vpkts.len < 3 {
+            close_file_quiet($&fout)
+            >> errors.new("ogg mux: Vorbis requires identification, comment, and setup headers")
+        }
+        p0 := [clone_u8(&vpkts[0])]
+        p1 := [clone_u8(&vpkts[1]), clone_u8(&vpkts[2])]
+        total_written += write_mem_ogg_page(&fout, 0x02, 0, serial, seq, &p0) >>> (err) {
+            close_file_quiet($&fout)
+            >> errors.new(err.msg())
+        }
+        seq += 1
+        total_written += write_mem_ogg_page(&fout, 0x00, 0, serial, seq, &p1) >>> (err) {
+            close_file_quiet($&fout)
+            >> errors.new(err.msg())
+        }
+        seq += 1
+    }
+
+    // Target clock for granule_position (48000 Hz for Opus per RFC 7845)
+    $target_rate := 48000
+    if au.codec == media.CODEC_VORBIS && au.sample_rate > 0 {
+        target_rate = au.sample_rate
+    }
+    target_tb := rational.make(1, target_rate)
+
+    $granule := 0
+    $n := au.samples.len
+    $i := 0
+    while i < n {
+        // Handle oversized single packet (> 255 segments = 65025 bytes) across continued pages
+        if pkt_seg_count(au.samples[i].size) > 255 {
+            ent := au.samples[i]
+            $dur := 960
+            if ent.duration > 0 {
+                d := rescale_or(ent.duration, au.timebase, target_tb, 960)
+                if d > 0 { dur = d }
+            }
+            granule += dur
+            raw := m.read_bytes(ent.offset, ent.size) >>> (err) {
+                close_file_quiet($&fout)
+                >> errors.new(err.msg())
+            }
+            $off := 0
+            $first_chunk := true
+            while off < raw.len {
+                $take := 255 * 255
+                $is_last_chunk := false
+                if off + take > raw.len {
+                    take = raw.len - off
+                    is_last_chunk = true
+                }
+                $segs := []u8{}
+                $rem := take
+                while rem >= 255 {
+                    segs.push(u8(255))
+                    rem -= 255
+                }
+                if is_last_chunk {
+                    segs.push(u8(rem))
+                }
+                $htype := 0x00
+                if !first_chunk { htype = htype | 0x01 }
+                $pg_gran := -1
+                if is_last_chunk {
+                    pg_gran = granule
+                    if i == n - 1 { htype = htype | 0x04 }
+                }
+                $hdr := build_ogg_header(htype, pg_gran, serial, seq, &segs)
+                $slice := []u8{}
+                slice.reserve(take)
+                for k in off:(off + take) { slice.push(raw[k]) }
+                $crc := ogg_crc32_update(0, &hdr)
+                crc = ogg_crc32_update(crc, &slice)
+                patch_hdr_crc($&hdr, crc)
+                total_written += write_all_u8(&fout, &hdr) >>> (err) {
+                    close_file_quiet($&fout)
+                    >> errors.new(err.msg())
+                }
+                total_written += write_all_u8(&fout, &slice) >>> (err) {
+                    close_file_quiet($&fout)
+                    >> errors.new(err.msg())
+                }
+                seq += 1
+                first_chunk = false
+                off += take
+            }
+            i += 1
+            ->
+        }
+
+        // Batch normal packets onto one Ogg page (<= 255 segments and <= 8192 bytes)
+        $segs := []u8{}
+        $page_bytes := 0
+        $page_start := i
+        while i < n {
+            ent := au.samples[i]
+            sc := pkt_seg_count(ent.size)
+            if sc > 255 { <- }
+            if segs.len > 0 && (segs.len + sc > 255 || page_bytes + ent.size > 8192) {
+                <-
+            }
+            $rem := ent.size
+            while rem >= 255 {
+                segs.push(u8(255))
+                rem -= 255
+            }
+            segs.push(u8(rem))
+            page_bytes += ent.size
+
+            $dur := 960
+            if ent.duration > 0 {
+                d := rescale_or(ent.duration, au.timebase, target_tb, 960)
+                if d > 0 { dur = d }
+            }
+            granule += dur
+            i += 1
+        }
+        page_end := i
+
+        $htype := 0x00
+        if page_end >= n { htype = 0x04 } // EOS on final page
+        $hdr := build_ogg_header(htype, granule, serial, seq, &segs)
+        $crc := ogg_crc32_update(0, &hdr)
+        for k in page_start:page_end {
+            ent := au.samples[k]
+            if ent.size > 0 {
+                pkt := m.read_bytes(ent.offset, ent.size) >>> (err) {
+                    close_file_quiet($&fout)
+                    >> errors.new(err.msg())
+                }
+                crc = ogg_crc32_update(crc, &pkt)
+            }
+        }
+        patch_hdr_crc($&hdr, crc)
+
+        total_written += write_all_u8(&fout, &hdr) >>> (err) {
+            close_file_quiet($&fout)
+            >> errors.new(err.msg())
+        }
+        for k in page_start:page_end {
+            ent := au.samples[k]
+            if ent.size > 0 {
+                total_written += m.write_to_file(&fout, ent.offset, ent.size) >>> (err) {
+                    close_file_quiet($&fout)
+                    >> errors.new(err.msg())
+                }
+            }
+        }
+        seq += 1
+    }
+
+    fout.close() >>>
+    << total_written
+}

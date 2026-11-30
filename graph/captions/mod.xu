@@ -1,0 +1,336 @@
+@"github.com/xulang-org/xum/graph/captions"
+
+#errors
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+ir #"github.com/xulang-org/xum/graph/ir"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Zero-Copy Hardware CoreText Vector Karaoke Caption Engine (`xum captions` v2.7):
+//   - Full UTF-8 / CJK (Chinese/Japanese/Korean) + English anti-aliased vector typography via macOS CoreText
+//   - Automatic CJK bi-character phrase segmentation (when no ASCII spaces exist) + English word tokenization
+//   - Glowing rounded active-word pill backdrop composited directly inside 1-Pass Zero-Copy Metal IOSurface shader
+//   - 0 CPU video frame copies (full 1080p & 4K hardware speed!) + 100% lossless zero-copy audio passthrough!
+
+pub struct CaptionsOptions {
+    pub input_path string
+    pub subtitle_path string
+    pub output_path string
+    pub theme string          // "viral" | "cyber" | "cinema" | "minimal"
+    pub pos string            // "bottom" | "center" | "top"
+    pub words_per_line int    // default 4 (1..8)
+    pub scale int             // <=0 = auto; >0 maps to font size (scale * 10 px)
+    pub uppercase bool        // default true (applies to ASCII letters; preserves CJK)
+    pub vcodec string         // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int
+    pub copy_audio bool       // default true (zero-copy!)
+}
+
+pub struct CaptionWord {
+    pub chunk_id int
+    pub word_idx int
+    pub text string
+    pub start_ms int
+    pub end_ms int
+}
+
+pub struct CaptionChunk {
+    pub start_ms int
+    pub end_ms int
+    pub word_start int
+    pub word_count int
+}
+
+pub struct CaptionsReport {
+    pub input_path string
+    pub subtitle_path string
+    pub output_path string
+    pub theme string
+    pub pos string
+    pub cues_count int
+    pub chunks_count int
+    pub words_count int
+    pub width int
+    pub height int
+    pub frames_encoded int
+    pub captioned_frames int
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_captions_options() CaptionsOptions {
+    << CaptionsOptions{
+        input_path: "",
+        subtitle_path: "",
+        output_path: "",
+        theme: "viral",
+        pos: "bottom",
+        words_per_line: 4,
+        scale: 0,
+        uppercase: true,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        copy_audio: true
+    }
+}
+
+fn utf8_char_len_cap(b int) int {
+    if b < 0x80 { << 1 }
+    if (b & 0xE0) == 0xC0 { << 2 }
+    if (b & 0xF0) == 0xE0 { << 3 }
+    if (b & 0xF8) == 0xF0 { << 4 }
+    << 1
+}
+
+// Smart UTF-8/CJK + English word tokenizer:
+//   - Splits on whitespace first;
+//   - If a token has >=4 consecutive multibyte CJK characters (e.g. Chinese phrase with no spaces),
+//     automatically segments into natural 2-character rhythmic karaoke words!
+fn split_words_cap(txt &string) []string {
+    $raw := []string{}
+    $cur := ""
+    for i in 0:txt.len {
+        c := txt[i] & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if cur.len > 0 {
+                raw.push(cur)
+                cur = ""
+            }
+        } else {
+            cur = cur + string_from_byte(c)
+        }
+    }
+    if cur.len > 0 { raw.push(cur) }
+
+    $out := []string{}
+    for ri in 0:raw.len {
+        tok := raw[ri] + ""
+        // Count multibyte UTF-8 characters vs ASCII
+        $cjk_chars := 0
+        $ascii_chars := 0
+        $p := 0
+        while p < tok.len {
+            cl := utf8_char_len_cap(tok[p] & 255)
+            if cl >= 3 { cjk_chars += 1 } else { ascii_chars += 1 }
+            p += cl
+        }
+        if cjk_chars >= 4 && ascii_chars == 0 {
+            // Segment pure-CJK phrase into 2-char rhythmic karaoke tokens
+            $idx := 0
+            $grp := ""
+            $cnt := 0
+            while idx < tok.len {
+                cl := utf8_char_len_cap(tok[idx] & 255)
+                $end := idx + cl
+                if end > tok.len { end = tok.len }
+                grp = grp + tok[idx:end]
+                cnt += 1
+                idx = end
+                if cnt >= 2 {
+                    out.push(grp)
+                    grp = ""
+                    cnt = 0
+                }
+            }
+            if grp.len > 0 { out.push(grp) }
+        } else {
+            out.push(tok)
+        }
+    }
+    << out
+}
+
+pub struct WordPlan {
+    pub words []CaptionWord
+    pub chunks []CaptionChunk
+}
+
+fn char_weight_cap(s &string) int {
+    $chars := 0
+    $p := 0
+    while p < s.len {
+        cl := utf8_char_len_cap(s[p] & 255)
+        if cl >= 3 { chars += 2 } else { chars += 1 }
+        p += cl
+    }
+    << chars + 2
+}
+
+// Build proportional per-word & per-chunk timeline from subtitle cues (supports ASCII & CJK!).
+pub fn build_word_timeline(cues &[]subtitle.SubtitleCue, words_per_line int) WordPlan {
+    $wpl := words_per_line
+    if wpl < 1 { wpl = 4 }
+    if wpl > 8 { wpl = 8 }
+
+    $words := []CaptionWord{}
+    $chunks := []CaptionChunk{}
+
+    for ci in 0:cues.len {
+        cue := &cues[ci]
+        dur := cue.end_ms - cue.start_ms
+        if dur <= 0 { -> }
+        raw_words := split_words_cap(&cue.text)
+        if raw_words.len == 0 { -> }
+
+        $total_w := 0
+        $weights := []int{}
+        weights.reserve(raw_words.len)
+        for wi in 0:raw_words.len {
+            wt := char_weight_cap(&raw_words[wi])
+            weights.push(wt)
+            total_w += wt
+        }
+        if total_w <= 0 { total_w = 1 }
+
+        $w_starts := []int{}
+        $w_ends := []int{}
+        w_starts.reserve(raw_words.len)
+        w_ends.reserve(raw_words.len)
+        $acc := 0
+        for wi in 0:raw_words.len {
+            st := cue.start_ms + (dur * acc) / total_w
+            acc += weights[wi]
+            $et := cue.start_ms + (dur * acc) / total_w
+            if wi == raw_words.len - 1 { et = cue.end_ms }
+            if et <= st { et = st + 1 }
+            w_starts.push(st)
+            w_ends.push(et)
+        }
+
+        $pos := 0
+        while pos < raw_words.len {
+            $take := wpl
+            if pos + take > raw_words.len { take = raw_words.len - pos }
+            chk_id := chunks.len
+            w_base := words.len
+            chk_st := w_starts[pos]
+            chk_et := w_ends[pos + take - 1]
+            for k in 0:take {
+                words.push(CaptionWord{
+                    chunk_id: chk_id,
+                    word_idx: k,
+                    text: raw_words[pos + k] + "",
+                    start_ms: w_starts[pos + k],
+                    end_ms: w_ends[pos + k]
+                })
+            }
+            chunks.push(CaptionChunk{
+                start_ms: chk_st,
+                end_ms: chk_et,
+                word_start: w_base,
+                word_count: take
+            })
+            pos += take
+        }
+    }
+    << WordPlan{words: words, chunks: chunks}
+}
+
+fn upper_ascii_keep_utf8(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c >= 97 && c <= 122 { out = out + string_from_byte(c - 32) }
+        else { out = out + string_from_byte(c) }
+    }
+    << out
+}
+
+pub fn run_captions(opts &CaptionsOptions) CaptionsReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.subtitle_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum captions: requires <video> --sub <file.srt|vtt> -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum captions: Apple Metal/VideoToolbox unavailable")
+    }
+
+    cues := subtitle.load_subtitle_file(opts.subtitle_path + "") >>>
+    plan := build_word_timeline(&cues, opts.words_per_line)
+    if plan.chunks.len == 0 {
+        >> errors.new("xum captions: subtitle file produced 0 caption chunks")
+    }
+
+    $theme := strings.to_lower(&opts.theme)
+    if theme != "cyber" && theme != "cinema" && theme != "minimal" { theme = "viral" }
+    $pos := strings.to_lower(&opts.pos)
+    if pos != "center" && pos != "top" { pos = "bottom" }
+
+    // Probe source FPS to estimate exact captioned frame count
+    $src_fps := 30.0
+    $has_audio := false
+    info := detect.probe_file(opts.input_path + "") >>>
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            f := info.streams[i].fps.to_f64()
+            if f > 0.5 { src_fps = f }
+        }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            has_audio = true
+        }
+    }
+
+    // Build CoreText Zero-Copy Rich Karaoke Cues ("@@K|theme|pos|active_idx|w0\tw1...")
+    $spec := ir.default_spec()
+    spec.input_path = opts.input_path + ""
+    spec.output_path = opts.output_path + ""
+    if opts.vcodec.len > 0 { spec.vcodec = strings.to_lower(&opts.vcodec) }
+    spec.bitrate_kbps = opts.bitrate_kbps
+    spec.copy_audio = opts.copy_audio
+    if opts.scale > 0 { spec.sub_font_size = opts.scale * 12 }
+
+    $cap_ms_total := 0
+    for ci in 0:plan.chunks.len {
+        chk := &plan.chunks[ci]
+        // Build tab-delimited word list once per chunk
+        $wline := ""
+        for k in 0:chk.word_count {
+            wi := chk.word_start + k
+            $wt := plan.words[wi].text + ""
+            if opts.uppercase { wt = upper_ascii_keep_utf8(&wt) }
+            if k > 0 { wline = wline + "\t" }
+            wline = wline + wt
+        }
+        for k in 0:chk.word_count {
+            wi := chk.word_start + k
+            wd := &plan.words[wi]
+            cue_str := "@@K|" + theme + "|" + pos + "|" + strconv.itoa(k) + "|" + wline
+            spec.sub_cues_start.push(wd.start_ms)
+            spec.sub_cues_end.push(wd.end_ms)
+            spec.sub_cues_text.push(cue_str)
+            if wd.end_ms > wd.start_ms { cap_ms_total += (wd.end_ms - wd.start_ms) }
+        }
+    }
+
+    rep := scheduler.run_transcode(&spec) >>>
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $cap_frames := int((f64(cap_ms_total) / 1000.0) * src_fps + 0.5)
+    if cap_frames > rep.frames_encoded { cap_frames = rep.frames_encoded }
+
+    << CaptionsReport{
+        input_path: opts.input_path + "",
+        subtitle_path: opts.subtitle_path + "",
+        output_path: opts.output_path + "",
+        theme: theme,
+        pos: pos,
+        cues_count: cues.len,
+        chunks_count: plan.chunks.len,
+        words_count: plan.words.len,
+        width: rep.dst_width,
+        height: rep.dst_height,
+        frames_encoded: rep.frames_encoded,
+        captioned_frames: cap_frames,
+        zero_copy_pct: rep.zero_copy_pct,
+        audio_zero_copy: opts.copy_audio && has_audio,
+        output_bytes: rep.output_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: rep.fps
+    }
+}

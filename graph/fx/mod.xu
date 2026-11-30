@@ -1,0 +1,342 @@
+@"github.com/xulang-org/xum/graph/fx"
+
+#errors
+#math
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+ir #"github.com/xulang-org/xum/graph/ir"
+codegen #"github.com/xulang-org/xum/gpu_filter/codegen"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Zero-Copy Single-Pass GPU Cinema, Retro & Audio-Reactive VFX Engine (`xum fx`):
+//   Executes any combination of 24 stackable GPU VFX shaders or 16 cinema presets directly
+//   inside xum's 1-Pass Zero-Copy IOSurface Apple Metal Compute + VideoToolbox ASIC pipeline
+//   (0 CPU pixel copies, 0 extra GPU passes, MTLBinaryArchive shader cache, 0-copy audio!).
+//   Supports real per-frame Audio-Reactive GPU modulation (`--audio-reactive` / `beat-pulse`)
+//   driving GPU zoom punch, bass bloom, and edge glow in sync with the audio track!
+
+pub struct FxOptions {
+    pub input_path string
+    pub output_path string
+    pub fx_spec string        // e.g. "dream-glow:0.75,light-leak:0.4,letterbox:2.39"
+    pub preset string         // optional named preset (16 presets available)
+    pub start_sec f64         // optional activation start time (<=0 from start)
+    pub end_sec f64           // optional deactivation end time (<=0 until end)
+    pub fade_sec f64          // smooth fade-in/out duration (default 0.25s)
+    pub audio_reactive bool   // force audio-reactive curve extraction for GPU uniforms
+    pub audio_src string      // optional external audio file for reactive modulation (defaults to input video's audio)
+    pub dst_width int
+    pub dst_height int
+    pub vcodec string         // "hevc" | "h264" | "prores" | "av1"
+    pub bitrate_kbps int
+    pub jobs int              // 1 = single pipeline, >1 or 0 = M:N GOP-parallel
+    pub copy_audio bool       // default true (zero-copy!)
+    pub backend string        // "auto" | "apple" | "portable"
+    pub hw_enc string         // "auto" | "on" | "off" | "force"
+}
+
+pub struct FxReport {
+    pub input_path string
+    pub output_path string
+    pub resolved_fx string
+    pub stages []string
+    pub stage_count int
+    pub audio_reactive bool
+    pub peak_bass f64
+    pub width int
+    pub height int
+    pub frames_encoded int
+    pub zero_copy_pct f64
+    pub fused_passes int
+    pub workers int
+    pub output_bytes int
+    pub gpu_ms f64
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_fx_options() FxOptions {
+    << FxOptions{
+        input_path: "",
+        output_path: "",
+        fx_spec: "",
+        preset: "",
+        start_sec: 0.0,
+        end_sec: 0.0,
+        fade_sec: 0.25,
+        audio_reactive: false,
+        audio_src: "",
+        dst_width: 0,
+        dst_height: 0,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        jobs: 1,
+        copy_audio: true,
+        backend: "auto",
+        hw_enc: "auto"
+    }
+}
+
+pub struct AudioCurves {
+    pub energy []f32
+    pub bass []f32
+    pub peak_bass f64
+}
+
+// Compute per-video-frame normalized RMS energy [0..1] and 180Hz low-pass bass-kick pulse [0..1].
+pub fn compute_audio_curves_pcm(pcm &[]f32, sr int, ch int, fps f64, max_frames int) AudioCurves {
+    $energy := []f32{}
+    $bass := []f32{}
+    if pcm.len == 0 || sr <= 0 || ch <= 0 || fps <= 0.5 {
+        << AudioCurves{energy: energy, bass: bass, peak_bass: 0.0}
+    }
+    n_audio := pcm.len / ch
+    spf := int(f64(sr) / fps + 0.5)
+    if spf <= 0 { << AudioCurves{energy: energy, bass: bass, peak_bass: 0.0} }
+    $nf := (n_audio + spf - 1) / spf
+    if max_frames > 0 && nf > max_frames { nf = max_frames }
+    if nf <= 0 { << AudioCurves{energy: energy, bass: bass, peak_bass: 0.0} }
+
+    // 1-pole low-pass filter @ 180 Hz to isolate sub-bass kick transients
+    rc := 1.0 / (2.0 * 3.141592653589793 * 180.0)
+    dt := 1.0 / f64(sr)
+    alpha := dt / (rc + dt)
+
+    $raw_e := []f64{}
+    $raw_b := []f64{}
+    raw_e.reserve(nf)
+    raw_b.reserve(nf)
+    $lp := 0.0
+    $max_e := 0.0001
+    $max_b := 0.0001
+
+    for fi in 0:nf {
+        s0 := fi * spf
+        $s1 := s0 + spf
+        if s1 > n_audio { s1 = n_audio }
+        $sum_e := 0.0
+        $sum_b := 0.0
+        $cnt := 0
+        for s in s0:s1 {
+            $mono := 0.0
+            for c in 0:ch { mono += f64(pcm[s * ch + c]) }
+            mono = mono / f64(ch)
+            lp = lp + alpha * (mono - lp)
+            sum_e += mono * mono
+            sum_b += lp * lp
+            cnt += 1
+        }
+        $re := 0.0
+        $rb := 0.0
+        if cnt > 0 {
+            re = math.sqrt(sum_e / f64(cnt))
+            rb = math.sqrt(sum_b / f64(cnt))
+        }
+        if re > max_e { max_e = re }
+        if rb > max_b { max_b = rb }
+        raw_e.push(re)
+        raw_b.push(rb)
+    }
+
+    // Normalize with punchy fast-attack / smooth-release envelope ballistics
+    energy.reserve(nf)
+    bass.reserve(nf)
+    $env_e := 0.0
+    $env_b := 0.0
+    $pk_b := 0.0
+    for fi in 0:nf {
+        ne := raw_e[fi] / max_e
+        nb := raw_b[fi] / max_b
+        // Accentuate bass transients via gentle quadratic curve
+        nb_p := nb * nb
+        if ne > env_e { env_e = ne } else { env_e = env_e * 0.72 + ne * 0.28 }
+        if nb_p > env_b { env_b = nb_p } else { env_b = env_b * 0.65 + nb_p * 0.35 }
+        if env_b > pk_b { pk_b = env_b }
+        energy.push(f32(env_e))
+        bass.push(f32(env_b))
+    }
+    << AudioCurves{energy: energy, bass: bass, peak_bass: pk_b}
+}
+
+fn try_extract_audio_curves(vid_path string, audio_src string) AudioCurves {
+    $vfps := 30.0
+    $vframes := 0
+    info := detect.probe_file(vid_path + "") >>> (err) {
+        << AudioCurves{energy: []f32{}, bass: []f32{}, peak_bass: 0.0}
+    }
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            f := info.streams[i].fps.to_f64()
+            if f > 0.5 { vfps = f }
+            vframes = info.streams[i].samples.len
+            <-
+        }
+    }
+    ad := loudness.decode_file_audio_f32(audio_src + "") >>> (err) {
+        << AudioCurves{energy: []f32{}, bass: []f32{}, peak_bass: 0.0}
+    }
+    if ad.pcm.len == 0 {
+        << AudioCurves{energy: []f32{}, bass: []f32{}, peak_bass: 0.0}
+    }
+    << compute_audio_curves_pcm(&ad.pcm, ad.sample_rate, ad.channels, vfps, vframes + 16)
+}
+
+fn is_portable_fx_preset(preset &string) bool {
+    low := strings.to_lower(preset)
+    p := strings.trim_space(&low)
+    << p == "cinema" || p == "noir" || p == "grayscale" || p == "bw" || p == "monochrome" ||
+       p == "vintage" || p == "vivid" || p == "cyber" || p == "warm" || p == "cool"
+}
+
+fn is_portable_fx_token(nm &string) bool {
+    << *nm == "noir" || *nm == "grayscale" || *nm == "bw" || *nm == "monochrome" ||
+       *nm == "cinema" || *nm == "vintage" || *nm == "sepia" || *nm == "vivid" ||
+       *nm == "cyber" || *nm == "warm" || *nm == "cool" || *nm == "invert" ||
+       *nm == "posterize" || *nm == "vignette" || *nm == "sharpen" || *nm == "blur" ||
+       *nm == "contrast" || *nm == "saturation" || *nm == "sat" || *nm == "exposure" ||
+       *nm == "exp" || *nm == "gamma" || *nm == "bloom" || *nm == "dream-glow" ||
+       *nm == "glow" || *nm == "vhs" || *nm == "vhs90s" || *nm == "retro"
+}
+
+fn parse_portable_fx_tokens(spec &string) []string {
+    $out := []string{}
+    trimmed := strings.trim_space(spec)
+    if trimmed.len == 0 { << out }
+    $norm := ""
+    for i in 0:trimmed.len {
+        b := trimmed[i] & 255
+        if b == 59 { norm = norm + "," } else { norm = norm + string_from_byte(b) }
+    }
+    parts := strings.split(&norm, ",")
+    for i in 0:parts.len {
+        tok := strings.trim_space(&parts[i])
+        if tok.len == 0 { -> }
+        fields := strings.split(&tok, ":")
+        raw_name := strings.trim_space(&fields[0])
+        nm := strings.to_lower(&raw_name)
+        if is_portable_fx_token(&nm) {
+            out.push(nm + "")
+        } else {
+            sub := codegen.parse_fx_spec(&tok)
+            for si in 0:sub.len { out.push(sub[si].name + "") }
+        }
+    }
+    << out
+}
+
+pub fn run_fx(opts &FxOptions) FxReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum fx: requires <input.mp4> and -o <output.mp4>")
+    }
+    be_raw := strings.to_lower(&opts.backend)
+    be := strings.trim_space(&be_raw)
+    use_portable := (be == "portable") || (!hw.apple_available())
+    if use_portable {
+        if !hw.portable_video_available() {
+            if be == "portable" {
+                >> errors.new("xum fx: portable video backend unavailable")
+            }
+            >> errors.new("xum fx: Apple Metal/VideoToolbox and portable video codec bridge are both unavailable")
+        }
+    } else if !hw.apple_available() {
+        >> errors.new("xum fx: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $combined := ""
+    if opts.preset.len > 0 {
+        exp := codegen.expand_fx_preset(&opts.preset)
+        if exp.len > 0 {
+            combined = exp
+        } else if use_portable && is_portable_fx_preset(&opts.preset) {
+            p_low := strings.to_lower(&opts.preset)
+            combined = strings.trim_space(&p_low)
+        } else {
+            >> errors.new("xum fx: unknown preset '" + opts.preset + "' (use --list to inspect available presets & effects)")
+        }
+    }
+    if opts.fx_spec.len > 0 {
+        if combined.len > 0 { combined = combined + "," + opts.fx_spec }
+        else { combined = opts.fx_spec + "" }
+    }
+    if combined.len == 0 && opts.audio_reactive {
+        combined = "beat-pulse:0.85,dream-glow:0.45"
+    }
+    parsed := codegen.parse_fx_spec(&combined)
+    $stage_names := []string{}
+    if parsed.len > 0 {
+        for i in 0:parsed.len {
+            stage_names.push(parsed[i].name + "")
+        }
+    } else if use_portable {
+        stage_names = parse_portable_fx_tokens(&combined)
+    }
+    if stage_names.len == 0 {
+        >> errors.new("xum fx: no valid VFX specified (use --fx \"dream-glow:0.7,light-leak:0.4\" or --preset promist; run `xum fx --list`)")
+    }
+
+    $spec := ir.default_spec()
+    spec.input_path = opts.input_path + ""
+    spec.output_path = opts.output_path + ""
+    if use_portable { spec.backend = "portable" }
+    spec.hw_enc = opts.hw_enc + ""
+    spec.fx_spec = combined + ""
+    spec.fx_start = opts.start_sec
+    spec.fx_end = opts.end_sec
+    spec.fx_fade = opts.fade_sec
+    spec.dst_width = opts.dst_width
+    spec.dst_height = opts.dst_height
+    if opts.vcodec.len > 0 { spec.vcodec = strings.to_lower(&opts.vcodec) }
+    spec.bitrate_kbps = opts.bitrate_kbps
+    spec.jobs = opts.jobs
+    spec.jobs_explicit = (opts.jobs > 0)
+    spec.copy_audio = opts.copy_audio
+
+    $used_ar := false
+    $pk_bass := 0.0
+    want_ar := !use_portable && (opts.audio_reactive || opts.audio_src.len > 0 || codegen.fx_uses_audio_reactive(&combined))
+    if want_ar {
+        $asrc := opts.audio_src + ""
+        if asrc.len == 0 { asrc = opts.input_path + "" }
+        curves := try_extract_audio_curves(opts.input_path + "", asrc + "")
+        if curves.energy.len > 0 {
+            spec.audio_energy.reserve(curves.energy.len)
+            spec.audio_bass.reserve(curves.bass.len)
+            for ci in 0:curves.energy.len {
+                spec.audio_energy.push(curves.energy[ci])
+                spec.audio_bass.push(curves.bass[ci])
+            }
+            used_ar = true
+            pk_bass = curves.peak_bass
+        }
+    }
+
+    prep := scheduler.run_transcode_parallel(&spec) >>>
+    rep := &prep.base
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    st_cnt := stage_names.len
+
+    << FxReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        resolved_fx: combined,
+        stages: stage_names,
+        stage_count: st_cnt,
+        audio_reactive: used_ar,
+        peak_bass: pk_bass,
+        width: rep.dst_width,
+        height: rep.dst_height,
+        frames_encoded: rep.frames_encoded,
+        zero_copy_pct: rep.zero_copy_pct,
+        fused_passes: rep.fused_passes,
+        workers: prep.workers,
+        output_bytes: rep.output_bytes,
+        gpu_ms: rep.gpu_ms,
+        elapsed_ms: elapsed_ms,
+        encode_fps: rep.fps
+    }
+}

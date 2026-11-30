@@ -1,0 +1,719 @@
+@"github.com/xulang-org/xum/format/bitstream"
+
+#errors
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+color #"github.com/xulang-org/xum/core/color"
+
+// 100% Pure Xu bounds-checked bitstream reader and codec configuration parsers
+// (H.264 avcC+SPS, HEVC hvcC, AV1 av1C, VP9 vpcC, AAC AudioSpecificConfig, OpusHead).
+
+pub struct BitReader {
+    data []u8
+    bit_pos int
+    total_bits int
+}
+
+pub fn reader(data &[]u8) BitReader {
+    $copy := []u8{}
+    copy.reserve(data.len)
+    for i in 0:data.len { copy.push(data[i]) }
+    << BitReader{data: copy, bit_pos: 0, total_bits: data.len * 8}
+}
+
+pub fn (r &BitReader) remaining() int {
+    rem := r.total_bits - r.bit_pos
+    if rem < 0 { << 0 }
+    << rem
+}
+
+pub fn (r $&BitReader) read_bit() int {
+    if r.bit_pos >= r.total_bits {
+        >> errors.new("bitstream: unexpected EOF")
+    }
+    byte_idx := r.bit_pos >> 3
+    bit_idx := 7 - (r.bit_pos & 7)
+    r.bit_pos += 1
+    << (int(r.data[byte_idx]) >> bit_idx) & 1
+}
+
+pub fn (r $&BitReader) read_bits(n int) int {
+    if n < 0 || n > 56 {
+        >> errors.new("bitstream: invalid bit count")
+    }
+    if n == 0 { << 0 }
+    if r.bit_pos + n > r.total_bits {
+        >> errors.new("bitstream: unexpected EOF")
+    }
+    $val := 0
+    $rem := n
+    while rem > 0 {
+        byte_idx := r.bit_pos >> 3
+        bit_off := r.bit_pos & 7
+        avail := 8 - bit_off
+        $take := rem
+        if take > avail { take = avail }
+        shift := avail - take
+        mask := (1 << take) - 1
+        chunk := (int(r.data[byte_idx]) >> shift) & mask
+        val = (val << take) | chunk
+        r.bit_pos += take
+        rem -= take
+    }
+    << val
+}
+
+pub fn (r $&BitReader) skip_bits(n int) int {
+    if n < 0 || r.bit_pos + n > r.total_bits {
+        >> errors.new("bitstream: skip out of bounds")
+    }
+    r.bit_pos += n
+    << 0
+}
+
+// Unsigned Exp-Golomb code (ISO/IEC 14496-10). Bounded to 31 leading zeros.
+pub fn (r $&BitReader) read_ue() int {
+    $zeros := 0
+    while zeros < 32 {
+        b := r.read_bit() >>>
+        if b == 1 { <- }
+        zeros += 1
+    }
+    if zeros >= 32 {
+        >> errors.new("bitstream: exp-golomb overflow")
+    }
+    if zeros == 0 { << 0 }
+    suffix := r.read_bits(zeros) >>>
+    << ((1 << zeros) - 1) + suffix
+}
+
+// Signed Exp-Golomb code.
+pub fn (r $&BitReader) read_se() int {
+    code := r.read_ue() >>>
+    if (code & 1) == 1 {
+        << (code + 1) / 2
+    }
+    << 0 - (code / 2)
+}
+
+// Strip H.264/HEVC emulation prevention bytes (0x00 0x00 0x03 -> 0x00 0x00).
+pub fn ebsp_to_rbsp(src &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(src.len)
+    $zeros := 0
+    for i in 0:src.len {
+        b := src[i]
+        if zeros == 2 && b == u8(3) {
+            zeros = 0
+            ->
+        }
+        out.push(b)
+        if b == u8(0) {
+            zeros += 1
+        } else {
+            zeros = 0
+        }
+    }
+    << out
+}
+
+fn h264_profile_name(idc int) string {
+    if idc == 66 { << "Baseline" }
+    if idc == 77 { << "Main" }
+    if idc == 88 { << "Extended" }
+    if idc == 100 { << "High" }
+    if idc == 110 { << "High 10" }
+    if idc == 122 { << "High 4:2:2" }
+    if idc == 244 { << "High 4:4:4" }
+    << "Profile " + strconv.itoa(idc)
+}
+
+fn format_level_tenths(lvl int) string {
+    if lvl <= 0 { << "" }
+    << strconv.itoa(lvl / 10) + "." + strconv.itoa(lvl % 10)
+}
+
+fn chroma_name(idc int) string {
+    if idc == 0 { << "4:0:0" }
+    if idc == 1 { << "4:2:0" }
+    if idc == 2 { << "4:2:2" }
+    if idc == 3 { << "4:4:4" }
+    << "4:2:0"
+}
+
+fn parse_h264_sps(nalu &[]u8, s $&media.StreamInfo) int {
+    if nalu.len < 4 { << 0 }
+    // Skip 1-byte NAL header if present (nal_unit_type == 7)
+    $start := 0
+    if (int(nalu[0]) & 0x1f) == 7 { start = 1 }
+    $raw := []u8{}
+    for i in start:nalu.len { raw.push(nalu[i]) }
+    rbsp := ebsp_to_rbsp(&raw)
+    $br := reader(&rbsp)
+
+    profile_idc := br.read_bits(8) >>>
+    _ := br.read_bits(8) >>> // constraint flags
+    level_idc := br.read_bits(8) >>>
+    _ := br.read_ue() >>>    // seq_parameter_set_id
+
+    s.profile = h264_profile_name(profile_idc)
+    s.level = format_level_tenths(level_idc)
+
+    $chroma_idc := 1
+    $bit_depth_luma := 8
+    $separate_colour_plane := 0
+    if profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
+       profile_idc == 244 || profile_idc == 44 || profile_idc == 83 ||
+       profile_idc == 86 || profile_idc == 118 || profile_idc == 128 ||
+       profile_idc == 138 || profile_idc == 139 || profile_idc == 134 {
+        chroma_idc = br.read_ue() >>>
+        if chroma_idc == 3 {
+            separate_colour_plane = br.read_bit() >>>
+        }
+        bit_depth_luma = (br.read_ue() >>>) + 8
+        _ := br.read_ue() >>> // bit_depth_chroma_minus8
+        _ := br.read_bit() >>> // qpprime_y_zero_transform_bypass_flag
+        scaling_present := br.read_bit() >>>
+        if scaling_present == 1 {
+            $count := 8
+            if chroma_idc == 3 { count = 12 }
+            for i in 0:count {
+                flag := br.read_bit() >>>
+                if flag == 1 {
+                    $sz := 16
+                    if i >= 6 { sz = 64 }
+                    $last_scale := 8
+                    $next_scale := 8
+                    for j in 0:sz {
+                        if next_scale != 0 {
+                            delta := br.read_se() >>>
+                            next_scale = (last_scale + delta + 256) % 256
+                        }
+                        if next_scale != 0 { last_scale = next_scale }
+                    }
+                }
+            }
+        }
+    }
+    s.color.bit_depth = bit_depth_luma
+    s.color.chroma_subsampling = chroma_name(chroma_idc)
+
+    _ := br.read_ue() >>> // log2_max_frame_num_minus4
+    poc_type := br.read_ue() >>>
+    if poc_type == 0 {
+        _ := br.read_ue() >>> // log2_max_pic_order_cnt_lsb_minus4
+    } else if poc_type == 1 {
+        _ := br.read_bit() >>>
+        _ := br.read_se() >>>
+        _ := br.read_se() >>>
+        num_ref := br.read_ue() >>>
+        if num_ref > 256 { << 0 }
+        for i in 0:num_ref {
+            _ := br.read_se() >>>
+        }
+    }
+    _ := br.read_ue() >>> // max_num_ref_frames
+    _ := br.read_bit() >>> // gaps_in_frame_num_value_allowed_flag
+    pic_w_mbs := (br.read_ue() >>>) + 1
+    pic_h_map := (br.read_ue() >>>) + 1
+    frame_mbs_only := br.read_bit() >>>
+    if frame_mbs_only == 0 {
+        _ := br.read_bit() >>>
+    }
+    _ := br.read_bit() >>> // direct_8x8_inference_flag
+    $crop_l := 0
+    $crop_r := 0
+    $crop_t := 0
+    $crop_b := 0
+    frame_crop := br.read_bit() >>>
+    if frame_crop == 1 {
+        crop_l = br.read_ue() >>>
+        crop_r = br.read_ue() >>>
+        crop_t = br.read_ue() >>>
+        crop_b = br.read_ue() >>>
+    }
+    $sub_w := 1
+    $sub_h := 1
+    if separate_colour_plane == 0 {
+        if chroma_idc == 1 { sub_w = 2 sub_h = 2 }
+        else if chroma_idc == 2 { sub_w = 2 sub_h = 1 }
+    }
+    $crop_unit_x := sub_w
+    $crop_unit_y := sub_h * (2 - frame_mbs_only)
+    if chroma_idc == 0 || separate_colour_plane == 1 {
+        crop_unit_x = 1
+        crop_unit_y = 2 - frame_mbs_only
+    }
+    w := pic_w_mbs * 16 - (crop_l + crop_r) * crop_unit_x
+    h := (2 - frame_mbs_only) * pic_h_map * 16 - (crop_t + crop_b) * crop_unit_y
+    if w > 0 && h > 0 && (s.width == 0 || s.height == 0) {
+        s.width = w
+        s.height = h
+    }
+
+    // Parse VUI color parameters if present and container did not set colr box.
+    vui_present := br.read_bit() >>>
+    if vui_present == 1 {
+        ar_present := br.read_bit() >>>
+        if ar_present == 1 {
+            ar_idc := br.read_bits(8) >>>
+            if ar_idc == 255 {
+                _ := br.read_bits(32) >>>
+            }
+        }
+        overscan := br.read_bit() >>>
+        if overscan == 1 { _ := br.read_bit() >>> }
+        vsp := br.read_bit() >>>
+        if vsp == 1 {
+            _ := br.read_bits(3) >>> // video_format
+            full_range := br.read_bit() >>>
+            colour_desc := br.read_bit() >>>
+            if !s.color.explicit {
+                s.color.full_range = (full_range == 1)
+            }
+            if colour_desc == 1 {
+                pri := br.read_bits(8) >>>
+                trc := br.read_bits(8) >>>
+                mat := br.read_bits(8) >>>
+                if !s.color.explicit {
+                    s.color.primaries = pri
+                    s.color.transfer = trc
+                    s.color.matrix = mat
+                    s.color.explicit = true
+                }
+            }
+        }
+    }
+    << 0
+}
+
+// Parse ISO 14496-15 AVCDecoderConfigurationRecord (avcC).
+pub fn parse_avcc(data &[]u8, s $&media.StreamInfo) {
+    if data.len < 7 { << }
+    profile_idc := int(data[1])
+    level_idc := int(data[3])
+    s.profile = h264_profile_name(profile_idc)
+    s.level = format_level_tenths(level_idc)
+    s.nalu_len_size = (int(data[4]) & 3) + 1
+    num_sps := int(data[5]) & 0x1f
+    if num_sps > 0 && data.len >= 8 {
+        sps_len := (int(data[6]) << 8) | int(data[7])
+        if sps_len > 0 && 8 + sps_len <= data.len {
+            $sps := []u8{}
+            for i in 0:sps_len { sps.push(data[8 + i]) }
+            parse_h264_sps(&sps, s) >>> (err) { << }
+        }
+    }
+}
+
+fn hevc_profile_name(idc int) string {
+    if idc == 1 { << "Main" }
+    if idc == 2 { << "Main 10" }
+    if idc == 3 { << "Main Still Picture" }
+    if idc == 4 { << "Rext" }
+    << "Profile " + strconv.itoa(idc)
+}
+
+fn parse_hevc_sei(nalu &[]u8, s $&media.StreamInfo) {
+    if nalu.len < 4 { << }
+    $raw := []u8{}
+    for i in 2:nalu.len { raw.push(nalu[i]) }
+    rbsp := ebsp_to_rbsp(&raw)
+    $p := 0
+    while p < rbsp.len {
+        if rbsp[p] == u8(0x80) { <- } // rbsp_trailing_bits
+        $ptype := 0
+        while p < rbsp.len && rbsp[p] == u8(255) {
+            ptype += 255
+            p += 1
+        }
+        if p >= rbsp.len { <- }
+        ptype += int(rbsp[p])
+        p += 1
+
+        $psize := 0
+        while p < rbsp.len && rbsp[p] == u8(255) {
+            psize += 255
+            p += 1
+        }
+        if p >= rbsp.len { <- }
+        psize += int(rbsp[p])
+        p += 1
+        if psize < 0 || p + psize > rbsp.len { <- }
+
+        if ptype == 144 && psize >= 4 {
+            // Content Light Level Info SEI
+            s.color.max_cll = (int(rbsp[p]) << 8) | int(rbsp[p + 1])
+            s.color.max_fall = (int(rbsp[p + 2]) << 8) | int(rbsp[p + 3])
+            s.color.has_cll = true
+        } else if ptype == 137 && psize >= 24 {
+            // Mastering Display Colour Volume SEI
+            max_lum := (int(rbsp[p + 16]) << 24) | (int(rbsp[p + 17]) << 16) | (int(rbsp[p + 18]) << 8) | int(rbsp[p + 19])
+            min_lum := (int(rbsp[p + 20]) << 24) | (int(rbsp[p + 21]) << 16) | (int(rbsp[p + 22]) << 8) | int(rbsp[p + 23])
+            s.color.mastering_max_nits = max_lum / 10000
+            s.color.mastering_min_nits_x10000 = min_lum
+            s.color.has_mastering = true
+        }
+        p += psize
+    }
+}
+
+fn skip_hevc_scaling_list(br $&BitReader) int {
+    for size_id in 0:4 {
+        $step := 1
+        if size_id == 3 { step = 3 }
+        $mid := 0
+        while mid < 6 {
+            pred := br.read_bit() >>>
+            if pred == 0 {
+                _ := br.read_ue() >>>
+            } else {
+                $coef_num := 1 << (4 + (size_id << 1))
+                if coef_num > 64 { coef_num = 64 }
+                if size_id > 1 {
+                    _ := br.read_se() >>>
+                }
+                for k in 0:coef_num {
+                    _ := br.read_se() >>>
+                }
+            }
+            mid += step
+        }
+    }
+    << 0
+}
+
+fn parse_hevc_sps_vui(nalu &[]u8, s $&media.StreamInfo) int {
+    if nalu.len < 6 { << 0 }
+    $raw := []u8{}
+    for i in 2:nalu.len { raw.push(nalu[i]) }
+    rbsp := ebsp_to_rbsp(&raw)
+    $br := reader(&rbsp)
+
+    _ := br.read_bits(4) >>> // vps_id
+    max_sub := br.read_bits(3) >>>
+    _ := br.read_bit() >>>   // temporal_id_nesting
+    // profile_tier_level(1, max_sub): 96 bits general
+    br.skip_bits(96) >>>
+    $sub_prof := []int{}
+    $sub_lvl := []int{}
+    for i in 0:max_sub {
+        sub_prof.push(br.read_bit() >>>)
+        sub_lvl.push(br.read_bit() >>>)
+    }
+    if max_sub > 0 {
+        br.skip_bits((8 - max_sub) * 2) >>>
+    }
+    for i in 0:max_sub {
+        if sub_prof[i] == 1 { br.skip_bits(88) >>> }
+        if sub_lvl[i] == 1 { br.skip_bits(8) >>> }
+    }
+
+    _ := br.read_ue() >>> // sps_id
+    chroma_idc := br.read_ue() >>>
+    if chroma_idc == 3 { _ := br.read_bit() >>> }
+    $w := br.read_ue() >>>
+    $h := br.read_ue() >>>
+    conf_win := br.read_bit() >>>
+    if conf_win == 1 {
+        cw_l := br.read_ue() >>>
+        cw_r := br.read_ue() >>>
+        cw_t := br.read_ue() >>>
+        cw_b := br.read_ue() >>>
+        $sub_w := 1
+        $sub_h := 1
+        if chroma_idc == 1 { sub_w = 2 sub_h = 2 }
+        else if chroma_idc == 2 { sub_w = 2 }
+        w = w - (cw_l + cw_r) * sub_w
+        h = h - (cw_t + cw_b) * sub_h
+    }
+    if w > 0 && h > 0 && (s.width == 0 || s.height == 0) {
+        s.width = w
+        s.height = h
+    }
+    bd_luma := (br.read_ue() >>>) + 8
+    _ := br.read_ue() >>>
+    s.color.bit_depth = bd_luma
+    s.color.chroma_subsampling = chroma_name(chroma_idc)
+
+    log2_max_poc_lsb := (br.read_ue() >>>) + 4
+    sub_order := br.read_bit() >>>
+    $ord_start := max_sub
+    if sub_order == 1 { ord_start = 0 }
+    for i in ord_start:max_sub + 1 {
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+    }
+    for i in 0:6 { _ := br.read_ue() >>> }
+
+    scaling_en := br.read_bit() >>>
+    if scaling_en == 1 {
+        scaling_pres := br.read_bit() >>>
+        if scaling_pres == 1 {
+            skip_hevc_scaling_list($&br) >>>
+        }
+    }
+    _ := br.read_bit() >>> // amp
+    _ := br.read_bit() >>> // sao
+    pcm_en := br.read_bit() >>>
+    if pcm_en == 1 {
+        br.skip_bits(8) >>>
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_bit() >>>
+    }
+
+    num_st_rps := br.read_ue() >>>
+    if num_st_rps > 64 { << 0 }
+    $rps_num_delta := []int{}
+    for i in 0:num_st_rps {
+        $inter := 0
+        if i > 0 { inter = br.read_bit() >>> }
+        if inter == 1 {
+            _ := br.read_bit() >>>
+            _ := br.read_ue() >>>
+            prev_n := rps_num_delta[i - 1]
+            $cur_n := 0
+            for j in 0:prev_n + 1 {
+                used := br.read_bit() >>>
+                if used == 1 {
+                    cur_n += 1
+                } else {
+                    use_delta := br.read_bit() >>>
+                    if use_delta == 1 { cur_n += 1 }
+                }
+            }
+            rps_num_delta.push(cur_n)
+        } else {
+            num_neg := br.read_ue() >>>
+            num_pos := br.read_ue() >>>
+            for j in 0:num_neg {
+                _ := br.read_ue() >>>
+                _ := br.read_bit() >>>
+            }
+            for j in 0:num_pos {
+                _ := br.read_ue() >>>
+                _ := br.read_bit() >>>
+            }
+            rps_num_delta.push(num_neg + num_pos)
+        }
+    }
+
+    lt_pres := br.read_bit() >>>
+    if lt_pres == 1 {
+        num_lt := br.read_ue() >>>
+        for i in 0:num_lt {
+            br.skip_bits(log2_max_poc_lsb) >>>
+            _ := br.read_bit() >>>
+        }
+    }
+    _ := br.read_bit() >>> // temporal_mvp
+    _ := br.read_bit() >>> // strong_intra_smoothing
+
+    vui_pres := br.read_bit() >>>
+    if vui_pres == 1 {
+        ar_pres := br.read_bit() >>>
+        if ar_pres == 1 {
+            ar_idc := br.read_bits(8) >>>
+            if ar_idc == 255 { br.skip_bits(32) >>> }
+        }
+        overscan := br.read_bit() >>>
+        if overscan == 1 { _ := br.read_bit() >>> }
+        vsp := br.read_bit() >>>
+        if vsp == 1 {
+            _ := br.read_bits(3) >>>
+            fr := br.read_bit() >>>
+            cd := br.read_bit() >>>
+            if !s.color.explicit {
+                s.color.full_range = (fr == 1)
+            }
+            if cd == 1 {
+                pri := br.read_bits(8) >>>
+                trc := br.read_bits(8) >>>
+                mat := br.read_bits(8) >>>
+                if !s.color.explicit {
+                    s.color.primaries = pri
+                    s.color.transfer = trc
+                    s.color.matrix = mat
+                    s.color.explicit = true
+                }
+            }
+        }
+    }
+    << 0
+}
+
+// Parse ISO 14496-15 HEVCDecoderConfigurationRecord (hvcC), including embedded
+// SPS VUI color metadata and Prefix SEI HDR10 metadata (MaxCLL/MaxFALL/MDCV).
+pub fn parse_hvcc(data &[]u8, s $&media.StreamInfo) {
+    if data.len < 23 { << }
+    profile_idc := int(data[1]) & 0x1f
+    tier := (int(data[1]) >> 5) & 1
+    level_idc := int(data[12])
+    chroma_fmt := int(data[16]) & 3
+    bit_depth_luma := (int(data[17]) & 7) + 8
+    s.nalu_len_size = (int(data[21]) & 3) + 1
+    s.profile = hevc_profile_name(profile_idc)
+    if level_idc > 0 {
+        major := level_idc / 30
+        minor := (level_idc % 30) / 3
+        $tier_str := "Main"
+        if tier == 1 { tier_str = "High" }
+        s.level = strconv.itoa(major) + "." + strconv.itoa(minor) + " (" + tier_str + ")"
+    }
+    s.color.bit_depth = bit_depth_luma
+    s.color.chroma_subsampling = chroma_name(chroma_fmt)
+
+    // Walk NALU arrays in hvcC (byte 22 = numOfArrays)
+    num_arrays := int(data[22])
+    $pos := 23
+    for a in 0:num_arrays {
+        if pos + 3 > data.len { <- }
+        nal_type := int(data[pos]) & 0x3f
+        num_nalus := (int(data[pos + 1]) << 8) | int(data[pos + 2])
+        pos += 3
+        for k in 0:num_nalus {
+            if pos + 2 > data.len { <- }
+            nlen := (int(data[pos]) << 8) | int(data[pos + 1])
+            pos += 2
+            if nlen < 0 || pos + nlen > data.len { <- }
+            if nal_type == 33 || nal_type == 39 {
+                $nalu := []u8{}
+                nalu.reserve(nlen)
+                for j in 0:nlen { nalu.push(data[pos + j]) }
+                if nal_type == 33 {
+                    parse_hevc_sps_vui(&nalu, s) >>> (err) { -> }
+                } else if nal_type == 39 {
+                    parse_hevc_sei(&nalu, s)
+                }
+            }
+            pos += nlen
+        }
+    }
+}
+
+fn av1_profile_name(p int) string {
+    if p == 0 { << "Main" }
+    if p == 1 { << "High" }
+    if p == 2 { << "Professional" }
+    << "Profile " + strconv.itoa(p)
+}
+
+// Parse AV1CodecConfigurationRecord (av1C).
+pub fn parse_av1c(data &[]u8, s $&media.StreamInfo) {
+    if data.len < 4 { << }
+    b1 := int(data[1])
+    b2 := int(data[2])
+    seq_profile := (b1 >> 5) & 7
+    seq_level_idx := b1 & 0x1f
+    high_bd := (b2 >> 6) & 1
+    twelve_bit := (b2 >> 5) & 1
+    mono := (b2 >> 4) & 1
+    sub_x := (b2 >> 3) & 1
+    sub_y := (b2 >> 2) & 1
+
+    s.profile = av1_profile_name(seq_profile)
+    major := 2 + (seq_level_idx >> 2)
+    minor := seq_level_idx & 3
+    s.level = strconv.itoa(major) + "." + strconv.itoa(minor)
+    if high_bd == 1 {
+        if twelve_bit == 1 { s.color.bit_depth = 12 } else { s.color.bit_depth = 10 }
+    } else {
+        s.color.bit_depth = 8
+    }
+    if mono == 1 {
+        s.color.chroma_subsampling = "4:0:0"
+    } else if sub_x == 1 && sub_y == 1 {
+        s.color.chroma_subsampling = "4:2:0"
+    } else if sub_x == 1 && sub_y == 0 {
+        s.color.chroma_subsampling = "4:2:2"
+    } else {
+        s.color.chroma_subsampling = "4:4:4"
+    }
+}
+
+// Parse VP9 vpcC fullbox payload (starts at version byte or profile byte).
+pub fn parse_vpcc(data &[]u8, s $&media.StreamInfo) {
+    if data.len < 8 { << }
+    $off := 0
+    // FullBox header: version(1)=1, flags(3)=0
+    if data.len >= 12 && data[0] == u8(1) && data[1] == u8(0) && data[2] == u8(0) && data[3] == u8(0) {
+        off = 4
+    }
+    if off + 8 > data.len { << }
+    prof := int(data[off])
+    lvl := int(data[off + 1])
+    b2 := int(data[off + 2])
+    bd := (b2 >> 4) & 0x0f
+    full_range := (b2 & 1) == 1
+    pri := int(data[off + 3])
+    trc := int(data[off + 4])
+    mat := int(data[off + 5])
+    s.profile = "Profile " + strconv.itoa(prof)
+    s.level = format_level_tenths(lvl)
+    if bd == 8 || bd == 10 || bd == 12 { s.color.bit_depth = bd }
+    if !s.color.explicit {
+        s.color.primaries = pri
+        s.color.transfer = trc
+        s.color.matrix = mat
+        s.color.full_range = full_range
+        s.color.explicit = true
+    }
+}
+
+fn aac_sample_rate(idx int) int {
+    rates := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    if idx >= 0 && idx < rates.len { << rates[idx] }
+    << 0
+}
+
+fn aac_profile_name(aot int) string {
+    if aot == 1 { << "Main" }
+    if aot == 2 { << "LC" }
+    if aot == 3 { << "SSR" }
+    if aot == 5 { << "HE-AAC" }
+    if aot == 29 { << "HE-AACv2" }
+    << "AOT " + strconv.itoa(aot)
+}
+
+// Parse MPEG-4 AudioSpecificConfig (from MP4 esds or MKV CodecPrivate).
+pub fn parse_aac_config(data &[]u8, s $&media.StreamInfo) {
+    if data.len < 2 { << }
+    $br := reader(data)
+    $aot := br.read_bits(5) >>> (err) { << }
+    if aot == 31 {
+        ext := br.read_bits(6) >>> (err) { << }
+        aot = 32 + ext
+    }
+    sr_idx := br.read_bits(4) >>> (err) { << }
+    $sr := 0
+    if sr_idx == 15 {
+        sr = br.read_bits(24) >>> (err) { << }
+    } else {
+        sr = aac_sample_rate(sr_idx)
+    }
+    ch := br.read_bits(4) >>> (err) { << }
+    s.profile = aac_profile_name(aot)
+    if sr > 0 { s.sample_rate = sr }
+    if ch > 0 {
+        if ch == 7 { s.channels = 8 } else { s.channels = ch }
+    }
+}
+
+// Parse RFC 7845 OpusHead (MKV) or ISO dOps (MP4).
+pub fn parse_opus_config(data &[]u8, s $&media.StreamInfo) {
+    // RFC 7845 OpusHead starts with "OpusHead" (8 bytes)
+    if data.len >= 19 && data[0] == u8(79) && data[1] == u8(112) && data[2] == u8(117) && data[3] == u8(115) {
+        ch := int(data[9])
+        if ch > 0 { s.channels = ch }
+        s.sample_rate = 48000
+        <<
+    }
+    // MP4 dOps: version(1), OutputChannelCount(1), PreSkip(2), InputSampleRate(4)
+    if data.len >= 11 && data[0] == u8(0) {
+        ch := int(data[1])
+        if ch > 0 { s.channels = ch }
+        s.sample_rate = 48000
+    }
+}

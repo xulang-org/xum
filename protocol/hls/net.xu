@@ -1,0 +1,324 @@
+@"github.com/xulang-org/xum/protocol/hls"
+
+#errors
+#net/http
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+
+// 100% Pure-Xu HTTP/HLS Streaming Server (`xum serve --http`) & Network Puller (`xum pull`).
+// Powered natively by xu-dev's `#net/http` (kqueue event loop, Byte-Range 206, HTTP/1.1 keep-alive).
+
+pub struct PullReport {
+    pub url string
+    pub output_path string
+    pub protocol string
+    pub segments_fetched int
+    pub downloaded_bytes int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn serve_http_dir(dir string, addr string) int {
+    println("xum serve --http: streaming '" + dir + "' at http://" + addr + "/ (kqueue, Byte-Range 206, keep-alive)")
+    << http.listen_and_serve(addr + "", dir + "") >>>
+}
+
+fn url_dir(u &string) string {
+    $last := -1
+    for i in 0:u.len {
+        if (u[i] & 255) == 47 { last = i }
+    }
+    if last < 0 { << "" }
+    << u[0:last + 1] + ""
+}
+
+fn resolve_url(base_url &string, rel &string) string {
+    if strings.has_prefix(rel, "http://") || strings.has_prefix(rel, "https://") {
+        << rel + ""
+    }
+    if rel.len > 0 && (rel[0] & 255) == 47 {
+        // Root-relative: extract scheme://host
+        $slashes := 0
+        for i in 0:base_url.len {
+            if (base_url[i] & 255) == 47 {
+                slashes += 1
+                if slashes == 3 { << base_url[0:i] + rel }
+            }
+        }
+        << base_url + rel
+    }
+    << url_dir(base_url) + rel
+}
+
+fn extract_quoted_attr(line &string, key string) string {
+    pat := key + "=\""
+    pat_len := pat.len
+    idx := strings.index_of(line, pat)
+    if idx < 0 { << "" }
+    start := idx + pat_len
+    $end := start
+    while end < line.len && (line[end] & 255) != 34 { end += 1 }
+    if end <= start { << "" }
+    << line[start:end] + ""
+}
+
+fn extract_int_attr(line &string, key string) int {
+    pat := key + "="
+    pat_len := pat.len
+    idx := strings.index_of(line, pat)
+    if idx < 0 { << 0 }
+    $p := idx + pat_len
+    $v := 0
+    while p < line.len {
+        c := line[p] & 255
+        if c >= 48 && c <= 57 { v = v * 10 + (c - 48) } else { <- }
+        p += 1
+    }
+    << v
+}
+
+struct MediaPlaylistDownload {
+    tmp_path string
+    segments int
+    bytes int
+    is_cmaf bool
+}
+
+fn fetch_media_playlist(client $&http.Client, m3u8_url string, tmp_path string) MediaPlaylistDownload {
+    resp := client.get(m3u8_url + "") >>>
+    if resp.status_code != 200 {
+        >> errors.new("xum pull: HTTP " + strconv.itoa(resp.status_code) + " fetching " + m3u8_url)
+    }
+    body := resp.body()
+    lines := strings.split(&body, "\n")
+
+    $map_uri := ""
+    $seg_uris := []string{}
+    for i in 0:lines.len {
+        raw := lines[i] + ""
+        ln := strings.trim_space(&raw)
+        if ln.len == 0 { -> }
+        if strings.has_prefix(&ln, "#EXT-X-MAP:") {
+            map_uri = extract_quoted_attr(&ln, "URI")
+        } else if !strings.has_prefix(&ln, "#") {
+            seg_uris.push(ln)
+        }
+    }
+    if seg_uris.len == 0 {
+        >> errors.new("xum pull: media playlist contains 0 segments: " + m3u8_url)
+    }
+
+    $fout := os.create(tmp_path + "") >>>
+    $dl_bytes := 0
+    $is_cmaf := false
+    if map_uri.len > 0 {
+        is_cmaf = true
+        full_map := resolve_url(&m3u8_url, &map_uri)
+        mr := client.get(full_map + "") >>> (err) {
+            _ := fout.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        if mr.status_code != 200 {
+            _ := fout.close() >>> (e2) { >> errors.new("xum pull: failed to fetch init segment") }
+            >> errors.new("xum pull: HTTP " + strconv.itoa(mr.status_code) + " fetching " + full_map)
+        }
+        mb := mr.body()
+        mb_len := mb.len
+        _ := fout.write(mb) >>>
+        dl_bytes += mb_len
+    }
+
+    for i in 0:seg_uris.len {
+        su := resolve_url(&m3u8_url, &seg_uris[i])
+        sr := client.get(su + "") >>> (err) {
+            _ := fout.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        if sr.status_code != 200 {
+            _ := fout.close() >>> (e2) { >> errors.new("xum pull: segment HTTP error") }
+            >> errors.new("xum pull: HTTP " + strconv.itoa(sr.status_code) + " fetching " + su)
+        }
+        sb := sr.body()
+        sb_len := sb.len
+        _ := fout.write(sb) >>>
+        dl_bytes += sb_len
+    }
+    fout.close() >>>
+    << MediaPlaylistDownload{tmp_path: tmp_path + "", segments: seg_uris.len, bytes: dl_bytes, is_cmaf: is_cmaf}
+}
+
+fn rm_quiet(p string) { os.remove(p + "") >>> (err) { << } }
+fn close_m_quiet(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+
+pub fn pull_url_to_file(raw_url string, out_path string) PullReport {
+    t0 := now_ns()
+    $client := http.new_client()
+    client.max_response_bytes = 256 * 1024 * 1024
+    client.set_timeout(30000000000)
+
+    resp := client.get(raw_url + "") >>>
+    if resp.status_code != 200 {
+        >> errors.new("xum pull: HTTP " + strconv.itoa(resp.status_code) + " for " + raw_url)
+    }
+    body := resp.body()
+    low_u := strings.to_lower(&raw_url)
+    is_m3u8 := strings.has_suffix(&low_u, ".m3u8") || strings.has_prefix(&body, "#EXTM3U")
+
+    if !is_m3u8 {
+        // Direct HTTP media download -> remux to Faststart MP4/MKV
+        tmp := out_path + ".xum_dl_" + strconv.itoa(os.getpid()) + ".tmp"
+        os.write(tmp + "", body + "") >>>
+        opts := detect.RemuxOptions{
+            input_path: tmp + "",
+            output_path: out_path + "",
+            output_format: "",
+            no_video: false,
+            no_audio: false,
+            no_sub: false,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }
+        rep := detect.remux_file(&opts) >>> (err) {
+            rm_quiet(tmp + "")
+            >> errors.new(err.msg())
+        }
+        rm_quiet(tmp + "")
+        elapsed_ms := f64(now_ns() - t0) / 1000000.0
+        << PullReport{
+            url: raw_url + "",
+            output_path: out_path + "",
+            protocol: "http-" + rep.input_format,
+            segments_fetched: 1,
+            downloaded_bytes: body.len,
+            output_bytes: rep.output_bytes,
+            elapsed_ms: elapsed_ms
+        }
+    }
+
+    // HLS playlist: check Master (#EXT-X-STREAM-INF) vs Media playlist
+    $video_m3u8 := raw_url + ""
+    $audio_m3u8 := ""
+    if strings.contains(&body, "#EXT-X-STREAM-INF") {
+        lines := strings.split(&body, "\n")
+        $best_bw := -1
+        $best_uri := ""
+        $pending_bw := -1
+        for i in 0:lines.len {
+            raw := lines[i] + ""
+            ln := strings.trim_space(&raw)
+            if ln.len == 0 { -> }
+            if strings.has_prefix(&ln, "#EXT-X-MEDIA:") && strings.contains(&ln, "TYPE=AUDIO") {
+                au := extract_quoted_attr(&ln, "URI")
+                if au.len > 0 && audio_m3u8.len == 0 {
+                    audio_m3u8 = resolve_url(&raw_url, &au)
+                }
+            } else if strings.has_prefix(&ln, "#EXT-X-STREAM-INF:") {
+                pending_bw = extract_int_attr(&ln, "BANDWIDTH")
+            } else if !strings.has_prefix(&ln, "#") && pending_bw >= 0 {
+                if pending_bw > best_bw {
+                    best_bw = pending_bw
+                    best_uri = ln
+                }
+                pending_bw = -1
+            }
+        }
+        if best_uri.len == 0 { >> errors.new("xum pull: master HLS playlist had no variant streams") }
+        video_m3u8 = resolve_url(&raw_url, &best_uri)
+    }
+
+    tmp_v := out_path + ".xum_hlsv_" + strconv.itoa(os.getpid()) + ".tmp"
+    dl_v := fetch_media_playlist($&client, video_m3u8 + "", tmp_v + "") >>> (err) {
+        rm_quiet(tmp_v + "")
+        >> errors.new(err.msg())
+    }
+    $tot_segs := dl_v.segments
+    $tot_dl := dl_v.bytes
+    $proto := "hls-ts"
+    if dl_v.is_cmaf { proto = "hls-cmaf" }
+
+    $out_bytes := 0
+    if audio_m3u8.len > 0 {
+        tmp_a := out_path + ".xum_hlsa_" + strconv.itoa(os.getpid()) + ".tmp"
+        dl_a := fetch_media_playlist($&client, audio_m3u8 + "", tmp_a + "") >>> (err) {
+            rm_quiet(tmp_v + "")
+            rm_quiet(tmp_a + "")
+            >> errors.new(err.msg())
+        }
+        tot_segs += dl_a.segments
+        tot_dl += dl_a.bytes
+
+        $mv := mmap.open(tmp_v + "") >>> (err) {
+            rm_quiet(tmp_v + "") rm_quiet(tmp_a + "")
+            >> errors.new(err.msg())
+        }
+        $ma := mmap.open(tmp_a + "") >>> (err) {
+            close_m_quiet($&mv) rm_quiet(tmp_v + "") rm_quiet(tmp_a + "")
+            >> errors.new(err.msg())
+        }
+        iv := detect.probe_mapping(&mv, tmp_v + "") >>> (err) {
+            close_m_quiet($&ma) close_m_quiet($&mv) rm_quiet(tmp_v + "") rm_quiet(tmp_a + "")
+            >> errors.new(err.msg())
+        }
+        ia := detect.probe_mapping(&ma, tmp_a + "") >>> (err) {
+            close_m_quiet($&ma) close_m_quiet($&mv) rm_quiet(tmp_v + "") rm_quiet(tmp_a + "")
+            >> errors.new(err.msg())
+        }
+        $streams := []media.StreamInfo{}
+        $srcs := []int{}
+        for i in 0:iv.streams.len {
+            if iv.streams[i].samples.len > 0 {
+                streams.push(media.clone_stream(&iv.streams[i]))
+                srcs.push(0)
+            }
+        }
+        for i in 0:ia.streams.len {
+            if ia.streams[i].samples.len > 0 {
+                streams.push(media.clone_stream(&ia.streams[i]))
+                srcs.push(1)
+            }
+        }
+        out_bytes = mp4.write_faststart_dual(&mv, &ma, &streams, &srcs, out_path + "") >>> (err) {
+            close_m_quiet($&ma) close_m_quiet($&mv) rm_quiet(tmp_v + "") rm_quiet(tmp_a + "")
+            >> errors.new(err.msg())
+        }
+        close_m_quiet($&ma)
+        close_m_quiet($&mv)
+        rm_quiet(tmp_v + "")
+        rm_quiet(tmp_a + "")
+    } else {
+        opts := detect.RemuxOptions{
+            input_path: tmp_v + "",
+            output_path: out_path + "",
+            output_format: "",
+            no_video: false,
+            no_audio: false,
+            no_sub: false,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }
+        rep := detect.remux_file(&opts) >>> (err) {
+            rm_quiet(tmp_v + "")
+            >> errors.new(err.msg())
+        }
+        out_bytes = rep.output_bytes
+        rm_quiet(tmp_v + "")
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << PullReport{
+        url: raw_url + "",
+        output_path: out_path + "",
+        protocol: proto,
+        segments_fetched: tot_segs,
+        downloaded_bytes: tot_dl,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

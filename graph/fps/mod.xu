@@ -1,0 +1,352 @@
+@"github.com/xulang-org/xum/graph/fps"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Zero-Copy Apple Metal GPU Optical-Flow & Framerate Conform Engine (`xum fps` v3.2):
+//   Converts video between broadcast framerates (e.g. 24/25/30 <-> 60/120 fps) 100% zero-copy
+//   on NV12 IOSurfaces with exact duration preservation & 100% zero-copy audio passthrough:
+//     - `--mode flow`: 2-level coarse-to-fine bidirectional Metal GPU optical flow + parabolic
+//       sub-pixel fit + 3x3 FB-consistency smoothing + occlusion-aware motion-compensated warp!
+//     - `--mode blend` (default): 100% zero-copy NV12 temporal frame interpolation in VRAM.
+//     - `--mode nearest`: Crisp zero-blur cadence / pulldown conform on Metal + VideoToolbox.
+
+pub struct FpsOptions {
+    pub input_path string
+    pub output_path string
+    pub target_fps int       // default 60 (range 1..120)
+    pub mode string          // "flow" | "blend" | "nearest"
+    pub vcodec string        // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int     // <=0 quality mode
+    pub copy_audio bool      // default true (100% zero-copy!)
+}
+
+pub struct FpsReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub src_fps f64
+    pub dst_fps int
+    pub src_frames int
+    pub dst_frames int
+    pub duration_sec f64
+    pub zero_copy_pct f64
+    pub flow_passes int
+    pub audio_zero_copy bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_fps_options() FpsOptions {
+    << FpsOptions{
+        input_path: "",
+        output_path: "",
+        target_fps: 60,
+        mode: "blend",
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        copy_audio: true
+    }
+}
+
+fn close_m_fp(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_fp(p string) { os.remove(p + "") >>> (err) { << } }
+
+struct FpsFeedState {
+    spos int
+    flushed bool
+    ts int
+}
+
+fn feed_and_advance_fps(m &mmap.Mapping, vs &media.StreamInfo, mp &hw.MotionPipe,
+                        st $&FpsFeedState, target_ahead int) bool {
+    unsafe {
+        base := m.raw_ptr()
+        while st.spos < vs.samples.len && st.spos < target_ahead {
+            sp := st.spos
+            ent := vs.samples[sp]
+            st.spos += 1
+            if ent.size > 0 {
+                _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, st.ts) >>> (err) {
+                    << false
+                }
+            }
+        }
+        if st.spos >= vs.samples.len && !st.flushed {
+            st.flushed = true
+            _ := mp.flush_dec()
+        }
+    }
+    << mp.advance()
+}
+
+pub fn run_fps(opts &FpsOptions) FpsReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum fps: requires <input> and -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum fps: Apple Metal/VideoToolbox unavailable")
+    }
+    $dst_fps := opts.target_fps
+    if dst_fps < 1 { dst_fps = 60 }
+    if dst_fps > 120 { dst_fps = 120 }
+
+    $mode := strings.to_lower(&opts.mode)
+    if mode == "optical" || mode == "optical-flow" || mode == "mci" { mode = "flow" }
+    if mode != "nearest" && mode != "flow" { mode = "blend" }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_fp($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
+    }
+    if vidx < 0 {
+        close_m_fp($&m)
+        >> errors.new("xum fps: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_m_fp($&m)
+        >> errors.new("xum fps: invalid video dimensions")
+    }
+    src_frames := vs.samples.len
+    $src_fps := vs.fps.to_f64()
+    if src_fps <= 0.5 { src_fps = 30.0 }
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    dur_sec := f64(src_frames) / src_fps
+    $dst_frames := int(dur_sec * f64(dst_fps) + 0.5)
+    if dst_frames < 1 { dst_frames = 1 }
+
+    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    if !is_hdr && (vc_low == "h264" || vc_low == "avc") {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+    }
+    $src_codec_p := vs.codec
+    $dst_codec_p := dst_codec
+    $out_col := color.bt709()
+    if is_hdr {
+        src_codec_p = vs.codec | 256
+        $hdr_f := 1
+        if vs.color.transfer == color.TRC_HLG { hdr_f = 2 }
+        dst_codec_p = dst_codec | (hdr_f << 8)
+        out_col = color.clone(&vs.color)
+        out_col.primaries = color.PRI_BT2020
+        out_col.matrix = color.MAT_BT2020_NCL
+        if hdr_f == 2 { out_col.transfer = color.TRC_HLG } else { out_col.transfer = color.TRC_PQ }
+        out_col.bit_depth = 10
+        out_col.full_range = false
+        out_col.explicit = true
+    }
+
+    out_ts := dst_fps * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_fpsv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
+                               out_ts, opts.bitrate_kbps * 1000, dst_fps * 2, 0.72, vdat_path + "") >>> (err) {
+        close_m_fp($&m)
+        >> errors.new(err.msg())
+    }
+
+    // Zero-copy sliding 2-frame NV12 IOSurface window: [prev_idx, curr_idx] in VRAM
+    $fst := FpsFeedState{spos: 0, flushed: false, ts: src_ts}
+    $prev_idx := -1
+    $curr_idx := -1
+    $eof := false
+    $frames_out := 0
+    $loop_err := ""
+
+    if feed_and_advance_fps(&m, vs, &mp, $&fst, 10) {
+        curr_idx = 0
+        if feed_and_advance_fps(&m, vs, &mp, $&fst, 11) {
+            prev_idx = 0
+            curr_idx = 1
+        } else {
+            eof = true
+        }
+    } else {
+        loop_err = "failed to decode initial frame"
+    }
+
+    while frames_out < dst_frames && loop_err.len == 0 {
+        t_src := (f64(frames_out) * src_fps) / f64(dst_fps)
+        $k := int(t_src)
+        $frac := t_src - f64(k)
+        if mode == "nearest" {
+            if frac >= 0.5 { k += 1 }
+            frac = 0.0
+        }
+
+        // Advance resident NV12 IOSurface pair until prev_idx == k (or EOF)
+        while prev_idx < k && !eof {
+            if feed_and_advance_fps(&m, vs, &mp, $&fst, curr_idx + 11) {
+                prev_idx = curr_idx
+                curr_idx += 1
+            } else {
+                eof = true
+            }
+        }
+
+        $rmode := 0
+        $rfrac := 1.0
+        if prev_idx == k && curr_idx == k + 1 {
+            if mode == "flow" && frac > 0.002 && frac < 0.998 {
+                rmode = 2
+                rfrac = frac
+            } else if mode == "blend" && frac > 0.002 && frac < 0.998 {
+                rmode = 1
+                rfrac = frac
+            } else if frac >= 0.5 {
+                rmode = 0
+                rfrac = 1.0
+            } else {
+                rmode = 0
+                rfrac = 0.0
+            }
+        } else {
+            // Reached end of source stream (or 1-frame clip): cleanly hold curr_pb
+            rmode = 0
+            rfrac = 1.0
+        }
+
+        mp.render(rmode, rfrac, 1.0, 0.0, 0.0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
+            loop_err = err.msg()
+            <-
+        }
+        frames_out += 1
+    }
+
+    if loop_err.len > 0 {
+        mp.close()
+        rm_q_fp(vdat_path + "")
+        close_m_fp($&m)
+        >> errors.new("xum fps: " + loop_err)
+    }
+
+    mp.finish() >>> (err) {
+        mp.close()
+        rm_q_fp(vdat_path + "")
+        close_m_fp($&m)
+        >> errors.new(err.msg())
+    }
+    ed := mp.extradata()
+    scnt := mp.sample_count()
+    fc := mp.stat(0)
+    zc := mp.stat(1)
+    fl_passes := mp.stat(2)
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: mp.sample_field(i, 0),
+            size: mp.sample_field(i, 1),
+            pts: mp.sample_field(i, 2),
+            dts: mp.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: mp.sample_field(i, 5) != 0
+        })
+    }
+    mp.close()
+    $zc_pct := 100.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = out_col
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+
+    $audio_zc := false
+    if opts.copy_audio && aidx >= 0 {
+        $acopy := media.clone_stream(&info.streams[aidx])
+        acopy.id = 2
+        out_streams.push(acopy)
+        srcs.push(1)
+        audio_zc = true
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_fp(vdat_path + "")
+        close_m_fp($&m)
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if audio_zc {
+        out_bytes = mp4.write_faststart_dual(&vmap, &m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_fp($&vmap)
+            rm_q_fp(vdat_path + "")
+            close_m_fp($&m)
+            >> errors.new(err.msg())
+        }
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_fp($&vmap)
+            rm_q_fp(vdat_path + "")
+            close_m_fp($&m)
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_fp($&vmap)
+    rm_q_fp(vdat_path + "")
+    close_m_fp($&m)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(frames_out) / (elapsed_ms / 1000.0) }
+
+    << FpsReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: mode,
+        src_fps: src_fps,
+        dst_fps: dst_fps,
+        src_frames: src_frames,
+        dst_frames: frames_out,
+        duration_sec: f64(frames_out) / f64(dst_fps),
+        zero_copy_pct: zc_pct,
+        flow_passes: fl_passes,
+        audio_zero_copy: audio_zc,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

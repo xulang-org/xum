@@ -1,0 +1,262 @@
+@"github.com/xulang-org/xum/codec/hw"
+
+#errors
+#ffi
+#strconv
+platform #"github.com/xulang-org/xum/core/platform"
+
+// Dynamic FFI front-end for Apple CoreML Neural Engine (ANE / GPU / CPU) + Zero-Copy Metal Video Pipe
+// (`xum_metal_coreml.m` inside `libxum_apple_media.dylib`).
+// Uses #ffi process slot 10 (slot 4 = apple core, slot 7 = audio/sound_ai, slot 8 = vision).
+
+pub const COREML_UNITS_ALL = 0
+pub const COREML_UNITS_ANE = 1
+pub const COREML_UNITS_GPU = 2
+pub const COREML_UNITS_CPU = 3
+
+const SLOT_XUM_COREML = 10
+const CML_OFF_LIB = 0
+const CML_OFF_LOADED = 8
+const CML_OFF_SYMS = 16
+
+const CSYM_AVAILABLE = 0
+const CSYM_INSPECT = 1
+const CSYM_PIPE_CREATE = 2
+const CSYM_PIPE_FEED = 3
+const CSYM_PIPE_FLUSH_DEC = 4
+const CSYM_PIPE_STEP = 5
+const CSYM_PIPE_FINISH = 6
+const CSYM_PIPE_EXTRA_LEN = 7
+const CSYM_PIPE_EXTRA_COPY = 8
+const CSYM_PIPE_SAMPLE_COUNT = 9
+const CSYM_PIPE_SAMPLE_FIELD = 10
+const CSYM_PIPE_STAT = 11
+const CSYM_PIPE_DESTROY = 12
+const CSYM_LAST = 12
+
+extern "C" fn c_cml_available(fn_ptr c_ptr) int = dynamic
+extern "C" fn c_cml_inspect(fn_ptr c_ptr, model_path c_ptr, out_json c_ptr, cap int) int = dynamic
+
+extern "C" fn c_cml_pipe_create(fn_ptr c_ptr, model_path c_ptr, compute_units int,
+                                src_codec int, dst_codec int,
+                                src_w int, src_h int, dst_w int, dst_h int,
+                                ed c_ptr, ed_len int, has_bf int,
+                                timescale int, bitrate_bps int, gop int,
+                                quality f32, blend f32, out_vdat_path c_ptr) c_ptr = dynamic
+extern "C" fn c_cml_pipe_feed(fn_ptr c_ptr, h c_ptr, pkt c_ptr, sz int,
+                              pts int, dts int, dur int, ts int) int = dynamic
+extern "C" fn c_cml_pipe_flush_dec(fn_ptr c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_cml_pipe_step(fn_ptr c_ptr, h c_ptr, out_pts int, out_dur int) int = dynamic
+extern "C" fn c_cml_pipe_finish(fn_ptr c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_cml_pipe_extra_len(fn_ptr c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_cml_pipe_extra_copy(fn_ptr c_ptr, h c_ptr, dst c_ptr, cap int) int = dynamic
+extern "C" fn c_cml_pipe_sample_count(fn_ptr c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_cml_pipe_sample_field(fn_ptr c_ptr, h c_ptr, idx int, field int) int = dynamic
+extern "C" fn c_cml_pipe_stat(fn_ptr c_ptr, h c_ptr, key int) int = dynamic
+extern "C" fn c_cml_pipe_destroy(fn_ptr c_ptr, h c_ptr) = dynamic
+
+fn cml_sym_name(i int) string {
+    if i == CSYM_AVAILABLE { << "xum_coreml_available" }
+    if i == CSYM_INSPECT { << "xum_coreml_inspect" }
+    if i == CSYM_PIPE_CREATE { << "xum_cml_pipe_create" }
+    if i == CSYM_PIPE_FEED { << "xum_cml_pipe_feed" }
+    if i == CSYM_PIPE_FLUSH_DEC { << "xum_cml_pipe_flush_dec" }
+    if i == CSYM_PIPE_STEP { << "xum_cml_pipe_step" }
+    if i == CSYM_PIPE_FINISH { << "xum_cml_pipe_finish" }
+    if i == CSYM_PIPE_EXTRA_LEN { << "xum_cml_pipe_extra_len" }
+    if i == CSYM_PIPE_EXTRA_COPY { << "xum_cml_pipe_extra_copy" }
+    if i == CSYM_PIPE_SAMPLE_COUNT { << "xum_cml_pipe_sample_count" }
+    if i == CSYM_PIPE_SAMPLE_FIELD { << "xum_cml_pipe_sample_field" }
+    if i == CSYM_PIPE_STAT { << "xum_cml_pipe_stat" }
+    if i == CSYM_PIPE_DESTROY { << "xum_cml_pipe_destroy" }
+    << ""
+}
+
+fn cml_state_blob() c_ptr {
+    unsafe {
+        $p := ffi.process_get(SLOT_XUM_COREML)
+        if !ffi.is_null(p) { << p }
+        p = ffi.calloc(512)
+        if ffi.is_null(p) { << ffi.null() }
+        ffi.process_set(SLOT_XUM_COREML, p)
+        << p
+    }
+}
+
+fn cml_sym(i int) c_ptr {
+    unsafe {
+        p := cml_state_blob()
+        if ffi.is_null(p) || i < 0 || i > CSYM_LAST { << ffi.null() }
+        << ffi.read_ptr(p, CML_OFF_SYMS + i * 8)
+    }
+}
+
+fn cml_open_bridge_lib() c_ptr {
+    $cands := platform.native_lib_candidates("XUM_APPLE_AI_LIB", "xum_apple_ai")
+    fallback := platform.native_lib_candidates("XUM_APPLE_LIB", "xum_apple_media")
+    for fi in 0:fallback.len { cands.push(fallback[fi] + "") }
+    unsafe {
+        for i in 0:cands.len {
+            c := cands[i] + ""
+            h := ffi.dlopen_local(&c)
+            if !ffi.is_null(h) { << h }
+        }
+        << ffi.null()
+    }
+}
+
+fn cml_ensure_loaded() bool {
+    if !platform.is_macos() { << false }
+    unsafe {
+        p := cml_state_blob()
+        if ffi.is_null(p) { << false }
+        if ffi.read_i64(p, CML_OFF_LOADED) == 1 { << true }
+        if ffi.read_i64(p, CML_OFF_LOADED) == -1 { << false }
+        lib := cml_open_bridge_lib()
+        if ffi.is_null(lib) {
+            ffi.write_i64(p, CML_OFF_LOADED, -1)
+            << false
+        }
+        for i in 0:CSYM_LAST + 1 {
+            nm := cml_sym_name(i)
+            f := ffi.dlsym(lib, &nm)
+            if ffi.is_null(f) {
+                ffi.dlclose(lib)
+                ffi.write_i64(p, CML_OFF_LOADED, -1)
+                << false
+            }
+            ffi.write_ptr(p, CML_OFF_SYMS + i * 8, f)
+        }
+        ffi.write_ptr(p, CML_OFF_LIB, lib)
+        ffi.write_i64(p, CML_OFF_LOADED, 1)
+        << true
+    }
+}
+
+pub fn coreml_available() bool {
+    if !cml_ensure_loaded() { << false }
+    unsafe { << c_cml_available(cml_sym(CSYM_AVAILABLE)) == 1 }
+}
+
+pub fn coreml_inspect(model_path string) string {
+    if !cml_ensure_loaded() { >> errors.new("hw/coreml: Apple CoreML ANE bridge unavailable") }
+    if model_path.len == 0 { >> errors.new("hw/coreml: model_path is empty") }
+    cap := 4096
+    $rc := -1
+    $out := ""
+    unsafe {
+        mp := ffi.cstring(&model_path)
+        buf := ffi.calloc(cap)
+        if !ffi.is_null(mp) && !ffi.is_null(buf) {
+            rc = c_cml_inspect(cml_sym(CSYM_INSPECT), mp, buf, cap)
+            if rc > 0 {
+                $n := rc
+                if n > cap - 1 { n = cap - 1 }
+                out = ffi.string_n(buf, n)
+            }
+        }
+        if !ffi.is_null(buf) { ffi.free(buf) }
+        if !ffi.is_null(mp) { ffi.free(mp) }
+    }
+    if rc <= 0 {
+        >> errors.new("hw/coreml: failed to inspect model (rc=" + strconv.itoa(rc) + ")")
+    }
+    << out
+}
+
+// 100% Zero-Copy VideoToolbox -> Metal -> CoreML ANE/GPU -> Metal -> VideoToolbox Pipe
+pub struct CoreMLPipe {
+    handle c_ptr
+    active bool
+}
+
+pub fn open_coreml_pipe(model_path string, compute_units int,
+                        src_codec int, dst_codec int,
+                        src_w int, src_h int, dst_w int, dst_h int,
+                        ed &[]u8, has_bf bool,
+                        timescale int, bitrate_bps int, gop int,
+                        quality f64, blend f64, vdat_path string) CoreMLPipe {
+    if !cml_ensure_loaded() { >> errors.new("hw/coreml: Apple CoreML ANE bridge unavailable") }
+    if model_path.len == 0 { >> errors.new("hw/coreml: model_path is empty") }
+    $bf := 0
+    if has_bf { bf = 1 }
+    $handle := ffi.null()
+    unsafe {
+        mp := ffi.cstring(&model_path)
+        vp := ffi.cstring(&vdat_path)
+        if !ffi.is_null(mp) && !ffi.is_null(vp) {
+            handle = c_cml_pipe_create(cml_sym(CSYM_PIPE_CREATE), mp, compute_units,
+                                       src_codec, dst_codec,
+                                       src_w, src_h, dst_w, dst_h,
+                                       ffi.bytes_ptr(ed), ed.len, bf,
+                                       timescale, bitrate_bps, gop,
+                                       f32(quality), f32(blend), vp)
+        }
+        if !ffi.is_null(vp) { ffi.free(vp) }
+        if !ffi.is_null(mp) { ffi.free(mp) }
+    }
+    if ffi.is_null(handle) { >> errors.new("hw/coreml: failed to create zero-copy CoreMLPipe") }
+    << CoreMLPipe{handle: handle, active: true}
+}
+
+pub unsafe fn (p &CoreMLPipe) feed_ptr(data c_ptr, size int, pts int, dts int, dur int, ts int) int {
+    if !p.active { >> errors.new("hw/coreml: CoreMLPipe closed") }
+    rc := c_cml_pipe_feed(cml_sym(CSYM_PIPE_FEED), p.handle, data, size, pts, dts, dur, ts)
+    if rc != 0 { >> errors.new("hw/coreml: CoreMLPipe feed error " + strconv.itoa(rc)) }
+    << 0
+}
+
+pub fn (p &CoreMLPipe) flush_dec() int {
+    if !p.active { << -1 }
+    unsafe { << c_cml_pipe_flush_dec(cml_sym(CSYM_PIPE_FLUSH_DEC), p.handle) }
+}
+
+pub fn (p &CoreMLPipe) step(out_pts int, out_dur int) int {
+    if !p.active { << -1 }
+    unsafe { << c_cml_pipe_step(cml_sym(CSYM_PIPE_STEP), p.handle, out_pts, out_dur) }
+}
+
+pub fn (p &CoreMLPipe) finish() int {
+    if !p.active { >> errors.new("hw/coreml: CoreMLPipe closed") }
+    $rc := 0
+    unsafe { rc = c_cml_pipe_finish(cml_sym(CSYM_PIPE_FINISH), p.handle) }
+    if rc != 0 { >> errors.new("hw/coreml: CoreMLPipe finish error " + strconv.itoa(rc)) }
+    << 0
+}
+
+pub fn (p &CoreMLPipe) extradata() []u8 {
+    if !p.active { << []u8{} }
+    $n := 0
+    unsafe { n = c_cml_pipe_extra_len(cml_sym(CSYM_PIPE_EXTRA_LEN), p.handle) }
+    if n <= 0 { << []u8{} }
+    $out := []u8{}
+    out.reserve(n)
+    for i in 0:n { out.push(u8(0)) }
+    unsafe { _ := c_cml_pipe_extra_copy(cml_sym(CSYM_PIPE_EXTRA_COPY), p.handle, ffi.bytes_mut_ptr($&out), n) }
+    << out
+}
+
+pub fn (p &CoreMLPipe) sample_count() int {
+    if !p.active { << 0 }
+    unsafe { << c_cml_pipe_sample_count(cml_sym(CSYM_PIPE_SAMPLE_COUNT), p.handle) }
+}
+
+pub fn (p &CoreMLPipe) sample_field(idx int, field int) int {
+    if !p.active { << 0 }
+    unsafe { << c_cml_pipe_sample_field(cml_sym(CSYM_PIPE_SAMPLE_FIELD), p.handle, idx, field) }
+}
+
+pub fn (p &CoreMLPipe) stat(key int) int {
+    if !p.active { << 0 }
+    unsafe { << c_cml_pipe_stat(cml_sym(CSYM_PIPE_STAT), p.handle, key) }
+}
+
+pub fn (p $&CoreMLPipe) close() {
+    if !p.active { << }
+    h := p.handle
+    p.handle = ffi.null()
+    p.active = false
+    if !ffi.is_null(h) { unsafe { c_cml_pipe_destroy(cml_sym(CSYM_PIPE_DESTROY), h) } }
+}
+
+fn (p $&CoreMLPipe) drop() { p.close() }

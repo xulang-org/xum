@@ -1,0 +1,445 @@
+@"github.com/xulang-org/xum/metrics"
+
+#errors
+#ffi
+#math
+#os/mmap
+#simd
+#strconv
+#sync/pool
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Multi-Core Pure-Xu Video Quality Engine (PSNR + 8x8 Window SSIM).
+// Uses VideoToolbox hardware decoding for both <ref> and <dist> streams,
+// then fans out 8x8 luma block statistics across all CPU cores using
+// xu-dev's `#sync/pool.ThreadPool` (`parallel_for_raw`) with zero heap
+// allocation and 32-bit word-packed reads inside the worker hot loop.
+
+// Worker context layout (64 bytes):
+//   0: ref_ptr  (c_ptr)
+//   8: dist_ptr (c_ptr)
+//  16: width    (i64)
+//  24: height   (i64)
+//  32: row_res  (c_ptr) -> array of bh entries, 16 bytes each: [0]=i64 sse, [8]=f64 ssim_sum
+const CTX_REF = 0
+const CTX_DIST = 8
+const CTX_W = 16
+const CTX_H = 24
+const CTX_RES = 32
+const CTX_BYTES = 64
+
+pub struct FrameMetric {
+    pub psnr f64
+    pub ssim f64
+    pub mse f64
+}
+
+pub struct QualityReport {
+    pub ref_path string
+    pub dist_path string
+    pub width int
+    pub height int
+    pub frames int
+    pub threads int
+    pub psnr_avg f64
+    pub psnr_min f64
+    pub psnr_max f64
+    pub worst_frame int
+    pub ssim_avg f64
+    pub ssim_min f64
+    pub ssim_max f64
+    pub elapsed_ms f64
+    pub fps f64
+}
+
+fn psnr_ssim_block_worker(ctx c_ptr, r0 int, r1 int) {
+    unsafe {
+        ref_p := ffi.read_ptr(ctx, CTX_REF)
+        dist_p := ffi.read_ptr(ctx, CTX_DIST)
+        w := ffi.read_i64(ctx, CTX_W)
+        row_res := ffi.read_ptr(ctx, CTX_RES)
+        bw := w / 8
+        c1 := 6.5025
+        c2 := 58.5225
+        inv64 := 1.0 / 64.0
+        inv_var := 1.0 / (64.0 * 63.0)
+
+        for by in r0:r1 {
+            $row_ssim := 0.0
+            y0 := by * 8
+
+            for bx in 0:bw {
+                x0 := bx * 8
+                $sx := 0
+                $sy := 0
+                $sxx := 0
+                $syy := 0
+                $sxy := 0
+
+                for dy in 0:8 {
+                    off0 := (y0 + dy) * w + x0
+                    // 8 pixels at a time via 64-bit loads (little-endian)
+                    va := int(ffi.read_u64(ref_p, off0))
+                    vb := int(ffi.read_u64(dist_p, off0))
+                    a0 := va & 255
+                    b0 := vb & 255
+                    a1 := (va >> 8) & 255
+                    b1 := (vb >> 8) & 255
+                    a2 := (va >> 16) & 255
+                    b2 := (vb >> 16) & 255
+                    a3 := (va >> 24) & 255
+                    b3 := (vb >> 24) & 255
+                    a4 := (va >> 32) & 255
+                    b4 := (vb >> 32) & 255
+                    a5 := (va >> 40) & 255
+                    b5 := (vb >> 40) & 255
+                    a6 := (va >> 48) & 255
+                    b6 := (vb >> 48) & 255
+                    a7 := (va >> 56) & 255
+                    b7 := (vb >> 56) & 255
+
+                    sx += a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7
+                    sy += b0 + b1 + b2 + b3 + b4 + b5 + b6 + b7
+                    sxx += a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3 + a4 * a4 + a5 * a5 + a6 * a6 + a7 * a7
+                    syy += b0 * b0 + b1 * b1 + b2 * b2 + b3 * b3 + b4 * b4 + b5 * b5 + b6 * b6 + b7 * b7
+                    sxy += a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3 + a4 * b4 + a5 * b5 + a6 * b6 + a7 * b7
+                }
+
+                mu_x := f64(sx) * inv64
+                mu_y := f64(sy) * inv64
+                $var_x := f64(64 * sxx - sx * sx) * inv_var
+                $var_y := f64(64 * syy - sy * sy) * inv_var
+                if var_x < 0.0 { var_x = 0.0 }
+                if var_y < 0.0 { var_y = 0.0 }
+                cov_xy := f64(64 * sxy - sx * sy) * inv_var
+
+                num := (2.0 * mu_x * mu_y + c1) * (2.0 * cov_xy + c2)
+                den := (mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2)
+                if den > 0.0 {
+                    row_ssim = row_ssim + (num / den)
+                }
+            }
+
+            ffi.write_f64(row_res, by * 16 + 8, row_ssim)
+        }
+    }
+}
+
+pub unsafe fn eval_y_planes_mt(ref_p c_ptr, dist_p c_ptr, w int, h int,
+                               tp &pool.ThreadPool, ctx c_ptr, row_res c_ptr, worker_cb c_ptr) FrameMetric {
+    bw := w / 8
+    bh := h / 8
+    ffi.write_ptr(ctx, CTX_REF, ref_p)
+    ffi.write_ptr(ctx, CTX_DIST, dist_p)
+    ffi.write_i64(ctx, CTX_W, w)
+    ffi.write_i64(ctx, CTX_H, h)
+    ffi.write_ptr(ctx, CTX_RES, row_res)
+
+    if bh > 0 {
+        tp.parallel_for_raw(bh, 8, ctx, worker_cb)
+    }
+
+    $total_ssim := 0.0
+    for by in 0:bh {
+        total_ssim = total_ssim + ffi.read_f64(row_res, by * 16 + 8)
+    }
+
+    pixels := w * h
+    total_sse := simd.ssd_u8_ptr(ref_p, dist_p, pixels)
+    $mse := 0.0
+    if pixels > 0 {
+        mse = f64(total_sse) / f64(pixels)
+    }
+    $psnr := 100.0
+    if mse > 0.0 {
+        psnr = 10.0 * math.log10((255.0 * 255.0) / mse)
+    }
+    blocks := bw * bh
+    $ssim := 1.0
+    if blocks > 0 {
+        ssim = total_ssim / f64(blocks)
+    }
+    << FrameMetric{psnr: psnr, ssim: ssim, mse: mse}
+}
+
+// Pure-Xu convenience API for unit tests and in-memory buffer quality evaluation.
+pub fn eval_y_slices(ref &[]u8, dist &[]u8, w int, h int, threads int) FrameMetric {
+    if w <= 0 || h <= 0 || ref.len < w * h || dist.len < w * h {
+        << FrameMetric{psnr: 0.0, ssim: 0.0, mse: 0.0}
+    }
+    $tp := pool.new_thread_pool(threads)
+    bh := h / 8
+    $res_bytes := bh * 16
+    if res_bytes < 16 { res_bytes = 16 }
+    $fm := FrameMetric{psnr: 0.0, ssim: 0.0, mse: 0.0}
+    unsafe {
+        ctx := ffi.calloc(CTX_BYTES)
+        row_res := ffi.calloc(res_bytes)
+        cb := c_callback(psnr_ssim_block_worker)
+        fm = eval_y_planes_mt(ffi.bytes_ptr(ref), ffi.bytes_ptr(dist), w, h, &tp, ctx, row_res, cb)
+        ffi.free(row_res)
+        ffi.free(ctx)
+    }
+    tp.close()
+    << fm
+}
+
+fn find_video_idx(info &media.ContainerInfo) int {
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            << i
+        }
+    }
+    << -1
+}
+
+fn close_map_quiet(m $&mmap.Mapping) {
+    m.close() >>> (err) { << }
+}
+
+fn flush_dec_err(d &hw.AppleDecoder) string {
+    _ := d.flush() >>> (err) { << err.msg() }
+    << ""
+}
+
+// Compare two encoded videos (H.264/HEVC in MP4/MKV) using hardware VideoToolbox decode
+// + multi-core Pure-Xu PSNR & 8x8 SSIM evaluation.
+pub fn compare_videos(ref_path string, dist_path string, threads int, max_frames int) QualityReport {
+    t_start := now_ns()
+    if !hw.apple_available() {
+        >> errors.new("xum quality: Apple VideoToolbox hardware decoder unavailable")
+    }
+
+    $ref_map := mmap.open(ref_path + "") >>>
+    $dist_map := mmap.open(dist_path + "") >>> (err) {
+        close_map_quiet($&ref_map)
+        >> errors.new(err.msg())
+    }
+
+    ref_info := detect.probe_mapping(&ref_map, ref_path + "") >>> (err) {
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new(err.msg())
+    }
+    dist_info := detect.probe_mapping(&dist_map, dist_path + "") >>> (err) {
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new(err.msg())
+    }
+
+    ridx := find_video_idx(&ref_info)
+    didx := find_video_idx(&dist_info)
+    if ridx < 0 {
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new("xum quality: reference file has no video stream")
+    }
+    if didx < 0 {
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new("xum quality: distorted file has no video stream")
+    }
+
+    rv := &ref_info.streams[ridx]
+    dv := &dist_info.streams[didx]
+    if rv.width != dv.width || rv.height != dv.height {
+        w1 := strconv.itoa(rv.width) + "x" + strconv.itoa(rv.height)
+        w2 := strconv.itoa(dv.width) + "x" + strconv.itoa(dv.height)
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new("xum quality: resolution mismatch (" + w1 + " vs " + w2 + ")")
+    }
+
+    w := rv.width
+    h := rv.height
+    y_bytes := w * h
+
+    $rdec := hw.open_apple_decoder(rv.codec, w, h, &rv.extradata, rv.has_bframes) >>> (err) {
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new("ref decoder: " + err.msg())
+    }
+    $ddec := hw.open_apple_decoder(dv.codec, w, h, &dv.extradata, dv.has_bframes) >>> (err) {
+        rdec.close()
+        close_map_quiet($&dist_map)
+        close_map_quiet($&ref_map)
+        >> errors.new("dist decoder: " + err.msg())
+    }
+
+    $n_threads := threads
+    if n_threads <= 0 { n_threads = pool.cpu_count() }
+    $tp := pool.new_thread_pool(n_threads)
+    actual_threads := tp.num_threads()
+
+    bh := h / 8
+    $res_bytes := bh * 16
+    if res_bytes < 16 { res_bytes = 16 }
+
+    $frames := 0
+    $mse_sum := 0.0
+    $psnr_min := 999.0
+    $psnr_max := 0.0
+    $worst_frame := 0
+    $ssim_sum := 0.0
+    $ssim_min := 2.0
+    $ssim_max := -2.0
+    $loop_err := ""
+
+    unsafe {
+        ref_y := ffi.malloc(y_bytes)
+        dist_y := ffi.malloc(y_bytes)
+        ctx := ffi.calloc(CTX_BYTES)
+        row_res := ffi.calloc(res_bytes)
+        worker_cb := c_callback(psnr_ssim_block_worker)
+
+        rbase := ref_map.raw_ptr()
+        dbase := dist_map.raw_ptr()
+        $rts := rv.timebase.den
+        if rts <= 0 { rts = 90000 }
+        $dts_ts := dv.timebase.den
+        if dts_ts <= 0 { dts_ts = 90000 }
+
+        $ri := 0
+        $di := 0
+        $r_flushed := false
+        $d_flushed := false
+
+        // Prime both async hardware decoders 10 frames ahead so VideoToolbox ASIC runs at
+        // 100% pipeline utilization overlapped with multi-core CPU PSNR+SSIM computation!
+        prime_n := 10
+        for p in 0:prime_n {
+            if ri < rv.samples.len {
+                ent := rv.samples[ri]
+                ri += 1
+                if ent.size > 0 {
+                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            }
+            if di < dv.samples.len {
+                ent := dv.samples[di]
+                di += 1
+                if ent.size > 0 {
+                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            }
+        }
+        if ri >= rv.samples.len && !r_flushed && loop_err.len == 0 {
+            r_flushed = true
+            loop_err = flush_dec_err(&rdec)
+        }
+        if di >= dv.samples.len && !d_flushed && loop_err.len == 0 {
+            d_flushed = true
+            loop_err = flush_dec_err(&ddec)
+        }
+
+        while loop_err.len == 0 {
+            if max_frames > 0 && frames >= max_frames { <- }
+
+            // Feed next packet into each async decoder to keep pipeline full
+            if ri < rv.samples.len {
+                ent := rv.samples[ri]
+                ri += 1
+                if ent.size > 0 {
+                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            } else if !r_flushed {
+                r_flushed = true
+                _ := rdec.flush() >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+            }
+
+            if di < dv.samples.len {
+                ent := dv.samples[di]
+                di += 1
+                if ent.size > 0 {
+                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            } else if !d_flushed {
+                d_flushed = true
+                _ := ddec.flush() >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+            }
+
+            // Wait on condvar & pop next presentation-order Y plane from each decoder
+            rn := rdec.pop_y_into(ref_y, y_bytes)
+            dn := ddec.pop_y_into(dist_y, y_bytes)
+            if rn < y_bytes || dn < y_bytes { <- }
+
+            fm := eval_y_planes_mt(ref_y, dist_y, w, h, &tp, ctx, row_res, worker_cb)
+            mse_sum = mse_sum + fm.mse
+            if fm.psnr < psnr_min {
+                psnr_min = fm.psnr
+                worst_frame = frames
+            }
+            if fm.psnr > psnr_max { psnr_max = fm.psnr }
+            ssim_sum = ssim_sum + fm.ssim
+            if fm.ssim < ssim_min { ssim_min = fm.ssim }
+            if fm.ssim > ssim_max { ssim_max = fm.ssim }
+            frames += 1
+        }
+
+        ffi.free(row_res)
+        ffi.free(ctx)
+        ffi.free(dist_y)
+        ffi.free(ref_y)
+    }
+
+    tp.close()
+    ddec.close()
+    rdec.close()
+    close_map_quiet($&dist_map)
+    close_map_quiet($&ref_map)
+
+    if loop_err.len > 0 { >> errors.new("xum quality: " + loop_err) }
+    if frames == 0 { >> errors.new("xum quality: 0 comparable frames decoded") }
+
+    global_mse := mse_sum / f64(frames)
+    $psnr_avg := 100.0
+    if global_mse > 0.0 {
+        psnr_avg = 10.0 * math.log10((255.0 * 255.0) / global_mse)
+    }
+    ssim_avg := ssim_sum / f64(frames)
+
+    elapsed_ns := now_ns() - t_start
+    elapsed_ms := f64(elapsed_ns) / 1000000.0
+    $fps := 0.0
+    if elapsed_ns > 0 {
+        fps = f64(frames) / (f64(elapsed_ns) / 1000000000.0)
+    }
+
+    << QualityReport{
+        ref_path: ref_path + "",
+        dist_path: dist_path + "",
+        width: w,
+        height: h,
+        frames: frames,
+        threads: actual_threads,
+        psnr_avg: psnr_avg,
+        psnr_min: psnr_min,
+        psnr_max: psnr_max,
+        worst_frame: worst_frame,
+        ssim_avg: ssim_avg,
+        ssim_min: ssim_min,
+        ssim_max: ssim_max,
+        elapsed_ms: elapsed_ms,
+        fps: fps
+    }
+}

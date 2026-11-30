@@ -1,0 +1,1268 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#strconv
+#strings
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+rational #"github.com/xulang-org/xum/core/rational"
+detect #"github.com/xulang-org/xum/format/detect"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// FFprobe CLI Compatibility Layer (`xum ffprobe ...` / `xum --ffprobe ...`):
+// Emits ffprobe-compatible JSON, default (key=value / nokey=1 / noprint_wrappers=1),
+// csv/compact (p=0 / p=1), and flat output powered by Pure-Xu `format/detect`.
+
+struct FfpField {
+    key string
+    val string
+    is_num bool
+    is_raw_json bool
+}
+
+struct FfpSectionFilter {
+    has_filter bool
+    all_fields bool
+    fields []string
+}
+
+struct FfpEntriesFilter {
+    has_spec bool
+    stream FfpSectionFilter
+    format FfpSectionFilter
+    chapter FfpSectionFilter
+    packet FfpSectionFilter
+    frame FfpSectionFilter
+    stream_tags FfpSectionFilter
+    format_tags FfpSectionFilter
+}
+
+fn ffp_empty_section_filter() FfpSectionFilter {
+    << FfpSectionFilter{has_filter: false, all_fields: false, fields: []string{}}
+}
+
+fn ffp_parse_section_filter(rhs &string) FfpSectionFilter {
+    t := strings.trim_space(rhs)
+    if t.len == 0 || t == "*" {
+        << FfpSectionFilter{has_filter: true, all_fields: true, fields: []string{}}
+    }
+    $out := []string{}
+    parts := strings.split(&t, ",")
+    for i in 0:parts.len {
+        p := strings.trim_space(&parts[i])
+        if p.len > 0 { out.push(p) }
+    }
+    << FfpSectionFilter{has_filter: true, all_fields: out.len == 0, fields: out}
+}
+
+fn ffp_parse_entries_spec(spec &string) FfpEntriesFilter {
+    $ef := FfpEntriesFilter{
+        has_spec: false,
+        stream: ffp_empty_section_filter(),
+        format: ffp_empty_section_filter(),
+        chapter: ffp_empty_section_filter(),
+        packet: ffp_empty_section_filter(),
+        frame: ffp_empty_section_filter(),
+        stream_tags: ffp_empty_section_filter(),
+        format_tags: ffp_empty_section_filter()
+    }
+    trimmed := strings.trim_space(spec)
+    if trimmed.len == 0 { << ef }
+    ef.has_spec = true
+    secs := strings.split(&trimmed, ":")
+    for i in 0:secs.len {
+        raw := strings.trim_space(&secs[i])
+        if raw.len == 0 { -> }
+        eq := strings.index_of(&raw, "=")
+        $name := raw + ""
+        $rhs := "*"
+        if eq >= 0 {
+            name = raw[0:eq] + ""
+            rhs = raw[(eq + 1):raw.len] + ""
+        }
+        $lname := strings.to_lower(&name)
+        lname = strings.trim_space(&lname)
+        if lname == "stream" || lname == "streams" {
+            ef.stream = ffp_parse_section_filter(&rhs)
+        } else if lname == "format" {
+            ef.format = ffp_parse_section_filter(&rhs)
+        } else if lname == "chapter" || lname == "chapters" {
+            ef.chapter = ffp_parse_section_filter(&rhs)
+        } else if lname == "packet" || lname == "packets" {
+            ef.packet = ffp_parse_section_filter(&rhs)
+        } else if lname == "frame" || lname == "frames" {
+            ef.frame = ffp_parse_section_filter(&rhs)
+        } else if lname == "stream_tags" {
+            ef.stream_tags = ffp_parse_section_filter(&rhs)
+        } else if lname == "format_tags" {
+            ef.format_tags = ffp_parse_section_filter(&rhs)
+        }
+    }
+    << ef
+}
+
+fn ffp_filter_allows(sf &FfpSectionFilter, key &string) bool {
+    if !sf.has_filter || sf.all_fields { << true }
+    for i in 0:sf.fields.len {
+        if sf.fields[i] == *key { << true }
+    }
+    << false
+}
+
+fn ffp_format_ms_sec6(ms int) string {
+    $m := ms
+    $neg := ""
+    if m < 0 {
+        neg = "-"
+        m = 0 - m
+    }
+    sec := m / 1000
+    rem := m % 1000
+    $rem_s := strconv.itoa(rem)
+    while rem_s.len < 3 { rem_s = "0" + rem_s }
+    << neg + strconv.itoa(sec) + "." + rem_s + "000"
+}
+
+fn ffp_format_ticks_sec6(ticks int, tb rational.Rational) string {
+    if !tb.is_valid() || tb.den <= 0 { << "0.000000" }
+    $t := ticks
+    $neg := ""
+    if t < 0 {
+        neg = "-"
+        t = 0 - t
+    }
+    prod := t * tb.num
+    sec := prod / tb.den
+    rem := prod % tb.den
+    us := (rem * 1000000) / tb.den
+    $rs := strconv.itoa(us)
+    while rs.len < 6 { rs = "0" + rs }
+    << neg + strconv.itoa(sec) + "." + rs
+}
+
+fn ffp_pix_fmt(s &media.StreamInfo) string {
+    if s.codec == media.CODEC_PRORES && (s.codec_tag == "ap4h" || s.codec_tag == "ap4x") {
+        << "yuva444p10le"
+    }
+    bd := s.color.bit_depth
+    sub := s.color.chroma_subsampling + ""
+    if sub == "rgba" { << "rgba" }
+    if sub == "rgb24" { << "rgb24" }
+    if sub == "4:4:4" {
+        if bd > 8 { << "yuv444p10le" }
+        << "yuv444p"
+    }
+    if sub == "4:2:2" {
+        if bd > 8 { << "yuv422p10le" }
+        << "yuv422p"
+    }
+    if bd > 8 { << "yuv420p10le" }
+    << "yuv420p"
+}
+
+fn ffp_stream_matches(info &media.ContainerInfo, idx int, sel &string) bool {
+    t := strings.trim_space(sel)
+    if t.len == 0 { << true }
+    low := strings.to_lower(&t)
+    s := &info.streams[idx]
+    col := strings.index_of(&low, ":")
+    $kind_tok := low + ""
+    $nth := -1
+    if col >= 0 {
+        kind_tok = low[0:col] + ""
+        idx_s := low[(col + 1):low.len] + ""
+        nth = strconv.atoi(idx_s) >>> (err) { << false }
+    } else {
+        // Check pure numeric stream index (e.g. `-select_streams 0`)
+        $all_digits := low.len > 0
+        for i in 0:low.len {
+            c := low[i] & 255
+            if c < 48 || c > 57 { all_digits = false <- }
+        }
+        if all_digits {
+            want_idx := strconv.atoi(low) >>> (err) { << false }
+            << idx == want_idx
+        }
+    }
+
+    $want_kind := -1
+    if kind_tok == "v" || kind_tok == "video" { want_kind = media.TRACK_VIDEO }
+    else if kind_tok == "a" || kind_tok == "audio" { want_kind = media.TRACK_AUDIO }
+    else if kind_tok == "s" || kind_tok == "subtitle" { want_kind = media.TRACK_SUBTITLE }
+    else if kind_tok == "d" || kind_tok == "data" { want_kind = media.TRACK_DATA }
+    else { << false }
+
+    if s.kind != want_kind { << false }
+    if nth < 0 { << true }
+    $cur_nth := 0
+    for i in 0:idx {
+        if info.streams[i].kind == want_kind { cur_nth += 1 }
+    }
+    << cur_nth == nth
+}
+
+fn ffp_build_tags_json(tags &[]media.TagEntry, sf &FfpSectionFilter) string {
+    $j := "{"
+    $cnt := 0
+    for i in 0:tags.len {
+        t := &tags[i]
+        if sf.has_filter && !ffp_filter_allows(sf, &t.key) { -> }
+        if cnt > 0 { j = j + ", " }
+        j = j + cfmt.json_escape(&t.key) + ": " + cfmt.json_escape(&t.value)
+        cnt += 1
+    }
+    j = j + "}"
+    << j
+}
+
+fn ffp_stream_tags_entries(s &media.StreamInfo) []media.TagEntry {
+    $out := []media.TagEntry{}
+    if s.language.len > 0 {
+        out.push(media.TagEntry{key: "language", value: s.language + ""})
+    }
+    if s.title.len > 0 {
+        out.push(media.TagEntry{key: "title", value: s.title + ""})
+    }
+    << out
+}
+
+fn ffp_collect_stream_fields(info &media.ContainerInfo, idx int, sf &FfpSectionFilter,
+                             tag_sf &FfpSectionFilter, count_packets bool, count_frames bool) []FfpField {
+    s := &info.streams[idx]
+    $fields := []FfpField{}
+    fields.push(FfpField{key: "index", val: strconv.itoa(idx), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "codec_name", val: media.codec_name(s.codec), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "codec_type", val: media.track_kind_name(s.kind), is_num: false, is_raw_json: false})
+    if s.codec_tag.len > 0 {
+        fields.push(FfpField{key: "codec_tag_string", val: s.codec_tag + "", is_num: false, is_raw_json: false})
+    }
+    if s.profile.len > 0 {
+        fields.push(FfpField{key: "profile", val: s.profile + "", is_num: false, is_raw_json: false})
+    }
+    if s.kind == media.TRACK_VIDEO {
+        fields.push(FfpField{key: "width", val: strconv.itoa(s.width), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "height", val: strconv.itoa(s.height), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "coded_width", val: strconv.itoa(s.width), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "coded_height", val: strconv.itoa(s.height), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "pix_fmt", val: ffp_pix_fmt(s), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_primaries", val: color.primaries_name(s.color.primaries), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_transfer", val: color.transfer_name(s.color.transfer), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_space", val: color.matrix_name(s.color.matrix), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_range", val: s.color.range_name(), is_num: false, is_raw_json: false})
+        $fps_str := "0/0"
+        if s.fps.is_valid() && s.fps.num > 0 { fps_str = s.fps.text() }
+        fields.push(FfpField{key: "r_frame_rate", val: fps_str + "", is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "avg_frame_rate", val: fps_str + "", is_num: false, is_raw_json: false})
+    } else if s.kind == media.TRACK_AUDIO {
+        fields.push(FfpField{key: "sample_rate", val: strconv.itoa(s.sample_rate), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "channels", val: strconv.itoa(s.channels), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "bits_per_sample", val: strconv.itoa(s.bits_per_sample), is_num: true, is_raw_json: false})
+    }
+    fields.push(FfpField{key: "time_base", val: s.timebase.text(), is_num: false, is_raw_json: false})
+    $st_str := "0.000000"
+    if s.start_offset_ms > 0 {
+        st_str = ffp_format_ticks_sec6(s.start_offset_ms, rational.make(1, 1000))
+    } else if s.samples.len > 0 {
+        st_str = ffp_format_ticks_sec6(s.samples[0].dts, s.timebase)
+    }
+    fields.push(FfpField{key: "start_time", val: st_str + "", is_num: false, is_raw_json: false})
+    $dur_ms := s.duration_ms
+    if dur_ms <= 0 { dur_ms = info.duration_ms }
+    fields.push(FfpField{key: "duration", val: ffp_format_ms_sec6(dur_ms), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "bit_rate", val: strconv.itoa(s.bitrate_bps), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "nb_frames", val: strconv.itoa(s.sample_count), is_num: false, is_raw_json: false})
+    if count_frames {
+        fields.push(FfpField{key: "nb_read_frames", val: strconv.itoa(s.sample_count), is_num: false, is_raw_json: false})
+    }
+    if count_packets {
+        fields.push(FfpField{key: "nb_read_packets", val: strconv.itoa(s.sample_count), is_num: false, is_raw_json: false})
+    }
+    if s.kind == media.TRACK_VIDEO && s.rotation_deg != 0 {
+        $dm_rot := 0
+        if s.rotation_deg == 90 { dm_rot = -90 }
+        else if s.rotation_deg == 180 { dm_rot = -180 }
+        else if s.rotation_deg == 270 { dm_rot = 90 }
+        sd_j := "[{\"side_data_type\": \"Display Matrix\", \"rotation\": " + strconv.itoa(dm_rot) + "}]"
+        fields.push(FfpField{key: "side_data_list", val: sd_j, is_num: false, is_raw_json: true})
+    }
+
+    st_tags := ffp_stream_tags_entries(s)
+    tags_j := ffp_build_tags_json(&st_tags, tag_sf)
+    fields.push(FfpField{key: "tags", val: tags_j, is_num: false, is_raw_json: true})
+
+    if !sf.has_filter || sf.all_fields { << fields }
+    $filtered := []FfpField{}
+    for i in 0:fields.len {
+        if ffp_filter_allows(sf, &fields[i].key) {
+            filtered.push(fields[i])
+        }
+    }
+    << filtered
+}
+
+fn ffp_collect_format_fields(info &media.ContainerInfo, sf &FfpSectionFilter,
+                             tag_sf &FfpSectionFilter) []FfpField {
+    $fields := []FfpField{}
+    fields.push(FfpField{key: "filename", val: info.path + "", is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "nb_streams", val: strconv.itoa(info.streams.len), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "format_name", val: info.format_name + "", is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "duration", val: ffp_format_ms_sec6(info.duration_ms), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "size", val: strconv.itoa(info.file_size), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "bit_rate", val: strconv.itoa(info.bitrate_bps), is_num: false, is_raw_json: false})
+    tags_j := ffp_build_tags_json(&info.tags, tag_sf)
+    fields.push(FfpField{key: "tags", val: tags_j, is_num: false, is_raw_json: true})
+
+    if !sf.has_filter || sf.all_fields { << fields }
+    $filtered := []FfpField{}
+    for i in 0:fields.len {
+        if ffp_filter_allows(sf, &fields[i].key) {
+            filtered.push(fields[i])
+        }
+    }
+    << filtered
+}
+
+fn ffp_collect_chapter_fields(info &media.ContainerInfo, idx int, sf &FfpSectionFilter) []FfpField {
+    ch := &info.chapters[idx]
+    $fields := []FfpField{}
+    fields.push(FfpField{key: "id", val: strconv.itoa(idx), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "time_base", val: "1/1000", is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "start", val: strconv.itoa(ch.start_ms), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "start_time", val: ffp_format_ms_sec6(ch.start_ms), is_num: false, is_raw_json: false})
+    $tjson := "{\"title\": " + cfmt.json_escape(&ch.title) + "}"
+    fields.push(FfpField{key: "tags", val: tjson, is_num: false, is_raw_json: true})
+
+    if !sf.has_filter || sf.all_fields { << fields }
+    $filtered := []FfpField{}
+    for i in 0:fields.len {
+        if ffp_filter_allows(sf, &fields[i].key) {
+            filtered.push(fields[i])
+        }
+    }
+    << filtered
+}
+
+struct FfpReadInterval {
+    has_limit bool
+    start_ms int
+    has_end bool
+    end_ms int
+    has_count bool
+    max_count int
+}
+
+struct FfpItemRef {
+    stream_idx int
+    sample_idx int
+    pict_type string
+}
+
+fn ffp_parse_sec_to_ms(tok &string) int {
+    t := strings.trim_space(tok)
+    if t.len == 0 { << 0 }
+    v := cfmt.parse_f64(&t)
+    if v <= 0.0 { << 0 }
+    << int(v * 1000.0 + 0.5)
+}
+
+fn ffp_atoi_or(tok &string, def int) int {
+    t := *tok + ""
+    << strconv.atoi(t) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn ffp_parse_read_intervals(raw &string) FfpReadInterval {
+    $ri := FfpReadInterval{has_limit: false, start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0}
+    tr := strings.trim_space(raw)
+    if tr.len == 0 { << ri }
+    segs := strings.split(&tr, ",")
+    first := strings.trim_space(&segs[0])
+    if first.len == 0 { << ri }
+    ri.has_limit = true
+    pct := strings.index_of(&first, "%")
+    $left := ""
+    $right := ""
+    if pct >= 0 {
+        left = first[0:pct] + ""
+        right = first[(pct + 1):first.len] + ""
+    } else {
+        left = first + ""
+    }
+    lt := strings.trim_space(&left)
+    if lt.len > 0 { ri.start_ms = ffp_parse_sec_to_ms(&lt) }
+    rt := strings.trim_space(&right)
+    if rt.len > 0 {
+        if strings.has_prefix(&rt, "+#") {
+            ns := rt[2:rt.len] + ""
+            c := ffp_atoi_or(&ns, 0)
+            if c > 0 {
+                ri.has_count = true
+                ri.max_count = c
+            }
+        } else if strings.has_prefix(&rt, "+") {
+            ds := rt[1:rt.len] + ""
+            d_ms := ffp_parse_sec_to_ms(&ds)
+            if d_ms > 0 {
+                ri.has_end = true
+                ri.end_ms = ri.start_ms + d_ms
+            }
+        } else {
+            e_ms := ffp_parse_sec_to_ms(&rt)
+            if e_ms > 0 {
+                ri.has_end = true
+                ri.end_ms = e_ms
+            }
+        }
+    }
+    << ri
+}
+
+fn ffp_collect_packet_refs(info &media.ContainerInfo, select_stream &string, ri &FfpReadInterval) []FfpItemRef {
+    $refs := []FfpItemRef{}
+    $cursors := []int{}
+    $active := []bool{}
+    for si in 0:info.streams.len {
+        ok := ffp_stream_matches(info, si, select_stream) && info.streams[si].samples.len > 0
+        active.push(ok)
+        $c := 0
+        if ok && ri.has_limit && ri.start_ms > 0 {
+            s := &info.streams[si]
+            while c < s.samples.len && rational.to_ms(s.samples[c].dts, s.timebase) < ri.start_ms {
+                c += 1
+            }
+        }
+        cursors.push(c)
+    }
+    while true {
+        if ri.has_count && refs.len >= ri.max_count { <- }
+        $best_s := -1
+        $best_off := 0
+        $best_ms := 0
+        for si in 0:info.streams.len {
+            if !active[si] { -> }
+            c := cursors[si]
+            s := &info.streams[si]
+            if c >= s.samples.len { -> }
+            ent := s.samples[c]
+            dts_ms := rational.to_ms(ent.dts, s.timebase)
+            if ri.has_end && dts_ms >= ri.end_ms { -> }
+            if best_s < 0 || ent.offset < best_off || (ent.offset == best_off && dts_ms < best_ms) {
+                best_s = si
+                best_off = ent.offset
+                best_ms = dts_ms
+            }
+        }
+        if best_s < 0 { <- }
+        idx := cursors[best_s]
+        cursors[best_s] = idx + 1
+        refs.push(FfpItemRef{stream_idx: best_s, sample_idx: idx, pict_type: ""})
+    }
+    << refs
+}
+
+fn ffp_sort_stream_pts(s &media.StreamInfo, ord $&[]int, ptypes $&[]string) {
+    n := s.samples.len
+    ord.reserve(n)
+    ptypes.reserve(n)
+    $max_pts := -1000000000000
+    for i in 0:n {
+        ord.push(i)
+        ent := s.samples[i]
+        if ent.is_key {
+            ptypes.push("I")
+        } else if s.has_bframes && ent.pts < max_pts {
+            ptypes.push("B")
+        } else {
+            ptypes.push("P")
+        }
+        if i == 0 || ent.pts > max_pts { max_pts = ent.pts }
+    }
+    gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+    for g in 0:gaps.len {
+        gap := gaps[g]
+        $i := gap
+        while i < n {
+            tmp := ord[i]
+            t_pts := s.samples[tmp].pts
+            $j := i
+            while j >= gap {
+                jg := j - gap
+                if s.samples[ord[jg]].pts <= t_pts { <- }
+                ord[j] = ord[jg]
+                j -= gap
+            }
+            ord[j] = tmp
+            i += 1
+        }
+    }
+}
+
+fn ffp_collect_frame_refs(info &media.ContainerInfo, select_stream &string, ri &FfpReadInterval) []FfpItemRef {
+    $refs := []FfpItemRef{}
+    $ords := [][]int{}
+    $ptypes := [][]string{}
+    $cursors := []int{}
+    $active := []bool{}
+    for si in 0:info.streams.len {
+        s := &info.streams[si]
+        ok := ffp_stream_matches(info, si, select_stream) && s.samples.len > 0 &&
+              (s.kind == media.TRACK_VIDEO || s.kind == media.TRACK_AUDIO)
+        active.push(ok)
+        $ord := []int{}
+        $pt := []string{}
+        $c := 0
+        if ok {
+            ffp_sort_stream_pts(s, $&ord, $&pt)
+            if ri.has_limit && ri.start_ms > 0 {
+                while c < ord.len && rational.to_ms(s.samples[ord[c]].pts, s.timebase) < ri.start_ms {
+                    c += 1
+                }
+            }
+        }
+        ords.push(ord)
+        ptypes.push(pt)
+        cursors.push(c)
+    }
+    while true {
+        if ri.has_count && refs.len >= ri.max_count { <- }
+        $best_s := -1
+        $best_ms := 0
+        for si in 0:info.streams.len {
+            if !active[si] { -> }
+            c := cursors[si]
+            if c >= ords[si].len { -> }
+            s := &info.streams[si]
+            idx := ords[si][c]
+            pts_ms := rational.to_ms(s.samples[idx].pts, s.timebase)
+            if ri.has_end && pts_ms >= ri.end_ms { -> }
+            if best_s < 0 || pts_ms < best_ms {
+                best_s = si
+                best_ms = pts_ms
+            }
+        }
+        if best_s < 0 { <- }
+        c := cursors[best_s]
+        idx := ords[best_s][c]
+        cursors[best_s] = c + 1
+        refs.push(FfpItemRef{stream_idx: best_s, sample_idx: idx, pict_type: ptypes[best_s][idx] + ""})
+    }
+    << refs
+}
+
+fn ffp_collect_packet_fields(info &media.ContainerInfo, ref &FfpItemRef, sf &FfpSectionFilter) []FfpField {
+    si := ref.stream_idx
+    s := &info.streams[si]
+    ent := s.samples[ref.sample_idx]
+    $fields := []FfpField{}
+    fields.push(FfpField{key: "codec_type", val: media.track_kind_name(s.kind), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "stream_index", val: strconv.itoa(ref.stream_idx), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "pts", val: strconv.itoa(ent.pts), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "pts_time", val: ffp_format_ticks_sec6(ent.pts, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "dts", val: strconv.itoa(ent.dts), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "dts_time", val: ffp_format_ticks_sec6(ent.dts, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "duration", val: strconv.itoa(ent.duration), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "duration_time", val: ffp_format_ticks_sec6(ent.duration, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "size", val: strconv.itoa(ent.size), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "pos", val: strconv.itoa(ent.offset), is_num: false, is_raw_json: false})
+    $flg := "__"
+    if ent.is_key { flg = "K_" }
+    fields.push(FfpField{key: "flags", val: flg, is_num: false, is_raw_json: false})
+
+    if !sf.has_filter || sf.all_fields { << fields }
+    $filtered := []FfpField{}
+    for i in 0:fields.len {
+        if ffp_filter_allows(sf, &fields[i].key) { filtered.push(fields[i]) }
+    }
+    << filtered
+}
+
+fn ffp_est_nb_samples(dur int, sr int, tb rational.Rational, def int) int {
+    if sr <= 0 || !tb.is_valid() || tb.den <= 0 || dur <= 0 { << def }
+    est := rational.mul_div(dur * sr, tb.num, tb.den) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+    if est > 0 { << est }
+    << def
+}
+
+fn ffp_collect_frame_fields(info &media.ContainerInfo, ref &FfpItemRef, sf &FfpSectionFilter) []FfpField {
+    si := ref.stream_idx
+    s := &info.streams[si]
+    ent := s.samples[ref.sample_idx]
+    $fields := []FfpField{}
+    fields.push(FfpField{key: "media_type", val: media.track_kind_name(s.kind), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "stream_index", val: strconv.itoa(ref.stream_idx), is_num: true, is_raw_json: false})
+    $kf := "0"
+    if ent.is_key { kf = "1" }
+    fields.push(FfpField{key: "key_frame", val: kf, is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "pts", val: strconv.itoa(ent.pts), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "pts_time", val: ffp_format_ticks_sec6(ent.pts, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "pkt_dts", val: strconv.itoa(ent.dts), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "pkt_dts_time", val: ffp_format_ticks_sec6(ent.dts, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "best_effort_timestamp", val: strconv.itoa(ent.pts), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "best_effort_timestamp_time", val: ffp_format_ticks_sec6(ent.pts, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "duration", val: strconv.itoa(ent.duration), is_num: true, is_raw_json: false})
+    fields.push(FfpField{key: "duration_time", val: ffp_format_ticks_sec6(ent.duration, s.timebase), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "pkt_pos", val: strconv.itoa(ent.offset), is_num: false, is_raw_json: false})
+    fields.push(FfpField{key: "pkt_size", val: strconv.itoa(ent.size), is_num: false, is_raw_json: false})
+
+    if s.kind == media.TRACK_VIDEO {
+        fields.push(FfpField{key: "width", val: strconv.itoa(s.width), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "height", val: strconv.itoa(s.height), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "pix_fmt", val: ffp_pix_fmt(s), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "pict_type", val: ref.pict_type + "", is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_range", val: s.color.range_name(), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_space", val: color.matrix_name(s.color.matrix), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_primaries", val: color.primaries_name(s.color.primaries), is_num: false, is_raw_json: false})
+        fields.push(FfpField{key: "color_transfer", val: color.transfer_name(s.color.transfer), is_num: false, is_raw_json: false})
+    } else if s.kind == media.TRACK_AUDIO {
+        fields.push(FfpField{key: "sample_fmt", val: "fltp", is_num: false, is_raw_json: false})
+        $def_nbs := 1024
+        if s.codec == media.CODEC_OPUS { def_nbs = 960 }
+        nbs := ffp_est_nb_samples(ent.duration, s.sample_rate, s.timebase, def_nbs)
+        fields.push(FfpField{key: "nb_samples", val: strconv.itoa(nbs), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "channels", val: strconv.itoa(s.channels), is_num: true, is_raw_json: false})
+        fields.push(FfpField{key: "sample_rate", val: strconv.itoa(s.sample_rate), is_num: false, is_raw_json: false})
+    }
+
+    if !sf.has_filter || sf.all_fields { << fields }
+    $filtered := []FfpField{}
+    for i in 0:fields.len {
+        if ffp_filter_allows(sf, &fields[i].key) { filtered.push(fields[i]) }
+    }
+    << filtered
+}
+
+fn ffp_format_json_obj(fields &[]FfpField, indent string) string {
+    $j := indent + "{\n"
+    for i in 0:fields.len {
+        f := &fields[i]
+        $val_s := ""
+        if f.is_num || f.is_raw_json {
+            val_s = f.val + ""
+        } else {
+            val_s = cfmt.json_escape(&f.val)
+        }
+        j = j + indent + "    " + cfmt.json_escape(&f.key) + ": " + val_s
+        if i + 1 < fields.len { j = j + "," }
+        j = j + "\n"
+    }
+    j = j + indent + "}"
+    << j
+}
+
+fn ffp_format_json_with_sections(info &media.ContainerInfo, select_stream string, entries_spec string,
+                                 show_streams bool, show_format bool, show_chapters bool,
+                                 show_packets bool, show_frames bool, count_packets bool,
+                                 count_frames bool, ri &FfpReadInterval) string {
+    ef := ffp_parse_entries_spec(&entries_spec)
+    $sec_count := 0
+    if show_packets { sec_count += 1 }
+    if show_frames { sec_count += 1 }
+    if show_streams { sec_count += 1 }
+    if show_format { sec_count += 1 }
+    if show_chapters { sec_count += 1 }
+
+    $j := "{\n"
+    $emitted := 0
+    if show_packets {
+        prefs := ffp_collect_packet_refs(info, &select_stream, ri)
+        j = j + "    \"packets\": [\n"
+        for i in 0:prefs.len {
+            if i > 0 { j = j + ",\n" }
+            fs := ffp_collect_packet_fields(info, &prefs[i], &ef.packet)
+            j = j + ffp_format_json_obj(&fs, "        ")
+        }
+        if prefs.len > 0 { j = j + "\n" }
+        j = j + "    ]"
+        emitted += 1
+        if emitted < sec_count { j = j + "," }
+        j = j + "\n"
+    }
+    if show_frames {
+        frefs := ffp_collect_frame_refs(info, &select_stream, ri)
+        j = j + "    \"frames\": [\n"
+        for i in 0:frefs.len {
+            if i > 0 { j = j + ",\n" }
+            fs := ffp_collect_frame_fields(info, &frefs[i], &ef.frame)
+            j = j + ffp_format_json_obj(&fs, "        ")
+        }
+        if frefs.len > 0 { j = j + "\n" }
+        j = j + "    ]"
+        emitted += 1
+        if emitted < sec_count { j = j + "," }
+        j = j + "\n"
+    }
+    if show_streams {
+        j = j + "    \"streams\": [\n"
+        $scnt := 0
+        for i in 0:info.streams.len {
+            if !ffp_stream_matches(info, i, &select_stream) { -> }
+            if scnt > 0 { j = j + ",\n" }
+            fs := ffp_collect_stream_fields(info, i, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+            j = j + ffp_format_json_obj(&fs, "        ")
+            scnt += 1
+        }
+        if scnt > 0 { j = j + "\n" }
+        j = j + "    ]"
+        emitted += 1
+        if emitted < sec_count { j = j + "," }
+        j = j + "\n"
+    }
+    if show_format {
+        fs := ffp_collect_format_fields(info, &ef.format, &ef.format_tags)
+        j = j + "    \"format\": {\n"
+        for i in 0:fs.len {
+            f := &fs[i]
+            $val_s := ""
+            if f.is_num || f.is_raw_json { val_s = f.val + "" }
+            else { val_s = cfmt.json_escape(&f.val) }
+            j = j + "        " + cfmt.json_escape(&f.key) + ": " + val_s
+            if i + 1 < fs.len { j = j + "," }
+            j = j + "\n"
+        }
+        j = j + "    }"
+        emitted += 1
+        if emitted < sec_count { j = j + "," }
+        j = j + "\n"
+    }
+    if show_chapters {
+        j = j + "    \"chapters\": [\n"
+        for i in 0:info.chapters.len {
+            if i > 0 { j = j + ",\n" }
+            fs := ffp_collect_chapter_fields(info, i, &ef.chapter)
+            j = j + ffp_format_json_obj(&fs, "        ")
+        }
+        if info.chapters.len > 0 { j = j + "\n" }
+        j = j + "    ]\n"
+    }
+    j = j + "}"
+    << j
+}
+
+pub fn format_ffprobe_json(info &media.ContainerInfo, select_stream string, entries_spec string) string {
+    ef := ffp_parse_entries_spec(&entries_spec)
+    $show_s := true
+    $show_f := true
+    $show_c := false
+    $show_p := false
+    $show_fr := false
+    if ef.has_spec {
+        show_s = ef.stream.has_filter || ef.stream_tags.has_filter
+        show_f = ef.format.has_filter || ef.format_tags.has_filter
+        show_c = ef.chapter.has_filter
+        show_p = ef.packet.has_filter
+        show_fr = ef.frame.has_filter
+        if !show_s && !show_f && !show_c && !show_p && !show_fr {
+            show_s = true
+            show_f = true
+        }
+    }
+    ri := FfpReadInterval{has_limit: false, start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0}
+    << ffp_format_json_with_sections(info, select_stream + "", entries_spec + "",
+        show_s, show_f, show_c, show_p, show_fr, false, false, &ri)
+}
+
+// ==================== Other Output Formats (default / csv / compact / flat) ====================
+
+struct FfpFormatSpec {
+    kind string // "json" | "default" | "csv" | "compact" | "flat"
+    noprint_wrappers bool
+    nokey bool
+    print_section bool
+    sep string
+}
+
+fn ffp_parse_print_format(raw &string) FfpFormatSpec {
+    t := strings.trim_space(raw)
+    $spec := FfpFormatSpec{
+        kind: "default",
+        noprint_wrappers: false,
+        nokey: false,
+        print_section: true,
+        sep: ","
+    }
+    if t.len == 0 { << spec }
+    eq := strings.index_of(&t, "=")
+    $name := t + ""
+    $opts := ""
+    if eq >= 0 {
+        name = t[0:eq] + ""
+        opts = t[(eq + 1):t.len] + ""
+    }
+    lname := strings.to_lower(&name)
+    spec.kind = lname + ""
+    if lname == "compact" { spec.sep = "|" }
+    if opts.len > 0 {
+        parts := strings.split(&opts, ":")
+        for i in 0:parts.len {
+            kv := strings.trim_space(&parts[i])
+            if kv.len == 0 { -> }
+            keq := strings.index_of(&kv, "=")
+            if keq <= 0 { -> }
+            k := strings.to_lower(&(kv[0:keq] + ""))
+            v := strings.to_lower(&(kv[(keq + 1):kv.len] + ""))
+            if k == "noprint_wrappers" || k == "nw" {
+                spec.noprint_wrappers = (v == "1" || v == "true")
+            } else if k == "nokey" || k == "nk" {
+                spec.nokey = (v == "1" || v == "true")
+            } else if k == "print_section" || k == "p" {
+                spec.print_section = (v == "1" || v == "true")
+            } else if k == "item_sep" || k == "s" {
+                spec.sep = kv[(keq + 1):kv.len] + ""
+            }
+        }
+    }
+    << spec
+}
+
+fn ffp_csv_escape(v &string) string {
+    $needs_q := false
+    for i in 0:v.len {
+        c := v[i] & 255
+        if c == 44 || c == 34 || c == 10 || c == 13 { needs_q = true <- }
+    }
+    if !needs_q { << v + "" }
+    $out := "\""
+    for i in 0:v.len {
+        c := v[i] & 255
+        if c == 34 { out.push_byte(34) out.push_byte(34) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte(34)
+    << out
+}
+
+fn ffp_render_default_section(out $&[]string, label string, fields &[]FfpField, spec &FfpFormatSpec) {
+    if !spec.noprint_wrappers { out.push("[" + label + "]") }
+    for i in 0:fields.len {
+        f := &fields[i]
+        if f.key == "tags" || f.key == "side_data_list" { -> }
+        if spec.nokey {
+            out.push(f.val + "")
+        } else {
+            out.push(f.key + "=" + f.val)
+        }
+    }
+    if !spec.noprint_wrappers { out.push("[/" + label + "]") }
+}
+
+fn ffp_render_csv_row(out $&[]string, sec_name string, fields &[]FfpField, spec &FfpFormatSpec) {
+    $row := ""
+    $first := true
+    if spec.print_section {
+        row = sec_name + ""
+        first = false
+    }
+    for i in 0:fields.len {
+        f := &fields[i]
+        if f.key == "tags" || f.key == "side_data_list" { -> }
+        if !first { row = row + spec.sep }
+        first = false
+        if spec.kind == "compact" && !spec.nokey {
+            row = row + f.key + "=" + f.val
+        } else {
+            row = row + ffp_csv_escape(&f.val)
+        }
+    }
+    if row.len > 0 || !spec.print_section { out.push(row) }
+}
+
+fn ffp_render_flat_section(out $&[]string, prefix string, fields &[]FfpField) {
+    for i in 0:fields.len {
+        f := &fields[i]
+        if f.key == "tags" || f.key == "side_data_list" { -> }
+        if f.is_num {
+            out.push(prefix + "." + f.key + "=" + f.val)
+        } else {
+            out.push(prefix + "." + f.key + "=" + cfmt.json_escape(&f.val))
+        }
+    }
+}
+
+fn ffp_xml_escape(v &string) string {
+    $out := ""
+    for i in 0:v.len {
+        c := v[i] & 255
+        if c == 38 { out = out + "&amp;" }
+        else if c == 60 { out = out + "&lt;" }
+        else if c == 62 { out = out + "&gt;" }
+        else if c == 34 { out = out + "&quot;" }
+        else if c == 39 { out = out + "&apos;" }
+        else { out.push_byte(c) }
+    }
+    << out
+}
+
+fn ffp_render_xml_attrs(fields &[]FfpField) string {
+    $s := ""
+    for i in 0:fields.len {
+        f := &fields[i]
+        if f.key == "tags" || f.key == "side_data_list" { -> }
+        s = s + " " + f.key + "=\"" + ffp_xml_escape(&f.val) + "\""
+    }
+    << s
+}
+
+fn ffp_render_xml_doc(info &media.ContainerInfo, select_stream &string, ef &FfpEntriesFilter,
+                      show_streams bool, show_format bool, show_chapters bool,
+                      show_packets bool, show_frames bool, count_packets bool,
+                      count_frames bool, ri &FfpReadInterval) string {
+    $x := "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ffprobe>\n"
+    if show_packets {
+        prefs := ffp_collect_packet_refs(info, select_stream, ri)
+        x = x + "    <packets>\n"
+        for i in 0:prefs.len {
+            fs := ffp_collect_packet_fields(info, &prefs[i], &ef.packet)
+            x = x + "        <packet" + ffp_render_xml_attrs(&fs) + "/>\n"
+        }
+        x = x + "    </packets>\n"
+    }
+    if show_frames {
+        frefs := ffp_collect_frame_refs(info, select_stream, ri)
+        x = x + "    <frames>\n"
+        for i in 0:frefs.len {
+            fs := ffp_collect_frame_fields(info, &frefs[i], &ef.frame)
+            x = x + "        <frame" + ffp_render_xml_attrs(&fs) + "/>\n"
+        }
+        x = x + "    </frames>\n"
+    }
+    if show_streams {
+        x = x + "    <streams>\n"
+        for si in 0:info.streams.len {
+            if !ffp_stream_matches(info, si, select_stream) { -> }
+            fs := ffp_collect_stream_fields(info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+            st_tags := ffp_stream_tags_entries(&info.streams[si])
+            $tag_lines := ""
+            for ti in 0:st_tags.len {
+                t := &st_tags[ti]
+                if !ef.stream_tags.has_filter || ffp_filter_allows(&ef.stream_tags, &t.key) {
+                    tag_lines = tag_lines + "            <tag key=\"" + ffp_xml_escape(&t.key) + "\" value=\"" + ffp_xml_escape(&t.value) + "\"/>\n"
+                }
+            }
+            if info.streams[si].kind == media.TRACK_VIDEO && info.streams[si].rotation_deg != 0 {
+                $dm_rot := 0
+                rdeg := info.streams[si].rotation_deg
+                if rdeg == 90 { dm_rot = -90 }
+                else if rdeg == 180 { dm_rot = -180 }
+                else if rdeg == 270 { dm_rot = 90 }
+                tag_lines = tag_lines + "            <side_data_list>\n                <side_data side_data_type=\"Display Matrix\" rotation=\"" + strconv.itoa(dm_rot) + "\"/>\n            </side_data_list>\n"
+            }
+            if tag_lines.len > 0 {
+                x = x + "        <stream" + ffp_render_xml_attrs(&fs) + ">\n" + tag_lines + "        </stream>\n"
+            } else {
+                x = x + "        <stream" + ffp_render_xml_attrs(&fs) + "/>\n"
+            }
+        }
+        x = x + "    </streams>\n"
+    }
+    if show_chapters {
+        x = x + "    <chapters>\n"
+        for ci in 0:info.chapters.len {
+            fs := ffp_collect_chapter_fields(info, ci, &ef.chapter)
+            ch := &info.chapters[ci]
+            x = x + "        <chapter" + ffp_render_xml_attrs(&fs) + ">\n"
+            x = x + "            <tag key=\"title\" value=\"" + ffp_xml_escape(&ch.title) + "\"/>\n"
+            x = x + "        </chapter>\n"
+        }
+        x = x + "    </chapters>\n"
+    }
+    if show_format {
+        fs := ffp_collect_format_fields(info, &ef.format, &ef.format_tags)
+        $tag_lines := ""
+        for ti in 0:info.tags.len {
+            t := &info.tags[ti]
+            if !ef.format_tags.has_filter || ffp_filter_allows(&ef.format_tags, &t.key) {
+                tag_lines = tag_lines + "        <tag key=\"" + ffp_xml_escape(&t.key) + "\" value=\"" + ffp_xml_escape(&t.value) + "\"/>\n"
+            }
+        }
+        if tag_lines.len > 0 {
+            x = x + "    <format" + ffp_render_xml_attrs(&fs) + ">\n" + tag_lines + "    </format>\n"
+        } else {
+            x = x + "    <format" + ffp_render_xml_attrs(&fs) + "/>\n"
+        }
+    }
+    x = x + "</ffprobe>"
+    << x
+}
+
+fn ffp_print_usage() {
+    println("xum ffprobe (" + cfmt.XUM_VERSION + ") — Pure-Xu ffprobe-compatible media inspector")
+    println("")
+    println("Usage:")
+    println("  xum ffprobe [options] [-i] <input>")
+    println("")
+    println("Options:")
+    println("  -v, -loglevel <level>     Set log level (quiet, error, warning, info)")
+    println("  -hide_banner              Suppress startup banner")
+    println("  -show_streams             Show stream metadata")
+    println("  -show_format              Show container format metadata")
+    println("  -show_chapters            Show chapter metadata")
+    println("  -show_packets             Show demuxed container packets")
+    println("  -show_frames              Show presentation-ordered frame metadata")
+    println("  -count_packets            Count packets per stream")
+    println("  -count_frames             Count frames per stream")
+    println("  -read_intervals <spec>    Restrict packets/frames (e.g. %+#5, 0.5%+1.5)")
+    println("  -show_entries <spec>      Filter entries (e.g. stream=width,height:format=duration)")
+    println("  -select_streams <spec>    Select streams (v, a, s, v:0, a:0, s:0)")
+    println("  -of, -print_format <fmt>  Output format: json, xml, default=..., csv=..., compact, flat")
+    println("  -i <input>                Input media file path")
+    println("  -h, --help                Show this help")
+}
+
+pub fn run_ffprobe_compat(args &[]string) int {
+    $start := 0
+    if args.len >= 2 && (args[1] == "ffprobe" || args[1] == "--ffprobe") {
+        start = 2
+    } else if args.len >= 1 && (args[0] == "ffprobe" || args[0] == "--ffprobe") {
+        start = 1
+    }
+
+    $input_path := ""
+    $select_stream := ""
+    $entries_spec := ""
+    $read_intervals := ""
+    $print_fmt := "default"
+    $show_streams := false
+    $show_format := false
+    $show_chapters := false
+    $show_packets := false
+    $show_frames := false
+    $count_packets := false
+    $count_frames := false
+    $quiet := false
+    $hide_banner := false
+
+    $i := start
+    while i < args.len {
+        raw := args[i] + ""
+        if raw == "-h" || raw == "--help" || raw == "-help" {
+            ffp_print_usage()
+            << 0
+        }
+        if !strings.has_prefix(&raw, "-") {
+            if input_path.len == 0 { input_path = raw + "" }
+            i += 1
+            ->
+        }
+
+        // Normalize --flag / -flag and handle -flag=value
+        $flag_name := raw + ""
+        if strings.has_prefix(&flag_name, "--") { flag_name = flag_name[2:flag_name.len] + "" }
+        else { flag_name = flag_name[1:flag_name.len] + "" }
+        $inline_val := ""
+        $has_inline := false
+        eq := strings.index_of(&flag_name, "=")
+        if eq >= 0 {
+            inline_val = flag_name[(eq + 1):flag_name.len] + ""
+            flag_name = flag_name[0:eq] + ""
+            has_inline = true
+        }
+
+        if flag_name == "hide_banner" {
+            hide_banner = true
+        } else if flag_name == "show_streams" {
+            show_streams = true
+        } else if flag_name == "show_format" {
+            show_format = true
+        } else if flag_name == "show_chapters" {
+            show_chapters = true
+        } else if flag_name == "show_packets" {
+            show_packets = true
+        } else if flag_name == "show_frames" {
+            show_frames = true
+        } else if flag_name == "count_packets" {
+            count_packets = true
+        } else if flag_name == "count_frames" {
+            count_frames = true
+        } else if flag_name == "read_intervals" {
+            if has_inline { read_intervals = inline_val + "" }
+            else if i + 1 < args.len { i += 1 read_intervals = args[i] + "" }
+        } else if flag_name == "show_error" || flag_name == "show_programs" ||
+                  flag_name == "pretty" || flag_name == "unit" ||
+                  flag_name == "prefix" || flag_name == "sexagesimal" {
+            // Accepted benign ffprobe flags
+        } else if flag_name == "v" || flag_name == "loglevel" {
+            $lvl := inline_val + ""
+            if !has_inline && i + 1 < args.len { i += 1 lvl = args[i] + "" }
+            ll := strings.to_lower(&lvl)
+            if ll == "quiet" || ll == "fatal" || ll == "panic" || ll == "error" || ll == "-8" || ll == "0" || ll == "8" || ll == "16" {
+                quiet = true
+            }
+        } else if flag_name == "show_entries" {
+            if has_inline { entries_spec = inline_val + "" }
+            else if i + 1 < args.len { i += 1 entries_spec = args[i] + "" }
+        } else if flag_name == "select_streams" {
+            if has_inline { select_stream = inline_val + "" }
+            else if i + 1 < args.len { i += 1 select_stream = args[i] + "" }
+        } else if flag_name == "of" || flag_name == "print_format" {
+            if has_inline { print_fmt = inline_val + "" }
+            else if i + 1 < args.len { i += 1 print_fmt = args[i] + "" }
+        } else if flag_name == "i" {
+            if has_inline { input_path = inline_val + "" }
+            else if i + 1 < args.len { i += 1 input_path = args[i] + "" }
+        } else {
+            // Skip value if unknown option takes one and isn't followed by another flag
+            if !has_inline && i + 1 < args.len {
+                nxt := args[i + 1] + ""
+                if !strings.has_prefix(&nxt, "-") && i + 2 < args.len { i += 1 }
+            }
+        }
+        i += 1
+    }
+
+    if input_path.len == 0 {
+        if !quiet { eprintln("xum ffprobe: missing input file (use -i <input> or positional <input>)") }
+        << 2
+    }
+
+    $probe_tdir := ""
+    probe_target := stage_probe_manifest(input_path + "", $&probe_tdir) >>> (err) {
+        if !quiet { eprintln("xum ffprobe: " + err.msg()) }
+        << 1
+    }
+    info := detect.probe_file(probe_target + "") >>> (err) {
+        cleanup_probe_manifest(&probe_tdir)
+        if !quiet { eprintln("xum ffprobe: " + err.msg()) }
+        << 1
+    }
+    cleanup_probe_manifest(&probe_tdir)
+
+    ef := ffp_parse_entries_spec(&entries_spec)
+    if ef.has_spec {
+        if ef.stream.has_filter || ef.stream_tags.has_filter { show_streams = true }
+        if ef.format.has_filter || ef.format_tags.has_filter { show_format = true }
+        if ef.chapter.has_filter { show_chapters = true }
+        if ef.packet.has_filter { show_packets = true }
+        if ef.frame.has_filter { show_frames = true }
+    }
+    if !show_streams && !show_format && !show_chapters && !show_packets && !show_frames {
+        show_streams = true
+        show_format = true
+    }
+    _ := hide_banner
+    ri := ffp_parse_read_intervals(&read_intervals)
+
+    fmt_spec := ffp_parse_print_format(&print_fmt)
+    if fmt_spec.kind == "json" {
+        println(ffp_format_json_with_sections(&info, select_stream + "", entries_spec + "",
+            show_streams, show_format, show_chapters, show_packets, show_frames,
+            count_packets, count_frames, &ri))
+        << 0
+    }
+    if fmt_spec.kind == "xml" {
+        println(ffp_render_xml_doc(&info, &select_stream, &ef,
+            show_streams, show_format, show_chapters, show_packets, show_frames,
+            count_packets, count_frames, &ri))
+        << 0
+    }
+
+    $lines := []string{}
+    if fmt_spec.kind == "default" {
+        if show_packets {
+            prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
+            for pi in 0:prefs.len {
+                fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_render_default_section($&lines, "PACKET", &fs, &fmt_spec)
+            }
+        }
+        if show_frames {
+            frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
+            for fi in 0:frefs.len {
+                fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_render_default_section($&lines, "FRAME", &fs, &fmt_spec)
+            }
+        }
+        if show_streams {
+            for si in 0:info.streams.len {
+                if !ffp_stream_matches(&info, si, &select_stream) { -> }
+                fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_render_default_section($&lines, "STREAM", &fs, &fmt_spec)
+            }
+        }
+        if show_chapters {
+            for ci in 0:info.chapters.len {
+                fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_render_default_section($&lines, "CHAPTER", &fs, &fmt_spec)
+            }
+        }
+        if show_format {
+            fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_render_default_section($&lines, "FORMAT", &fs, &fmt_spec)
+        }
+    } else if fmt_spec.kind == "csv" || fmt_spec.kind == "compact" {
+        if show_packets {
+            prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
+            for pi in 0:prefs.len {
+                fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_render_csv_row($&lines, "packet", &fs, &fmt_spec)
+            }
+        }
+        if show_frames {
+            frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
+            for fi in 0:frefs.len {
+                fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_render_csv_row($&lines, "frame", &fs, &fmt_spec)
+            }
+        }
+        if show_streams {
+            for si in 0:info.streams.len {
+                if !ffp_stream_matches(&info, si, &select_stream) { -> }
+                fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_render_csv_row($&lines, "stream", &fs, &fmt_spec)
+            }
+        }
+        if show_chapters {
+            for ci in 0:info.chapters.len {
+                fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_render_csv_row($&lines, "chapter", &fs, &fmt_spec)
+            }
+        }
+        if show_format {
+            fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_render_csv_row($&lines, "format", &fs, &fmt_spec)
+        }
+    } else if fmt_spec.kind == "flat" {
+        if show_packets {
+            prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
+            for pi in 0:prefs.len {
+                fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_render_flat_section($&lines, "packets.packet." + strconv.itoa(pi), &fs)
+            }
+        }
+        if show_frames {
+            frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
+            for fi in 0:frefs.len {
+                fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_render_flat_section($&lines, "frames.frame." + strconv.itoa(fi), &fs)
+            }
+        }
+        if show_streams {
+            for si in 0:info.streams.len {
+                if !ffp_stream_matches(&info, si, &select_stream) { -> }
+                fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_render_flat_section($&lines, "streams.stream." + strconv.itoa(si), &fs)
+            }
+        }
+        if show_chapters {
+            for ci in 0:info.chapters.len {
+                fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_render_flat_section($&lines, "chapters.chapter." + strconv.itoa(ci), &fs)
+            }
+        }
+        if show_format {
+            fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_render_flat_section($&lines, "format", &fs)
+        }
+    } else {
+        if !quiet { eprintln("xum ffprobe: unsupported print_format '" + print_fmt + "'") }
+        << 2
+    }
+
+    for li in 0:lines.len {
+        println(lines[li])
+    }
+    << 0
+}

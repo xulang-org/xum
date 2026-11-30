@@ -1,0 +1,437 @@
+@"github.com/xulang-org/xum/format/mux"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Zero-Copy Multi-Track Faststart MP4 Muxer (`xum mux`):
+//   Combines video from one source + audio from a second source (zero-copy MP4/M4A/MKV
+//   OR auto-encoded WAV->AAC/Opus) + optional soft subtitles (`--sub .srt|.vtt` -> ISOBMFF `tx3g`),
+//   with exact `--audio-delay <ms>` A/V sync offset and `--shortest` duration trimming!
+
+pub struct MuxOptions {
+    pub video_path string
+    pub audio_path string      // optional: external audio (MP4/M4A/WAV) replacing video's audio
+    pub sub_path string        // optional: SRT/WebVTT muxed as soft `tx3g` subtitle track
+    pub sub_lang string        // default "eng"
+    pub output_path string
+    pub video_delay_ms int
+    pub audio_delay_ms int     // positive delays audio, negative trims early audio samples
+    pub shortest bool          // trim all tracks to shortest video/audio duration
+    pub acodec string          // used only when external audio is raw WAV (default "aac")
+    pub abitrate_kbps int      // default 160
+}
+
+pub struct MuxReport {
+    pub video_path string
+    pub audio_path string
+    pub sub_path string
+    pub output_path string
+    pub track_count int
+    pub video_zero_copy bool
+    pub audio_zero_copy bool
+    pub has_subtitles bool
+    pub sub_cues int
+    pub audio_delay_ms int
+    pub shortest_applied bool
+    pub duration_sec f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_mux_options() MuxOptions {
+    << MuxOptions{
+        video_path: "",
+        audio_path: "",
+        sub_path: "",
+        sub_lang: "eng",
+        output_path: "",
+        video_delay_ms: 0,
+        audio_delay_ms: 0,
+        shortest: false,
+        acodec: "aac",
+        abitrate_kbps: 160
+    }
+}
+
+fn close_m_mx(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_mx(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn build_tx3g_mux(cues &[]subtitle.SubtitleCue, lang string, track_id int, sdat_path string) media.StreamInfo {
+    $buf := []u8{}
+    $samples := []media.SampleEntry{}
+    $cur_ms := 0
+    for i in 0:cues.len {
+        c := &cues[i]
+        $st := c.start_ms
+        $et := c.end_ms
+        if st < cur_ms { st = cur_ms }
+        if et <= st { et = st + 100 }
+        if st > cur_ms {
+            off := buf.len
+            buf.push(u8(0))
+            buf.push(u8(0))
+            samples.push(media.SampleEntry{
+                offset: off, size: 2, pts: cur_ms, dts: cur_ms, duration: st - cur_ms, is_key: true
+            })
+            cur_ms = st
+        }
+        $tlen := c.text.len
+        if tlen > 65535 { tlen = 65535 }
+        off := buf.len
+        buf.push(u8((tlen >> 8) & 255))
+        buf.push(u8(tlen & 255))
+        for k in 0:tlen { buf.push(u8(c.text[k] & 255)) }
+        samples.push(media.SampleEntry{
+            offset: off, size: 2 + tlen, pts: st, dts: st, duration: et - st, is_key: true
+        })
+        cur_ms = et
+    }
+    if cues.len > 0 {
+        off := buf.len
+        buf.push(u8(0))
+        buf.push(u8(0))
+        samples.push(media.SampleEntry{
+            offset: off, size: 2, pts: cur_ms, dts: cur_ms, duration: 100, is_key: true
+        })
+    }
+
+    $out_s := make_string(buf.len)
+    for i in 0:buf.len { out_s[i] = int(buf[i]) }
+    os.write(sdat_path + "", out_s + "") >>>
+
+    $st := media.empty_stream(track_id)
+    st.kind = media.TRACK_SUBTITLE
+    st.codec = media.CODEC_TX3G
+    st.codec_tag = "tx3g"
+    st.timebase = rational.make(1, 1000)
+    $l := lang + ""
+    if l.len != 3 { l = "eng" }
+    st.language = l
+    st.samples = samples
+    media.analyze_stream_stats($&st)
+    << st
+}
+
+fn filter_skip_samples(samples &[]media.SampleEntry, skip_ticks int) []media.SampleEntry {
+    $kept := []media.SampleEntry{}
+    kept.reserve(samples.len)
+    for i in 0:samples.len {
+        s := samples[i]
+        if s.dts >= skip_ticks {
+            kept.push(media.SampleEntry{
+                offset: s.offset,
+                size: s.size,
+                pts: s.pts - skip_ticks,
+                dts: s.dts - skip_ticks,
+                duration: s.duration,
+                is_key: s.is_key
+            })
+        }
+    }
+    << kept
+}
+
+fn slice_samples_mux(samples &[]media.SampleEntry, cut int) []media.SampleEntry {
+    $kept := []media.SampleEntry{}
+    kept.reserve(cut)
+    for i in 0:cut { kept.push(samples[i]) }
+    << kept
+}
+
+// Shift any stream timeline by `delay_ms` (positive delays presentation; negative trims leading frames)
+fn apply_stream_offset(st $&media.StreamInfo, delay_ms int) {
+    if delay_ms == 0 || st.samples.len == 0 { << }
+    $ts := 48000
+    if st.timebase.is_valid() && st.timebase.num == 1 && st.timebase.den > 0 { ts = st.timebase.den }
+    delta_ticks := (delay_ms * ts) / 1000
+    if delay_ms > 0 {
+        st.start_offset_ms = st.start_offset_ms + delay_ms
+        st.edts_raw = []u8{}
+    }
+    if delta_ticks > 0 {
+        for i in 0:st.samples.len {
+            st.samples[i].pts = st.samples[i].pts + delta_ticks
+            st.samples[i].dts = st.samples[i].dts + delta_ticks
+        }
+    } else if delta_ticks < 0 {
+        st.edts_raw = []u8{}
+        $skip_ticks := 0 - delta_ticks
+        if st.kind == media.TRACK_VIDEO {
+            $best_i := -1
+            for i in 0:st.samples.len {
+                if st.samples[i].is_key {
+                    if st.samples[i].dts <= skip_ticks { best_i = i }
+                    else if best_i < 0 { best_i = i <- }
+                    else { <- }
+                }
+            }
+            if best_i >= 0 { skip_ticks = st.samples[best_i].dts }
+        }
+        $has_any := false
+        for i in 0:st.samples.len {
+            if st.samples[i].dts >= skip_ticks { has_any = true <- }
+        }
+        if has_any {
+            st.samples = filter_skip_samples(&st.samples, skip_ticks)
+        }
+    }
+    st.duration_ticks = 0
+    st.duration_ms = 0
+    media.analyze_stream_stats(st)
+}
+
+// Trim a stream to `max_ms` milliseconds cleanly
+fn trim_stream_ms(st $&media.StreamInfo, max_ms int) {
+    if max_ms <= 0 || st.samples.len == 0 { << }
+    $cut := st.samples.len
+    for i in 0:st.samples.len {
+        ms := rational.to_ms(st.samples[i].dts, st.timebase)
+        if ms > max_ms {
+            cut = i
+            <-
+        }
+    }
+    if cut > 0 && cut < st.samples.len {
+        st.samples = slice_samples_mux(&st.samples, cut)
+        st.duration_ticks = 0
+        st.duration_ms = 0
+        media.analyze_stream_stats(st)
+    }
+}
+
+fn shift_pcm_delay(pcm &[]f32, sr int, ch int, delay_ms int) []f32 {
+    if delay_ms == 0 || sr <= 0 || ch <= 0 || pcm.len == 0 {
+        $cp := []f32{}
+        cp.reserve(pcm.len)
+        for i in 0:pcm.len { cp.push(pcm[i]) }
+        << cp
+    }
+    if delay_ms > 0 {
+        pad_frames := (delay_ms * sr) / 1000
+        pad_samps := pad_frames * ch
+        $out := []f32{}
+        out.reserve(pad_samps + pcm.len)
+        for i in 0:pad_samps { out.push(f32(0.0)) }
+        for i in 0:pcm.len { out.push(pcm[i]) }
+        << out
+    }
+    skip_frames := ((0 - delay_ms) * sr) / 1000
+    skip_samps := skip_frames * ch
+    if skip_samps >= pcm.len {
+        $tiny := []f32{}
+        for i in 0:(ch * 1024) { tiny.push(f32(0.0)) }
+        << tiny
+    }
+    rem := pcm.len - skip_samps
+    $out := []f32{}
+    out.reserve(rem)
+    for i in skip_samps:pcm.len { out.push(pcm[i]) }
+    << out
+}
+
+fn is_wav_ext(path &string) bool {
+    low := strings.to_lower(path)
+    << strings.has_suffix(&low, ".wav")
+}
+
+pub fn run_mux(opts &MuxOptions) MuxReport {
+    t0 := now_ns()
+    if opts.video_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum mux: requires <video> and -o <output.mp4>")
+    }
+
+    $vm := mmap.open(opts.video_path + "") >>>
+    vinfo := detect.probe_mapping(&vm, opts.video_path + "") >>> (err) {
+        close_m_mx($&vm)
+        >> errors.new(err.msg())
+    }
+
+    $vidx := -1
+    $src_aidx := -1
+    for i in 0:vinfo.streams.len {
+        if vinfo.streams[i].kind == media.TRACK_VIDEO && vinfo.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+        if vinfo.streams[i].kind == media.TRACK_AUDIO && vinfo.streams[i].samples.len > 0 && src_aidx < 0 { src_aidx = i }
+    }
+    if vidx < 0 {
+        close_m_mx($&vm)
+        >> errors.new("xum mux: primary input has no video stream")
+    }
+
+    $file_paths := []string{}
+    $out_streams := []media.StreamInfo{}
+    $stream_fids := []int{}
+
+    // File 0: primary video source (zero-copy!)
+    file_paths.push(opts.video_path + "")
+    $vstream := media.clone_stream(&vinfo.streams[vidx])
+    vstream.id = 1
+    apply_stream_offset($&vstream, opts.video_delay_ms)
+    out_streams.push(vstream)
+    stream_fids.push(0)
+
+    $audio_zc := false
+    $has_audio := false
+    $tmp_audio := ""
+    $tmp_sub := ""
+
+    // Audio track: external `--audio` (zero-copy MP4/M4A OR WAV->AAC), else keep primary audio
+    if opts.audio_path.len > 0 {
+        if is_wav_ext(&opts.audio_path) {
+            dec := loudness.decode_file_audio_f32(opts.audio_path + "") >>> (err) {
+                close_m_mx($&vm)
+                >> errors.new("xum mux --audio: " + err.msg())
+            }
+            shifted_pcm := shift_pcm_delay(&dec.pcm, dec.sample_rate, dec.channels, opts.audio_delay_ms)
+            tmp_audio = opts.output_path + ".xum_mxa_" + strconv.itoa(os.getpid()) + ".tmp"
+            $ac := strings.to_lower(&opts.acodec)
+            if ac.len == 0 { ac = "aac" }
+            $abr := opts.abitrate_kbps
+            if abr <= 0 { abr = 160 }
+            aenc := audio_enc.encode_pcm_audio(&shifted_pcm, dec.sample_rate, dec.channels,
+                                               tmp_audio + "", ac, abr, 0.0, 2) >>> (err) {
+                close_m_mx($&vm)
+                >> errors.new(err.msg())
+            }
+            $ast := media.clone_stream(&aenc.stream)
+            ast.id = 2
+            fid := file_paths.len
+            file_paths.push(tmp_audio + "")
+            out_streams.push(ast)
+            stream_fids.push(fid)
+            has_audio = true
+            audio_zc = false
+        } else {
+            $am := mmap.open(opts.audio_path + "") >>> (err) {
+                close_m_mx($&vm)
+                >> errors.new("xum mux --audio: " + err.msg())
+            }
+            ainfo := detect.probe_mapping(&am, opts.audio_path + "") >>> (err) {
+                close_m_mx($&am)
+                close_m_mx($&vm)
+                >> errors.new("xum mux --audio: " + err.msg())
+            }
+            close_m_mx($&am)
+            $eaidx := -1
+            for i in 0:ainfo.streams.len {
+                if ainfo.streams[i].kind == media.TRACK_AUDIO && ainfo.streams[i].samples.len > 0 {
+                    eaidx = i
+                    <-
+                }
+            }
+            if eaidx < 0 {
+                close_m_mx($&vm)
+                >> errors.new("xum mux --audio: input has no audio stream")
+            }
+            $ast := media.clone_stream(&ainfo.streams[eaidx])
+            ast.id = 2
+            apply_stream_offset($&ast, opts.audio_delay_ms)
+            fid := file_paths.len
+            file_paths.push(opts.audio_path + "")
+            out_streams.push(ast)
+            stream_fids.push(fid)
+            has_audio = true
+            audio_zc = true
+        }
+    } else if src_aidx >= 0 {
+        $ast := media.clone_stream(&vinfo.streams[src_aidx])
+        ast.id = 2
+        apply_stream_offset($&ast, opts.audio_delay_ms)
+        out_streams.push(ast)
+        stream_fids.push(0)
+        has_audio = true
+        audio_zc = true
+    }
+
+    close_m_mx($&vm)
+
+    // Apply `--shortest` across video & audio tracks
+    $shortest_applied := false
+    if opts.shortest && has_audio && out_streams.len >= 2 {
+        vdur := out_streams[0].duration_ms
+        adur := out_streams[1].duration_ms
+        if vdur > 0 && adur > 0 {
+            $min_ms := vdur
+            if adur < min_ms { min_ms = adur }
+            if vdur > min_ms + 40 {
+                trim_stream_ms($&out_streams[0], min_ms)
+                shortest_applied = true
+            }
+            if adur > min_ms + 40 {
+                trim_stream_ms($&out_streams[1], min_ms)
+                shortest_applied = true
+            }
+        }
+    }
+
+    // Optional soft subtitle track (`--sub file.srt|vtt` -> ISOBMFF `tx3g`)
+    $sub_cues := 0
+    if opts.sub_path.len > 0 {
+        cues := subtitle.load_subtitle_file(opts.sub_path + "") >>> (err) {
+            if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+            >> errors.new("xum mux --sub: " + err.msg())
+        }
+        sub_cues = cues.len
+        tmp_sub = opts.output_path + ".xum_mxs_" + strconv.itoa(os.getpid()) + ".tmp"
+        sub_st := build_tx3g_mux(&cues, opts.sub_lang + "", out_streams.len + 1, tmp_sub + "") >>> (err) {
+            if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+            >> errors.new(err.msg())
+        }
+        fid := file_paths.len
+        file_paths.push(tmp_sub + "")
+        out_streams.push(sub_st)
+        stream_fids.push(fid)
+    }
+
+    // Build per-sample file_id table for mp4.write_faststart_multi (zero-copy multi-file faststart mux!)
+    $sample_fids := [][]int{}
+    sample_fids.reserve(out_streams.len)
+    for si in 0:out_streams.len {
+        fid := stream_fids[si]
+        n := out_streams[si].samples.len
+        $arr := []int{}
+        arr.reserve(n)
+        for j in 0:n { arr.push(fid) }
+        sample_fids.push(arr)
+    }
+
+    out_bytes := mp4.write_faststart_multi(&file_paths, &sample_fids, &out_streams, opts.output_path + "") >>> (err) {
+        if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+        if tmp_sub.len > 0 { rm_q_mx(tmp_sub + "") }
+        >> errors.new(err.msg())
+    }
+    if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+    if tmp_sub.len > 0 { rm_q_mx(tmp_sub + "") }
+
+    $dur_ms := out_streams[0].duration_ms
+    if out_streams.len > 1 && out_streams[1].duration_ms > dur_ms {
+        dur_ms = out_streams[1].duration_ms
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << MuxReport{
+        video_path: opts.video_path + "",
+        audio_path: opts.audio_path + "",
+        sub_path: opts.sub_path + "",
+        output_path: opts.output_path + "",
+        track_count: out_streams.len,
+        video_zero_copy: true,
+        audio_zero_copy: audio_zc,
+        has_subtitles: opts.sub_path.len > 0,
+        sub_cues: sub_cues,
+        audio_delay_ms: opts.audio_delay_ms,
+        shortest_applied: shortest_applied,
+        duration_sec: f64(dur_ms) / 1000.0,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

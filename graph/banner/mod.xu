@@ -1,0 +1,163 @@
+@"github.com/xulang-org/xum/graph/banner"
+
+#errors
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+ir #"github.com/xulang-org/xum/graph/ir"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Zero-Copy Hardware CoreText Vector Broadcast Lower-Third Banner Engine (`xum banner` v2.7):
+//   - Renders frosted-glass lower-third speaker nameplates with full UTF-8 / CJK (Chinese/Japanese/Korean)
+//     anti-aliased macOS CoreText vector typography & vibrant accent stripe into ONE cached MTLTexture
+//   - Zero-re-rasterization GPU cubic slide-in/slide-out animation inside 1-Pass Zero-Copy Metal IOSurface shader
+//   - 0 CPU video frame copies (full 1080p & 4K hardware speed!) + 100% lossless zero-copy audio passthrough!
+
+pub struct BannerOptions {
+    pub input_path string
+    pub output_path string
+    pub title string         // e.g. "JANE DOE" or "首席架构师 · 张伟"
+    pub subtitle string      // e.g. "CHIEF ARCHITECT"
+    pub start_sec f64        // banner entry time (default 0.3)
+    pub end_sec f64          // banner exit time (<=0 stays until end)
+    pub anim_sec f64         // slide/fade transition duration (default 0.4)
+    pub pos string           // "bl" | "br" | "tl" | "tr" | "bottom"
+    pub theme string         // "cyber" | "news" | "gold" | "minimal"
+    pub vcodec string        // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int
+    pub copy_audio bool      // default true (zero-copy!)
+}
+
+pub struct BannerReport {
+    pub input_path string
+    pub output_path string
+    pub title string
+    pub subtitle string
+    pub pos string
+    pub theme string
+    pub width int
+    pub height int
+    pub frames_encoded int
+    pub banner_frames int
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_banner_options() BannerOptions {
+    << BannerOptions{
+        input_path: "",
+        output_path: "",
+        title: "XUM STUDIO",
+        subtitle: "LIVE BROADCAST",
+        start_sec: 0.3,
+        end_sec: 0.0,
+        anim_sec: 0.4,
+        pos: "bl",
+        theme: "cyber",
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        copy_audio: true
+    }
+}
+
+// Evaluate cubic-eased visibility alpha (0..1) at timestamp `t_sec`
+pub fn eval_banner_alpha(t_sec f64, start_sec f64, end_sec f64, anim_sec f64) f64 {
+    if t_sec < start_sec { << 0.0 }
+    if end_sec > start_sec && t_sec > end_sec { << 0.0 }
+    $a := anim_sec
+    if a < 0.05 { a = 0.05 }
+    $u := 1.0
+    if t_sec < start_sec + a {
+        u = (t_sec - start_sec) / a
+    } else if end_sec > start_sec && t_sec > end_sec - a {
+        u = (end_sec - t_sec) / a
+    }
+    if u < 0.0 { u = 0.0 }
+    if u > 1.0 { u = 1.0 }
+    inv := 1.0 - u
+    << 1.0 - inv * inv * inv
+}
+
+pub fn run_banner(opts &BannerOptions) BannerReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum banner: requires <input> and -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum banner: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $pos := strings.to_lower(&opts.pos)
+    if pos != "br" && pos != "tl" && pos != "tr" && pos != "bottom" { pos = "bl" }
+    $theme := strings.to_lower(&opts.theme)
+    if theme != "news" && theme != "gold" && theme != "minimal" { theme = "cyber" }
+    $title := opts.title + ""
+    if title.len == 0 { title = "XUM STUDIO" }
+    sub_s := opts.subtitle + ""
+
+    // Probe source duration/fps for exact banner window
+    $src_fps := 30.0
+    $dur_ms := 3600000
+    $has_audio := false
+    info := detect.probe_file(opts.input_path + "") >>>
+    if info.duration_ms > 0 { dur_ms = info.duration_ms + 500 }
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            f := info.streams[i].fps.to_f64()
+            if f > 0.5 { src_fps = f }
+        }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            has_audio = true
+        }
+    }
+
+    $st_ms := int(opts.start_sec * 1000.0 + 0.5)
+    if st_ms < 0 { st_ms = 0 }
+    $et_ms := dur_ms
+    if opts.end_sec > opts.start_sec { et_ms = int(opts.end_sec * 1000.0 + 0.5) }
+
+    $spec := ir.default_spec()
+    spec.input_path = opts.input_path + ""
+    spec.output_path = opts.output_path + ""
+    if opts.vcodec.len > 0 { spec.vcodec = strings.to_lower(&opts.vcodec) }
+    spec.bitrate_kbps = opts.bitrate_kbps
+    spec.copy_audio = opts.copy_audio
+
+    cue_str := "@@B|" + theme + "|" + pos + "|" + title + "\t" + sub_s
+    spec.sub_cues_start.push(st_ms)
+    spec.sub_cues_end.push(et_ms)
+    spec.sub_cues_text.push(cue_str)
+
+    rep := scheduler.run_transcode(&spec) >>>
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    $eff_end := et_ms
+    if info.duration_ms > 0 && eff_end > info.duration_ms { eff_end = info.duration_ms }
+    $vis_ms := eff_end - st_ms
+    if vis_ms < 0 { vis_ms = 0 }
+    $bframes := int((f64(vis_ms) / 1000.0) * src_fps + 0.5)
+    if bframes > rep.frames_encoded { bframes = rep.frames_encoded }
+
+    << BannerReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        title: title,
+        subtitle: sub_s,
+        pos: pos,
+        theme: theme,
+        width: rep.dst_width,
+        height: rep.dst_height,
+        frames_encoded: rep.frames_encoded,
+        banner_frames: bframes,
+        zero_copy_pct: rep.zero_copy_pct,
+        audio_zero_copy: opts.copy_audio && has_audio,
+        output_bytes: rep.output_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: rep.fps
+    }
+}

@@ -1,0 +1,1115 @@
+@"github.com/xulang-org/xum/cli/mcp"
+
+#encoding/json
+#ffi
+#strconv
+#strings
+#sync/pool
+platform #"github.com/xulang-org/xum/core/platform"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+concat #"github.com/xulang-org/xum/format/concat"
+trim #"github.com/xulang-org/xum/format/trim"
+gif #"github.com/xulang-org/xum/format/gif"
+speed #"github.com/xulang-org/xum/format/speed"
+tag #"github.com/xulang-org/xum/format/tag"
+rtmp #"github.com/xulang-org/xum/protocol/rtmp"
+ir #"github.com/xulang-org/xum/graph/ir"
+dsl #"github.com/xulang-org/xum/graph/dsl"
+compiler #"github.com/xulang-org/xum/graph/compiler"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+compose #"github.com/xulang-org/xum/graph/compose"
+batch #"github.com/xulang-org/xum/graph/batch"
+slideshow #"github.com/xulang-org/xum/graph/slideshow"
+reverse #"github.com/xulang-org/xum/graph/reverse"
+fps #"github.com/xulang-org/xum/graph/fps"
+hw #"github.com/xulang-org/xum/codec/hw"
+av1 #"github.com/xulang-org/xum/codec/av1"
+audio #"github.com/xulang-org/xum/codec/audio"
+plugin #"github.com/xulang-org/xum/codec/plugin"
+metrics #"github.com/xulang-org/xum/metrics"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+mixer #"github.com/xulang-org/xum/dsp/mixer"
+enhance #"github.com/xulang-org/xum/dsp/enhance"
+sound_ai #"github.com/xulang-org/xum/dsp/sound_ai"
+transcribe #"github.com/xulang-org/xum/dsp/transcribe"
+visual #"github.com/xulang-org/xum/preview/visual"
+
+// 100% Pure-Xu Model Context Protocol (MCP) Stdio JSON-RPC 2.0 Server (`xum serve --mcp`).
+
+extern "C" {
+    fn c_posix_read(fd c_int, buf c_ptr, count c_size) int = "read"
+    fn c_posix_write(fd c_int, buf c_ptr, count c_size) int = "write"
+}
+
+fn jesc(s &string) string {
+    $needs_esc := false
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c < 32 || c == 34 || c == 92 {
+            needs_esc = true
+            <-
+        }
+    }
+    if !needs_esc { << "\"" + *s + "\"" }
+    $out := "\""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 34 { out.push_byte(92) out.push_byte(34) }
+        else if c == 92 { out.push_byte(92) out.push_byte(92) }
+        else if c == 10 { out.push_byte(92) out.push_byte(110) }
+        else if c == 13 { out.push_byte(92) out.push_byte(114) }
+        else if c == 9 { out.push_byte(92) out.push_byte(116) }
+        else if c < 32 { out.push_byte(32) }
+        else { out.push_byte(c) }
+    }
+    out.push_byte(34)
+    << out
+}
+
+fn bstr(b bool) string {
+    if b { << "true" }
+    << "false"
+}
+
+fn f2(v f64) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 { neg = "-" av = 0.0 - av }
+    scaled := int(av * 100.0 + 0.5)
+    rem := scaled % 100
+    $fr := strconv.itoa(rem)
+    if rem < 10 { fr = "0" + fr }
+    << neg + strconv.itoa(scaled / 100) + "." + fr
+}
+
+fn f4(v f64) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 { neg = "-" av = 0.0 - av }
+    scaled := int(av * 10000.0 + 0.5)
+    rem := scaled % 10000
+    $fr := strconv.itoa(rem)
+    while fr.len < 4 { fr = "0" + fr }
+    << neg + strconv.itoa(scaled / 10000) + "." + fr
+}
+
+fn mcp_write_line(s &string) {
+    msg := s + "\n"
+    unsafe { _ := c_posix_write(i32(1), ffi.string_ptr(&msg), u64(msg.len)) }
+}
+
+struct LineRead {
+    line string
+    eof bool
+}
+
+fn read_raw_line_bytes() LineRead {
+    $bytes := []int{}
+    $eof := false
+    unsafe {
+        ch := ffi.malloc(1)
+        while true {
+            n := c_posix_read(i32(0), ch, u64(1))
+            if n <= 0 {
+                if bytes.len == 0 { eof = true }
+                <-
+            }
+            b := int(ffi.read_u8(ch, 0))
+            if b == 10 { <- }
+            if b != 13 { bytes.push(b) }
+        }
+        ffi.free(ch)
+    }
+    << LineRead{line: string_from_bytes(bytes), eof: eof}
+}
+
+fn read_exact_stdin(n int) string {
+    if n <= 0 { << "" }
+    $bytes := []int{}
+    bytes.reserve(n)
+    unsafe {
+        buf := ffi.malloc(n)
+        $got := 0
+        while got < n {
+            rc := c_posix_read(i32(0), ffi.offset(buf, got), u64(n - got))
+            if rc <= 0 { <- }
+            got += rc
+        }
+        for i in 0:got {
+            bytes.push(int(ffi.read_u8(buf, i)))
+        }
+        ffi.free(buf)
+    }
+    << string_from_bytes(bytes)
+}
+
+fn mcp_read_line() LineRead {
+    first := read_raw_line_bytes()
+    if first.eof && first.line.len == 0 { << first }
+    trimmed := strings.trim_space(&first.line)
+    low := strings.to_lower(&trimmed)
+    if strings.has_prefix(&low, "content-length:") || strings.has_prefix(&low, "content-type:") {
+        $content_len := 0
+        if strings.has_prefix(&low, "content-length:") {
+            val_raw := trimmed[15:trimmed.len] + ""
+            val := strings.trim_space(&val_raw)
+            content_len = strconv.atoi(val) >>> (err) {
+                _ := err.msg()
+                << LineRead{line: "", eof: first.eof}
+            }
+        }
+        while true {
+            hdr := read_raw_line_bytes()
+            if hdr.eof && hdr.line.len == 0 { <- }
+            ht := strings.trim_space(&hdr.line)
+            if ht.len == 0 { <- }
+            hlow := strings.to_lower(&ht)
+            if strings.has_prefix(&hlow, "content-length:") {
+                val_raw := ht[15:ht.len] + ""
+                val := strings.trim_space(&val_raw)
+                content_len = strconv.atoi(val) >>> (err) {
+                    _ := err.msg()
+                    << LineRead{line: "", eof: true}
+                }
+            }
+        }
+        if content_len > 0 {
+            body := read_exact_stdin(content_len)
+            is_eof := (body.len == 0)
+            << LineRead{line: body, eof: is_eof}
+        }
+        << LineRead{line: "", eof: first.eof}
+    }
+    << first
+}
+
+fn jstr(doc &json.Doc, n int) string {
+    if n < 0 { << "" }
+    << doc.as_string(n) >>> (err) { << "" }
+}
+
+fn jint(doc &json.Doc, n int) int {
+    if n < 0 { << 0 }
+    << doc.as_int(n) >>> (err) { << 0 }
+}
+
+fn parse_f64_m(raw &string) f64 {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << 0.0 }
+    $sign := 1.0
+    $i := 0
+    if (s[0] & 255) == 45 { sign = -1.0 i = 1 }
+    else if (s[0] & 255) == 43 { i = 1 }
+    $whole := 0.0
+    $frac := 0.0
+    $scale := 0.1
+    $in_frac := false
+    while i < s.len {
+        c := s[i] & 255
+        if c == 46 { in_frac = true }
+        else if c >= 48 && c <= 57 {
+            d := f64(c - 48)
+            if !in_frac { whole = whole * 10.0 + d }
+            else { frac = frac + d * scale scale = scale * 0.1 }
+        }
+        i += 1
+    }
+    << sign * (whole + frac)
+}
+
+fn jf64(doc &json.Doc, n int, def f64) f64 {
+    if n < 0 { << def }
+    t := doc.text(n)
+    if t.len == 0 { << def }
+    << parse_f64_m(&t)
+}
+
+fn mcp_id_json(doc &json.Doc, id_node int) string {
+    if id_node < 0 || doc.is_null(id_node) { << "null" }
+    if doc.is_string(id_node) {
+        s := jstr(doc, id_node)
+        << jesc(&s)
+    }
+    << doc.text(id_node)
+}
+
+fn mcp_ok_text(id_json string, payload &string) string {
+    << "{\"jsonrpc\":\"2.0\",\"id\":" + id_json +
+        ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":" + jesc(payload) + "}]}}"
+}
+
+fn mcp_err(id_json string, code int, msg string) string {
+    << "{\"jsonrpc\":\"2.0\",\"id\":" + id_json +
+        ",\"error\":{\"code\":" + strconv.itoa(code) + ",\"message\":" + jesc(&msg) + "}}"
+}
+
+fn build_probe_json_str(info &media.ContainerInfo) string {
+    $j := "{\"path\":" + jesc(&info.path) +
+        ",\"format\":" + jesc(&info.format_name) +
+        ",\"file_size\":" + strconv.itoa(info.file_size) +
+        ",\"duration_ms\":" + strconv.itoa(info.duration_ms) +
+        ",\"faststart\":" + bstr(info.is_faststart) +
+        ",\"streams\":["
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if i > 0 { j = j + "," }
+        kn := media.track_kind_name(s.kind)
+        cn := media.codec_name(s.codec)
+        j = j + "{\"id\":" + strconv.itoa(s.id) +
+            ",\"kind\":" + jesc(&kn) +
+            ",\"codec\":" + jesc(&cn) +
+            ",\"samples\":" + strconv.itoa(s.sample_count)
+        if s.kind == media.TRACK_VIDEO {
+            hdr := s.color.hdr_label()
+            j = j + ",\"width\":" + strconv.itoa(s.width) +
+                ",\"height\":" + strconv.itoa(s.height) +
+                ",\"fps\":" + f2(s.fps.to_f64()) +
+                ",\"bit_depth\":" + strconv.itoa(s.color.bit_depth) +
+                ",\"hdr\":" + jesc(&hdr)
+        } else if s.kind == media.TRACK_AUDIO {
+            j = j + ",\"sample_rate\":" + strconv.itoa(s.sample_rate) +
+                ",\"channels\":" + strconv.itoa(s.channels)
+        }
+        j = j + "}"
+    }
+    j = j + "],\"tags\":{"
+    for i in 0:info.tags.len {
+        if i > 0 { j = j + "," }
+        j = j + jesc(&info.tags[i].key) + ":" + jesc(&info.tags[i].value)
+    }
+    j = j + "},\"chapters\":["
+    for i in 0:info.chapters.len {
+        if i > 0 { j = j + "," }
+        j = j + "{\"start_ms\":" + strconv.itoa(info.chapters[i].start_ms) + ",\"title\":" + jesc(&info.chapters[i].title) + "}"
+    }
+    j = j + "],\"cover_format\":" + jesc(&info.cover_format) + ",\"cover_bytes\":" + strconv.itoa(info.cover_size) + "}"
+    << j
+}
+
+fn is_visual_image_tool(tname &string) bool {
+    << *tname == "xum_thumb" || *tname == "xum_smart_thumb" || *tname == "xum_diff" ||
+       *tname == "xum_digest" || *tname == "xum_scopes" || *tname == "xum_waveform" ||
+       *tname == "xum_spectrogram"
+}
+
+fn extract_result_text_and_png(resp &string, doc &json.Doc, args_n int) string {
+    rdoc := json.parse(resp)
+    if !rdoc.ok() { << "" }
+    rroot := rdoc.root()
+    if rdoc.get(rroot, "error") >= 0 { << "" }
+    res_n := rdoc.get(rroot, "result")
+    cont_n := rdoc.get(res_n, "content")
+    if cont_n < 0 || !rdoc.is_list(cont_n) || rdoc.count(cont_n) == 0 { << "" }
+    first_c := rdoc.at(cont_n, 0)
+    payload := jstr(&rdoc, rdoc.get(first_c, "text"))
+    if payload.len == 0 { << "" }
+
+    $png_path := ""
+    pdoc := json.parse(&payload)
+    if pdoc.ok() {
+        proot := pdoc.root()
+        $pn := pdoc.get(proot, "output")
+        if pn < 0 { pn = pdoc.get(proot, "contact_sheet") }
+        if pn < 0 { pn = pdoc.get(proot, "output_path") }
+        if pn >= 0 { png_path = jstr(&pdoc, pn) }
+    }
+    if png_path.len == 0 && args_n >= 0 {
+        $an := doc.get(args_n, "output")
+        if an < 0 { an = doc.get(args_n, "contact_sheet") }
+        if an >= 0 { png_path = jstr(doc, an) }
+    }
+    if png_path.len == 0 { << "" }
+    id_j := mcp_id_json(&rdoc, rdoc.get(rroot, "id"))
+    << mcp_ok_text_and_image(id_j, &payload, &png_path)
+}
+
+fn mcp_handle_tool_call(id_json string, doc &json.Doc, params int) string {
+    n_name := doc.get(params, "name")
+    if n_name < 0 { << mcp_err(id_json, -32602, "missing tool name") }
+    tname := jstr(doc, n_name)
+    args_n := doc.get(params, "arguments")
+
+    if tname == "xum_verify_edit" {
+        << mcp_handle_agent_tool(id_json, &tname, doc, args_n)
+    }
+
+    res := mcp_handle_tool_call_inner(id_json + "", tname + "", doc, args_n)
+    if is_visual_image_tool(&tname) && args_n >= 0 {
+        ri := doc.get(args_n, "return_image")
+        if ri >= 0 && jbool(doc, ri, false) {
+            wrapped := extract_result_text_and_png(&res, doc, args_n)
+            if wrapped.len > 0 { << wrapped }
+        }
+    }
+    << res
+}
+
+fn mcp_handle_tool_call_inner(id_json string, tname string, doc &json.Doc, args_n int) string {
+
+    if tname == "xum_plugins" {
+        list := plugin.probe_all()
+        $j := "{\"plugins\":["
+        for i in 0:list.len {
+            p := &list[i]
+            if i > 0 { j = j + "," }
+            j = j + "{\"name\":" + jesc(&p.name) +
+                ",\"codec\":" + jesc(&p.codec) +
+                ",\"role\":" + jesc(&p.role) +
+                ",\"available\":" + bstr(p.available) +
+                ",\"version\":" + jesc(&p.version) + "}"
+        }
+        j = j + "]}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_probe" {
+        np := doc.get(args_n, "path")
+        if np < 0 { << mcp_err(id_json, -32602, "xum_probe requires 'path'") }
+        p := jstr(doc, np)
+        info := detect.probe_file(p + "") >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := build_probe_json_str(&info)
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_quality" {
+        nr := doc.get(args_n, "ref")
+        nd := doc.get(args_n, "dist")
+        if nr < 0 || nd < 0 { << mcp_err(id_json, -32602, "xum_quality requires 'ref' and 'dist'") }
+        $th := 0
+        nt := doc.get(args_n, "threads")
+        if nt >= 0 { th = jint(doc, nt) }
+        q := metrics.compare_videos(jstr(doc, nr), jstr(doc, nd), th, 0) >>> (err) {
+            << mcp_err(id_json, -32000, err.msg())
+        }
+        j := "{\"frames\":" + strconv.itoa(q.frames) +
+            ",\"width\":" + strconv.itoa(q.width) +
+            ",\"height\":" + strconv.itoa(q.height) +
+            ",\"psnr_avg\":" + f2(q.psnr_avg) +
+            ",\"ssim_avg\":" + f4(q.ssim_avg) +
+            ",\"elapsed_ms\":" + f2(q.elapsed_ms) +
+            ",\"fps\":" + f2(q.fps) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_loudness" {
+        np := doc.get(args_n, "path")
+        if np < 0 { << mcp_err(id_json, -32602, "xum_loudness requires 'path'") }
+        rep := loudness.analyze_file_loudness(jstr(doc, np)) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"path\":" + jesc(&rep.path) +
+            ",\"sample_rate\":" + strconv.itoa(rep.sample_rate) +
+            ",\"channels\":" + strconv.itoa(rep.channels) +
+            ",\"duration_sec\":" + f2(rep.duration_sec) +
+            ",\"integrated_lufs\":" + f2(rep.integrated_lufs) +
+            ",\"lra_lu\":" + f2(rep.lra_lu) +
+            ",\"sample_peak_dbfs\":" + f2(rep.sample_peak_dbfs) +
+            ",\"true_peak_dbtp\":" + f2(rep.true_peak_dbtp) +
+            ",\"elapsed_ms\":" + f2(rep.elapsed_ms) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_silence" {
+        np := doc.get(args_n, "path")
+        if np < 0 { << mcp_err(id_json, -32602, "xum_silence requires 'path'") }
+        thresh := jf64(doc, doc.get(args_n, "threshold_db"), -35.0)
+        msec := jf64(doc, doc.get(args_n, "min_sec"), 0.5)
+        rep := loudness.detect_silence_file(jstr(doc, np), thresh, msec) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        $j := "{\"path\":" + jesc(&rep.path) +
+            ",\"duration_sec\":" + f2(rep.duration_sec) +
+            ",\"spans\":["
+        for k in 0:rep.spans.len {
+            sp := &rep.spans[k]
+            if k > 0 { j = j + "," }
+            j = j + "{\"start_sec\":" + f2(sp.start_sec) +
+                ",\"end_sec\":" + f2(sp.end_sec) +
+                ",\"duration_sec\":" + f2(sp.duration_sec) + "}"
+        }
+        j = j + "]}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_diff" {
+        nr := doc.get(args_n, "ref")
+        nd := doc.get(args_n, "dist")
+        no := doc.get(args_n, "output")
+        if nr < 0 || nd < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_diff requires 'ref', 'dist', and 'output'") }
+        $fi := -1
+        nfr := doc.get(args_n, "frame")
+        if nfr >= 0 { fi = jint(doc, nfr) }
+        amp := jf64(doc, doc.get(args_n, "amp"), 6.0)
+        rep := visual.generate_diff_heatmap(jstr(doc, nr), jstr(doc, nd), jstr(doc, no), fi, amp) >>> (err) {
+            << mcp_err(id_json, -32000, err.msg())
+        }
+        j := "{\"output\":" + jesc(&rep.output_path) +
+            ",\"frame_index\":" + strconv.itoa(rep.frame_index) +
+            ",\"psnr_db\":" + f2(rep.psnr_db) +
+            ",\"ssim\":" + f4(rep.ssim) +
+            ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_package" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output_dir")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_package requires 'input' and 'output_dir'") }
+        $lad := "1080p:5M,720p:2.5M,480p:1M"
+        nl := doc.get(args_n, "ladder")
+        if nl >= 0 { lad = jstr(doc, nl) }
+        $vc := "hevc"
+        nvc := doc.get(args_n, "vcodec")
+        if nvc >= 0 {
+            v := jstr(doc, nvc)
+            vc = strings.to_lower(&v)
+        }
+        seg_sec := jf64(doc, doc.get(args_n, "seg_sec"), 2.0)
+        $rends := []scheduler.AbrRenditionSpec{}
+        items := strings.split(&lad, ",")
+        for k in 0:items.len {
+            it := items[k] + ""
+            tr := strings.trim_space(&it)
+            if tr.len == 0 { -> }
+            pts := strings.split(&tr, ":")
+            $tmp := ir.default_spec()
+            dsl.parse_resize_into(&pts[0], $&tmp) >>> (err) { << mcp_err(id_json, -32602, err.msg()) }
+            $br := 0
+            if pts.len >= 2 { br = dsl.parse_bitrate_kbps(&pts[1]) }
+            rends.push(scheduler.AbrRenditionSpec{width: tmp.dst_width, height: tmp.dst_height, bitrate_kbps: br, vcodec: vc + ""})
+        }
+        pspec := scheduler.AbrPackageSpec{
+            input_path: jstr(doc, ni),
+            output_dir: jstr(doc, no),
+            renditions: rends,
+            seg_sec: seg_sec,
+            hdr_mode: ir.HDR_SDR,
+            tonemap_method: ir.TONEMAP_BT2390,
+            scale_filter: ir.SCALE_BICUBIC,
+            copy_audio: true,
+            write_dash: true
+        }
+        rep := scheduler.run_abr_package(&pspec) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"master_playlist\":" + jesc(&rep.master_playlist) +
+            ",\"dash_manifest\":" + jesc(&rep.dash_manifest) +
+            ",\"renditions\":" + strconv.itoa(rep.renditions) +
+            ",\"segments_per_rendition\":" + strconv.itoa(rep.segments_per_rendition) +
+            ",\"total_bytes\":" + strconv.itoa(rep.total_bytes) +
+            ",\"total_ms\":" + f2(rep.total_ms) +
+            ",\"fps\":" + f2(rep.fps) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_thumb" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_thumb requires 'input' and 'output'") }
+        $cols := 4
+        $rows := 3
+        $tw := 320
+        nc := doc.get(args_n, "cols") if nc >= 0 { cols = jint(doc, nc) }
+        nr := doc.get(args_n, "rows") if nr >= 0 { rows = jint(doc, nr) }
+        ntw := doc.get(args_n, "tile_w") if ntw >= 0 { tw = jint(doc, ntw) }
+        rep := visual.generate_contact_sheet(jstr(doc, ni), jstr(doc, no), cols, rows, tw) >>> (err) {
+            << mcp_err(id_json, -32000, err.msg())
+        }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) + ",\"tiles_decoded\":" + strconv.itoa(rep.tiles_decoded) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_scenes" {
+        ni := doc.get(args_n, "input")
+        if ni < 0 { << mcp_err(id_json, -32602, "xum_scenes requires 'input'") }
+        thr := jf64(doc, doc.get(args_n, "threshold"), 0.28)
+        msec := jf64(doc, doc.get(args_n, "min_sec"), 0.5)
+        tdir := jstr(doc, doc.get(args_n, "export_thumbs"))
+        rep := metrics.detect_scenes(jstr(doc, ni), thr, msec, 0, tdir) >>> (err) {
+            << mcp_err(id_json, -32000, err.msg())
+        }
+        $j := "{\"frames\":" + strconv.itoa(rep.frames) + ",\"proc_fps\":" + f2(rep.proc_fps) + ",\"scenes\":["
+        for k in 0:rep.scenes.len {
+            sc := &rep.scenes[k]
+            if k > 0 { j = j + "," }
+            j = j + "{\"id\":" + strconv.itoa(sc.id) + ",\"start_sec\":" + f2(sc.start_sec) +
+                ",\"end_sec\":" + f2(sc.end_sec) + ",\"score\":" + f2(sc.score) + "}"
+        }
+        j = j + "]}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_concat" {
+        ni := doc.get(args_n, "inputs")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_concat requires 'inputs' and 'output'") }
+        raw := jstr(doc, ni)
+        parts := strings.split(&raw, ",")
+        $paths := []string{}
+        for k in 0:parts.len {
+            p := parts[k] + ""
+            tp := strings.trim_space(&p)
+            if tp.len > 0 { paths.push(tp) }
+        }
+        rep := concat.concat_files(&paths, jstr(doc, no)) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"inputs\":" + strconv.itoa(rep.inputs) + ",\"output\":" + jesc(&rep.output_path) +
+            ",\"total_duration_ms\":" + strconv.itoa(rep.total_duration_ms) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_qc" {
+        ni := doc.get(args_n, "input")
+        if ni < 0 { << mcp_err(id_json, -32602, "xum_qc requires 'input'") }
+        rp := jstr(doc, doc.get(args_n, "ref"))
+        tl := jf64(doc, doc.get(args_n, "target_lufs"), -14.0)
+        rep := metrics.run_qc(jstr(doc, ni), rp, tl, -1.0, 32.0) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        $j := "{\"overall\":" + jesc(&rep.overall) + ",\"integrated_lufs\":" + f2(rep.integrated_lufs) +
+            ",\"true_peak_dbtp\":" + f2(rep.true_peak_dbtp) + ",\"checks\":["
+        for k in 0:rep.checks.len {
+            ck := &rep.checks[k]
+            if k > 0 { j = j + "," }
+            j = j + "{\"name\":" + jesc(&ck.name) + ",\"status\":" + jesc(&ck.status) +
+                ",\"detail\":" + jesc(&ck.detail) + "}"
+        }
+        j = j + "]}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_mix" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_mix requires 'input' and 'output'") }
+        $mo := mixer.default_mix_options()
+        mo.main_path = jstr(doc, ni)
+        mo.output_path = jstr(doc, no)
+        nb := doc.get(args_n, "bgm") if nb >= 0 { mo.bgm_path = jstr(doc, nb) }
+        nbd := doc.get(args_n, "bgm_db") if nbd >= 0 { mo.bgm_gain_db = jf64(doc, nbd, -8.0) }
+        ndd := doc.get(args_n, "duck_db") if ndd >= 0 { mo.duck_db = jf64(doc, ndd, -12.0) }
+        nln := doc.get(args_n, "loudnorm") if nln >= 0 { mo.loudnorm_lufs = jf64(doc, nln, 0.0) }
+        nac := doc.get(args_n, "acodec") if nac >= 0 { mo.acodec = jstr(doc, nac) }
+        rep := mixer.run_mix(&mo) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"audio_codec\":" + jesc(&rep.audio_codec) +
+            ",\"video_copied\":" + bstr(rep.video_copied) + ",\"duck_active_pct\":" + f2(rep.duck_active_pct) +
+            ",\"output_lufs\":" + f2(rep.output_lufs) + ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_trim" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_trim requires 'input' and 'output'") }
+        $to := trim.default_trim_options()
+        to.input_path = jstr(doc, ni)
+        to.output_path = jstr(doc, no)
+        nrs := doc.get(args_n, "remove_silence")
+        if nrs >= 0 && doc.text(nrs) == "true" { to.remove_silence = true }
+        nac := doc.get(args_n, "accurate")
+        if nac >= 0 && doc.text(nac) == "true" { to.accurate = true }
+        nth := doc.get(args_n, "threshold_db") if nth >= 0 { to.threshold_db = jf64(doc, nth, -35.0) }
+        nms := doc.get(args_n, "min_sec") if nms >= 0 { to.min_silence_sec = jf64(doc, nms, 0.5) }
+        rep := trim.run_trim(&to) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"mode\":" + jesc(&rep.mode) +
+            ",\"kept_duration_sec\":" + f2(rep.kept_duration_sec) + ",\"removed_duration_sec\":" + f2(rep.removed_duration_sec) +
+            ",\"saved_pct\":" + f2(rep.saved_pct) + ",\"kept_segments\":" + strconv.itoa(rep.kept_segments) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_gif" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_gif requires 'input' and 'output'") }
+        $go := gif.default_gif_options()
+        go.input_path = jstr(doc, ni)
+        go.output_path = jstr(doc, no)
+        nw := doc.get(args_n, "width") if nw >= 0 { go.width = jint(doc, nw) }
+        nf := doc.get(args_n, "fps") if nf >= 0 { go.fps = jf64(doc, nf, 12.0) }
+        ns := doc.get(args_n, "start") if ns >= 0 { go.start_sec = jf64(doc, ns, 0.0) }
+        nd := doc.get(args_n, "duration") if nd >= 0 { go.duration_sec = jf64(doc, nd, 0.0) }
+        rep := gif.encode_video_to_gif(&go) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) + ",\"frames\":" + strconv.itoa(rep.frames) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_push" {
+        ni := doc.get(args_n, "input")
+        nu := doc.get(args_n, "url")
+        if ni < 0 || nu < 0 { << mcp_err(id_json, -32602, "xum_push requires 'input' and 'url'") }
+        $rt := false
+        nrt := doc.get(args_n, "realtime")
+        if nrt >= 0 && doc.text(nrt) == "true" { rt = true }
+        rep := rtmp.push_file_rtmp(jstr(doc, ni), jstr(doc, nu), rt) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"url\":" + jesc(&rep.url) + ",\"video_frames\":" + strconv.itoa(rep.video_frames) +
+            ",\"audio_frames\":" + strconv.itoa(rep.audio_frames) + ",\"bytes_sent\":" + strconv.itoa(rep.bytes_sent) +
+            ",\"mbps\":" + f2(rep.mbps) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_compose" {
+        na := doc.get(args_n, "input_a")
+        nb := doc.get(args_n, "input_b")
+        no := doc.get(args_n, "output")
+        if na < 0 || nb < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_compose requires 'input_a', 'input_b', and 'output'") }
+        $co := compose.default_compose_options()
+        co.input_a = jstr(doc, na)
+        co.input_b = jstr(doc, nb)
+        co.output_path = jstr(doc, no)
+        nm := doc.get(args_n, "mode") if nm >= 0 { co.mode = jstr(doc, nm) }
+        nt := doc.get(args_n, "trans_sec") if nt >= 0 { co.trans_sec = jf64(doc, nt, 1.0) }
+        nv := doc.get(args_n, "vcodec") if nv >= 0 { co.vcodec = jstr(doc, nv) }
+        nac := doc.get(args_n, "acodec") if nac >= 0 { co.acodec = jstr(doc, nac) }
+        rep := compose.run_compose(&co) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"mode\":" + jesc(&rep.mode) +
+            ",\"dst_width\":" + strconv.itoa(rep.dst_width) + ",\"dst_height\":" + strconv.itoa(rep.dst_height) +
+            ",\"frames_composed\":" + strconv.itoa(rep.frames_composed) + ",\"zero_copy_pct\":" + f2(rep.zero_copy_pct) +
+            ",\"fps\":" + f2(rep.fps) + ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_batch" {
+        ni := doc.get(args_n, "in_dir")
+        no := doc.get(args_n, "out_dir")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_batch requires 'in_dir' and 'out_dir'") }
+        $sp := ir.default_spec()
+        nv := doc.get(args_n, "vcodec") if nv >= 0 { v := jstr(doc, nv) sp.vcodec = strings.to_lower(&v) }
+        nrs := doc.get(args_n, "resize")
+        if nrs >= 0 {
+            v := jstr(doc, nrs)
+            dsl.parse_resize_into(&v, $&sp) >>> (err) { << mcp_err(id_json, -32602, err.msg()) }
+        }
+        $wk := 0
+        nw := doc.get(args_n, "workers") if nw >= 0 { wk = jint(doc, nw) }
+        $sk := false
+        nsk := doc.get(args_n, "skip_existing")
+        if nsk >= 0 && doc.text(nsk) == "true" { sk = true }
+        bo := batch.BatchOptions{
+            in_dir: jstr(doc, ni), out_dir: jstr(doc, no),
+            exts: ".mp4,.mov,.mkv,.webm,.ts", out_ext: ".mp4", suffix: "",
+            workers: wk, skip_existing: sk, base_spec: sp
+        }
+        rep := batch.run_batch(&bo) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"total_files\":" + strconv.itoa(rep.total_files) + ",\"succeeded\":" + strconv.itoa(rep.succeeded) +
+            ",\"skipped\":" + strconv.itoa(rep.skipped) + ",\"failed\":" + strconv.itoa(rep.failed) +
+            ",\"total_frames\":" + strconv.itoa(rep.total_frames) + ",\"aggregate_fps\":" + f2(rep.aggregate_fps) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_waveform" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_waveform requires 'input' and 'output'") }
+        $ww := 1280
+        $wh := 360
+        nw := doc.get(args_n, "width") if nw >= 0 { ww = jint(doc, nw) }
+        nh := doc.get(args_n, "height") if nh >= 0 { wh = jint(doc, nh) }
+        rep := visual.generate_waveform_png(jstr(doc, ni), jstr(doc, no), ww, wh) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) + ",\"integrated_lufs\":" + f2(rep.integrated_lufs) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_speed" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_speed requires 'input' and 'output'") }
+        $so := speed.default_speed_options()
+        so.input_path = jstr(doc, ni)
+        so.output_path = jstr(doc, no)
+        nr := doc.get(args_n, "rate") if nr >= 0 { so.rate = jf64(doc, nr, 2.0) }
+        nkp := doc.get(args_n, "keep_pitch") if nkp >= 0 && doc.text(nkp) == "false" { so.keep_pitch = false }
+        nac := doc.get(args_n, "acodec") if nac >= 0 { so.acodec = jstr(doc, nac) }
+        rep := speed.run_speed(&so) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"rate\":" + f2(rep.rate) +
+            ",\"keep_pitch\":" + bstr(rep.keep_pitch) + ",\"video_zero_copy\":" + bstr(rep.video_zero_copy) +
+            ",\"output_duration_sec\":" + f2(rep.output_duration_sec) + ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_tag" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_tag requires 'input' and 'output'") }
+        $to := tag.default_tag_options()
+        to.input_path = jstr(doc, ni)
+        to.output_path = jstr(doc, no)
+        nt := doc.get(args_n, "title") if nt >= 0 { to.tags.push(media.TagEntry{key: "title", value: jstr(doc, nt)}) }
+        na := doc.get(args_n, "artist") if na >= 0 { to.tags.push(media.TagEntry{key: "artist", value: jstr(doc, na)}) }
+        nal := doc.get(args_n, "album") if nal >= 0 { to.tags.push(media.TagEntry{key: "album", value: jstr(doc, nal)}) }
+        nc := doc.get(args_n, "cover") if nc >= 0 { to.cover_path = jstr(doc, nc) }
+        nch := doc.get(args_n, "chapters")
+        if nch >= 0 {
+            cs := jstr(doc, nch)
+            chs := tag.parse_chapters_spec(&cs)
+            for k in 0:chs.len { to.chapters.push(media.ChapterEntry{start_ms: chs[k].start_ms, title: chs[k].title + ""}) }
+        }
+        nac := doc.get(args_n, "auto_chapters") if nac >= 0 && doc.text(nac) == "true" { to.auto_chapters = true }
+        ns := doc.get(args_n, "sub") if ns >= 0 { to.sub_path = jstr(doc, ns) }
+        rep := tag.run_tag(&to) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"tags\":" + strconv.itoa(rep.tag_count) +
+            ",\"chapters\":" + strconv.itoa(rep.chapter_count) + ",\"has_cover\":" + bstr(rep.has_cover) +
+            ",\"sub_cues\":" + strconv.itoa(rep.sub_cues) + ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_extract" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_extract requires 'input' and 'output'") }
+        $eo := tag.default_extract_options()
+        eo.input_path = jstr(doc, ni)
+        eo.output_path = jstr(doc, no)
+        nw := doc.get(args_n, "what") if nw >= 0 { eo.what = jstr(doc, nw) }
+        nln := doc.get(args_n, "loudnorm") if nln >= 0 { eo.loudnorm_lufs = jf64(doc, nln, 0.0) }
+        rep := tag.run_extract(&eo) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"what\":" + jesc(&rep.what) +
+            ",\"detail\":" + jesc(&rep.detail) + ",\"items\":" + strconv.itoa(rep.items_count) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_frames" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "out_dir")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_frames requires 'input' and 'out_dir'") }
+        $fo := visual.default_frames_options()
+        fo.input_path = jstr(doc, ni)
+        fo.out_dir = jstr(doc, no)
+        nf := doc.get(args_n, "fps") if nf >= 0 { fo.fps = jf64(doc, nf, 2.0) }
+        nk := doc.get(args_n, "keyframes") if nk >= 0 && doc.text(nk) == "true" { fo.keyframes_only = true }
+        nw := doc.get(args_n, "width") if nw >= 0 { fo.width = jint(doc, nw) }
+        nm := doc.get(args_n, "max_frames") if nm >= 0 { fo.max_frames = jint(doc, nm) }
+        rep := visual.export_frames(&fo) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"out_dir\":" + jesc(&rep.out_dir) + ",\"mode\":" + jesc(&rep.mode) +
+            ",\"width\":" + strconv.itoa(rep.width) + ",\"height\":" + strconv.itoa(rep.height) +
+            ",\"frames_exported\":" + strconv.itoa(rep.frames_exported) + ",\"total_bytes\":" + strconv.itoa(rep.total_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_enhance" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_enhance requires 'input' and 'output'") }
+        $eo := enhance.default_enhance_options()
+        eo.input_path = jstr(doc, ni)
+        eo.output_path = jstr(doc, no)
+        np := doc.get(args_n, "preset") if np >= 0 { eo.preset = jstr(doc, np) }
+        nd := doc.get(args_n, "denoise") if nd >= 0 { eo.denoise = jf64(doc, nd, 0.8) }
+        nl := doc.get(args_n, "loudnorm") if nl >= 0 { eo.loudnorm_lufs = jf64(doc, nl, -16.0) }
+        rep := enhance.run_enhance(&eo) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"preset\":" + jesc(&rep.preset) +
+            ",\"noise_reduction_db\":" + f2(rep.noise_reduction_db) + ",\"output_lufs\":" + f2(rep.output_lufs) +
+            ",\"video_zero_copy\":" + bstr(rep.video_zero_copy) + ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_slideshow" {
+        ni := doc.get(args_n, "inputs")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_slideshow requires 'inputs' and 'output'") }
+        $so := slideshow.default_slideshow_options()
+        raw_in := jstr(doc, ni)
+        parts := strings.split(&raw_in, ",")
+        for k in 0:parts.len {
+            p := strings.trim_space(&parts[k])
+            if p.len > 0 { so.inputs.push(p) }
+        }
+        so.output_path = jstr(doc, no)
+        nseq := doc.get(args_n, "seq") if nseq >= 0 && doc.text(nseq) == "true" { so.seq_mode = true }
+        nsl := doc.get(args_n, "slide_sec") if nsl >= 0 { so.slide_sec = jf64(doc, nsl, 2.0) }
+        ntr := doc.get(args_n, "trans_sec") if ntr >= 0 { so.trans_sec = jf64(doc, ntr, 0.5) }
+        nvc := doc.get(args_n, "vcodec") if nvc >= 0 { so.vcodec = jstr(doc, nvc) }
+        nau := doc.get(args_n, "audio") if nau >= 0 { so.audio_path = jstr(doc, nau) }
+        rep := slideshow.run_slideshow(&so) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"mode\":" + jesc(&rep.mode) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) + ",\"encode_fps\":" + f2(rep.encode_fps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_fingerprint" {
+        ni := doc.get(args_n, "input")
+        if ni < 0 { << mcp_err(id_json, -32602, "xum_fingerprint requires 'input'") }
+        fa := metrics.fingerprint_video(jstr(doc, ni), 0.5) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        nc := doc.get(args_n, "compare")
+        if nc >= 0 {
+            fb := metrics.fingerprint_video(jstr(doc, nc), 0.5) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+            th := jf64(doc, doc.get(args_n, "threshold"), 0.85)
+            mr := metrics.compare_fingerprints(&fa, &fb, th)
+            j := "{\"similarity\":" + f4(mr.similarity) + ",\"best_offset_sec\":" + f2(mr.best_offset_sec) +
+                ",\"is_match\":" + bstr(mr.is_match) + ",\"matched_samples\":" + strconv.itoa(mr.matched_samples) + "}"
+            << mcp_ok_text(id_json, &j)
+        }
+        j := "{\"path\":" + jesc(&fa.path) + ",\"samples\":" + strconv.itoa(fa.hashes.len) +
+            ",\"duration_sec\":" + f2(fa.duration_sec) + ",\"elapsed_ms\":" + f2(fa.elapsed_ms) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_doctor" {
+        os_n := platform.os_name()
+        has_hw := hw.apple_available()
+        $gpu := hw.apple_device_name()
+        if !has_hw { gpu = hw.portable_gpu_name() }
+        $ready := (pool.cpu_count() >= 1)
+        if platform.is_macos() { ready = (has_hw && audio.audio_bridge_available()) }
+        j := "{\"os\":" + jesc(&os_n) +
+            ",\"ready\":" + bstr(ready) +
+            ",\"cpu_cores\":" + strconv.itoa(pool.cpu_count()) +
+            ",\"gpu_device\":" + jesc(&gpu) +
+            ",\"portable_bridge\":" + bstr(hw.portable_available()) +
+            ",\"onnx_bridge_loaded\":" + bstr(hw.onnx_bridge_loaded()) +
+            ",\"ane_vision\":" + bstr(hw.vision_available()) +
+            ",\"sound_ai\":" + bstr(sound_ai.sound_ai_available()) +
+            ",\"coreml_ane\":" + bstr(hw.coreml_available()) +
+            ",\"transcribe\":" + bstr(transcribe.transcribe_available()) +
+            ",\"svt_av1\":" + bstr(av1.encoder_available()) +
+            ",\"dav1d\":" + bstr(av1.decoder_available()) +
+            ",\"libopus\":" + bstr(audio.opus_available()) +
+            ",\"mcp_tools\":158}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    v2_res := mcp_handle_v2_tool(id_json + "", tname + "", doc, args_n)
+    if v2_res.len > 0 { << v2_res }
+
+    v3_res := mcp_handle_v3_tool(id_json + "", tname + "", doc, args_n)
+    if v3_res.len > 0 { << v3_res }
+
+    if tname == "xum_cropdetect" {
+        ni := doc.get(args_n, "input")
+        if ni < 0 { << mcp_err(id_json, -32602, "xum_cropdetect requires 'input'") }
+        $lim := 24
+        $ns := 8
+        nl := doc.get(args_n, "limit") if nl >= 0 { lim = jint(doc, nl) }
+        nsn := doc.get(args_n, "samples") if nsn >= 0 { ns = jint(doc, nsn) }
+        cr := metrics.detect_crop(jstr(doc, ni), lim, ns) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"src_width\":" + strconv.itoa(cr.src_width) + ",\"src_height\":" + strconv.itoa(cr.src_height) +
+            ",\"crop_x\":" + strconv.itoa(cr.crop_x) + ",\"crop_y\":" + strconv.itoa(cr.crop_y) +
+            ",\"crop_w\":" + strconv.itoa(cr.crop_w) + ",\"crop_h\":" + strconv.itoa(cr.crop_h) +
+            ",\"has_borders\":" + bstr(cr.has_borders) + ",\"crop_arg\":" + jesc(&cr.crop_arg) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_spectrogram" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_spectrogram requires 'input' and 'output'") }
+        $w := 1280
+        $h := 512
+        $mhz := 20000
+        $pal := "inferno"
+        nw := doc.get(args_n, "width") if nw >= 0 { w = jint(doc, nw) }
+        nh := doc.get(args_n, "height") if nh >= 0 { h = jint(doc, nh) }
+        nm := doc.get(args_n, "max_hz") if nm >= 0 { mhz = jint(doc, nm) }
+        np := doc.get(args_n, "palette") if np >= 0 { pal = jstr(doc, np) }
+        rep := visual.generate_spectrogram_png(jstr(doc, ni), jstr(doc, no), w, h, mhz, pal) >>> (err) {
+            << mcp_err(id_json, -32000, err.msg())
+        }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) + ",\"palette\":" + jesc(&rep.palette) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_reverse" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "output")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_reverse requires 'input' and 'output'") }
+        $ro := reverse.default_reverse_options()
+        ro.input_path = jstr(doc, ni)
+        ro.output_path = jstr(doc, no)
+        nb := doc.get(args_n, "boomerang") if nb >= 0 && doc.text(nb) == "true" { ro.boomerang = true }
+        nv := doc.get(args_n, "vcodec") if nv >= 0 { ro.vcodec = jstr(doc, nv) }
+        na := doc.get(args_n, "acodec") if na >= 0 { ro.acodec = jstr(doc, na) }
+        rep := reverse.run_reverse(&ro) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"output\":" + jesc(&rep.output_path) + ",\"mode\":" + jesc(&rep.mode) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) + ",\"gops_processed\":" + strconv.itoa(rep.gops_processed) +
+            ",\"max_gop_frames\":" + strconv.itoa(rep.max_gop_frames) + ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_sprites" {
+        ni := doc.get(args_n, "input")
+        no := doc.get(args_n, "out_dir")
+        if ni < 0 || no < 0 { << mcp_err(id_json, -32602, "xum_sprites requires 'input' and 'out_dir'") }
+        $so := visual.default_sprites_options()
+        so.input_path = jstr(doc, ni)
+        so.out_dir = jstr(doc, no)
+        niv := doc.get(args_n, "interval") if niv >= 0 { so.interval_sec = jf64(doc, niv, 1.0) }
+        nc := doc.get(args_n, "cols") if nc >= 0 { so.cols = jint(doc, nc) }
+        ntw := doc.get(args_n, "tile_w") if ntw >= 0 { so.tile_w = jint(doc, ntw) }
+        rep := visual.generate_sprites(&so) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        j := "{\"sprite_png\":" + jesc(&rep.sprite_png) + ",\"vtt_path\":" + jesc(&rep.vtt_path) +
+            ",\"tiles\":" + strconv.itoa(rep.tiles) + ",\"sheet_w\":" + strconv.itoa(rep.sheet_w) +
+            ",\"sheet_h\":" + strconv.itoa(rep.sheet_h) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    if tname == "xum_plan" || tname == "xum_run" {
+        $spec := ir.default_spec()
+        ni := doc.get(args_n, "input")
+        if ni < 0 { << mcp_err(id_json, -32602, tname + " requires 'input'") }
+        spec.input_path = jstr(doc, ni)
+        no := doc.get(args_n, "output")
+        if no >= 0 { spec.output_path = jstr(doc, no) }
+        nv := doc.get(args_n, "vcodec")
+        if nv >= 0 {
+            v := jstr(doc, nv)
+            spec.vcodec = strings.to_lower(&v)
+        }
+        nrs := doc.get(args_n, "resize")
+        if nrs >= 0 {
+            v := jstr(doc, nrs)
+            dsl.parse_resize_into(&v, $&spec) >>> (err) { << mcp_err(id_json, -32602, err.msg()) }
+        }
+        nh := doc.get(args_n, "hdr")
+        if nh >= 0 {
+            v := jstr(doc, nh)
+            hm := strings.to_lower(&v)
+            if hm == "sdr" { spec.hdr_mode = ir.HDR_SDR }
+            else if hm == "preserve" { spec.hdr_mode = ir.HDR_PRESERVE }
+        }
+        nl := doc.get(args_n, "lut")
+        if nl >= 0 { spec.lut_path = jstr(doc, nl) }
+        nov := doc.get(args_n, "overlay")
+        if nov >= 0 { spec.overlay_path = jstr(doc, nov) }
+        nbs := doc.get(args_n, "burn_sub")
+        if nbs >= 0 { spec.subtitle_path = jstr(doc, nbs) }
+        nred := doc.get(args_n, "redact")
+        if nred >= 0 { spec.redact_spec = jstr(doc, nred) }
+        nac := doc.get(args_n, "acodec")
+        if nac >= 0 {
+            v := jstr(doc, nac)
+            spec.acodec = strings.to_lower(&v)
+            if spec.acodec == "none" { spec.copy_audio = false }
+        }
+        nab := doc.get(args_n, "abitrate")
+        if nab >= 0 {
+            v := jstr(doc, nab)
+            spec.abitrate_kbps = dsl.parse_bitrate_kbps(&v)
+        }
+        nln := doc.get(args_n, "loudnorm")
+        if nln >= 0 { spec.loudnorm_lufs = jf64(doc, nln, 0.0) }
+        nj := doc.get(args_n, "jobs")
+        if nj >= 0 { spec.jobs = jint(doc, nj) }
+        npr := doc.get(args_n, "preset")
+        if npr >= 0 { spec.av1_preset = jint(doc, npr) }
+        ncrf := doc.get(args_n, "crf")
+        if ncrf >= 0 { spec.crf = jint(doc, ncrf) }
+
+        if tname == "xum_plan" {
+            info := detect.probe_file(spec.input_path + "") >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+            plan := compiler.compile(&info, &spec) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+            j := "{\"decode_engine\":" + jesc(&plan.decode_engine) +
+                ",\"filter_engine\":" + jesc(&plan.filter_engine) +
+                ",\"encode_engine\":" + jesc(&plan.encode_engine) +
+                ",\"dst_resolution\":\"" + strconv.itoa(plan.dst_width) + "x" + strconv.itoa(plan.dst_height) + "\"" +
+                ",\"fused_passes\":" + strconv.itoa(plan.fused_passes) + "}"
+            << mcp_ok_text(id_json, &j)
+        }
+
+        if spec.output_path.len == 0 { << mcp_err(id_json, -32602, "xum_run requires 'output'") }
+        prep := scheduler.run_transcode_parallel(&spec) >>> (err) { << mcp_err(id_json, -32000, err.msg()) }
+        rep := &prep.base
+        j := "{\"output\":" + jesc(&rep.output_path) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) +
+            ",\"workers\":" + strconv.itoa(prep.workers) +
+            ",\"zero_copy_pct\":" + f2(rep.zero_copy_pct) +
+            ",\"total_ms\":" + f2(rep.total_ms) +
+            ",\"fps\":" + f2(rep.fps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) + "}"
+        << mcp_ok_text(id_json, &j)
+    }
+
+    agent_res := mcp_handle_agent_tool(id_json + "", &tname, doc, args_n)
+    if agent_res.len > 0 { << agent_res }
+
+    << mcp_err(id_json, -32601, "unknown tool: " + tname)
+}
+
+pub fn mcp_dispatch_request(version &string, profile &string, raw_line &string) string {
+    trimmed := strings.trim_space(raw_line)
+    if trimmed.len == 0 { << "" }
+
+    doc := json.parse(&trimmed)
+    if !doc.ok() {
+        << mcp_err("null", -32700, "JSON parse error: " + doc.error())
+    }
+    root := doc.root()
+    id_n := doc.get(root, "id")
+    id_j := mcp_id_json(&doc, id_n)
+    m_n := doc.get(root, "method")
+    if m_n < 0 { << "" }
+    method := jstr(&doc, m_n)
+
+    if method == "notifications/cancelled" {
+        params := doc.get(root, "params")
+        if params >= 0 {
+            $nj := doc.get(params, "jobId")
+            if nj < 0 { nj = doc.get(params, "job_id") }
+            if nj >= 0 && doc.is_string(nj) {
+                jid := jstr(&doc, nj)
+                if jid.len > 0 {
+                    mcp_try_cancel_job(&jid)
+                }
+            }
+        }
+        << ""
+    }
+
+    if strings.has_prefix(&method, "notifications/") { << "" }
+
+    if method == "initialize" {
+        v := *version + ""
+        << "{\"jsonrpc\":\"2.0\",\"id\":" + id_j +
+            ",\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{},\"resources\":{},\"prompts\":{}}," +
+            "\"serverInfo\":{\"name\":\"xum\",\"version\":" + jesc(&v) + "}}}"
+    }
+    if method == "ping" {
+        << "{\"jsonrpc\":\"2.0\",\"id\":" + id_j + ",\"result\":{}}"
+    }
+    if method == "tools/list" {
+        $tjson := ""
+        if *profile == "agent" { tjson = mcp_tools_list_agent_json() }
+        else if *profile == "core" { tjson = mcp_tools_list_core_json() }
+        else { tjson = mcp_tools_list_json() }
+        << "{\"jsonrpc\":\"2.0\",\"id\":" + id_j + ",\"result\":" + tjson + "}"
+    }
+    if method == "tools/call" {
+        params := doc.get(root, "params")
+        << mcp_handle_tool_call(id_j, &doc, params)
+    }
+    if method == "resources/list" {
+        << "{\"jsonrpc\":\"2.0\",\"id\":" + id_j + ",\"result\":" + mcp_resources_list_json() + "}"
+    }
+    if method == "resources/read" {
+        params := doc.get(root, "params")
+        << mcp_handle_resource_read(id_j, &doc, params)
+    }
+    if method == "prompts/list" {
+        << "{\"jsonrpc\":\"2.0\",\"id\":" + id_j + ",\"result\":" + mcp_prompts_list_json() + "}"
+    }
+    if method == "prompts/get" {
+        params := doc.get(root, "params")
+        << mcp_handle_prompt_get(id_j, &doc, params)
+    }
+    << mcp_err(id_j, -32601, "method not found: " + method)
+}
+
+pub fn serve_stdio(version string) int {
+    << serve_stdio_profile(version, "full")
+}
+
+pub fn serve_stdio_profile(version string, profile string) int {
+    while true {
+        lr := mcp_read_line()
+        if lr.eof && lr.line.len == 0 { <- }
+        trimmed := strings.trim_space(&lr.line)
+        if trimmed.len == 0 { -> }
+        resp := mcp_dispatch_request(&version, &profile, &trimmed)
+        if resp.len > 0 {
+            mcp_write_line(&resp)
+        }
+    }
+    << 0
+}

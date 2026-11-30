@@ -1,0 +1,421 @@
+@"github.com/xulang-org/xum/graph/animate"
+
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Hardware-Accelerated GPU Motion Animator & Cinema Fade Engine (`xum animate`):
+//   Hardware VideoToolbox RGBA decode -> Apple Metal GPU smoothstep keyframed camera
+//   motion (`zoom-in`, `zoom-out`, `pan-left`, `pan-right`, `pulse`, `kenburns`, `none`)
+//   + GPU hardware cinema fade-in / fade-out from black (via slot 1 black texture alpha mix)
+//   -> VideoToolbox HEVC/H.264/ProRes + zero-copy audio (or raised-cosine audio fades)!
+
+pub struct AnimateOptions {
+    pub input_path string
+    pub output_path string
+    pub preset string         // "zoom-in" | "zoom-out" | "pan-left" | "pan-right" | "pulse" | "kenburns" | "none"
+    pub zoom f64              // peak zoom factor (default 1.22, range 1.0..2.0)
+    pub fade_in_sec f64       // cinema fade-in from black + matching audio fade (default 0.0)
+    pub fade_out_sec f64      // cinema fade-out to black + matching audio fade (default 0.0)
+    pub vcodec string         // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int      // <=0 quality mode
+    pub acodec string         // "aac" | "opus" (used when audio fades are active)
+}
+
+pub struct AnimateReport {
+    pub input_path string
+    pub output_path string
+    pub preset string
+    pub width int
+    pub height int
+    pub frames_encoded int
+    pub duration_sec f64
+    pub zoom f64
+    pub fade_in_sec f64
+    pub fade_out_sec f64
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub fps f64
+}
+
+pub fn default_animate_options() AnimateOptions {
+    << AnimateOptions{
+        input_path: "",
+        output_path: "",
+        preset: "zoom-in",
+        zoom: 1.22,
+        fade_in_sec: 0.0,
+        fade_out_sec: 0.0,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        acodec: "aac"
+    }
+}
+
+fn close_m_an(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_an(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn smoothstep_a(t f64) f64 {
+    $x := t
+    if x < 0.0 { x = 0.0 }
+    if x > 1.0 { x = 1.0 }
+    << x * x * (3.0 - 2.0 * x)
+}
+
+pub struct AnimTransform {
+    pub scale f32
+    pub tx f32
+    pub ty f32
+    pub fade_black f32
+}
+
+pub fn eval_motion_keyframe(preset &string, t f64, dur_sec f64, zoom f64, fade_in f64, fade_out f64) AnimTransform {
+    $z := zoom
+    if z < 1.0 { z = 1.0 }
+    if z > 2.2 { z = 2.2 }
+    s := smoothstep_a(t)
+
+    $sc := 1.0
+    $tx := 0.0
+    $ty := 0.0
+    max_pan := (z - 1.0) * 0.45
+
+    if *preset == "zoom-in" {
+        sc = 1.0 + (z - 1.0) * s
+    } else if *preset == "zoom-out" {
+        sc = z - (z - 1.0) * s
+    } else if *preset == "pan-left" {
+        sc = z
+        tx = max_pan * (1.0 - 2.0 * s)
+    } else if *preset == "pan-right" {
+        sc = z
+        tx = max_pan * (2.0 * s - 1.0)
+    } else if *preset == "pulse" {
+        // Rhythmic smooth zoom breathing cycle
+        w := 0.5 - 0.5 * math.cos(t * 4.0 * 3.141592653589793)
+        sc = 1.0 + (z - 1.0) * w
+    } else if *preset == "kenburns" {
+        sc = 1.04 + (z - 1.04) * s
+        tx = max_pan * (2.0 * s - 1.0) * 0.85
+        ty = max_pan * (1.0 - 2.0 * s) * 0.55
+    }
+
+    // Cinema fade-in / fade-out alpha to pure black slot 1 (0.0 = full video, 1.0 = full black)
+    $fb := 0.0
+    cur_sec := t * dur_sec
+    if fade_in > 0.01 && cur_sec < fade_in {
+        fin := 1.0 - smoothstep_a(cur_sec / fade_in)
+        if fin > fb { fb = fin }
+    }
+    rem_sec := dur_sec - cur_sec
+    if fade_out > 0.01 && rem_sec < fade_out {
+        fout := 1.0 - smoothstep_a(rem_sec / fade_out)
+        if fout > fb { fb = fout }
+    }
+    if fb < 0.0 { fb = 0.0 }
+    if fb > 1.0 { fb = 1.0 }
+
+    << AnimTransform{scale: f32(sc), tx: f32(tx), ty: f32(ty), fade_black: f32(fb)}
+}
+
+pub fn run_animate(opts &AnimateOptions) AnimateReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum animate: requires <input> and -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum animate: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_an($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
+    }
+    if vidx < 0 {
+        close_m_an($&m)
+        >> errors.new("xum animate: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_m_an($&m)
+        >> errors.new("xum animate: invalid video dimensions")
+    }
+    n_samps := vs.samples.len
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_i := int(fps_val + 0.5)
+    if fps_i <= 0 { fps_i = 30 }
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+    dur_sec := f64(n_samps) / f64(fps_i)
+
+    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    if !is_hdr && (vc_low == "h264" || vc_low == "avc") {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+    }
+    $src_codec_p := vs.codec
+    $dst_codec_p := dst_codec
+    $out_col := color.bt709()
+    if is_hdr {
+        src_codec_p = vs.codec | 256
+        $hdr_f := 1
+        if vs.color.transfer == color.TRC_HLG { hdr_f = 2 }
+        dst_codec_p = dst_codec | (hdr_f << 8)
+        out_col = color.clone(&vs.color)
+        out_col.primaries = color.PRI_BT2020
+        out_col.matrix = color.MAT_BT2020_NCL
+        if hdr_f == 2 { out_col.transfer = color.TRC_HLG } else { out_col.transfer = color.TRC_PQ }
+        out_col.bit_depth = 10
+        out_col.full_range = false
+        out_col.explicit = true
+    }
+
+    preset := strings.to_lower(&opts.preset)
+    vdat_path := opts.output_path + ".xum_animv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
+                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+        close_m_an($&m)
+        >> errors.new(err.msg())
+    }
+
+    $frames_out := 0
+    $loop_err := ""
+    denom_f := f64(n_samps - 1)
+    $den_safe := denom_f
+    if den_safe < 1.0 { den_safe = 1.0 }
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < n_samps {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while frames_out < n_samps {
+            if fed < n_samps {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := mp.flush_dec()
+            }
+            if !mp.advance() { <- }
+            t := f64(frames_out) / den_safe
+            tr := eval_motion_keyframe(&preset, t, dur_sec, opts.zoom, opts.fade_in_sec, opts.fade_out_sec)
+            mp.render(3, 1.0, f64(tr.scale), f64(tr.tx), f64(tr.ty), f64(tr.fade_black),
+                      frames_out * dur_tick, dur_tick) >>> (err) {
+                loop_err = err.msg()
+                <-
+            }
+            frames_out += 1
+        }
+    }
+
+    if loop_err.len > 0 {
+        mp.close()
+        rm_q_an(vdat_path + "")
+        close_m_an($&m)
+        >> errors.new("xum animate: " + loop_err)
+    }
+
+    mp.finish() >>> (err) {
+        mp.close()
+        rm_q_an(vdat_path + "")
+        close_m_an($&m)
+        >> errors.new(err.msg())
+    }
+    ed := mp.extradata()
+    scnt := mp.sample_count()
+    fc := mp.stat(0)
+    zc := mp.stat(1)
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: mp.sample_field(i, 0),
+            size: mp.sample_field(i, 1),
+            pts: mp.sample_field(i, 2),
+            dts: mp.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: mp.sample_field(i, 5) != 0
+        })
+    }
+    mp.close()
+    $zc_pct := 100.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = out_col
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+
+    // Audio: if fade-in/out requested, apply smooth raised-cosine audio fade; otherwise 100% zero-copy passthrough!
+    $audio_zc := false
+    $adat_path := ""
+    if aidx >= 0 {
+        if opts.fade_in_sec > 0.01 || opts.fade_out_sec > 0.01 {
+            da := loudness.decode_file_audio_f32(opts.input_path + "") >>> (err) {
+                rm_q_an(vdat_path + "")
+                close_m_an($&m)
+                >> errors.new(err.msg())
+            }
+            sr := da.sample_rate
+            ch := da.channels
+            if sr > 0 && ch > 0 && da.pcm.len > 0 {
+                af := da.pcm.len / ch
+                fin_n := int(opts.fade_in_sec * f64(sr) + 0.5)
+                fout_n := int(opts.fade_out_sec * f64(sr) + 0.5)
+                $apcm := []f32{}
+                apcm.reserve(da.pcm.len)
+                for i in 0:af {
+                    $g := 1.0
+                    if fin_n > 0 && i < fin_n {
+                        g = g * (0.5 - 0.5 * math.cos(3.141592653589793 * f64(i) / f64(fin_n)))
+                    }
+                    rem := af - 1 - i
+                    if fout_n > 0 && rem < fout_n {
+                        g = g * (0.5 - 0.5 * math.cos(3.141592653589793 * f64(rem) / f64(fout_n)))
+                    }
+                    for c in 0:ch {
+                        apcm.push(f32(f64(da.pcm[i * ch + c]) * g))
+                    }
+                }
+                adat_path = opts.output_path + ".xum_anima_" + strconv.itoa(os.getpid()) + ".tmp"
+                $ac := strings.to_lower(&opts.acodec)
+                if ac.len == 0 { ac = "aac" }
+                aenc := audio_enc.encode_pcm_audio(&apcm, sr, ch, adat_path + "", ac, 160, 0.0, 2) >>> (err) {
+                    rm_q_an(vdat_path + "")
+                    close_m_an($&m)
+                    >> errors.new(err.msg())
+                }
+                out_streams.push(media.clone_stream(&aenc.stream))
+                srcs.push(1)
+            }
+        } else {
+            $acopy := media.clone_stream(&info.streams[aidx])
+            acopy.id = 2
+            out_streams.push(acopy)
+            srcs.push(1)
+            audio_zc = true
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_an(vdat_path + "")
+        if adat_path.len > 0 { rm_q_an(adat_path + "") }
+        close_m_an($&m)
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            close_m_an($&vmap)
+            rm_q_an(vdat_path + "")
+            rm_q_an(adat_path + "")
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_an($&amap)
+            close_m_an($&vmap)
+            rm_q_an(vdat_path + "")
+            rm_q_an(adat_path + "")
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+        close_m_an($&amap)
+        rm_q_an(adat_path + "")
+    } else if audio_zc {
+        out_bytes = mp4.write_faststart_dual(&vmap, &m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_an($&vmap)
+            rm_q_an(vdat_path + "")
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_an($&vmap)
+            rm_q_an(vdat_path + "")
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_an($&vmap)
+    rm_q_an(vdat_path + "")
+    close_m_an($&m)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(frames_out) / (elapsed_ms / 1000.0) }
+
+    << AnimateReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        preset: preset,
+        width: w,
+        height: h,
+        frames_encoded: frames_out,
+        duration_sec: f64(frames_out) / f64(fps_i),
+        zoom: opts.zoom,
+        fade_in_sec: opts.fade_in_sec,
+        fade_out_sec: opts.fade_out_sec,
+        zero_copy_pct: zc_pct,
+        audio_zero_copy: audio_zc,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        fps: efps
+    }
+}

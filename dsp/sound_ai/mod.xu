@@ -1,0 +1,245 @@
+@"github.com/xulang-org/xum/dsp/sound_ai"
+
+#errors
+#ffi
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+
+// Dynamic FFI front-end for macOS Apple Neural Engine (ANE) SoundAnalysis
+// (SNClassifySoundRequest / 300+ sound event classes) in libxum_audio_bridge.dylib.
+// Uses #ffi process slot 9.
+
+const SLOT_XUM_SOUND_AI = 9
+const OFF_LOADED = 0
+const OFF_SYMS = 8
+
+const SYM_AVAIL = 0
+const SYM_CLASSIFY = 1
+const SYM_LAST = 1
+
+extern "C" fn c_sound_ai_avail(fp c_ptr) int = dynamic
+extern "C" fn c_sound_ai_classify_f32(fp c_ptr, pcm c_ptr, num_frames int, sample_rate int,
+                                      channels int, min_conf f32, window_sec f32,
+                                      out_buf c_ptr, out_cap int) int = dynamic
+
+pub struct SoundEvent {
+    pub label string
+    pub start_sec f64
+    pub end_sec f64
+    pub confidence f64
+}
+
+pub struct SoundEventsReport {
+    pub input_path string
+    pub duration_sec f64
+    pub sample_rate int
+    pub events []SoundEvent
+    pub top_labels []string
+    pub elapsed_ms f64
+}
+
+fn sym_name(i int) string {
+    if i == SYM_AVAIL { << "xum_sound_ai_available" }
+    if i == SYM_CLASSIFY { << "xum_sound_ai_classify_f32" }
+    << ""
+}
+
+fn ensure_loaded() bool {
+    if !platform.is_macos() { << false }
+    unsafe {
+        $st := ffi.process_get(SLOT_XUM_SOUND_AI)
+        if ffi.is_null(st) {
+            st = ffi.calloc(64)
+            if ffi.is_null(st) { << false }
+            ffi.process_set(SLOT_XUM_SOUND_AI, st)
+        }
+        cur := ffi.read_i64(st, OFF_LOADED)
+        if cur == 1 { << true }
+        if cur == -1 { << false }
+
+        cands := platform.native_lib_candidates("XUM_AUDIO_LIB", "xum_audio_bridge")
+        for i in 0:cands.len {
+            c := cands[i] + ""
+            h := ffi.dlopen_local(&c)
+            if ffi.is_null(h) { -> }
+            $ok := true
+            for k in 0:SYM_LAST + 1 {
+                nm := sym_name(k)
+                f := ffi.dlsym(h, &nm)
+                if ffi.is_null(f) { ok = false <- }
+                ffi.write_ptr(st, OFF_SYMS + k * 8, f)
+            }
+            if ok {
+                ffi.write_i64(st, OFF_LOADED, 1)
+                << true
+            }
+            _ := ffi.dlclose(h)
+        }
+        ffi.write_i64(st, OFF_LOADED, -1)
+        << false
+    }
+}
+
+fn sym(i int) c_ptr {
+    unsafe {
+        st := ffi.process_get(SLOT_XUM_SOUND_AI)
+        if ffi.is_null(st) { << ffi.null() }
+        << ffi.read_ptr(st, OFF_SYMS + i * 8)
+    }
+}
+
+fn parse_nonneg_f64(s &string) f64 {
+    v := strconv.parse_float(s) >>> (err) { << -1.0 }
+    << v
+}
+
+pub fn sound_ai_available() bool {
+    if !ensure_loaded() { << false }
+    unsafe { << c_sound_ai_avail(sym(SYM_AVAIL)) == 1 }
+}
+
+pub fn classify_pcm(pcm &[]f32, sr int, ch int, min_conf f64, window_sec f64) []SoundEvent {
+    if !sound_ai_available() {
+        >> errors.new("dsp/sound_ai: macOS SoundAnalysis ANE bridge unavailable")
+    }
+    if sr <= 0 || ch <= 0 {
+        >> errors.new("dsp/sound_ai: invalid audio parameters (sample_rate=" + strconv.itoa(sr) + ", channels=" + strconv.itoa(ch) + ")")
+    }
+    num_frames := pcm.len / ch
+    if num_frames <= 0 {
+        << []SoundEvent{}
+    }
+
+    $mc := min_conf
+    if mc <= 0.0 { mc = 0.35 }
+    if mc > 1.0 { mc = 1.0 }
+
+    $ws := window_sec
+    if ws <= 0.0 { ws = 1.5 }
+    if ws < 0.5 { ws = 0.5 }
+    if ws > 5.0 { ws = 5.0 }
+
+    out_cap := 524288
+    $raw := ""
+    $rc := 0
+    $alloc_ok := true
+    unsafe {
+        out_buf := ffi.malloc(out_cap)
+        if ffi.is_null(out_buf) {
+            alloc_ok = false
+        } else {
+            pcm_p := ffi.f32_ptr(pcm)
+            rc = c_sound_ai_classify_f32(sym(SYM_CLASSIFY), pcm_p, num_frames, sr, ch,
+                                         f32(mc), f32(ws), out_buf, out_cap)
+            if rc > 0 {
+                raw = ffi.string_n(out_buf, rc)
+            }
+            ffi.free(out_buf)
+        }
+    }
+    if !alloc_ok {
+        >> errors.new("dsp/sound_ai: failed to allocate output buffer")
+    }
+    if rc < 0 {
+        >> errors.new("dsp/sound_ai: native SoundAnalysis classification failed (rc=" + strconv.itoa(rc) + ")")
+    }
+
+    $events := []SoundEvent{}
+    if raw.len == 0 { << events }
+
+    lines := strings.split(&raw, "\n")
+    for i in 0:lines.len {
+        line := strings.trim_space(&lines[i])
+        if line.len == 0 { -> }
+        cols := strings.split(&line, "\t")
+        if cols.len < 4 { -> }
+        lbl := strings.trim_space(&cols[0])
+        if lbl.len == 0 { -> }
+        s_tok := strings.trim_space(&cols[1])
+        e_tok := strings.trim_space(&cols[2])
+        c_tok := strings.trim_space(&cols[3])
+        st := parse_nonneg_f64(&s_tok)
+        en := parse_nonneg_f64(&e_tok)
+        cf := parse_nonneg_f64(&c_tok)
+        if st < 0.0 || en < 0.0 || cf < 0.0 { -> }
+        events.push(SoundEvent{
+            label: lbl,
+            start_sec: st,
+            end_sec: en,
+            confidence: cf
+        })
+    }
+    << events
+}
+
+pub fn analyze_file(path string, min_conf f64, window_sec f64) SoundEventsReport {
+    t0 := now_ns()
+    da := loudness.decode_file_audio_f32(path + "") >>>
+    if da.channels <= 0 || da.sample_rate <= 0 {
+        >> errors.new("dsp/sound_ai: invalid decoded audio parameters")
+    }
+    num_frames := da.pcm.len / da.channels
+    dur_sec := f64(num_frames) / f64(da.sample_rate)
+
+    events := classify_pcm(&da.pcm, da.sample_rate, da.channels, min_conf, window_sec) >>>
+
+    // Build deduplicated top_labels sorted by peak confidence descending.
+    $u_labels := []string{}
+    $u_peaks := []f64{}
+    for i in 0:events.len {
+        ev_lbl := events[i].label + ""
+        ev_cf := events[i].confidence
+        $found := -1
+        for j in 0:u_labels.len {
+            if u_labels[j] == ev_lbl {
+                found = j
+                <-
+            }
+        }
+        if found >= 0 {
+            if ev_cf > u_peaks[found] {
+                u_peaks[found] = ev_cf
+            }
+        } else {
+            u_labels.push(ev_lbl)
+            u_peaks.push(ev_cf)
+        }
+    }
+
+    $order := []int{}
+    for i in 0:u_labels.len { order.push(i) }
+    for i in 0:order.len {
+        $best := i
+        start := i + 1
+        for j in start:order.len {
+            aj := order[j]
+            ab := order[best]
+            if u_peaks[aj] > u_peaks[ab] {
+                best = j
+            }
+        }
+        if best != i {
+            tmp := order[i]
+            order[i] = order[best]
+            order[best] = tmp
+        }
+    }
+
+    $top_labels := []string{}
+    for i in 0:order.len {
+        idx := order[i]
+        top_labels.push(u_labels[idx] + "")
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << SoundEventsReport{
+        input_path: path + "",
+        duration_sec: dur_sec,
+        sample_rate: da.sample_rate,
+        events: events,
+        top_labels: top_labels,
+        elapsed_ms: elapsed_ms
+    }
+}

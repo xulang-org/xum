@@ -1,0 +1,653 @@
+@"github.com/xulang-org/xum/graph/scheduler"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+mkv #"github.com/xulang-org/xum/format/mkv"
+ir #"github.com/xulang-org/xum/graph/ir"
+compiler #"github.com/xulang-org/xum/graph/compiler"
+hw #"github.com/xulang-org/xum/codec/hw"
+lut #"github.com/xulang-org/xum/gpu_filter/lut"
+overlay #"github.com/xulang-org/xum/gpu_filter/overlay"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+portable_video #"github.com/xulang-org/xum/graph/portable_video"
+
+// End-to-end Zero-Copy GPU Transcode Executor:
+//   Input #os/mmap -> VideoToolbox HW Decode (IOSurface)
+//                  -> 1 Fused Metal Compute Shader (Zero-Copy CVMetalTextureCache)
+//                  -> VideoToolbox HW Encode (IOSurface -> temp vdat)
+//                  -> Dual-Source Zero-Copy Faststart MP4 / MKV Muxer (+ Audio Copy)
+
+pub struct TranscodeReport {
+    pub input_path string
+    pub output_path string
+    pub output_format string
+    pub decode_engine string
+    pub filter_engine string
+    pub encode_engine string
+    pub src_width int
+    pub src_height int
+    pub dst_width int
+    pub dst_height int
+    pub frames_decoded int
+    pub frames_filtered int
+    pub frames_encoded int
+    pub zero_copy_frames int
+    pub zero_copy_pct f64
+    pub fused_passes int
+    pub gpu_ms f64
+    pub total_ms f64
+    pub fps f64
+    pub speed_x f64
+    pub input_bytes int
+    pub output_bytes int
+    pub audio_streams_copied int
+    pub audio_codec string
+    pub loudnorm_gain_db f64
+}
+
+// Generate a sleek procedural RGBA8 vector-crisp "XUM" brand badge overlay (no external assets needed).
+fn make_xum_badge_rgba(w int, h int) []u8 {
+    $buf := []u8{}
+    if w <= 0 || h <= 0 { << buf }
+    buf.reserve(w * h * 4)
+    for y in 0:h {
+        for x in 0:w {
+            // Rounded pill mask
+            $in_pill := true
+            $r := 10
+            if x < r && y < r {
+                dx := r - x
+                dy := r - y
+                if dx * dx + dy * dy > r * r { in_pill = false }
+            } else if x >= w - r && y < r {
+                dx := x - (w - r - 1)
+                dy := r - y
+                if dx * dx + dy * dy > r * r { in_pill = false }
+            } else if x < r && y >= h - r {
+                dx := r - x
+                dy := y - (h - r - 1)
+                if dx * dx + dy * dy > r * r { in_pill = false }
+            } else if x >= w - r && y >= h - r {
+                dx := x - (w - r - 1)
+                dy := y - (h - r - 1)
+                if dx * dx + dy * dy > r * r { in_pill = false }
+            }
+            if !in_pill {
+                buf.push(u8(0)) buf.push(u8(0)) buf.push(u8(0)) buf.push(u8(0))
+            } else {
+                // Dark slate pill with emerald accent bar on left + crisp border
+                is_border := (x < 2 || x >= w - 2 || y < 2 || y >= h - 2)
+                is_accent := (x >= 8 && x < 16 && y >= 10 && y < h - 10)
+                if is_accent {
+                    // Emerald #10B981
+                    buf.push(u8(16)) buf.push(u8(185)) buf.push(u8(129)) buf.push(u8(255))
+                } else if is_border {
+                    // Cyan highlight border
+                    buf.push(u8(56)) buf.push(u8(189)) buf.push(u8(248)) buf.push(u8(220))
+                } else {
+                    // Deep slate #0F172A with subtle horizontal gradient
+                    g := 18 + (x * 18) / w
+                    buf.push(u8(15)) buf.push(u8(g)) buf.push(u8(42)) buf.push(u8(215))
+                }
+            }
+        }
+    }
+    << buf
+}
+
+fn infer_out_fmt(spec &ir.TranscodeSpec) string {
+    if spec.output_format.len > 0 {
+        f := strings.to_lower(&spec.output_format)
+        if f == "mpegts" { << "ts" }
+        << f
+    }
+    p := strings.to_lower(&spec.output_path)
+    if strings.has_suffix(&p, ".mkv") { << "mkv" }
+    if strings.has_suffix(&p, ".webm") { << "webm" }
+    if strings.has_suffix(&p, ".ts") || strings.has_suffix(&p, ".m2ts") { << "ts" }
+    << "mp4"
+}
+
+fn is_audio_reencode_codec(ac &string) bool {
+    << *ac == "opus" || *ac == "aac" || *ac == "mp3" || *ac == "flac" || *ac == "alac" || *ac == "ac3" || *ac == "vorbis"
+}
+
+fn should_route_portable(spec &ir.TranscodeSpec) bool {
+    be := strings.to_lower(&spec.backend)
+    if be == "portable" || !hw.apple_available() { << true }
+    vc := strings.to_lower(&spec.vcodec)
+    if vc == "vp9" || vc == "libvpx-vp9" || vc == "vp8" || vc == "libvpx" || vc == "mpeg2" || vc == "mpeg2video" {
+        << true
+    }
+    if be != "apple" && spec.encoder_opts.len > 0 && vc != "prores" {
+        << true
+    }
+    info := detect.probe_file(spec.input_path + "") >>> (err) { << false }
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO {
+            c := info.streams[i].codec
+            if c == media.CODEC_VP9 || c == media.CODEC_VP8 || c == media.CODEC_MPEG2 {
+                << true
+            }
+        }
+    }
+    << false
+}
+
+fn normalize_encoded_samples(pipe &hw.ApplePipe, fallback_dur int) []media.SampleEntry {
+    n := pipe.sample_count()
+    $out := []media.SampleEntry{}
+    out.reserve(n)
+    for i in 0:n {
+        off := pipe.sample_field(i, 0)
+        sz := pipe.sample_field(i, 1)
+        pts := pipe.sample_field(i, 2)
+        dts := pipe.sample_field(i, 3)
+        dur := pipe.sample_field(i, 4)
+        key := pipe.sample_field(i, 5) != 0
+        out.push(media.SampleEntry{
+            offset: off,
+            size: sz,
+            pts: pts,
+            dts: dts,
+            duration: dur,
+            is_key: key
+        })
+    }
+    if n == 0 { << out }
+
+    // Ensure monotonic DTS and positive durations for MP4 stts/ctts compliance
+    $base_dts := out[0].dts
+    if out[0].dts == 0 && n > 1 && out[1].dts == 0 {
+        // If VT left DTS unset on B-frame output, reconstruct monotonic DTS from sorted PTS
+        $pts_copy := []int{}
+        pts_copy.reserve(n)
+        for i in 0:n { pts_copy.push(out[i].pts) }
+        // Shell sort
+        gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+        for g in 0:gaps.len {
+            gap := gaps[g]
+            $i := gap
+            while i < n {
+                tmp := pts_copy[i]
+                $j := i
+                while j >= gap && pts_copy[j - gap] > tmp {
+                    pts_copy[j] = pts_copy[j - gap]
+                    j -= gap
+                }
+                pts_copy[j] = tmp
+                i += 1
+            }
+        }
+        base_dts = pts_copy[0]
+        for i in 0:n {
+            out[i].dts = pts_copy[i] - base_dts
+            out[i].pts = out[i].pts - base_dts
+        }
+    } else {
+        for i in 0:n {
+            out[i].dts = out[i].dts - base_dts
+            out[i].pts = out[i].pts - base_dts
+        }
+    }
+
+    // Recompute exact DTS deltas so stts matches dts timeline without drift
+    for i in 0:n {
+        if i + 1 < n {
+            d := out[i + 1].dts - out[i].dts
+            if d > 0 {
+                out[i].duration = d
+            } else if out[i].duration <= 0 {
+                out[i].duration = fallback_dur
+            }
+        } else if out[i].duration <= 0 {
+            if n > 1 && out[n - 2].duration > 0 {
+                out[i].duration = out[n - 2].duration
+            } else {
+                out[i].duration = fallback_dur
+            }
+        }
+        if out[i].duration <= 0 { out[i].duration = 1 }
+    }
+    << out
+}
+
+fn portable_to_transcode_report(p &portable_video.PortableVideoReport, input_path string) TranscodeReport {
+    << TranscodeReport{
+        input_path: input_path + "",
+        output_path: p.output_path + "",
+        output_format: p.output_format + "",
+        decode_engine: p.decode_engine + "",
+        filter_engine: p.filter_engine + "",
+        encode_engine: p.encode_engine + "",
+        src_width: p.src_width,
+        src_height: p.src_height,
+        dst_width: p.dst_width,
+        dst_height: p.dst_height,
+        frames_decoded: p.frames_decoded,
+        frames_filtered: p.frames_filtered,
+        frames_encoded: p.frames_encoded,
+        zero_copy_frames: 0,
+        zero_copy_pct: 0.0,
+        fused_passes: 1,
+        gpu_ms: 0.0,
+        total_ms: p.total_ms,
+        fps: p.fps,
+        speed_x: p.speed_x,
+        input_bytes: p.input_bytes,
+        output_bytes: p.output_bytes,
+        audio_streams_copied: p.audio_streams_copied,
+        audio_codec: p.audio_codec + "",
+        loudnorm_gain_db: p.loudnorm_gain_db
+    }
+}
+
+pub fn run_transcode(spec &ir.TranscodeSpec) TranscodeReport {
+    be := strings.to_lower(&spec.backend)
+    if should_route_portable(spec) {
+        if !hw.portable_video_available() {
+            if be == "portable" {
+                >> errors.new("xum run: portable video backend unavailable")
+            }
+            >> errors.new("xum run: Apple VideoToolbox/Metal and portable video codec bridge are both unavailable")
+        }
+        prep := portable_video.run_portable_transcode(spec) >>>
+        << portable_to_transcode_report(&prep, spec.input_path + "")
+    }
+    t_start := now_ns()
+    $in_map := mmap.open(spec.input_path + "") >>>
+    in_map.advise_sequential() >>> (err) { << run_transcode_inner(&in_map, spec, t_start) >>> }
+    rep := run_transcode_inner(&in_map, spec, t_start) >>>
+    in_map.close() >>> (err) { << rep }
+    << rep
+}
+
+fn slice_stream_ms(src &media.StreamInfo, start_ms int, dur_ms int) media.StreamInfo {
+    $out := media.clone_stream_meta(src)
+    out.edts_raw = []u8{}
+    if src.samples.len == 0 { << out }
+    $end_ms := 0
+    if dur_ms > 0 { end_ms = start_ms + dur_ms }
+    $base_dts := 0
+    $has_base := false
+    for i in 0:src.samples.len {
+        ent := src.samples[i]
+        if !has_base {
+            if start_ms > 0 && rational.to_ms(ent.pts, src.timebase) < start_ms { -> }
+            base_dts = ent.dts
+            has_base = true
+        }
+        if end_ms > 0 && rational.to_ms(ent.dts, src.timebase) >= end_ms { <- }
+        out.samples.push(media.SampleEntry{
+            offset: ent.offset,
+            size: ent.size,
+            pts: ent.pts - base_dts,
+            dts: ent.dts - base_dts,
+            duration: ent.duration,
+            is_key: ent.is_key
+        })
+    }
+    if out.samples.len == 0 && src.samples.len > 0 {
+        e0 := src.samples[0]
+        out.samples.push(media.SampleEntry{offset: e0.offset, size: e0.size, pts: 0, dts: 0, duration: e0.duration, is_key: e0.is_key})
+    }
+    out.duration_ticks = 0
+    out.duration_ms = 0
+    media.analyze_stream_stats($&out)
+    << out
+}
+
+fn slice_pcm_ms(pcm &[]f32, sr int, ch int, start_ms int, dur_ms int) []f32 {
+    if pcm.len == 0 || sr <= 0 || ch <= 0 { << []f32{} }
+    n_frames := pcm.len / ch
+    $sf := (start_ms * sr) / 1000
+    if sf < 0 { sf = 0 }
+    if sf >= n_frames { << []f32{} }
+    $ef := n_frames
+    if dur_ms > 0 {
+        $df := (dur_ms * sr) / 1000
+        if df < 1 { df = 1 }
+        if sf + df < ef { ef = sf + df }
+    }
+    $out := []f32{}
+    out.reserve((ef - sf) * ch)
+    for fi in sf:ef {
+        off := fi * ch
+        for c in 0:ch { out.push(pcm[off + c]) }
+    }
+    << out
+}
+
+fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int) TranscodeReport {
+    info := detect.probe_mapping(in_map, spec.input_path + "") >>>
+    plan := compiler.compile(&info, spec) >>>
+    vidx := plan.src_stream_idx
+    vs := &info.streams[vidx]
+
+    vdat_path := spec.output_path + ".xum_vdat_" + strconv.itoa(os.getpid()) + ".tmp"
+    $uni := plan.uniforms
+    $ov_rgba := []u8{}
+    $ov_w := spec.overlay_w
+    $ov_h := spec.overlay_h
+    if plan.has_overlay {
+        if spec.overlay_path.len > 0 {
+            oimg := overlay.load_image_rgba(spec.overlay_path + "") >>>
+            if ov_w <= 0 { ov_w = oimg.width }
+            if ov_h <= 0 { ov_h = oimg.height }
+            uni.ov_w = f32(ov_w)
+            uni.ov_h = f32(ov_h)
+            ov_rgba.reserve(oimg.rgba.len)
+            for k in 0:oimg.rgba.len { ov_rgba.push(oimg.rgba[k]) }
+        } else {
+            if ov_w <= 0 { ov_w = 180 }
+            if ov_h <= 0 { ov_h = 52 }
+            uni.ov_w = f32(ov_w)
+            uni.ov_h = f32(ov_h)
+            ov_rgba = make_xum_badge_rgba(ov_w, ov_h)
+        }
+    }
+
+    $pipe := hw.open_apple_pipe(plan.pipe_cfg, uni, &vs.extradata, &plan.msl_source, vdat_path + "") >>>
+    if plan.has_overlay && ov_rgba.len > 0 {
+        pipe.set_overlay_rgba(&ov_rgba, ov_w, ov_h) >>>
+    }
+    if plan.has_lut3d {
+        if spec.lut_size >= 2 && spec.lut_rgba32f.len >= spec.lut_size * spec.lut_size * spec.lut_size * 4 {
+            pipe.set_lut3d_rgba32f(&spec.lut_rgba32f, spec.lut_size) >>>
+        } else {
+            cube := lut.load_cube_file(spec.lut_path + "") >>>
+            pipe.set_lut3d_rgba32f(&cube.rgba32f, cube.size) >>>
+        }
+    }
+    if spec.audio_energy.len > 0 && spec.audio_bass.len >= spec.audio_energy.len {
+        pipe.set_audio_curve(&spec.audio_energy, &spec.audio_bass) >>>
+    }
+    if plan.has_sub {
+        pipe.set_sub_style(spec.sub_font_size, spec.sub_margin_bottom)
+        if spec.sub_cues_text.len > 0 && spec.sub_cues_start.len == spec.sub_cues_text.len && spec.sub_cues_end.len == spec.sub_cues_text.len {
+            for ci in 0:spec.sub_cues_text.len {
+                pipe.add_sub_cue(spec.sub_cues_start[ci], spec.sub_cues_end[ci], &spec.sub_cues_text[ci]) >>>
+            }
+        } else {
+            cues := subtitle.load_subtitle_file(spec.subtitle_path + "") >>>
+            for ci in 0:cues.len {
+                c := &cues[ci]
+                pipe.add_sub_cue(c.start_ms, c.end_ms, &c.text) >>>
+            }
+        }
+    }
+
+    // Single-pass hardware trim range & minimal GOP packet range selection
+    has_trim := (spec.trim_start_ms > 0 || spec.trim_duration_ms > 0) && vs.samples.len > 0
+    $g_start := 0
+    $feed_end := vs.samples.len
+    if has_trim {
+        $ts_f := 1000.0
+        if vs.timebase.is_valid() && vs.timebase.num > 0 && vs.timebase.den > 0 {
+            ts_f = f64(vs.timebase.den) / f64(vs.timebase.num)
+        }
+        base_dts := vs.samples[0].dts
+        s_pts := base_dts + int((f64(spec.trim_start_ms) / 1000.0) * ts_f + 0.5)
+        $e_pts := base_dts + vs.duration_ticks + int(ts_f)
+        if spec.trim_duration_ms > 0 {
+            e_pts = s_pts + int((f64(spec.trim_duration_ms) / 1000.0) * ts_f + 0.5)
+        }
+        pipe.add_keep_range(s_pts, e_pts, 0) >>>
+
+        $si := 0
+        while si < vs.samples.len && vs.samples[si].pts < s_pts { si += 1 }
+        if si >= vs.samples.len { si = vs.samples.len - 1 }
+        g_start = si
+        while g_start > 0 && !vs.samples[g_start].is_key { g_start -= 1 }
+        $ei := si
+        while ei < vs.samples.len && vs.samples[ei].pts <= e_pts { ei += 1 }
+        if ei + 4 <= vs.samples.len { ei += 4 } else { ei = vs.samples.len }
+        if ei <= g_start { ei = vs.samples.len }
+        feed_end = ei
+    }
+
+    // Stream compressed input video packets directly from mmap pointer -> VideoToolbox (0 copies!)
+    unsafe {
+        base_ptr := in_map.raw_ptr()
+        for i in g_start:feed_end {
+            ent := vs.samples[i]
+            if ent.size <= 0 { -> }
+            pipe.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>>
+        }
+    }
+    pipe.flush() >>>
+
+    stats := pipe.stats()
+    enc_extra := pipe.extradata()
+    $fallback_dur := 1
+    if vs.samples.len > 0 && vs.samples[0].duration > 0 { fallback_dur = vs.samples[0].duration }
+    enc_samples := normalize_encoded_samples(&pipe, fallback_dur)
+    pipe.close()
+
+    if enc_samples.len == 0 {
+        os.remove(vdat_path + "") >>> (err) { >> errors.new("xum run: hardware encoder produced 0 frames") }
+        >> errors.new("xum run: hardware encoder produced 0 frames")
+    }
+
+    // Assemble output video StreamInfo
+    $out_v := media.empty_stream(1)
+    out_v.kind = media.TRACK_VIDEO
+    out_v.codec = plan.dst_codec
+    if plan.dst_codec == media.CODEC_HEVC {
+        out_v.codec_tag = "hvc1"
+        out_v.extradata_box = "hvcC"
+    } else if plan.dst_codec == media.CODEC_AV1 {
+        out_v.codec_tag = "av01"
+        out_v.extradata_box = "av1C"
+    } else if plan.dst_codec == media.CODEC_PRORES {
+        out_v.codec_tag = "apcn"
+        out_v.extradata_box = ""
+    } else {
+        out_v.codec_tag = "avc1"
+        out_v.extradata_box = "avcC"
+    }
+    out_v.timebase = vs.timebase
+    out_v.width = plan.dst_width
+    out_v.height = plan.dst_height
+    out_v.color = color.clone(&plan.dst_color)
+    out_v.language = vs.language + ""
+    out_v.extradata = enc_extra
+    out_v.samples = enc_samples
+    media.analyze_stream_stats($&out_v)
+
+    // Combine encoded video (src 0 = vdat_mmap) + lossless audio passthrough (src 1 = in_map)
+    $out_streams := []media.StreamInfo{}
+    $stream_srcs := []int{}
+    out_streams.push(out_v)
+    stream_srcs.push(0)
+
+    $audio_copied := 0
+    $audio_codec_out := "none"
+    $loudnorm_gain := 0.0
+    $adat_path := ""
+    $has_audio_in := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            has_audio_in = true
+            <-
+        }
+    }
+    need_audio_enc := spec.copy_audio && spec.acodec != "none" && has_audio_in &&
+                      (is_audio_reencode_codec(&spec.acodec) || spec.loudnorm_lufs < 0.0)
+    if need_audio_enc {
+        adat_path = spec.output_path + ".xum_adat_" + strconv.itoa(os.getpid()) + ".tmp"
+        $target_ac := spec.acodec + ""
+        if target_ac == "copy" || target_ac.len == 0 {
+            if infer_out_fmt(spec) == "mp4" { target_ac = "aac" } else { target_ac = "opus" }
+        }
+        if has_trim {
+            da := loudness.decode_file_audio_f32(spec.input_path + "") >>> (err) {
+                remove_file_best_effort(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            cut_pcm := slice_pcm_ms(&da.pcm, da.sample_rate, da.channels, spec.trim_start_ms, spec.trim_duration_ms)
+            if cut_pcm.len > 0 {
+                aenc := audio_enc.encode_pcm_audio(&cut_pcm, da.sample_rate, da.channels, adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
+                    remove_file_best_effort(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                out_streams.push(media.clone_stream(&aenc.stream))
+                stream_srcs.push(1)
+                audio_copied = 1
+                audio_codec_out = aenc.codec_name + ""
+                loudnorm_gain = aenc.applied_gain_db
+            }
+        } else {
+            aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
+                remove_file_best_effort(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            out_streams.push(media.clone_stream(&aenc.stream))
+            stream_srcs.push(1)
+            audio_copied = 1
+            audio_codec_out = aenc.codec_name + ""
+            loudnorm_gain = aenc.applied_gain_db
+        }
+    } else if spec.copy_audio && spec.acodec != "none" {
+        for i in 0:info.streams.len {
+            if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+                if has_trim {
+                    out_streams.push(slice_stream_ms(&info.streams[i], spec.trim_start_ms, spec.trim_duration_ms))
+                } else {
+                    out_streams.push(media.clone_stream(&info.streams[i]))
+                }
+                stream_srcs.push(1)
+                audio_copied += 1
+                audio_codec_out = media.codec_name(info.streams[i].codec)
+            }
+        }
+    }
+
+    out_fmt := infer_out_fmt(spec)
+    $vdat_map := mmap.open(vdat_path + "") >>> (err) {
+        if adat_path.len > 0 { remove_file_best_effort(adat_path + "") }
+        >> errors.new(err.msg())
+    }
+    $mux_target := spec.output_path + ""
+    if out_fmt == "ts" {
+        mux_target = spec.output_path + ".xum_ts_" + strconv.itoa(os.getpid()) + ".mp4.tmp"
+    }
+    $out_bytes := 0
+    if need_audio_enc {
+        $adat_map := mmap.open(adat_path + "") >>> (err) {
+            close_map_best_effort($&vdat_map)
+            remove_file_best_effort(vdat_path + "")
+            remove_file_best_effort(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        if out_fmt == "mkv" || out_fmt == "webm" {
+            out_bytes = mkv.write_mkv_dual(&vdat_map, &adat_map, &out_streams, &stream_srcs, mux_target + "", out_fmt == "webm") >>> (err) {
+                close_map_best_effort($&adat_map)
+                close_map_best_effort($&vdat_map)
+                remove_file_best_effort(vdat_path + "")
+                remove_file_best_effort(adat_path + "")
+                >> errors.new(err.msg())
+            }
+        } else {
+            out_bytes = mp4.write_faststart_dual(&vdat_map, &adat_map, &out_streams, &stream_srcs, mux_target + "") >>> (err) {
+                close_map_best_effort($&adat_map)
+                close_map_best_effort($&vdat_map)
+                remove_file_best_effort(vdat_path + "")
+                remove_file_best_effort(adat_path + "")
+                >> errors.new(err.msg())
+            }
+        }
+        close_map_best_effort($&adat_map)
+        remove_file_best_effort(adat_path + "")
+    } else if out_fmt == "mkv" || out_fmt == "webm" {
+        out_bytes = mkv.write_mkv_dual(&vdat_map, in_map, &out_streams, &stream_srcs, mux_target + "", out_fmt == "webm") >>> (err) {
+            close_map_best_effort($&vdat_map)
+            remove_file_best_effort(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    } else {
+        out_bytes = mp4.write_faststart_dual(&vdat_map, in_map, &out_streams, &stream_srcs, mux_target + "") >>> (err) {
+            close_map_best_effort($&vdat_map)
+            remove_file_best_effort(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_map_best_effort($&vdat_map)
+    remove_file_best_effort(vdat_path + "")
+    if out_fmt == "ts" {
+        ts_rep := detect.remux_file(&detect.RemuxOptions{
+            input_path: mux_target + "",
+            output_path: spec.output_path + "",
+            output_format: "ts",
+            no_video: false,
+            no_audio: audio_copied == 0,
+            no_sub: true,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }) >>> (err) {
+            remove_file_best_effort(mux_target + "")
+            >> errors.new(err.msg())
+        }
+        remove_file_best_effort(mux_target + "")
+        out_bytes = ts_rep.output_bytes
+    }
+    << make_report(spec, &plan, &stats, &info, out_fmt, out_bytes, audio_copied, audio_codec_out, loudnorm_gain, t_start)
+}
+
+fn make_report(spec &ir.TranscodeSpec, plan &compiler.CompiledPlan, stats &hw.PipeStats, info &media.ContainerInfo,
+               out_fmt string, out_bytes int, audio_copied int, audio_codec_out string, loudnorm_gain f64, t_start int) TranscodeReport {
+    total_ns := now_ns() - t_start
+    total_ms := f64(total_ns) / 1000000.0
+    gpu_ms := f64(stats.gpu_ns) / 1000000.0
+    $fps := 0.0
+    if total_ns > 0 {
+        fps = f64(stats.frames_encoded) / (f64(total_ns) / 1000000000.0)
+    }
+    $speed_x := 0.0
+    if total_ms > 0.0 && info.duration_ms > 0 {
+        speed_x = f64(info.duration_ms) / total_ms
+    }
+    $zc_pct := 0.0
+    if stats.frames_filtered > 0 {
+        zc_pct = (f64(stats.zero_copy_frames) * 100.0) / f64(stats.frames_filtered)
+    }
+    << TranscodeReport{
+        input_path: spec.input_path + "",
+        output_path: spec.output_path + "",
+        output_format: out_fmt + "",
+        decode_engine: plan.decode_engine + "",
+        filter_engine: plan.filter_engine + "",
+        encode_engine: plan.encode_engine + "",
+        src_width: plan.src_width,
+        src_height: plan.src_height,
+        dst_width: plan.dst_width,
+        dst_height: plan.dst_height,
+        frames_decoded: stats.frames_decoded,
+        frames_filtered: stats.frames_filtered,
+        frames_encoded: stats.frames_encoded,
+        zero_copy_frames: stats.zero_copy_frames,
+        zero_copy_pct: zc_pct,
+        fused_passes: plan.fused_passes,
+        gpu_ms: gpu_ms,
+        total_ms: total_ms,
+        fps: fps,
+        speed_x: speed_x,
+        input_bytes: info.file_size,
+        output_bytes: out_bytes,
+        audio_streams_copied: audio_copied,
+        audio_codec: audio_codec_out + "",
+        loudnorm_gain_db: loudnorm_gain
+    }
+}

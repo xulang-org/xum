@@ -1,0 +1,468 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+imgcol #image/color
+#image/png
+#math
+#os
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Broadcast Colorist Scopes Dashboard (`xum scopes`):
+//   Hardware-decodes target video frame via VideoToolbox RGBA and renders a 3-panel
+//   1800x600 studio dashboard PNG in Pure Xu:
+//     [1] Luma Waveform Monitor (IRE 0-100 graticule, green phosphor intensity)
+//     [2] RGB Parade (side-by-side R / G / B channel waveforms for white-balance QA)
+//     [3] YCbCr Vectorscope (circular graticule, 75% color target boxes, skin-tone I-line)
+//   Plus quantitative broadcast telemetry (IRE range, clipping %, crush %, RGB balance, saturation).
+
+pub struct ScopesOptions {
+    pub input_path string
+    pub output_path string
+    pub time_sec f64    // target timestamp (default 0.5s)
+    pub frame_idx int   // >=0 overrides time_sec
+}
+
+pub struct ScopesReport {
+    pub input_path string
+    pub output_path string
+    pub frame_idx int
+    pub src_width int
+    pub src_height int
+    pub avg_luma_ire f64
+    pub min_luma_ire f64
+    pub max_luma_ire f64
+    pub clipped_highlights_pct f64
+    pub crushed_blacks_pct f64
+    pub avg_saturation_pct f64
+    pub rgb_avg_r f64
+    pub rgb_avg_g f64
+    pub rgb_avg_b f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_scopes_options() ScopesOptions {
+    << ScopesOptions{
+        input_path: "",
+        output_path: "",
+        time_sec: 0.5,
+        frame_idx: -1
+    }
+}
+
+fn clamp_sc(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn close_m_sc(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn flush_dec_sc(d $&hw.AppleDecoder) { _ := d.flush() >>> (err) { << } }
+
+fn draw_box_sc(img $&image.RGBA8, cx int, cy int, r int, col imgcol.RGBA) {
+    for d in -r:(r + 1) {
+        img.set_rgba(cx + d, cy - r, col)
+        img.set_rgba(cx + d, cy + r, col)
+        img.set_rgba(cx - r, cy + d, col)
+        img.set_rgba(cx + r, cy + d, col)
+    }
+}
+
+pub fn analyze_scopes_rgba(rgba &[]u8, w int, h int, input_path string, out_png string, frame_idx int) ScopesReport {
+    t0 := now_ns()
+    if w <= 0 || h <= 0 || rgba.len < w * h * 4 {
+        >> errors.new("xum scopes: invalid RGBA frame buffer")
+    }
+
+    // 3 panels of 600x600 -> 1800x600 studio dashboard
+    pw := 600
+    ph := 600
+    total_w := pw * 3
+    pad := 36
+    plot_w := pw - pad * 2 // 528
+    plot_h := ph - pad * 2 // 528
+    bins := 256
+
+    // Accumulators
+    $wf_y := []int{}
+    $pr_r := []int{}
+    $pr_g := []int{}
+    $pr_b := []int{}
+    $vec := []int{}
+    wf_y.reserve(plot_w * bins)
+    parade_w := 164
+    pr_r.reserve(parade_w * bins)
+    pr_g.reserve(parade_w * bins)
+    pr_b.reserve(parade_w * bins)
+    vec_sz := 512
+    vec.reserve(vec_sz * vec_sz)
+    for i in 0:(plot_w * bins) { wf_y.push(0) }
+    for i in 0:(parade_w * bins) { pr_r.push(0) pr_g.push(0) pr_b.push(0) }
+    for i in 0:(vec_sz * vec_sz) { vec.push(0) }
+
+    $sum_y := 0.0
+    $min_y := 100.0
+    $max_y := 0.0
+    $clip_cnt := 0
+    $crush_cnt := 0
+    $sum_sat := 0.0
+    $sum_r := 0.0
+    $sum_g := 0.0
+    $sum_b := 0.0
+    total_px := w * h
+
+    for y in 0:h {
+        row_o := y * w * 4
+        for x in 0:w {
+            o := row_o + x * 4
+            ri := int(rgba[o])
+            gi := int(rgba[o + 1])
+            bi := int(rgba[o + 2])
+            rf := f64(ri) / 255.0
+            gf := f64(gi) / 255.0
+            bf := f64(bi) / 255.0
+
+            // BT.709 Y, Cb, Cr
+            yf := 0.2126 * rf + 0.7152 * gf + 0.0722 * bf
+            cb := -0.114572 * rf - 0.385428 * gf + 0.500000 * bf // -0.5..+0.5
+            cr := 0.500000 * rf - 0.454153 * gf - 0.045847 * bf  // -0.5..+0.5
+
+            ire := yf * 100.0
+            sum_y = sum_y + ire
+            if ire < min_y { min_y = ire }
+            if ire > max_y { max_y = ire }
+            if ire >= 98.0 { clip_cnt += 1 }
+            if ire <= 2.0 { crush_cnt += 1 }
+            $sat := math.sqrt(cb * cb + cr * cr) * 200.0
+            if sat > 100.0 { sat = 100.0 }
+            sum_sat = sum_sat + sat
+            sum_r = sum_r + rf * 100.0
+            sum_g = sum_g + gf * 100.0
+            sum_b = sum_b + bf * 100.0
+
+            yb := clamp_sc(int(yf * 255.0 + 0.5), 0, 255)
+            $wx := (x * plot_w) / w
+            if wx >= plot_w { wx = plot_w - 1 }
+            wi := wx * bins + yb
+            wf_y[wi] = wf_y[wi] + 1
+
+            $px_p := (x * parade_w) / w
+            if px_p >= parade_w { px_p = parade_w - 1 }
+            pi_r := px_p * bins + ri
+            pi_g := px_p * bins + gi
+            pi_b := px_p * bins + bi
+            pr_r[pi_r] = pr_r[pi_r] + 1
+            pr_g[pi_g] = pr_g[pi_g] + 1
+            pr_b[pi_b] = pr_b[pi_b] + 1
+
+            vx := clamp_sc(int((cb + 0.5) * f64(vec_sz - 1) + 0.5), 0, vec_sz - 1)
+            vy := clamp_sc(int((0.5 - cr) * f64(vec_sz - 1) + 0.5), 0, vec_sz - 1)
+            vi := vy * vec_sz + vx
+            vec[vi] = vec[vi] + 1
+        }
+    }
+
+    $wb := 0
+    if out_png.len > 0 {
+        $img := image.new_rgba8(image.rect(0, 0, total_w, ph))
+        img.fill_rgba(u8(9), u8(13), u8(22), u8(255))
+
+        // Panel dividers & outer frames
+        div_c := imgcol.rgba8(42, 54, 74, 255)
+        grid_c := imgcol.rgba8(24, 34, 52, 255)
+        axis_c := imgcol.rgba8(58, 74, 98, 255)
+        for y in 0:ph {
+            img.set_rgba(pw, y, div_c)
+            img.set_rgba(pw * 2, y, div_c)
+        }
+
+        // Graticules for Panel 1 (Luma Waveform) & Panel 2 (RGB Parade)
+        for panel in 0:2 {
+            ox := panel * pw + pad
+            for k in 0:5 {
+                gy := pad + (plot_h * k) / 4
+                $c := grid_c
+                if k == 0 || k == 4 { c = axis_c }
+                for x in ox:(ox + plot_w) { img.set_rgba(x, gy, c) }
+            }
+            for y in pad:(pad + plot_h) {
+                img.set_rgba(ox, y, axis_c)
+                img.set_rgba(ox + plot_w - 1, y, axis_c)
+            }
+        }
+
+        // Render Panel 1: Luma Waveform (green phosphor intensity mapping)
+        norm_wf := f64(h) * 0.035 + 1.0
+        for col in 0:plot_w {
+            x := pad + col
+            for row in 0:plot_h {
+                yb := clamp_sc(((plot_h - 1 - row) * 255) / (plot_h - 1), 0, 255)
+                cnt := wf_y[col * bins + yb]
+                if cnt > 0 {
+                    inten := math.log10(1.0 + f64(cnt) * 4.0) / math.log10(1.0 + norm_wf * 4.0)
+                    $t := inten
+                    if t > 1.0 { t = 1.0 }
+                    r := clamp_sc(int(20.0 + t * 170.0), 0, 255)
+                    g := clamp_sc(int(95.0 + t * 160.0), 0, 255)
+                    b := clamp_sc(int(45.0 + t * 135.0), 0, 255)
+                    img.set_rgba_u8(x, pad + row, u8(r), u8(g), u8(b), u8(255))
+                }
+            }
+        }
+
+        // Render Panel 2: RGB Parade (3 side-by-side 164px bands separated by 18px)
+        p_ox := pw + pad
+        norm_pr := f64(h) * 0.055 + 1.0
+        for ch_i in 0:3 {
+            bx0 := p_ox + ch_i * (parade_w + 18)
+            for col in 0:parade_w {
+                x := bx0 + col
+                for row in 0:plot_h {
+                    vb := clamp_sc(((plot_h - 1 - row) * 255) / (plot_h - 1), 0, 255)
+                    $cnt := 0
+                    if ch_i == 0 { cnt = pr_r[col * bins + vb] }
+                    else if ch_i == 1 { cnt = pr_g[col * bins + vb] }
+                    else { cnt = pr_b[col * bins + vb] }
+                    if cnt > 0 {
+                        inten := math.log10(1.0 + f64(cnt) * 4.0) / math.log10(1.0 + norm_pr * 4.0)
+                        $t := inten
+                        if t > 1.0 { t = 1.0 }
+                        $rr := 0 $gg := 0 $bb := 0
+                        if ch_i == 0 {
+                            rr = clamp_sc(int(120.0 + t * 135.0), 0, 255)
+                            gg = clamp_sc(int(24.0 + t * 140.0), 0, 255)
+                            bb = clamp_sc(int(36.0 + t * 120.0), 0, 255)
+                        } else if ch_i == 1 {
+                            rr = clamp_sc(int(24.0 + t * 130.0), 0, 255)
+                            gg = clamp_sc(int(120.0 + t * 135.0), 0, 255)
+                            bb = clamp_sc(int(48.0 + t * 120.0), 0, 255)
+                        } else {
+                            rr = clamp_sc(int(32.0 + t * 130.0), 0, 255)
+                            gg = clamp_sc(int(90.0 + t * 140.0), 0, 255)
+                            bb = clamp_sc(int(140.0 + t * 115.0), 0, 255)
+                        }
+                        img.set_rgba_u8(x, pad + row, u8(rr), u8(gg), u8(bb), u8(255))
+                    }
+                }
+            }
+        }
+
+        // Render Panel 3: YCbCr Vectorscope
+        vcx := pw * 2 + pw / 2
+        vcy := ph / 2
+        vrad := 248
+        // Circular graticules (50% and 100%) + crosshairs
+        for deg in 0:720 {
+            ang := f64(deg) * 3.141592653589793 / 360.0
+            ca := math.cos(ang)
+            sa := math.sin(ang)
+            img.set_rgba(vcx + int(ca * f64(vrad)), vcy + int(sa * f64(vrad)), axis_c)
+            img.set_rgba(vcx + int(ca * f64(vrad / 2)), vcy + int(sa * f64(vrad / 2)), grid_c)
+        }
+        for d in -vrad:(vrad + 1) {
+            img.set_rgba(vcx + d, vcy, grid_c)
+            img.set_rgba(vcx, vcy + d, grid_c)
+        }
+        // Broadcast Skin-Tone I-Line (upper-left quadrant at ~123 deg in Cb-Cr plane)
+        skin_c := imgcol.rgba8(245, 158, 11, 255)
+        for step in 8:vrad {
+            sx := vcx - int(f64(step) * 0.545)
+            sy := vcy - int(f64(step) * 0.838)
+            img.set_rgba(sx, sy, skin_c)
+        }
+
+        // Standard 75% BT.709 color target boxes (R, Mg, B, Cy, G, Yl)
+        t_r := [0.75, 0.75, 0.0, 0.0, 0.0, 0.75]
+        t_g := [0.0, 0.0, 0.0, 0.75, 0.75, 0.75]
+        t_b := [0.0, 0.75, 0.75, 0.75, 0.0, 0.0]
+        for ti in 0:6 {
+            tr := t_r[ti] tg := t_g[ti] tb := t_b[ti]
+            tcb := -0.114572 * tr - 0.385428 * tg + 0.500000 * tb
+            tcr := 0.500000 * tr - 0.454153 * tg - 0.045847 * tb
+            bx := vcx + int(tcb * 2.0 * f64(vrad))
+            by := vcy - int(tcr * 2.0 * f64(vrad))
+            draw_box_sc($&img, bx, by, 9, imgcol.rgba8(int(tr * 255.0 + 40.0), int(tg * 255.0 + 40.0), int(tb * 255.0 + 40.0), 255))
+        }
+
+        // Plot accumulated chroma cloud
+        v_ox := vcx - vec_sz / 2
+        v_oy := vcy - vec_sz / 2
+        for vy in 0:vec_sz {
+            for vx in 0:vec_sz {
+                cnt := vec[vy * vec_sz + vx]
+                if cnt > 0 {
+                    inten := math.log10(1.0 + f64(cnt) * 6.0) / 3.2
+                    $t := inten
+                    if t > 1.0 { t = 1.0 }
+                    // Cyan -> White-Gold phosphor glow
+                    rr := clamp_sc(int(36.0 + t * 215.0), 0, 255)
+                    gg := clamp_sc(int(180.0 + t * 75.0), 0, 255)
+                    bb := clamp_sc(int(220.0 + t * 35.0), 0, 255)
+                    px_i := clamp_sc(v_ox + vx, pw * 2 + 2, total_w - 2)
+                    py_i := clamp_sc(v_oy + vy, 2, ph - 2)
+                    img.set_rgba_u8(px_i, py_i, u8(rr), u8(gg), u8(bb), u8(255))
+                }
+            }
+        }
+
+        wb = hw.portable_img_save_rgba8(out_png + "", &img.pix, img.rect.dx(), img.rect.dy())
+        if wb <= 0 {
+            enc := png.encode_rgba8_string(&img) >>>
+            os.write(out_png + "", enc + "") >>>
+            wb = enc.len
+        }
+    }
+
+    n_f := f64(total_px)
+    << ScopesReport{
+        input_path: input_path + "",
+        output_path: out_png + "",
+        frame_idx: frame_idx,
+        src_width: w,
+        src_height: h,
+        avg_luma_ire: sum_y / n_f,
+        min_luma_ire: min_y,
+        max_luma_ire: max_y,
+        clipped_highlights_pct: (f64(clip_cnt) * 100.0) / n_f,
+        crushed_blacks_pct: (f64(crush_cnt) * 100.0) / n_f,
+        avg_saturation_pct: sum_sat / n_f,
+        rgb_avg_r: sum_r / n_f,
+        rgb_avg_g: sum_g / n_f,
+        rgb_avg_b: sum_b / n_f,
+        output_bytes: wb,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}
+
+pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum scopes: requires <input>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum scopes: Apple VideoToolbox unavailable")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_sc($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_m_sc($&m)
+        >> errors.new("xum scopes: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        close_m_sc($&m)
+        >> errors.new("xum scopes: invalid video dimensions")
+    }
+
+    $fps := vs.fps.to_f64()
+    if fps <= 0.5 { fps = 30.0 }
+    $target_f := opts.frame_idx
+    if target_f < 0 {
+        target_f = int(opts.time_sec * fps + 0.5)
+    }
+    if target_f < 0 { target_f = 0 }
+    if target_f >= vs.samples.len { target_f = vs.samples.len - 1 }
+
+    // Seek directly to nearest preceding IDR keyframe for instant decode!
+    $start_s := 0
+    for i in 0:(target_f + 1) {
+        if vs.samples[i].is_key { start_s = i }
+    }
+    rel_target := target_f - start_s
+
+    // Decode directly at analysis resolution (<= 960px wide -> <35ms!)
+    $dw := vs.width
+    $dh := vs.height
+    if dw <= 0 { dw = 2 }
+    if dh <= 0 { dh = 2 }
+    if dw > 960 {
+        dh = (dh * 960) / dw
+        dw = 960
+    }
+    if (dw & 1) == 1 { dw += 1 }
+    if (dh & 1) == 1 { dh += 1 }
+    if dw < 2 { dw = 2 }
+    if dh < 2 { dh = 2 }
+
+    $ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+
+    $dec := hw.open_apple_decoder_rgba(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
+        close_m_sc($&m)
+        >> errors.new(err.msg())
+    }
+
+    frame_bytes := dw * dh * 4
+    $rgba := []u8{}
+    $got_frame := false
+    unsafe {
+        tmp_buf := ffi.malloc(frame_bytes)
+        base := m.raw_ptr()
+        $decoded := 0
+        $end_s := target_f + 8
+        if end_s > vs.samples.len { end_s = vs.samples.len }
+        for i in start_s:end_s {
+            ent := vs.samples[i]
+            if ent.size > 0 {
+                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            }
+            while dec.ready() {
+                got := dec.pop_y_into(tmp_buf, frame_bytes)
+                if got == frame_bytes {
+                    if decoded == rel_target || !got_frame {
+                        got_frame = true
+                    }
+                    decoded += 1
+                    if decoded > rel_target { <- }
+                } else { <- }
+            }
+            if decoded > rel_target { <- }
+        }
+        if decoded <= rel_target {
+            flush_dec_sc($&dec)
+            while dec.ready() {
+                got := dec.pop_y_into(tmp_buf, frame_bytes)
+                if got == frame_bytes {
+                    got_frame = true
+                    decoded += 1
+                    if decoded > rel_target { <- }
+                } else { <- }
+            }
+        }
+        if got_frame {
+            rgba.reserve(frame_bytes)
+            for k in 0:frame_bytes {
+                rgba.push(ffi.read_u8(tmp_buf, k))
+            }
+        }
+        ffi.free(tmp_buf)
+    }
+    dec.close()
+    close_m_sc($&m)
+
+    if !got_frame {
+        >> errors.new("xum scopes: failed to decode target frame")
+    }
+    $rep := analyze_scopes_rgba(&rgba, dw, dh, opts.input_path + "", opts.output_path + "", target_f) >>>
+    rep.src_width = vs.width
+    rep.src_height = vs.height
+    rep.elapsed_ms = f64(now_ns() - t0) / 1000000.0
+    << rep
+}

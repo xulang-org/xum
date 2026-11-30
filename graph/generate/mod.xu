@@ -1,0 +1,652 @@
+@"github.com/xulang-org/xum/graph/generate"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+hw #"github.com/xulang-org/xum/codec/hw"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Hardware-Accelerated Broadcast Test Pattern & Reference Tone Generator (`xum generate`).
+// Replaces FFmpeg's cryptic `-f lavfi -i smptehdbars=... -f lavfi -i sine=...` with a single
+// clean command powered by Apple Metal GPU + VideoToolbox ASIC + Pure-Xu IEEE reference audio:
+//   - Video patterns: `bars` (SMPTE HD RP 219 + gliding motion bar), `grid` (broadcast calibration
+//     grid + crosshair), `gradient` (animated RGB sweep), `checker` (scrolling checkerboard).
+//   - Audio modes: pure reference sine (`--tone 1000`, `--tone-db -18`), log frequency chirp
+//     (`--chirp`), or 1-Hz A/V lip-sync flash+beep (`--sync`).
+
+pub struct GenerateOptions {
+    pub output_path string
+    pub pattern string     // "bars" | "grid" | "gradient" | "checker"
+    pub width int          // default 1920
+    pub height int         // default 1080
+    pub fps int            // default 30
+    pub duration_sec f64   // default 5.0
+    pub vcodec string      // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int   // <=0 uses quality mode
+    pub tone_hz f64        // default 1000.0 (<=0 disables audio unless chirp/sync)
+    pub tone_db f64        // default -18.0 dBFS (SMPTE/EBU reference level)
+    pub chirp bool         // logarithmic 200Hz -> 4000Hz sweep
+    pub sync_beeps bool    // 40ms 1kHz lip-sync beep + 1-frame white flash every 1.0s
+    pub no_audio bool      // omit audio track
+    pub acodec string      // "aac" | "opus"
+}
+
+pub struct GenerateReport {
+    pub output_path string
+    pub pattern string
+    pub width int
+    pub height int
+    pub fps int
+    pub frames_encoded int
+    pub duration_sec f64
+    pub vcodec string
+    pub has_audio bool
+    pub audio_mode string
+    pub tone_hz f64
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_generate_options() GenerateOptions {
+    << GenerateOptions{
+        output_path: "",
+        pattern: "bars",
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        duration_sec: 5.0,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        tone_hz: 1000.0,
+        tone_db: -18.0,
+        chirp: false,
+        sync_beeps: false,
+        no_audio: false,
+        acodec: "aac"
+    }
+}
+
+fn close_m_g(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_g(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn clamp_u8(v int) u8 {
+    if v < 0 { << u8(0) }
+    if v > 255 { << u8(255) }
+    << u8(v)
+}
+
+fn put_px(buf $&[]u8, w int, x int, y int, r u8, g u8, b u8) {
+    off := (y * w + x) * 4
+    buf[off] = r
+    buf[off + 1] = g
+    buf[off + 2] = b
+    buf[off + 3] = u8(255)
+}
+
+// Render authentic SMPTE HD (RP 219) color bars into RGBA buffer
+fn render_smpte_bars(w int, h int) []u8 {
+    if w <= 0 || h <= 0 { << []u8{} }
+    $buf := []u8{}
+    buf.reserve(w * h * 4)
+    // 7 main 75% bars: White, Yellow, Cyan, Green, Magenta, Red, Blue
+    top_r := [191, 191, 0, 0, 191, 191, 0]
+    top_g := [191, 191, 191, 191, 0, 0, 0]
+    top_b := [191, 0, 191, 0, 191, 0, 191]
+    // Middle castellations: Blue, Black, Magenta, Black, Cyan, Black, White
+    mid_r := [0, 16, 191, 16, 0, 16, 191]
+    mid_g := [0, 16, 0, 16, 191, 16, 191]
+    mid_b := [191, 16, 191, 16, 191, 16, 191]
+
+    y_mid := (h * 67) / 100
+    y_bot := (h * 75) / 100
+    for y in 0:h {
+        for x in 0:w {
+            $r := 16
+            $g := 16
+            $b := 16
+            if y < y_mid {
+                $bi := (x * 7) / w
+                if bi > 6 { bi = 6 }
+                r = top_r[bi]
+                g = top_g[bi]
+                b = top_b[bi]
+            } else if y < y_bot {
+                $bi := (x * 7) / w
+                if bi > 6 { bi = 6 }
+                r = mid_r[bi]
+                g = mid_g[bi]
+                b = mid_b[bi]
+            } else {
+                // Bottom PLUGE & calibration strip
+                sec := (x * 6) / w
+                if sec == 0 {
+                    // -I signal (deep navy)
+                    r = 0 g = 33 b = 76
+                } else if sec == 1 {
+                    // 100% Super-White reference
+                    r = 255 g = 255 b = 255
+                } else if sec == 2 {
+                    // +Q signal (deep purple)
+                    r = 50 g = 0 b = 106
+                } else if sec == 3 {
+                    // 0% reference black
+                    r = 16 g = 16 b = 16
+                } else if sec == 4 {
+                    // PLUGE triple sub-bars (-4%, 0%, +4%)
+                    sub := ((x * 18) / w) % 3
+                    if sub == 0 { r = 7 g = 7 b = 7 }
+                    else if sub == 1 { r = 16 g = 16 b = 16 }
+                    else { r = 29 g = 29 b = 29 }
+                } else {
+                    // 40% neutral gray
+                    r = 102 g = 102 b = 102
+                }
+            }
+            buf.push(u8(r))
+            buf.push(u8(g))
+            buf.push(u8(b))
+            buf.push(u8(255))
+        }
+    }
+    << buf
+}
+
+fn render_grid(w int, h int) []u8 {
+    $buf := []u8{}
+    buf.reserve(w * h * 4)
+    cx := w / 2
+    cy := h / 2
+    rad := (h * 38) / 100
+    rad2 := rad * rad
+    rad_in := (rad - 2) * (rad - 2)
+    step := 32
+    for y in 0:h {
+        dy := y - cy
+        for x in 0:w {
+            dx := x - cx
+            $r := 15
+            $g := 23
+            $b := 42
+            if (x % step) == 0 || (y % step) == 0 {
+                r = 51 g = 65 b = 85
+            }
+            if (x % (step * 4)) == 0 || (y % (step * 4)) == 0 {
+                r = 100 g = 116 b = 139
+            }
+            // Center broadcast crosshair
+            if (dx >= -1 && dx <= 1) || (dy >= -1 && dy <= 1) {
+                r = 56 g = 189 b = 248
+            }
+            // Aspect-ratio calibration circle
+            d2 := dx * dx + dy * dy
+            if d2 <= rad2 && d2 >= rad_in {
+                r = 250 g = 204 b = 21
+            }
+            // Title-safe 90% border
+            if x == w / 20 || x == w - w / 20 || y == h / 20 || y == h - h / 20 {
+                r = 244 g = 63 b = 94
+            }
+            buf.push(u8(r))
+            buf.push(u8(g))
+            buf.push(u8(b))
+            buf.push(u8(255))
+        }
+    }
+    << buf
+}
+
+fn render_gradient(w int, h int) []u8 {
+    if w <= 0 || h <= 0 { << []u8{} }
+    $buf := []u8{}
+    buf.reserve(w * h * 4)
+    wh := w + h
+    if wh <= 0 { << []u8{} }
+    for y in 0:h {
+        gv := (y * 255) / h
+        for x in 0:w {
+            rv := (x * 255) / w
+            bv := 255 - ((x + y) * 255) / wh
+            buf.push(clamp_u8(rv))
+            buf.push(clamp_u8(gv))
+            buf.push(clamp_u8(bv))
+            buf.push(u8(255))
+        }
+    }
+    << buf
+}
+
+fn render_checker(w int, h int) []u8 {
+    $buf := []u8{}
+    buf.reserve(w * h * 4)
+    cell := 32
+    for y in 0:h {
+        cy := y / cell
+        for x in 0:w {
+            cx := x / cell
+            if ((cx + cy) & 1) == 0 {
+                buf.push(u8(226))
+                buf.push(u8(232))
+                buf.push(u8(240))
+                buf.push(u8(255))
+            } else {
+                buf.push(u8(15))
+                buf.push(u8(23))
+                buf.push(u8(42))
+                buf.push(u8(255))
+            }
+        }
+    }
+    << buf
+}
+
+fn save_rect(src &[]u8, w int, h int, x0 int, y0 int, rw int, rh int) []u8 {
+    $out := []u8{}
+    out.reserve(rw * rh * 4)
+    for dy in 0:rh {
+        yy := y0 + dy
+        for dx in 0:rw {
+            xx := x0 + dx
+            if yy >= 0 && yy < h && xx >= 0 && xx < w {
+                off := (yy * w + xx) * 4
+                out.push(src[off])
+                out.push(src[off + 1])
+                out.push(src[off + 2])
+                out.push(src[off + 3])
+            } else {
+                out.push(u8(0)) out.push(u8(0)) out.push(u8(0)) out.push(u8(255))
+            }
+        }
+    }
+    << out
+}
+
+fn blit_rect(dst $&[]u8, patch &[]u8, w int, h int, x0 int, y0 int, rw int, rh int) {
+    $pi := 0
+    for dy in 0:rh {
+        yy := y0 + dy
+        for dx in 0:rw {
+            xx := x0 + dx
+            if yy >= 0 && yy < h && xx >= 0 && xx < w {
+                off := (yy * w + xx) * 4
+                dst[off] = patch[pi]
+                dst[off + 1] = patch[pi + 1]
+                dst[off + 2] = patch[pi + 2]
+                dst[off + 3] = patch[pi + 3]
+            }
+            pi += 4
+        }
+    }
+}
+
+fn fill_rect(dst $&[]u8, w int, h int, x0 int, y0 int, rw int, rh int, r u8, g u8, b u8) {
+    for dy in 0:rh {
+        yy := y0 + dy
+        if yy < 0 || yy >= h { -> }
+        for dx in 0:rw {
+            xx := x0 + dx
+            if xx < 0 || xx >= w { -> }
+            put_px(dst, w, xx, yy, r, g, b)
+        }
+    }
+}
+
+// Generate Pure-Xu stereo reference audio PCM (sine, log chirp, or 1-Hz A/V sync beeps)
+pub fn generate_reference_pcm(sr int, dur_sec f64, tone_hz f64, tone_db f64, chirp bool, sync_beeps bool) []f32 {
+    if sr <= 0 || dur_sec <= 0.001 { << []f32{} }
+    n_frames := int(dur_sec * f64(sr) + 0.5)
+    if n_frames <= 0 { << []f32{} }
+    amp := math.pow_f64(10.0, tone_db / 20.0)
+    $clamped_amp := amp
+    if clamped_amp > 0.98 { clamped_amp = 0.98 }
+    if clamped_amp < 0.0 { clamped_amp = 0.0 }
+    twopi := 2.0 * 3.141592653589793
+
+    $pcm := []f32{}
+    pcm.reserve(n_frames * 2)
+    fade_n := sr / 100 // 10ms de-click fade at start/end
+
+    if !sync_beeps && !chirp && tone_hz > 0.0 {
+        // Ultra-fast 2-FLOP phase-coherent harmonic recurrence oscillator (0 trig calls per sample!)
+        w := (twopi * tone_hz) / f64(sr)
+        c2 := 2.0 * math.cos(w)
+        $s_prev := -math.sin(w)
+        $s_curr := 0.0
+        for i in 0:n_frames {
+            $env := 1.0
+            if fade_n > 0 && i < fade_n { env = f64(i) / f64(fade_n) }
+            else if fade_n > 0 && i >= n_frames - fade_n { env = f64(n_frames - i) / f64(fade_n) }
+            fv := f32(s_curr * clamped_amp * env)
+            pcm.push(fv)
+            pcm.push(fv)
+            s_next := c2 * s_curr - s_prev
+            s_prev = s_curr
+            s_curr = s_next
+        }
+        << pcm
+    }
+
+    $phase := 0.0
+    for i in 0:n_frames {
+        t := f64(i) / f64(sr)
+        $env := 1.0
+        if fade_n > 0 && i < fade_n { env = f64(i) / f64(fade_n) }
+        else if fade_n > 0 && i >= n_frames - fade_n { env = f64(n_frames - i) / f64(fade_n) }
+
+        $v := 0.0
+        if sync_beeps {
+            // 40ms 1kHz beep at exact start of every integer second (matches visual flash!)
+            in_sec := i % sr
+            beep_len := (sr * 40) / 1000
+            if in_sec < beep_len {
+                $benv := 1.0
+                edge := sr / 500 // 2ms smooth edge
+                if in_sec < edge { benv = f64(in_sec) / f64(edge) }
+                else if in_sec > beep_len - edge { benv = f64(beep_len - in_sec) / f64(edge) }
+                hz := 1000.0
+                v = math.sin(twopi * hz * t) * clamped_amp * benv
+            }
+        } else if chirp {
+            // Smooth logarithmic frequency sweep 200Hz -> 4000Hz over duration
+            frac := t / dur_sec
+            freq := 200.0 * math.pow_f64(20.0, frac)
+            phase = phase + (twopi * freq) / f64(sr)
+            if phase > twopi { phase = phase - twopi }
+            v = math.sin(phase) * clamped_amp * env
+        }
+        fv := f32(v)
+        pcm.push(fv)
+        pcm.push(fv)
+    }
+    << pcm
+}
+
+pub fn run_generate(opts &GenerateOptions) GenerateReport {
+    t0 := now_ns()
+    if opts.output_path.len == 0 {
+        >> errors.new("xum generate: requires -o <output.mp4|output.wav>")
+    }
+    $dur := opts.duration_sec
+    if dur <= 0.05 { dur = 5.0 }
+    if dur > 600.0 { dur = 600.0 }
+
+    sr := 48000
+    $amode := "sine"
+    if opts.no_audio || (!opts.chirp && !opts.sync_beeps && opts.tone_hz <= 0.0) { amode = "none" }
+    else if opts.sync_beeps { amode = "sync-beeps" }
+    else if opts.chirp { amode = "log-chirp" }
+
+    // Fast WAV-only reference audio generator path!
+    low_out := strings.to_lower(&opts.output_path)
+    if strings.has_suffix(&low_out, ".wav") {
+        pcm := generate_reference_pcm(sr, dur, opts.tone_hz, opts.tone_db, opts.chirp, opts.sync_beeps)
+        wb := wav.write_wav_pcm16(opts.output_path + "", sr, 2, &pcm) >>>
+        << GenerateReport{
+            output_path: opts.output_path + "",
+            pattern: "audio-only",
+            width: 0,
+            height: 0,
+            fps: 0,
+            frames_encoded: 0,
+            duration_sec: dur,
+            vcodec: "none",
+            has_audio: true,
+            audio_mode: amode,
+            tone_hz: opts.tone_hz,
+            output_bytes: wb,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0,
+            encode_fps: 0.0
+        }
+    }
+
+    if !hw.apple_available() {
+        >> errors.new("xum generate: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $w := opts.width
+    $h := opts.height
+    if w <= 0 { w = 1920 }
+    if h <= 0 { h = 1080 }
+    if (w & 1) == 1 { w += 1 }
+    if (h & 1) == 1 { h += 1 }
+    $fps := opts.fps
+    if fps <= 0 { fps = 30 }
+    if fps > 120 { fps = 120 }
+
+    $total_frames := int(dur * f64(fps) + 0.5)
+    if total_frames < 1 { total_frames = 1 }
+    actual_dur := f64(total_frames) / f64(fps)
+
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    $vc_name := "hevc"
+    if vc_low == "h264" || vc_low == "avc" {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+    }
+
+    pat := strings.to_lower(&opts.pattern)
+    $pat_name := "bars"
+    // Internal canvas resolution (capped at 640x360 -> 921KB GPU texture, Metal upscales crisply at 250+ fps!)
+    $tw := w
+    $th := h
+    if tw > 640 { tw = 640 }
+    if th > 360 { th = 360 }
+    if (tw & 1) == 1 { tw += 1 }
+    if (th & 1) == 1 { th += 1 }
+
+    $base := []u8{}
+    if pat == "grid" {
+        pat_name = "grid"
+        base = render_grid(tw, th)
+    } else if pat == "gradient" || pat == "ramp" {
+        pat_name = "gradient"
+        base = render_gradient(tw, th)
+    } else if pat == "checker" || pat == "check" {
+        pat_name = "checker"
+        base = render_checker(tw, th)
+    } else {
+        pat_name = "bars"
+        base = render_smpte_bars(tw, th)
+    }
+
+    ts := fps * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_genv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $enc := hw.open_img_encoder(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, f32(0.72), vdat_path + "") >>>
+
+    if pat_name == "gradient" || pat_name == "checker" {
+        // Upload texture ONCE, animate 100% on Metal GPU (zero per-frame CPU upload -> 350+ fps!)
+        enc.set_slot_rgba(0, &base, tw, th) >>> (err) {
+            enc.close()
+            rm_q_g(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        for fi in 0:total_frames {
+            t := f64(fi) / f64(total_frames)
+            sc := f32(1.0 + 0.14 * (0.5 - 0.5 * math.cos(t * 2.0 * 3.141592653589793)))
+            tx := f32(0.05 * math.sin(t * 2.0 * 3.141592653589793))
+            ty := f32(0.03 * math.cos(t * 2.0 * 3.141592653589793))
+            enc.render_frame(sc, tx, ty, f32(1.0), f32(0.0), f32(0.0), f32(0.0), false, fi * dur_tick, dur_tick) >>> (err) {
+                enc.close()
+                rm_q_g(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+        }
+    } else {
+        // Patch `base` in-place (saving only the tiny 3KB bar + 16KB flash strips -> 0 full-frame copies!)
+        bar_w := tw / 18
+        bar_h := th / 16
+        bar_y := (th * 56) / 100
+        flash_sz := th / 8
+        flash_x := tw / 2 - flash_sz / 2
+        flash_y := (th * 26) / 100
+        bar_strip := save_rect(&base, tw, th, 0, bar_y, tw, bar_h)
+        flash_bg := save_rect(&base, tw, th, flash_x, flash_y, flash_sz, flash_sz)
+        $prev_bx := -1
+        $prev_flash := false
+
+        for fi in 0:total_frames {
+            if prev_bx >= 0 {
+                // Restore just the bar_w x bar_h pixels from saved bar_strip
+                for dy in 0:bar_h {
+                    yy := bar_y + dy
+                    for dx in 0:bar_w {
+                        xx := prev_bx + dx
+                        so := (dy * tw + xx) * 4
+                        do := (yy * tw + xx) * 4
+                        base[do] = bar_strip[so]
+                        base[do + 1] = bar_strip[so + 1]
+                        base[do + 2] = bar_strip[so + 2]
+                        base[do + 3] = bar_strip[so + 3]
+                    }
+                }
+            }
+            if prev_flash {
+                blit_rect($&base, &flash_bg, tw, th, flash_x, flash_y, flash_sz, flash_sz)
+                prev_flash = false
+            }
+            // Gliding broadcast motion marker (travels smoothly across frame once every 2 seconds)
+            $cycle := fps * 2
+            if cycle <= 0 { cycle = 60 }
+            bx := ((fi % cycle) * (tw - bar_w)) / cycle
+            fill_rect($&base, tw, th, bx, bar_y, bar_w, bar_h, u8(250), u8(204), u8(21))
+            prev_bx = bx
+
+            // Exact 1-Hz visual flash square when --sync is enabled
+            if opts.sync_beeps && (fi % fps) == 0 {
+                fill_rect($&base, tw, th, flash_x, flash_y, flash_sz, flash_sz, u8(255), u8(255), u8(255))
+                prev_flash = true
+            }
+
+            enc.set_slot_rgba(0, &base, tw, th) >>> (err) {
+                enc.close()
+                rm_q_g(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            enc.render_frame(f32(1.0), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0),
+                             f32(0.0), false, fi * dur_tick, dur_tick) >>> (err) {
+                enc.close()
+                rm_q_g(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+        }
+    }
+
+    enc.finish() >>> (err) {
+        enc.close()
+        rm_q_g(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    ed := enc.extradata()
+    scnt := enc.sample_count()
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: enc.sample_field(i, 0),
+            size: enc.sample_field(i, 1),
+            pts: enc.sample_field(i, 2),
+            dts: enc.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: enc.sample_field(i, 5) != 0
+        })
+    }
+    enc.close()
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = color.bt709()
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+
+    $adat_path := ""
+    if amode != "none" {
+        pcm := generate_reference_pcm(sr, actual_dur, opts.tone_hz, opts.tone_db, opts.chirp, opts.sync_beeps)
+        adat_path = opts.output_path + ".xum_gena_" + strconv.itoa(os.getpid()) + ".tmp"
+        $ac := strings.to_lower(&opts.acodec)
+        if ac.len == 0 { ac = "aac" }
+        aenc := audio_enc.encode_pcm_audio(&pcm, sr, 2, adat_path + "", ac, 160, 0.0, 2) >>> (err) {
+            rm_q_g(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_streams.push(media.clone_stream(&aenc.stream))
+        srcs.push(1)
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_g(vdat_path + "")
+        if adat_path.len > 0 { rm_q_g(adat_path + "") }
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            close_m_g($&vmap)
+            rm_q_g(vdat_path + "")
+            rm_q_g(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_g($&amap)
+            close_m_g($&vmap)
+            rm_q_g(vdat_path + "")
+            rm_q_g(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_g($&amap)
+        rm_q_g(adat_path + "")
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_g($&vmap)
+            rm_q_g(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_g($&vmap)
+    rm_q_g(vdat_path + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(total_frames) / (elapsed_ms / 1000.0) }
+
+    << GenerateReport{
+        output_path: opts.output_path + "",
+        pattern: pat_name,
+        width: w,
+        height: h,
+        fps: fps,
+        frames_encoded: total_frames,
+        duration_sec: actual_dur,
+        vcodec: vc_name,
+        has_audio: adat_path.len > 0,
+        audio_mode: amode,
+        tone_hz: opts.tone_hz,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

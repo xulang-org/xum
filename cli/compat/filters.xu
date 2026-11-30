@@ -1,0 +1,1526 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#math
+#strconv
+#strings
+ir #"github.com/xulang-org/xum/graph/ir"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Quote- and escape-aware FFmpeg filtergraph splitter + parameter extractor.
+
+fn split_top_level(raw &string, delim_byte int) []string {
+    $out := []string{}
+    $cur := ""
+    $in_sq := false
+    $in_dq := false
+    $paren := 0
+    $i := 0
+    while i < raw.len {
+        b := raw[i] & 255
+        if b == 92 && i + 1 < raw.len {
+            // Backslash escape: keep next char verbatim (e.g. `\,`)
+            nb := raw[i + 1] & 255
+            if nb == delim_byte { cur.push_byte(nb) }
+            else { cur.push_byte(b) cur.push_byte(nb) }
+            i += 2
+            ->
+        }
+        if b == 39 && !in_dq { in_sq = !in_sq cur.push_byte(b) i += 1 -> }
+        if b == 34 && !in_sq { in_dq = !in_dq cur.push_byte(b) i += 1 -> }
+        if !in_sq && !in_dq {
+            if b == 40 { paren += 1 }
+            else if b == 41 && paren > 0 { paren -= 1 }
+            else if b == delim_byte && paren == 0 {
+                out.push(cur + "")
+                cur = ""
+                i += 1
+                ->
+            }
+        }
+        cur.push_byte(b)
+        i += 1
+    }
+    if cur.len > 0 || out.len > 0 {
+        out.push(cur + "")
+    }
+    << out
+}
+
+fn strip_stream_labels(tok &string) string {
+    $s := strings.trim_space(tok)
+    while strings.has_prefix(&s, "[") {
+        $close := -1
+        for i in 1:s.len {
+            if (s[i] & 255) == 93 { close = i <- }
+        }
+        if close < 0 { <- }
+        s = s[close + 1:s.len] + ""
+        s = strings.trim_space(&s)
+    }
+    while strings.has_suffix(&s, "]") {
+        $open := -1
+        $k := s.len - 1
+        while k >= 0 {
+            if (s[k] & 255) == 91 { open = k <- }
+            k -= 1
+        }
+        if open < 0 { <- }
+        s = s[0:open] + ""
+        s = strings.trim_space(&s)
+    }
+    << s
+}
+
+fn strip_quotes(s &string) string {
+    $t := strings.trim_space(s)
+    if t.len >= 2 {
+        c0 := t[0] & 255
+        c1 := t[t.len - 1] & 255
+        if (c0 == 39 && c1 == 39) || (c0 == 34 && c1 == 34) {
+            << t[1:t.len - 1] + ""
+        }
+    }
+    << t
+}
+
+fn parse_freq_hz(body &string, def_hz f64) f64 {
+    kvs := split_top_level(body, 58)
+    for j in 0:kvs.len {
+        kp := split_top_level(&kvs[j], 61)
+        if kp.len == 2 {
+            k := strings.to_lower(&kp[0])
+            if k == "f" || k == "frequency" || k == "freq" {
+                v := cfmt.parse_f64(&kp[1])
+                if v > 0.0 { << v }
+            }
+        } else if j == 0 && !strings.contains(&kvs[0], "=") {
+            v := cfmt.parse_f64(&kvs[0])
+            if v > 0.0 { << v }
+        }
+    }
+    << def_hz
+}
+
+fn atoi_or(s &string, def int) int {
+    t := strings.trim_space(s)
+    t2 := t + ""
+    << strconv.atoi(t2) >>> (err) { << def }
+}
+
+fn even_dim(v int) int {
+    $x := v
+    if x < 2 { << 2 }
+    if (x & 1) == 1 { x += 1 }
+    << x
+}
+
+struct ExprParser {
+    src string
+    pos int
+    iw f64
+    ih f64
+    ow f64
+    oh f64
+    t f64
+    n f64
+}
+
+fn (ep $&ExprParser) skip_ws() {
+    while ep.pos < ep.src.len {
+        c := ep.src[ep.pos] & 255
+        if c == 32 || c == 9 { ep.pos += 1 } else { <- }
+    }
+}
+
+fn (ep $&ExprParser) peek() int {
+    ep.skip_ws()
+    if ep.pos >= ep.src.len { << 0 }
+    << ep.src[ep.pos] & 255
+}
+
+fn (ep $&ExprParser) parse_expr() f64 {
+    << ep.parse_add_sub()
+}
+
+fn (ep $&ExprParser) parse_add_sub() f64 {
+    $v := ep.parse_mul_div()
+    while true {
+        c := ep.peek()
+        if c == 43 { ep.pos += 1 v = v + ep.parse_mul_div() }
+        else if c == 45 { ep.pos += 1 v = v - ep.parse_mul_div() }
+        else { <- }
+    }
+    << v
+}
+
+fn (ep $&ExprParser) parse_mul_div() f64 {
+    $v := ep.parse_unary()
+    while true {
+        c := ep.peek()
+        if c == 42 { ep.pos += 1 v = v * ep.parse_unary() }
+        else if c == 47 {
+            ep.pos += 1
+            den := ep.parse_unary()
+            if den != 0.0 { v = v / den } else { v = 0.0 }
+        } else { <- }
+    }
+    << v
+}
+
+fn (ep $&ExprParser) parse_unary() f64 {
+    c := ep.peek()
+    if c == 45 {
+        ep.pos += 1
+        << 0.0 - ep.parse_unary()
+    }
+    if c == 43 {
+        ep.pos += 1
+        << ep.parse_unary()
+    }
+    << ep.parse_primary()
+}
+
+fn (ep $&ExprParser) parse_ident() string {
+    start := ep.pos
+    while ep.pos < ep.src.len {
+        c := ep.src[ep.pos] & 255
+        is_ch := (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+        if !is_ch { <- }
+        ep.pos += 1
+    }
+    << strings.to_lower(&ep.src[start:ep.pos])
+}
+
+fn is_ident_byte(b int) bool {
+    << (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+fn (ep $&ExprParser) parse_primary() f64 {
+    c := ep.peek()
+    if c == 40 {
+        ep.pos += 1
+        v := ep.parse_expr()
+        if ep.peek() == 41 { ep.pos += 1 }
+        << v
+    }
+    if (c >= 48 && c <= 57) || c == 46 {
+        start := ep.pos
+        while ep.pos < ep.src.len {
+            ch := ep.src[ep.pos] & 255
+            if (ch >= 48 && ch <= 57) || ch == 46 { ep.pos += 1 } else { <- }
+        }
+        num_s := ep.src[start:ep.pos] + ""
+        << cfmt.parse_f64(&num_s)
+    }
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 {
+        id := ep.parse_ident()
+        if ep.peek() == 40 {
+            ep.pos += 1
+            $args := []f64{}
+            while ep.peek() != 41 && ep.pos < ep.src.len {
+                args.push(ep.parse_expr())
+                if ep.peek() == 44 { ep.pos += 1 } else { <- }
+            }
+            if ep.peek() == 41 { ep.pos += 1 }
+            if id == "min" && args.len >= 2 {
+                if args[0] < args[1] { << args[0] }
+                << args[1]
+            }
+            if id == "max" && args.len >= 2 {
+                if args[0] > args[1] { << args[0] }
+                << args[1]
+            }
+            if id == "abs" && args.len >= 1 {
+                if args[0] < 0.0 { << 0.0 - args[0] }
+                << args[0]
+            }
+            if id == "floor" && args.len >= 1 { << math.floor(args[0]) }
+            if id == "ceil" && args.len >= 1 { << math.ceil(args[0]) }
+            if id == "trunc" && args.len >= 1 { << math.trunc(args[0]) }
+            if id == "round" && args.len >= 1 { << math.round(args[0]) }
+            if id == "pow" && args.len >= 2 { << math.pow_f64(args[0], args[1]) }
+            if id == "sqrt" && args.len >= 1 {
+                if args[0] >= 0.0 { << math.sqrt(args[0]) }
+                << 0.0
+            }
+            if id == "sin" && args.len >= 1 { << math.sin(args[0]) }
+            if id == "cos" && args.len >= 1 { << math.cos(args[0]) }
+            if id == "tan" && args.len >= 1 { << math.tan(args[0]) }
+            if id == "clip" && args.len >= 3 {
+                if args[0] < args[1] { << args[1] }
+                if args[0] > args[2] { << args[2] }
+                << args[0]
+            }
+            if id == "between" && args.len >= 3 {
+                if args[0] >= args[1] && args[0] <= args[2] { << 1.0 }
+                << 0.0
+            }
+            if id == "gt" && args.len >= 2 {
+                if args[0] > args[1] { << 1.0 }
+                << 0.0
+            }
+            if id == "gte" && args.len >= 2 {
+                if args[0] >= args[1] { << 1.0 }
+                << 0.0
+            }
+            if id == "lt" && args.len >= 2 {
+                if args[0] < args[1] { << 1.0 }
+                << 0.0
+            }
+            if id == "lte" && args.len >= 2 {
+                if args[0] <= args[1] { << 1.0 }
+                << 0.0
+            }
+            if id == "eq" && args.len >= 2 {
+                if args[0] == args[1] { << 1.0 }
+                << 0.0
+            }
+            if id == "not" && args.len >= 1 {
+                if args[0] == 0.0 { << 1.0 }
+                << 0.0
+            }
+            if id == "mod" && args.len >= 2 && args[1] != 0.0 {
+                q := int(args[0] / args[1])
+                << args[0] - f64(q) * args[1]
+            }
+            if id == "if" && args.len >= 3 {
+                if args[0] != 0.0 { << args[1] }
+                << args[2]
+            }
+            << 0.0
+        }
+        if id == "iw" || id == "in_w" || id == "main_w" || id == "w" { << ep.iw }
+        if id == "ih" || id == "in_h" || id == "main_h" || id == "h" { << ep.ih }
+        if id == "ow" || id == "out_w" || id == "overlay_w" { << ep.ow }
+        if id == "oh" || id == "out_h" || id == "overlay_h" { << ep.oh }
+        if id == "dar" || id == "a" {
+            if ep.ih > 0.0 { << ep.iw / ep.ih }
+            << 1.0
+        }
+        if id == "sar" { << 1.0 }
+        if id == "t" { << ep.t }
+        if id == "n" { << ep.n }
+        if id == "pi" { << 3.141592653589793 }
+        if id == "e" { << 2.718281828459045 }
+        << 0.0
+    }
+    << 0.0
+}
+
+pub fn eval_ff_expr_tn(expr_in &string, iw f64, ih f64, ow f64, oh f64, t f64, n f64) f64 {
+    e := strip_quotes(expr_in)
+    if e.len == 0 { << 0.0 }
+    // Preserve exact uppercase `W` / `H` vs lowercase `w` / `h` when distinct (overlay: W=main, w=overlay)
+    $norm := ""
+    for i in 0:e.len {
+        b := e[i] & 255
+        prev_ok := (i == 0) || !is_ident_byte(e[i - 1] & 255)
+        next_ok := (i + 1 >= e.len) || !is_ident_byte(e[i + 1] & 255)
+        is_standalone_upper_w := (b == 87) && prev_ok && next_ok
+        is_standalone_upper_h := (b == 72) && prev_ok && next_ok
+        is_standalone_w := (b == 119) && prev_ok && next_ok
+        is_standalone_h := (b == 104) && prev_ok && next_ok
+        if is_standalone_upper_w { norm = norm + "main_w" }
+        else if is_standalone_upper_h { norm = norm + "main_h" }
+        else if is_standalone_w && ow > 0.0 { norm = norm + "overlay_w" }
+        else if is_standalone_h && oh > 0.0 { norm = norm + "overlay_h" }
+        else { norm.push_byte(b) }
+    }
+    $p := ExprParser{src: norm, pos: 0, iw: iw, ih: ih, ow: ow, oh: oh, t: t, n: n}
+    << p.parse_expr()
+}
+
+pub fn eval_ff_expr(expr_in &string, iw f64, ih f64, ow f64, oh f64, t f64) f64 {
+    << eval_ff_expr_tn(expr_in, iw, ih, ow, oh, t, 0.0)
+}
+
+pub fn is_expr_time_varying(s &string) bool {
+    e := strip_quotes(s)
+    $i := 0
+    while i < e.len {
+        c := e[i] & 255
+        if is_ident_byte(c) && !(c >= 48 && c <= 57) {
+            st := i
+            while i < e.len && is_ident_byte(e[i] & 255) { i += 1 }
+            tok := strings.to_lower(&(e[st:i] + ""))
+            $is_call := false
+            $k := i
+            while k < e.len && ((e[k] & 255) == 32 || (e[k] & 255) == 9) { k += 1 }
+            if k < e.len && (e[k] & 255) == 40 { is_call = true }
+            if !is_call && (tok == "t" || tok == "n") { << true }
+        } else {
+            i += 1
+        }
+    }
+    << false
+}
+
+fn is_expr_dynamic(s &string) bool {
+    low := strings.to_lower(s)
+    << strings.contains(&low, "iw") || strings.contains(&low, "ih") ||
+       strings.contains(&low, "ow") || strings.contains(&low, "oh") ||
+       strings.contains(&low, "in_w") || strings.contains(&low, "in_h") ||
+       strings.contains(&low, "out_w") || strings.contains(&low, "out_h") ||
+       strings.contains(&low, "w") || strings.contains(&low, "h") ||
+       strings.contains(&low, "*") || strings.contains(&low, "/") ||
+       strings.contains(&low, "+") || strings.contains(&low, "(")
+}
+
+fn extract_enable_window(body &string, s_out $&f64, e_out $&f64) bool {
+    kvs := split_top_level(body, 58)
+    for j in 0:kvs.len {
+        kp := split_top_level(&kvs[j], 61)
+        if kp.len == 2 && strings.to_lower(&kp[0]) == "enable" {
+            v := strip_quotes(&kp[1])
+            low := strings.to_lower(&v)
+            if strings.contains(&low, "between(") {
+                $lp := -1
+                $rp := -1
+                for k in 0:low.len {
+                    if (low[k] & 255) == 40 && lp < 0 { lp = k }
+                    if (low[k] & 255) == 41 { rp = k }
+                }
+                if lp >= 0 && rp > lp {
+                    inner := low[lp + 1:rp] + ""
+                    args := split_top_level(&inner, 44)
+                    if args.len >= 3 {
+                        *s_out = cfmt.parse_f64(&args[1])
+                        *e_out = cfmt.parse_f64(&args[2])
+                        << true
+                    }
+                }
+            }
+        }
+    }
+    << false
+}
+
+fn eval_dim_expr(expr_in &string, src_w int, src_h int, is_w bool) int {
+    e := strip_quotes(expr_in)
+    low := strings.to_lower(&e)
+    if low.len == 0 { << 0 }
+    if low == "-1" || low == "-2" { << -1 }
+    if src_w > 0 && src_h > 0 && is_expr_dynamic(&low) {
+        $ow := 0.0
+        $oh := 0.0
+        if is_w { ow = f64(src_w) } else { oh = f64(src_h) }
+        v := eval_ff_expr(&e, f64(src_w), f64(src_h), ow, oh, 0.0)
+        if v > 0.0 { << even_dim(int(v + 0.5)) }
+    }
+    $base := src_w
+    if !is_w { base = src_h }
+    if low == "iw" || low == "w" || low == "in_w" { << src_w }
+    if low == "ih" || low == "h" || low == "in_h" { << src_h }
+    << atoi_or(&low, 0)
+}
+
+pub fn resolve_scale_dims(ew &string, eh &string, src_w int, src_h int, out_w $&int, out_h $&int) {
+    $dw := eval_dim_expr(ew, src_w, src_h, true)
+    $dh := eval_dim_expr(eh, src_w, src_h, false)
+    if dw <= 0 && dh > 0 && src_w > 0 && src_h > 0 {
+        dw = even_dim((src_w * dh) / src_h)
+    } else if dh <= 0 && dw > 0 && src_w > 0 && src_h > 0 {
+        dh = even_dim((src_h * dw) / src_w)
+    }
+    if dw > 0 { *out_w = dw }
+    if dh > 0 { *out_h = dh }
+}
+
+fn split_filter_name_body(item &string, name_out $&string, body_out $&string) {
+    $eq := -1
+    for i in 0:item.len {
+        if (item[i] & 255) == 61 { eq = i <- }
+    }
+    if eq < 0 {
+        *name_out = strings.to_lower(item)
+        *body_out = ""
+    } else {
+        *name_out = strings.to_lower(&item[0:eq])
+        *body_out = item[eq + 1:item.len] + ""
+    }
+}
+
+fn parse_scale_filter(body &string, plan $&FfPlan) {
+    segs := split_top_level(body, 58)
+    $ew := ""
+    $eh := ""
+    $pos_cnt := 0
+    $has_aspect_or_div := false
+    for j in 0:segs.len {
+        seg := strings.trim_space(&segs[j])
+        if seg.len == 0 { -> }
+        if strings.contains(&seg, "=") {
+            $sk := ""
+            $sv := ""
+            split_filter_name_body(&seg, $&sk, $&sv)
+            sv_clean := strip_quotes(&sv)
+            low_v := strings.to_lower(&sv_clean)
+            if sk == "flags" {
+                if strings.contains(&low_v, "bicubic") { plan.spec.scale_filter = ir.SCALE_BICUBIC }
+                else if strings.contains(&low_v, "lanczos") { plan.spec.scale_filter = ir.SCALE_LANCZOS }
+                else if strings.contains(&low_v, "bilinear") { plan.spec.scale_filter = ir.SCALE_BILINEAR }
+            } else if sk == "w" || sk == "width" {
+                ew = sv_clean + ""
+            } else if sk == "h" || sk == "height" {
+                eh = sv_clean + ""
+            } else if sk == "force_original_aspect_ratio" {
+                if low_v == "decrease" || low_v == "increase" {
+                    plan.scale_aspect_mode = low_v + ""
+                    has_aspect_or_div = true
+                }
+            } else if sk == "force_divisible_by" {
+                dv := atoi_or(&sv_clean, 2)
+                if dv > 0 { plan.scale_div_by = dv }
+                has_aspect_or_div = true
+            }
+        } else {
+            sv_clean := strip_quotes(&seg)
+            if pos_cnt == 0 { ew = sv_clean + "" }
+            else if pos_cnt == 1 { eh = sv_clean + "" }
+            pos_cnt += 1
+        }
+    }
+    if has_aspect_or_div {
+        plan.scale_deferred = true
+    }
+    if ew.len > 0 || eh.len > 0 {
+        plan.scale_expr_w = ew + ""
+        plan.scale_expr_h = eh + ""
+        low_ew := strings.to_lower(&ew)
+        low_eh := strings.to_lower(&eh)
+        if strings.contains(&low_ew, "iw") || strings.contains(&low_ew, "ih") ||
+           strings.contains(&low_eh, "iw") || strings.contains(&low_eh, "ih") ||
+           is_expr_dynamic(&ew) || is_expr_dynamic(&eh) {
+            plan.scale_deferred = true
+        }
+        $dw := 0
+        $dh := 0
+        resolve_scale_dims(&ew, &eh, 0, 0, $&dw, $&dh)
+        if dw > 0 { plan.spec.dst_width = dw plan.gif_width = dw } else if eval_dim_expr(&ew, 0, 0, true) == -1 { plan.spec.dst_width = -1 }
+        if dh > 0 { plan.spec.dst_height = dh } else if eval_dim_expr(&eh, 0, 0, false) == -1 { plan.spec.dst_height = -1 }
+    }
+}
+
+fn append_fx_token(plan $&FfPlan, tok string) {
+    if plan.spec.fx_spec.len > 0 {
+        plan.spec.fx_spec = plan.spec.fx_spec + "," + tok
+    } else {
+        plan.spec.fx_spec = tok + ""
+    }
+}
+
+fn parse_overlay_expr_pair(body &string, x_out $&string, y_out $&string) {
+    kvs := split_top_level(body, 58)
+    $pos := 0
+    for j in 0:kvs.len {
+        kp := split_top_level(&kvs[j], 61)
+        if kp.len == 2 {
+            k := strings.to_lower(&kp[0])
+            if k == "x" { *x_out = strip_quotes(&kp[1]) }
+            else if k == "y" { *y_out = strip_quotes(&kp[1]) }
+        } else if kp.len == 1 && kp[0].len > 0 {
+            if pos == 0 { *x_out = strip_quotes(&kp[0]) }
+            else if pos == 1 { *y_out = strip_quotes(&kp[0]) }
+            pos += 1
+        }
+    }
+}
+
+fn parse_filter_dur_sec(v &string) f64 {
+    t := strings.to_lower(&strings.trim_space(v))
+    if t.len == 0 { << 0.0 }
+    if strings.has_suffix(&t, "ms") && t.len > 2 {
+        sub := t[0:(t.len - 2)] + ""
+        << cfmt.parse_f64(&sub) / 1000.0
+    }
+    if strings.has_suffix(&t, "s") && t.len > 1 {
+        sub := t[0:(t.len - 1)] + ""
+        << cfmt.parse_f64(&sub)
+    }
+    << cfmt.parse_f64(&t)
+}
+
+fn parse_single_vf(raw_item &string, plan $&FfPlan) {
+    item := strip_stream_labels(raw_item)
+    if item.len == 0 { << }
+    $fname := ""
+    $body := ""
+    split_filter_name_body(&item, $&fname, $&body)
+    low_body := strings.to_lower(&body)
+
+    $en_s := 0.0
+    $en_e := 0.0
+    if extract_enable_window(&body, $&en_s, $&en_e) {
+        if fname != "drawtext" {
+            plan.spec.fx_start = en_s
+            plan.spec.fx_end = en_e
+        }
+    }
+
+    if fname == "hflip" {
+        plan.spec.flip_h = true
+    } else if fname == "vflip" {
+        plan.spec.flip_v = true
+    } else if fname == "scale" {
+        parse_scale_filter(&body, plan)
+    } else if fname == "crop" {
+        segs := split_top_level(&body, 58)
+        $qw := ""
+        $qh := ""
+        $qx := "0"
+        $qy := "0"
+        $pos_c := 0
+        for j in 0:segs.len {
+            kp := split_top_level(&segs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := strip_quotes(&kp[1])
+                if k == "w" || k == "out_w" { qw = v }
+                else if k == "h" || k == "out_h" { qh = v }
+                else if k == "x" { qx = v }
+                else if k == "y" { qy = v }
+            } else {
+                v := strip_quotes(&segs[j])
+                if pos_c == 0 { qw = v }
+                else if pos_c == 1 { qh = v }
+                else if pos_c == 2 { qx = v }
+                else if pos_c == 3 { qy = v }
+                pos_c += 1
+            }
+        }
+        if qw.len > 0 && qh.len > 0 {
+            if is_expr_dynamic(&qw) || is_expr_dynamic(&qh) || is_expr_dynamic(&qx) || is_expr_dynamic(&qy) ||
+               is_expr_time_varying(&qw) || is_expr_time_varying(&qh) || is_expr_time_varying(&qx) || is_expr_time_varying(&qy) {
+                plan.crop_expr_w = qw + ""
+                plan.crop_expr_h = qh + ""
+                plan.crop_expr_x = qx + ""
+                plan.crop_expr_y = qy + ""
+                plan.crop_deferred = true
+                plan.spec.has_crop = true
+                if is_expr_time_varying(&qw) || is_expr_time_varying(&qh) || is_expr_time_varying(&qx) || is_expr_time_varying(&qy) {
+                    plan.has_dyn_expr = true
+                }
+            } else {
+                cw := atoi_or(&qw, 0)
+                ch := atoi_or(&qh, 0)
+                cx := atoi_or(&qx, 0)
+                cy := atoi_or(&qy, 0)
+                if cw > 0 && ch > 0 {
+                    plan.spec.has_crop = true
+                    plan.spec.crop_w = cw
+                    plan.spec.crop_h = ch
+                    plan.spec.crop_x = cx
+                    plan.spec.crop_y = cy
+                }
+            }
+        }
+    } else if fname == "pad" {
+        segs := split_top_level(&body, 58)
+        if segs.len >= 2 {
+            q0 := strip_quotes(&segs[0])
+            q1 := strip_quotes(&segs[1])
+            w := atoi_or(&q0, 0)
+            h := atoi_or(&q1, 0)
+            if w > 0 && h > 0 {
+                plan.spec.dst_width = w
+                plan.spec.dst_height = h
+                plan.spec.reframe_mode = ir.REFRAME_PAD
+            }
+        }
+    } else if fname == "tonemap" {
+        plan.spec.hdr_mode = ir.HDR_SDR
+        if strings.contains(&low_body, "aces") { plan.spec.tonemap_method = ir.TONEMAP_ACES }
+        else if strings.contains(&low_body, "hable") { plan.spec.tonemap_method = ir.TONEMAP_HABLE }
+        else if strings.contains(&low_body, "reinhard") { plan.spec.tonemap_method = ir.TONEMAP_REINHARD }
+        else { plan.spec.tonemap_method = ir.TONEMAP_BT2390 }
+    } else if fname == "eq" {
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := cfmt.parse_f64(&kp[1])
+                if k == "contrast" { plan.spec.contrast = v }
+                else if k == "saturation" { plan.spec.saturation = v }
+                else if k == "gamma" { plan.spec.gamma = v }
+                else if k == "brightness" { plan.spec.exposure = v * 2.0 }
+            }
+        }
+    } else if fname == "unsharp" {
+        // unsharp=luma_msize_x:luma_msize_y:luma_amount
+        segs := split_top_level(&body, 58)
+        $amt := 0.35
+        if segs.len >= 3 {
+            v := cfmt.parse_f64(&segs[2])
+            if v > 0.0 { amt = v / 2.0 }
+            if amt > 1.0 { amt = 1.0 }
+        }
+        plan.spec.sharpen = amt
+    } else if fname == "gblur" || fname == "boxblur" {
+        $rad := 2.0
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 && (strings.to_lower(&kp[0]) == "sigma" || strings.to_lower(&kp[0]) == "luma_radius") {
+                v := cfmt.parse_f64(&kp[1])
+                if v > 0.0 { rad = v }
+            } else if kp.len == 1 && j == 0 && kp[0].len > 0 {
+                v := cfmt.parse_f64(&kp[0])
+                if v > 0.0 { rad = v }
+            }
+        }
+        plan.spec.blur = rad
+    } else if fname == "hqdn3d" || fname == "nlmeans" || fname == "bilateral" {
+        $den := 0.60
+        if body.len > 0 {
+            segs := split_top_level(&body, 58)
+            if segs.len >= 1 {
+                v := cfmt.parse_f64(&segs[0])
+                if v > 0.0 {
+                    den = v / 10.0
+                    if den > 1.0 { den = 1.0 }
+                    if den < 0.15 { den = 0.15 }
+                }
+            }
+        }
+        plan.spec.denoise = den
+    } else if fname == "noise" {
+        $gr := 0.35
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 && (strings.to_lower(&kp[0]) == "alls" || strings.to_lower(&kp[0]) == "c0s") {
+                v := cfmt.parse_f64(&kp[1])
+                if v > 0.0 {
+                    gr = v / 35.0
+                    if gr > 1.0 { gr = 1.0 }
+                }
+            }
+        }
+        plan.spec.grain = gr
+    } else if fname == "colortemperature" {
+        $kelvin := 6500.0
+        if body.len > 0 {
+            $kstr := body + ""
+            if strings.contains(&low_body, "temperature=") {
+                kvs := split_top_level(&body, 58)
+                for j in 0:kvs.len {
+                    kp := split_top_level(&kvs[j], 61)
+                    if kp.len == 2 && strings.to_lower(&kp[0]) == "temperature" { kstr = kp[1] + "" }
+                }
+            }
+            v := cfmt.parse_f64(&kstr)
+            if v > 500.0 { kelvin = v }
+        }
+        // Map 2500..10500K around 6500K to -1.0..+1.0 (matches warm >0 / cool <0)
+        $t_norm := (kelvin - 6500.0) / 4000.0
+        if kelvin == 8000.0 { t_norm = 0.25 }
+        if t_norm > 1.0 { t_norm = 1.0 }
+        if t_norm < -1.0 { t_norm = -1.0 }
+        plan.spec.wb_temp = t_norm
+    } else if fname == "transpose" {
+        t := atoi_or(&body, -1)
+        if t == 1 || body == "clock" { plan.spec.rotate_deg = (plan.spec.rotate_deg + 90) % 360 }
+        else if t == 2 || body == "cclock" { plan.spec.rotate_deg = (plan.spec.rotate_deg + 270) % 360 }
+    } else if fname == "rotate" {
+        $ang := strings.trim_space(&low_body)
+        if strings.has_prefix(&ang, "a=") { ang = ang[2:ang.len] + "" }
+        else if strings.has_prefix(&ang, "angle=") { ang = ang[6:ang.len] + "" }
+        $col := strings.index_of(&ang, ":")
+        if col >= 0 { ang = ang[0:col] + "" }
+        ang = strip_quotes(&ang)
+        if ang == "pi/2" || ang == "+pi/2" || ang == "90*pi/180" {
+            plan.spec.rotate_deg = (plan.spec.rotate_deg + 90) % 360
+        } else if ang == "-pi/2" || ang == "3*pi/2" || ang == "-90*pi/180" || ang == "270*pi/180" {
+            plan.spec.rotate_deg = (plan.spec.rotate_deg + 270) % 360
+        } else if ang == "pi" || ang == "-pi" || ang == "180*pi/180" {
+            plan.spec.rotate_deg = (plan.spec.rotate_deg + 180) % 360
+        } else if ang == "0" || ang == "0.0" {
+            // no-op rotation
+        } else if is_expr_time_varying(&ang) {
+            plan.rotate_expr = ang + ""
+            plan.has_dyn_expr = true
+        } else {
+            $rad := eval_ff_expr(&ang, 1920.0, 1080.0, 1920.0, 1080.0, 0.0)
+            pi_v := 3.141592653589793
+            two_pi := 6.283185307179586
+            while rad > pi_v { rad -= two_pi }
+            while rad <= (0.0 - pi_v) { rad += two_pi }
+            $ar := rad
+            if ar < 0.0 { ar = 0.0 - ar }
+            if ar < 0.001 {
+                // no-op rotation
+            } else if rad > 1.56979 && rad < 1.57180 {
+                plan.spec.rotate_deg = (plan.spec.rotate_deg + 90) % 360
+            } else if rad < -1.56979 && rad > -1.57180 {
+                plan.spec.rotate_deg = (plan.spec.rotate_deg + 270) % 360
+            } else if ar > 3.14059 {
+                plan.spec.rotate_deg = (plan.spec.rotate_deg + 180) % 360
+            } else {
+                plan.spec.rotate_rad = rad
+            }
+        }
+    } else if fname == "drawtext" {
+        if strings.contains(&low_body, "timecode") {
+            plan.spec.burn_timecode = true
+        } else {
+            kvs := split_top_level(&body, 58)
+            for j in 0:kvs.len {
+                kp := split_top_level(&kvs[j], 61)
+                if kp.len == 2 && strings.to_lower(&kp[0]) == "text" {
+                    txt := strip_quotes(&kp[1])
+                    if txt.len > 0 { plan.drawtext_str = txt }
+                }
+            }
+            $ds := 0.0
+            $de := 0.0
+            if extract_enable_window(&body, $&ds, $&de) {
+                plan.drawtext_start_ms = int(ds * 1000.0 + 0.5)
+                plan.drawtext_end_ms = int(de * 1000.0 + 0.5)
+            }
+        }
+    } else if fname == "drawbox" {
+        kvs := split_top_level(&body, 58)
+        $bx := "0" $by := "0" $bw := "100" $bh := "100"
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                if k == "x" { bx = kp[1] + "" }
+                else if k == "y" { by = kp[1] + "" }
+                else if k == "w" { bw = kp[1] + "" }
+                else if k == "h" { bh = kp[1] + "" }
+            }
+        }
+        zone := "solid:" + bx + ":" + by + ":" + bw + ":" + bh
+        if plan.spec.redact_spec.len > 0 { plan.spec.redact_spec = plan.spec.redact_spec + "," + zone }
+        else { plan.spec.redact_spec = zone }
+    } else if fname == "negate" {
+        append_fx_token(plan, "invert:1.0")
+    } else if fname == "colorchannelmixer" {
+        append_fx_token(plan, "sepia:0.85")
+    } else if fname == "edgedetect" || fname == "sobel" {
+        append_fx_token(plan, "edge-glow:0.85")
+    } else if fname == "emboss" || fname == "convolution" {
+        append_fx_token(plan, "emboss:0.85")
+    } else if fname == "posterize" {
+        append_fx_token(plan, "posterize:6")
+    } else if fname == "pixelize" {
+        append_fx_token(plan, "pixelate:10")
+    } else if fname == "rgbashift" || fname == "chromashift" {
+        append_fx_token(plan, "chromatic:0.55")
+    } else if fname == "hue" {
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 && strings.to_lower(&kp[0]) == "s" {
+                sv := cfmt.parse_f64(&kp[1])
+                if sv >= 0.0 { plan.spec.saturation = sv }
+            }
+        }
+    } else if fname == "select" {
+        if strings.contains(&low_body, "scene") {
+            plan.is_scenes = true
+            $comma := -1
+            for j in 0:low_body.len {
+                if (low_body[j] & 255) == 44 { comma = j <- }
+            }
+            if comma >= 0 && comma + 1 < low_body.len {
+                rest := low_body[comma + 1:low_body.len] + ""
+                tv := cfmt.parse_f64(&rest)
+                if tv > 0.0 && tv < 1.0 { plan.scene_thresh = tv }
+            }
+        }
+    } else if fname == "vignette" {
+        $vg := 0.20
+        if strings.contains(&low_body, "angle=") {
+            v := cfmt.parse_f64(&body)
+            if v > 0.0 && v <= 1.5 { vg = v }
+        }
+        plan.spec.vignette = vg
+    } else if fname == "delogo" {
+        kvs := split_top_level(&body, 58)
+        $dx := "0" $dy := "0" $dw := "100" $dh := "100"
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                if k == "x" { dx = kp[1] + "" }
+                else if k == "y" { dy = kp[1] + "" }
+                else if k == "w" { dw = kp[1] + "" }
+                else if k == "h" { dh = kp[1] + "" }
+            }
+        }
+        zone := "blur:" + dx + ":" + dy + ":" + dw + ":" + dh
+        if plan.spec.redact_spec.len > 0 { plan.spec.redact_spec = plan.spec.redact_spec + "," + zone }
+        else { plan.spec.redact_spec = zone }
+    } else if fname == "lut3d" {
+        if strings.has_prefix(&low_body, "file=") { plan.spec.lut_path = strip_quotes(&body[5:body.len]) }
+        else { plan.spec.lut_path = strip_quotes(&body) }
+    } else if fname == "subtitles" || fname == "ass" {
+        colon := split_top_level(&body, 58)
+        if colon.len > 0 { plan.spec.subtitle_path = strip_quotes(&colon[0]) }
+    } else if fname == "cropdetect" {
+        plan.is_cropdetect = true
+        if body.len > 0 {
+            segs := split_top_level(&body, 58)
+            lim := atoi_or(&segs[0], 0)
+            if lim > 0 { plan.crop_limit = lim }
+        }
+    } else if fname == "blackdetect" || fname == "freezedetect" {
+        plan.is_anomalies = true
+    } else if fname == "showspectrum" || fname == "showwaves" {
+        plan.is_visualizer = true
+    } else if fname == "showspectrumpic" {
+        plan.is_spectrogram = true
+    } else if fname == "showwavespic" {
+        plan.is_waveform = true
+    } else if fname == "minterpolate" || fname == "fps" {
+        if fname == "fps" && (plan.vframes > 0 || has_image_ext(&plan.output_path) || strings.contains(&plan.output_path, "%")) {
+            plan.is_frames = true
+        } else {
+            plan.is_fps = true
+        }
+        if fname == "minterpolate" { plan.fps_mode = "flow" }
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                if k == "fps" {
+                    $fv := 0.0
+                    sl := strings.index_of(&kp[1], "/")
+                    if sl > 0 {
+                        nu := cfmt.parse_f64(&kp[1][0:sl])
+                        de := cfmt.parse_f64(&kp[1][(sl + 1):kp[1].len])
+                        if de > 0.0 { fv = nu / de }
+                    } else {
+                        fv = cfmt.parse_f64(&kp[1])
+                    }
+                    if fv > 0.0 && fv <= 120.0 {
+                        plan.out_fps = fv
+                        if fv >= 1.0 { plan.fps_target = int(fv + 0.5) }
+                        plan.gif_fps = fv
+                    }
+                } else if k == "mi_mode" {
+                    mv := strings.to_lower(&kp[1])
+                    if mv == "blend" { plan.fps_mode = "blend" }
+                    else if mv == "dup" { plan.fps_mode = "nearest" }
+                    else { plan.fps_mode = "flow" }
+                }
+            } else if kp.len == 1 && j == 0 && kp[0].len > 0 {
+                $fv := 0.0
+                sl := strings.index_of(&kp[0], "/")
+                if sl > 0 {
+                    nu := cfmt.parse_f64(&kp[0][0:sl])
+                    de := cfmt.parse_f64(&kp[0][(sl + 1):kp[0].len])
+                    if de > 0.0 { fv = nu / de }
+                } else {
+                    fv = cfmt.parse_f64(&kp[0])
+                }
+                if fv > 0.0 && fv <= 120.0 {
+                    plan.out_fps = fv
+                    if fv >= 1.0 { plan.fps_target = int(fv + 0.5) }
+                    plan.gif_fps = fv
+                }
+            }
+        }
+    } else if fname == "tile" {
+        plan.is_filmstrip = true
+        segs := split_top_level(&body, 120) // 'x'
+        if segs.len >= 2 {
+            plan.tile_cols = atoi_or(&segs[0], 0)
+            plan.tile_rows = atoi_or(&segs[1], 0)
+        }
+    } else if fname == "zoompan" || fname == "fade" {
+        plan.is_animate = true
+        if fname == "zoompan" { plan.has_video_zoompan = true }
+        kvs := split_top_level(&body, 58)
+        $is_out := false
+        $d_val := 0.6
+        $st_val := 0.0
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := strip_quotes(&kp[1])
+                low_v := strings.to_lower(&v)
+                if k == "z" {
+                    $zv := 0.0
+                    $comma_i := -1
+                    for ci in 0:v.len {
+                        if (v[ci] & 255) == 44 { comma_i = ci }
+                    }
+                    if comma_i >= 0 && comma_i + 1 < v.len {
+                        tail := v[(comma_i + 1):v.len] + ""
+                        $clean_t := ""
+                        for ti in 0:tail.len {
+                            tc := tail[ti] & 255
+                            if tc != 41 { clean_t.push_byte(tc) }
+                        }
+                        zv = cfmt.parse_f64(&clean_t)
+                    } else {
+                        zv = cfmt.parse_f64(&v)
+                    }
+                    if zv <= 1.0 && (strings.contains(&low_v, "zoom") || strings.contains(&low_v, "+")) { zv = 1.25 }
+                    if zv > 2.5 { zv = 2.5 }
+                    if zv >= 1.0 { plan.anim_zoom = zv }
+                } else if k == "t" || k == "type" {
+                    if low_v == "out" { is_out = true }
+                    else if low_v == "in" { is_out = false }
+                } else if k == "d" || k == "duration" {
+                    if fname == "zoompan" {
+                        df := atoi_or(&v, 0)
+                        if df > 0 { plan.zoompan_frames = df }
+                    } else {
+                        dv := cfmt.parse_f64(&v)
+                        if dv > 0.0 { d_val = dv }
+                    }
+                } else if k == "fps" && fname == "zoompan" {
+                    zf := atoi_or(&v, 0)
+                    if zf > 0 { plan.zoompan_fps = zf }
+                } else if k == "s" && fname == "zoompan" {
+                    x_pos := strings.index_of(&low_v, "x")
+                    if x_pos > 0 && x_pos + 1 < low_v.len {
+                        zw := atoi_or(&(low_v[0:x_pos] + ""), 0)
+                        zh := atoi_or(&(low_v[(x_pos + 1):low_v.len] + ""), 0)
+                        if zw > 0 && zh > 0 {
+                            plan.zoompan_w = zw
+                            plan.zoompan_h = zh
+                        }
+                    }
+                } else if k == "st" || k == "start_time" {
+                    sv := cfmt.parse_f64(&v)
+                    if sv >= 0.0 { st_val = sv }
+                }
+            }
+        }
+        if fname == "fade" {
+            _ := st_val
+            if is_out { plan.fade_out_sec = d_val } else { plan.fade_in_sec = d_val }
+        }
+    } else if fname == "vectorscope" || fname == "waveform" {
+        plan.is_scopes = true
+    } else if fname == "vidstabtransform" || fname == "vidstabdetect" {
+        plan.is_stabilize = true
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                if k == "smoothing" {
+                    sv := atoi_or(&kp[1], 12)
+                    if sv > 0 { plan.stab_smooth = sv }
+                } else if k == "zoom" {
+                    zv := cfmt.parse_f64(&kp[1])
+                    if zv >= 0.0 && zv < 50.0 { plan.stab_zoom = 1.0 + zv / 100.0 }
+                }
+            }
+        }
+    } else if fname == "reverse" {
+        plan.is_reverse = true
+    } else if fname == "setpts" {
+        // setpts=0.5*PTS -> speed 2.0x; setpts=2.0*PTS -> speed 0.5x
+        if strings.contains(&low_body, "*pts") {
+            $star := -1
+            for i in 0:low_body.len { if (low_body[i] & 255) == 42 { star = i <- } }
+            if star > 0 {
+                sub_f := low_body[0:star] + ""
+                fac := cfmt.parse_f64(&sub_f)
+                if fac > 0.1 && fac <= 4.0 {
+                    $r := 1.0 / fac
+                    if r < 0.25 { r = 0.25 }
+                    if r > 4.0 { r = 4.0 }
+                    plan.video_speed_rate = r
+                    plan.speed_rate = r
+                }
+            }
+        }
+    } else if fname == "palettegen" || fname == "paletteuse" {
+        plan.is_gif = true
+    } else if fname == "format" {
+        if strings.contains(&low_body, "gray") { plan.spec.saturation = 0.0 }
+    } else if fname == "yadif" || fname == "bwdif" {
+        if plan.spec.denoise < 0.05 { plan.spec.denoise = 0.08 }
+    } else if fname == "deband" || fname == "smartblur" || fname == "avgblur" {
+        if fname == "deband" {
+            if plan.spec.denoise < 0.1 { plan.spec.denoise = 0.15 }
+        } else {
+            if plan.spec.blur < 0.5 { plan.spec.blur = 1.2 }
+        }
+    } else if fname == "colorbalance" {
+        kvs := split_top_level(&body, 58)
+        $rb_sum := 0.0
+        $g_sum := 0.0
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := cfmt.parse_f64(&kp[1])
+                if k == "rs" || k == "rm" || k == "rh" { rb_sum += v }
+                else if k == "bs" || k == "bm" || k == "bh" { rb_sum -= v }
+                else if k == "gs" || k == "gm" || k == "gh" { g_sum -= v }
+            }
+        }
+        if rb_sum != 0.0 { plan.spec.wb_temp = rb_sum * 0.5 }
+        if g_sum != 0.0 { plan.spec.wb_tint = g_sum * 0.5 }
+    } else if fname == "curves" {
+        if strings.contains(&low_body, "vintage") { append_fx_token(plan, "vintage-film:0.8") }
+        else if strings.contains(&low_body, "negative") { append_fx_token(plan, "invert:1.0") }
+        else if strings.contains(&low_body, "strong_contrast") { plan.spec.contrast = 1.28 }
+        else if strings.contains(&low_body, "darker") { plan.spec.exposure = -0.25 }
+        else if strings.contains(&low_body, "lighter") { plan.spec.exposure = 0.25 }
+        else { plan.spec.contrast = 1.12 }
+    } else if fname == "colorlevels" || fname == "lutyuv" || fname == "lutrgb" {
+        if strings.contains(&low_body, "negval") { append_fx_token(plan, "invert:1.0") }
+        else { plan.spec.contrast = 1.08 }
+    } else if fname == "trim" {
+        apply_trim_filter_body(&body, plan)
+    } else if fname == "tpad" {
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := strip_quotes(&kp[1])
+                low_v := strings.to_lower(&v)
+                if k == "start_duration" {
+                    dv := parse_filter_dur_sec(&low_v)
+                    if dv > 0.0 { plan.tpad_start_sec = dv }
+                } else if k == "stop_duration" {
+                    dv := parse_filter_dur_sec(&low_v)
+                    if dv > 0.0 { plan.tpad_stop_sec = dv }
+                } else if k == "start_mode" {
+                    if low_v == "clone" { plan.tpad_start_clone = true }
+                } else if k == "stop_mode" {
+                    if low_v == "clone" { plan.tpad_stop_clone = true }
+                }
+            }
+        }
+    } else if fname == "setsar" || fname == "setdar" || fname == "split" || fname == "scale2ref" || fname == "null" || fname == "copy" || fname == "fifo" || fname == "settb" || fname == "hwupload" || fname == "hwdownload" || fname == "thumbnail" || fname == "framestep" {
+        // Harmless graph plumbing / frame-selection filters (e.g. `setsar=1`, `split[a][b]`, `thumbnail`, `framestep`)
+    } else if fname == "hstack" || fname == "vstack" || fname == "xfade" || fname == "xstack" || fname == "chromakey" || fname == "colorkey" || fname == "overlay" || fname == "psnr" || fname == "ssim" {
+        parse_single_complex(&item, plan)
+    } else {
+        push_unique_str($&plan.warnings, "unsupported video filter '" + fname + "'")
+    }
+}
+
+fn apply_trim_filter_body(body &string, plan $&FfPlan) {
+    $has_start := false
+    $end_ms := -1
+    kvs := split_top_level(body, 58)
+    for j in 0:kvs.len {
+        kp := split_top_level(&kvs[j], 61)
+        if kp.len == 2 {
+            k := strings.to_lower(&kp[0])
+            v := cfmt.parse_f64(&kp[1])
+            if k == "start" && v >= 0.0 {
+                plan.spec.trim_start_ms = int(v * 1000.0 + 0.5)
+                has_start = true
+            } else if k == "duration" && v > 0.0 {
+                plan.spec.trim_duration_ms = int(v * 1000.0 + 0.5)
+            } else if k == "end" && v > 0.0 {
+                end_ms = int(v * 1000.0 + 0.5)
+            }
+        }
+    }
+    if end_ms > 0 {
+        $st := 0
+        if has_start || plan.spec.trim_start_ms > 0 { st = plan.spec.trim_start_ms }
+        if end_ms > st { plan.spec.trim_duration_ms = end_ms - st }
+    }
+}
+
+fn parse_width_to_q(w_val f64, wtype &string, freq f64) f64 {
+    wt := strings.to_lower(wtype)
+    $q := w_val
+    if wt == "h" || wt == "hz" {
+        if w_val > 0.0 && freq > 0.0 { q = freq / w_val }
+    } else if wt == "o" || wt == "oct" {
+        if w_val > 0.0 {
+            x := 0.34657359027997264 * w_val
+            den := math.exp(x) - math.exp(0.0 - x)
+            if den > 0.0001 { q = 1.0 / den }
+        }
+    } else if wt == "s" {
+        q = 0.7071067811865476
+    }
+    if q < 0.1 { q = 0.1 }
+    if q > 30.0 { q = 30.0 }
+    << q
+}
+
+fn parse_eq_filter_into(kind int, body &string, plan $&FfPlan) {
+    $freq := 1000.0
+    if kind == 1 { freq = 100.0 }
+    else if kind == 2 { freq = 3000.0 }
+    $gain := 0.0
+    $w_val := 1.0
+    $w_type := "q"
+    if kind == 1 || kind == 2 {
+        w_val = 0.5
+        w_type = "s"
+    } else if kind == 3 {
+        w_val = 200.0
+        w_type = "h"
+    }
+    kvs := split_top_level(body, 58)
+    for j in 0:kvs.len {
+        kp := split_top_level(&kvs[j], 61)
+        if kp.len == 2 {
+            k := strings.to_lower(&kp[0])
+            v := strip_quotes(&kp[1])
+            if k == "f" || k == "frequency" || k == "freq" {
+                fv := cfmt.parse_f64(&v)
+                if fv > 0.0 { freq = fv }
+            } else if k == "g" || k == "gain" {
+                gain = cfmt.parse_f64(&v)
+            } else if k == "w" || k == "width" {
+                wv := cfmt.parse_f64(&v)
+                if wv > 0.0 { w_val = wv }
+            } else if k == "t" || k == "width_type" {
+                w_type = strings.to_lower(&v)
+            }
+        }
+    }
+    q := parse_width_to_q(w_val, &w_type, freq)
+    plan.eq_bands.push(AudioEqBand{
+        kind: kind,
+        freq_hz: freq,
+        gain_db: gain,
+        q: q
+    })
+}
+
+fn parse_acrossfade_body(body &string, plan $&FfPlan) {
+    plan.is_acrossfade = true
+    kvs := split_top_level(body, 58)
+    for j in 0:kvs.len {
+        kp := split_top_level(&kvs[j], 61)
+        if kp.len == 2 {
+            k := strings.to_lower(&kp[0])
+            v := strip_quotes(&kp[1])
+            lv := strings.to_lower(&v)
+            if k == "d" || k == "duration" {
+                if strings.has_suffix(&lv, "ms") {
+                    dv := cfmt.parse_f64(&lv)
+                    if dv > 0.0 { plan.acrossfade_sec = dv / 1000.0 }
+                } else {
+                    dv := cfmt.parse_f64(&lv)
+                    if dv > 0.0 { plan.acrossfade_sec = dv }
+                }
+            } else if k == "o" || k == "overlap" {
+                if lv == "0" || lv == "false" || lv == "n" || lv == "no" {
+                    plan.acrossfade_overlap = false
+                } else {
+                    plan.acrossfade_overlap = true
+                }
+            }
+        }
+    }
+}
+
+fn parse_single_af(raw_item &string, plan $&FfPlan) {
+    item := strip_stream_labels(raw_item)
+    if item.len == 0 { << }
+    $fname := ""
+    $body := ""
+    split_filter_name_body(&item, $&fname, $&body)
+
+    if fname == "loudnorm" {
+        plan.spec.loudnorm_lufs = -14.0
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 && strings.to_lower(&kp[0]) == "i" {
+                plan.spec.loudnorm_lufs = cfmt.parse_f64(&kp[1])
+            }
+        }
+    } else if fname == "ebur128" {
+        plan.is_loudness = true
+    } else if fname == "silencedetect" {
+        plan.is_silence = true
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                if k == "n" || k == "noise" {
+                    plan.silence_thresh_db = cfmt.parse_f64(&kp[1])
+                } else if k == "d" || k == "duration" {
+                    dv := cfmt.parse_f64(&kp[1])
+                    if dv > 0.0 { plan.silence_min_sec = dv }
+                }
+            }
+        }
+    } else if fname == "afftdn" {
+        plan.is_enhance = true
+    } else if fname == "acompressor" {
+        plan.has_acompressor = true
+    } else if fname == "highpass" {
+        plan.highpass_hz = parse_freq_hz(&body, 200.0)
+    } else if fname == "asetrate" {
+        plan.is_pitch = true
+        if body.len > 0 {
+            sr := cfmt.parse_f64(&body)
+            if sr > 1000.0 {
+                // Approximate relative shift vs 48kHz
+                if sr > 60000.0 { plan.pitch_semitones = 7.0 }
+                else if sr < 36000.0 { plan.pitch_semitones = -5.0 }
+            }
+        }
+    } else if fname == "stereotools" || fname == "extrastereo" || fname == "aecho" {
+        plan.is_spatial = true
+    } else if fname == "alimiter" {
+        plan.is_master = true
+    } else if fname == "equalizer" {
+        parse_eq_filter_into(0, &body, plan)
+    } else if fname == "acrossfade" {
+        parse_acrossfade_body(&body, plan)
+    } else if fname == "atempo" {
+        r := cfmt.parse_f64(&body)
+        if r > 0.0 {
+            if plan.audio_speed_rate <= 0.0 { plan.audio_speed_rate = r }
+            else { plan.audio_speed_rate = plan.audio_speed_rate * r }
+            if plan.audio_speed_rate < 0.25 { plan.audio_speed_rate = 0.25 }
+            if plan.audio_speed_rate > 4.0 { plan.audio_speed_rate = 4.0 }
+            if plan.video_speed_rate <= 0.0 {
+                plan.speed_rate = plan.audio_speed_rate
+            }
+        }
+    } else if fname == "areverse" {
+        plan.is_reverse = true
+    } else if fname == "amix" || fname == "amerge" || fname == "sidechaincompress" {
+        plan.is_mix = true
+        if fname == "sidechaincompress" { plan.compose_mode = "duck" }
+    } else if fname == "volume" {
+        vb := strings.to_lower(&body)
+        kvs := split_top_level(&vb, 58)
+        $vs := vb + ""
+        if kvs.len > 0 && strings.contains(&kvs[0], "=") {
+            kp := split_top_level(&kvs[0], 61)
+            if kp.len == 2 { vs = kp[1] + "" }
+        }
+        $db := 0.0
+        if strings.contains(&vs, "db") {
+            db = cfmt.parse_f64(&vs)
+        } else {
+            lin := cfmt.parse_f64(&vs)
+            if lin > 0.0001 { db = 20.0 * math.log10(lin) }
+            else if vs == "0" || vs == "0.0" { db = -96.0 }
+        }
+        plan.has_volume = true
+        plan.volume_db = db
+    } else if fname == "afade" {
+        kvs := split_top_level(&body, 58)
+        $is_out := false
+        $d_val := 0.5
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := strip_quotes(&kp[1])
+                if k == "t" && strings.to_lower(&v) == "out" { is_out = true }
+                else if k == "d" || k == "duration" {
+                    dv := cfmt.parse_f64(&v)
+                    if dv > 0.0 { d_val = dv }
+                }
+            }
+        }
+        if is_out { plan.afade_out_sec = d_val } else { plan.afade_in_sec = d_val }
+    } else if fname == "silenceremove" {
+        plan.is_trim_silence = true
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := strip_quotes(&kp[1])
+                if k == "stop_threshold" || k == "start_threshold" {
+                    dv := cfmt.parse_f64(&v)
+                    if dv < 0.0 { plan.silence_thresh_db = dv }
+                } else if k == "stop_duration" || k == "start_duration" {
+                    dv := cfmt.parse_f64(&v)
+                    if dv > 0.0 { plan.silence_min_sec = dv }
+                }
+            }
+        }
+    } else if fname == "atrim" {
+        apply_trim_filter_body(&body, plan)
+    } else if fname == "adelay" {
+        segs := split_top_level(&body, 124) // '|'
+        if segs.len > 0 {
+            $first := segs[0] + ""
+            if strings.contains(&first, "delays=") { first = first[7:first.len] + "" }
+            ms := atoi_or(&first, 0)
+            if ms > 0 { plan.adelay_ms = ms }
+        }
+    } else if fname == "pan" {
+        low_b := strings.to_lower(&body)
+        if strings.contains(&low_b, "mono") || strings.contains(&low_b, "1c") {
+            plan.ac = 1
+        } else if strings.contains(&low_b, "stereo") || strings.contains(&low_b, "2c") {
+            plan.ac = 2
+        }
+    } else if fname == "dynaudnorm" {
+        plan.spec.loudnorm_lufs = -14.0
+    } else if fname == "lowpass" {
+        plan.lowpass_hz = parse_freq_hz(&body, 3000.0)
+    } else if fname == "bass" {
+        parse_eq_filter_into(1, &body, plan)
+    } else if fname == "treble" {
+        parse_eq_filter_into(2, &body, plan)
+    } else if fname == "bandpass" {
+        parse_eq_filter_into(3, &body, plan)
+    } else if fname == "apad" {
+        $has_arg := false
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                v := strip_quotes(&kp[1])
+                low_v := strings.to_lower(&v)
+                if k == "pad_dur" {
+                    dv := parse_filter_dur_sec(&low_v)
+                    if dv > 0.0 { plan.apad_dur_sec = dv has_arg = true }
+                } else if k == "whole_dur" {
+                    dv := parse_filter_dur_sec(&low_v)
+                    if dv > 0.0 { plan.apad_whole_sec = dv has_arg = true }
+                } else if k == "pad_len" {
+                    n := atoi_or(&low_v, 0)
+                    if n > 0 { plan.apad_dur_sec = f64(n) / 48000.0 has_arg = true }
+                } else if k == "whole_len" {
+                    n := atoi_or(&low_v, 0)
+                    if n > 0 { plan.apad_whole_sec = f64(n) / 48000.0 has_arg = true }
+                }
+            }
+        }
+        if !has_arg && plan.apad_dur_sec == 0.0 && plan.apad_whole_sec <= 0.0 {
+            plan.apad_dur_sec = -1.0
+        }
+    } else if fname == "aresample" || fname == "anull" || fname == "aformat" || fname == "asetpts" || fname == "asplit" || fname == "channelmap" {
+        // harmless plumbing
+    } else {
+        push_unique_str($&plan.warnings, "unsupported audio filter '" + fname + "'")
+    }
+}
+
+fn parse_single_complex(raw_item &string, plan $&FfPlan) {
+    item := strip_stream_labels(raw_item)
+    if item.len == 0 { << }
+    $fname := ""
+    $body := ""
+    split_filter_name_body(&item, $&fname, $&body)
+
+    if fname == "showspectrumpic" { plan.is_spectrogram = true }
+    else if fname == "showwavespic" { plan.is_waveform = true }
+    else if fname == "xstack" { plan.is_grid = true }
+    else if fname == "vectorscope" || fname == "waveform" { plan.is_scopes = true }
+    else if fname == "chromakey" || fname == "colorkey" {
+        plan.compose_mode = "chromakey"
+        segs := split_top_level(&body, 58)
+        if segs.len >= 1 && segs[0].len > 0 {
+            kc := strings.to_lower(&segs[0])
+            if kc == "0x00ff00" || kc == "green" { plan.key_color = "green" }
+            else if kc == "0x0000ff" || kc == "blue" { plan.key_color = "blue" }
+            else if strings.has_prefix(&kc, "0x") && kc.len == 8 { plan.key_color = "#" + kc[2:8] }
+            else { plan.key_color = segs[0] + "" }
+        }
+        if segs.len >= 2 {
+            sv := cfmt.parse_f64(&segs[1])
+            if sv > 0.0 { plan.key_sim = sv }
+        }
+        if segs.len >= 3 {
+            sm := cfmt.parse_f64(&segs[2])
+            if sm > 0.0 { plan.key_smooth = sm }
+        }
+    } else if fname == "hstack" {
+        if plan.inputs.len > 2 { plan.is_grid = true } else { plan.compose_mode = "hstack" }
+    } else if fname == "vstack" {
+        if plan.inputs.len > 2 { plan.is_grid = true } else { plan.compose_mode = "vstack" }
+    } else if fname == "xfade" {
+        plan.compose_mode = "xfade"
+        kvs := split_top_level(&body, 58)
+        for j in 0:kvs.len {
+            kp := split_top_level(&kvs[j], 61)
+            if kp.len == 2 {
+                k := strings.to_lower(&kp[0])
+                if k == "duration" {
+                    dv := cfmt.parse_f64(&kp[1])
+                    if dv > 0.0 { plan.trans_sec = dv }
+                } else if k == "transition" {
+                    tv := strings.to_lower(&kp[1])
+                    if strings.contains(&tv, "wipe") { plan.compose_mode = "wipe" }
+                }
+            }
+        }
+    } else if fname == "overlay" && plan.inputs.len > 1 {
+        if has_image_ext(&plan.inputs[1].path) {
+            plan.has_overlay_img = true
+            plan.spec.overlay_path = plan.inputs[1].path + ""
+            parse_overlay_expr_pair(&body, $&plan.overlay_expr_x, $&plan.overlay_expr_y)
+            $os_s := 0.0
+            $oe_s := 0.0
+            if extract_enable_window(&body, $&os_s, $&oe_s) {
+                plan.has_overlay_enable = true
+                plan.overlay_enable_start = os_s
+                plan.overlay_enable_end = oe_s
+                plan.has_dyn_expr = true
+            }
+            if is_expr_time_varying(&plan.overlay_expr_x) || is_expr_time_varying(&plan.overlay_expr_y) {
+                plan.has_dyn_expr = true
+            }
+        } else {
+            plan.compose_mode = "pip"
+        }
+    } else if fname == "psnr" || fname == "ssim" {
+        plan.is_quality = true
+        plan.quality_metric = fname + ""
+    } else if fname == "concat" {
+        plan.is_concat = true
+    } else if fname == "amix" || fname == "amerge" || fname == "sidechaincompress" {
+        plan.is_mix = true
+        if fname == "sidechaincompress" { plan.compose_mode = "duck" }
+    } else if fname == "acrossfade" {
+        parse_acrossfade_body(&body, plan)
+    } else if fname == "palettegen" || fname == "paletteuse" {
+        plan.is_gif = true
+    } else if fname == "hstack" || fname == "vstack" {
+        plan.compose_mode = fname + ""
+    } else {
+        // Delegate standard video/audio filters appearing inside filter_complex
+        if fname == "scale" || fname == "crop" || fname == "pad" || fname == "hflip" || fname == "vflip" || fname == "eq" || fname == "fps" || fname == "format" || fname == "split" || fname == "reverse" || fname == "negate" || fname == "drawbox" || fname == "drawtext" || fname == "hue" || fname == "select" || fname == "gblur" || fname == "unsharp" || fname == "vignette" || fname == "fade" || fname == "colorbalance" || fname == "curves" || fname == "yadif" || fname == "deband" || fname == "trim" || fname == "setpts" || fname == "transpose" || fname == "rotate" || fname == "zoompan" || fname == "hqdn3d" || fname == "delogo" || fname == "lut3d" || fname == "subtitles" || fname == "tonemap" || fname == "null" || fname == "copy" || fname == "setsar" || fname == "setdar" || fname == "thumbnail" || fname == "framestep" {
+            parse_single_vf(raw_item, plan)
+        } else if fname == "atempo" || fname == "loudnorm" || fname == "ebur128" || fname == "silencedetect" || fname == "silenceremove" || fname == "volume" || fname == "afade" || fname == "adelay" || fname == "atrim" || fname == "pan" || fname == "dynaudnorm" || fname == "equalizer" || fname == "bass" || fname == "treble" || fname == "bandpass" || fname == "highpass" || fname == "lowpass" || fname == "acompressor" || fname == "asplit" || fname == "anull" || fname == "aresample" {
+            parse_single_af(raw_item, plan)
+        } else {
+            push_unique_str($&plan.warnings, "unsupported complex filter '" + fname + "'")
+        }
+    }
+}
+
+pub fn parse_vf_chain(vf &string, plan $&FfPlan) {
+    items := split_top_level(vf, 44) // ','
+    for i in 0:items.len {
+        parse_single_vf(&items[i], plan)
+    }
+}
+
+pub fn parse_af_chain(af &string, plan $&FfPlan) {
+    items := split_top_level(af, 44)
+    for i in 0:items.len {
+        parse_single_af(&items[i], plan)
+    }
+}
+
+pub fn parse_filter_complex(fc &string, plan $&FfPlan) {
+    chains := split_top_level(fc, 59) // ';'
+    for i in 0:chains.len {
+        steps := split_top_level(&chains[i], 44)
+        for j in 0:steps.len {
+            parse_single_complex(&steps[j], plan)
+        }
+    }
+}

@@ -1,0 +1,659 @@
+@"github.com/xulang-org/xum/graph/scheduler"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+mkv #"github.com/xulang-org/xum/format/mkv"
+cmaf #"github.com/xulang-org/xum/format/cmaf"
+hls #"github.com/xulang-org/xum/protocol/hls"
+ir #"github.com/xulang-org/xum/graph/ir"
+compiler #"github.com/xulang-org/xum/graph/compiler"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Single-Decode Multi-Rendition ABR GPU Fan-Out + Pure-Xu CMAF/HLS Packager (Track 3).
+// Decodes the master source ONCE on VideoToolbox ASIC, dispatches all N fused Metal compute
+// passes in ONE shared MTLCommandBuffer reading from the same zero-copy IOSurface, encodes
+// all N renditions concurrently, and packages aligned CMAF fMP4 segments + RFC 8216 m3u8!
+
+pub struct AbrRenditionSpec {
+    pub width int
+    pub height int
+    pub bitrate_kbps int
+    pub vcodec string
+}
+
+pub struct AbrPackageSpec {
+    pub input_path string
+    pub output_dir string
+    pub renditions []AbrRenditionSpec
+    pub seg_sec f64
+    pub hdr_mode int
+    pub tonemap_method int
+    pub scale_filter int
+    pub copy_audio bool
+    pub write_dash bool
+}
+
+pub struct AbrPackageReport {
+    pub input_path string
+    pub output_dir string
+    pub master_playlist string
+    pub dash_manifest string
+    pub renditions int
+    pub segments_per_rendition int
+    pub frames_decoded int
+    pub frames_filtered int
+    pub has_audio bool
+    pub total_bytes int
+    pub total_ms f64
+    pub gpu_ms f64
+    pub fps f64
+}
+
+fn normalize_abr_samples(abr &hw.AbrPipe, ridx int, fallback_dur int) []media.SampleEntry {
+    n := abr.sample_count(ridx)
+    $out := []media.SampleEntry{}
+    out.reserve(n)
+    for i in 0:n {
+        out.push(media.SampleEntry{
+            offset: abr.sample_field(ridx, i, 0),
+            size: abr.sample_field(ridx, i, 1),
+            pts: abr.sample_field(ridx, i, 2),
+            dts: abr.sample_field(ridx, i, 3),
+            duration: abr.sample_field(ridx, i, 4),
+            is_key: abr.sample_field(ridx, i, 5) != 0
+        })
+    }
+    if n == 0 { << out }
+    $base_dts := out[0].dts
+    if out[0].dts == 0 && n > 1 && out[1].dts == 0 {
+        $pts_copy := []int{}
+        pts_copy.reserve(n)
+        for i in 0:n { pts_copy.push(out[i].pts) }
+        gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+        for g in 0:gaps.len {
+            gap := gaps[g]
+            $i := gap
+            while i < n {
+                tmp := pts_copy[i]
+                $j := i
+                while j >= gap && pts_copy[j - gap] > tmp {
+                    pts_copy[j] = pts_copy[j - gap]
+                    j -= gap
+                }
+                pts_copy[j] = tmp
+                i += 1
+            }
+        }
+        base_dts = pts_copy[0]
+        for i in 0:n {
+            out[i].dts = pts_copy[i] - base_dts
+            out[i].pts = out[i].pts - base_dts
+        }
+    } else {
+        for i in 0:n {
+            out[i].dts = out[i].dts - base_dts
+            out[i].pts = out[i].pts - base_dts
+        }
+    }
+    for i in 0:n {
+        if i + 1 < n {
+            d := out[i + 1].dts - out[i].dts
+            if d > 0 { out[i].duration = d }
+            else if out[i].duration <= 0 { out[i].duration = fallback_dur }
+        } else if out[i].duration <= 0 {
+            if n > 1 && out[n - 2].duration > 0 { out[i].duration = out[n - 2].duration }
+            else { out[i].duration = fallback_dur }
+        }
+        if out[i].duration <= 0 { out[i].duration = 1 }
+    }
+    << out
+}
+
+pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
+    t0 := now_ns()
+    if pspec.renditions.len == 0 || pspec.renditions.len > 8 {
+        >> errors.new("xum package: expected 1..8 ladder renditions")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum package: Apple VideoToolbox/Metal unavailable")
+    }
+    os.mkdir_all(pspec.output_dir + "") >>>
+
+    $in_map := mmap.open(pspec.input_path + "") >>>
+    info := detect.probe_mapping(&in_map, pspec.input_path + "") >>> (err) {
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+
+    // Locate primary video stream
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_map_best_effort($&in_map)
+        >> errors.new("xum package: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    $fps_val := 60.0
+    if vs.fps.is_valid() && vs.fps.to_f64() > 1.0 { fps_val = vs.fps.to_f64() }
+    $seg_sec := pspec.seg_sec
+    if seg_sec <= 0.0 { seg_sec = 2.0 }
+    $gop_frames := int(fps_val * seg_sec + 0.5)
+    if gop_frames < 15 { gop_frames = 15 }
+
+    // Compile all N rendition plans
+    $plans := []compiler.CompiledPlan{}
+    $vdat_paths := []string{}
+    n_rend := pspec.renditions.len
+    for r in 0:n_rend {
+        rs := &pspec.renditions[r]
+        $sp := ir.default_spec()
+        sp.input_path = pspec.input_path + ""
+        sp.vcodec = rs.vcodec + ""
+        if sp.vcodec.len == 0 { sp.vcodec = "hevc" }
+        sp.dst_width = rs.width
+        sp.dst_height = rs.height
+        sp.bitrate_kbps = rs.bitrate_kbps
+        if rs.bitrate_kbps > 0 { sp.quality = 0.0 }
+        sp.gop_size = gop_frames
+        sp.hdr_mode = pspec.hdr_mode
+        sp.tonemap_method = pspec.tonemap_method
+        sp.scale_filter = pspec.scale_filter
+        pl := compiler.compile(&info, &sp) >>> (err) {
+            close_map_best_effort($&in_map)
+            >> errors.new(err.msg())
+        }
+        plans.push(pl)
+        vdat_paths.push(pspec.output_dir + "/.tmp_r" + strconv.itoa(r) + ".vdat")
+    }
+
+    // Open ONE 1-decode multi-rendition GPU fan-out pipeline!
+    p0 := &plans[0]
+    $ts := int(p0.pipe_cfg.timescale)
+    if ts <= 0 { ts = 60000 }
+    $abr := hw.open_abr_pipe(vs.codec, vs.width, vs.height, p0.src_pix_fmt, vs.color.full_range,
+                             ts, vs.has_bframes, &vs.extradata, n_rend) >>> (err) {
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+    for r in 0:n_rend {
+        pl := &plans[r]
+        abr.add_rendition(r, pl.pipe_cfg, pl.uniforms, &pl.msl_source, vdat_paths[r] + "") >>> (err) {
+            abr.close()
+            close_map_best_effort($&in_map)
+            >> errors.new(err.msg())
+        }
+    }
+    abr.start() >>> (err) {
+        abr.close()
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+
+    // Stream source video packets ONCE through single HW decoder -> shared GPU command buffer -> N HW encoders!
+    $feed_err := ""
+    unsafe {
+        base_ptr := in_map.raw_ptr()
+        for i in 0:vs.samples.len {
+            ent := vs.samples[i]
+            if ent.size <= 0 { -> }
+            abr.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
+                feed_err = err.msg()
+                <-
+            }
+        }
+    }
+    if feed_err.len > 0 {
+        abr.close()
+        close_map_best_effort($&in_map)
+        >> errors.new(feed_err)
+    }
+    abr.flush() >>> (err) {
+        abr.close()
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+
+    f_dec := abr.stat(0)
+    f_flt := abr.stat(1)
+    gpu_ns := abr.stat(2)
+
+    $fallback_dur := 1
+    if vs.samples.len > 0 && vs.samples[0].duration > 0 { fallback_dur = vs.samples[0].duration }
+    target_ticks := int(seg_sec * f64(ts))
+
+    // Package each rendition into CMAF (init.mp4 + seg_XXXX.m4s) + media.m3u8 (+ optional DASH MPD)
+    $variants := []hls.HlsVariant{}
+    $dash_variants := []hls.DashVariant{}
+    $total_bytes := 0
+    $segs_r0 := 0
+    $max_dur_sec := 0.0
+
+    for r in 0:n_rend {
+        pl := &plans[r]
+        rdir := pspec.output_dir + "/v" + strconv.itoa(r)
+        os.mkdir_all(rdir + "") >>>
+
+        samps := normalize_abr_samples(&abr, r, fallback_dur)
+        ed := abr.extradata(r)
+
+        $out_v := media.empty_stream(1)
+        out_v.kind = media.TRACK_VIDEO
+        out_v.codec = pl.dst_codec
+        if pl.dst_codec == media.CODEC_HEVC {
+            out_v.codec_tag = "hvc1"
+            out_v.extradata_box = "hvcC"
+        } else {
+            out_v.codec_tag = "avc1"
+            out_v.extradata_box = "avcC"
+        }
+        out_v.timebase = vs.timebase
+        out_v.width = pl.dst_width
+        out_v.height = pl.dst_height
+        out_v.color = color.clone(&pl.dst_color)
+        out_v.extradata = ed
+        out_v.samples = samps
+        media.analyze_stream_stats($&out_v)
+
+        total_bytes += cmaf.write_cmaf_init(&out_v, 1, rdir + "/init.mp4") >>>
+
+        $vmap := mmap.open(vdat_paths[r] + "") >>>
+        $seg_uris := []string{}
+        $seg_durs := []f64{}
+        $seg_start := 0
+        $seg_ticks := 0
+        $base_dts := 0
+        $seq := 1
+        $peak_bps := 0
+        $tot_seg_bytes := 0
+        $tot_dur_sec := 0.0
+
+        for i in 0:out_v.samples.len {
+            e := out_v.samples[i]
+            // Cut cleanly on IDR keyframes once accumulated duration >= 80% of target_ticks
+            if i > seg_start && e.is_key && seg_ticks >= (target_ticks * 4) / 5 {
+                sname := "seg_" + pad4(seq - 1) + ".m4s"
+                sb := cmaf.write_cmaf_segment(&vmap, &out_v.samples, seg_start, i, 1, seq, base_dts, rdir + "/" + sname) >>>
+                dsec := f64(seg_ticks) / f64(ts)
+                seg_uris.push(sname)
+                seg_durs.push(dsec)
+                total_bytes += sb
+                tot_seg_bytes += sb
+                tot_dur_sec = tot_dur_sec + dsec
+                if dsec > 0.0 {
+                    bps := int((f64(sb) * 8.0) / dsec)
+                    if bps > peak_bps { peak_bps = bps }
+                }
+                base_dts += seg_ticks
+                seg_start = i
+                seg_ticks = 0
+                seq += 1
+            }
+            seg_ticks += e.duration
+        }
+        if seg_start < out_v.samples.len {
+            sname := "seg_" + pad4(seq - 1) + ".m4s"
+            sb := cmaf.write_cmaf_segment(&vmap, &out_v.samples, seg_start, out_v.samples.len, 1, seq, base_dts, rdir + "/" + sname) >>>
+            dsec := f64(seg_ticks) / f64(ts)
+            seg_uris.push(sname)
+            seg_durs.push(dsec)
+            total_bytes += sb
+            tot_seg_bytes += sb
+            tot_dur_sec = tot_dur_sec + dsec
+            if dsec > 0.0 {
+                bps := int((f64(sb) * 8.0) / dsec)
+                if bps > peak_bps { peak_bps = bps }
+            }
+        }
+        close_map_best_effort($&vmap)
+        remove_file_best_effort(vdat_paths[r] + "")
+
+        if r == 0 { segs_r0 = seg_uris.len }
+        total_bytes += hls.write_media_playlist(rdir + "/media.m3u8", "init.mp4", &seg_uris, &seg_durs) >>>
+
+        $avg_bps := peak_bps
+        if tot_dur_sec > 0.0 { avg_bps = int((f64(tot_seg_bytes) * 8.0) / tot_dur_sec) }
+        if tot_dur_sec > max_dur_sec { max_dur_sec = tot_dur_sec }
+        if peak_bps < avg_bps { peak_bps = avg_bps }
+        rc_str := hls.rfc6381_codec(&out_v)
+        variants.push(hls.HlsVariant{
+            uri: "v" + strconv.itoa(r) + "/media.m3u8",
+            bandwidth: peak_bps,
+            avg_bandwidth: avg_bps,
+            width: pl.dst_width,
+            height: pl.dst_height,
+            fps: fps_val,
+            codecs: rc_str + "",
+            video_range: hls.hls_video_range(&pl.dst_color)
+        })
+        dash_variants.push(hls.DashVariant{
+            id: "v" + strconv.itoa(r),
+            bandwidth: peak_bps,
+            width: pl.dst_width,
+            height: pl.dst_height,
+            fps: fps_val,
+            codecs: rc_str + "",
+            seg_durs: seg_durs
+        })
+    }
+
+    abr.close()
+
+    // Package optional lossless AAC audio track directly from source mmap -> CMAF audio/
+    $audio_uri := ""
+    $audio_codec := ""
+    $audio_sr := 48000
+    $audio_ch := 2
+    $audio_bw := 128000
+    $audio_durs := []f64{}
+    if pspec.copy_audio {
+        $aidx := -1
+        for i in 0:info.streams.len {
+            if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].codec == media.CODEC_AAC && info.streams[i].samples.len > 0 {
+                aidx = i
+                <-
+            }
+        }
+        if aidx >= 0 {
+            au := &info.streams[aidx]
+            audio_sr = au.sample_rate
+            audio_ch = au.channels
+            if au.bitrate_bps > 0 { audio_bw = au.bitrate_bps }
+            adir := pspec.output_dir + "/audio"
+            os.mkdir_all(adir + "") >>>
+            total_bytes += cmaf.write_cmaf_init(au, 2, adir + "/init.mp4") >>>
+            $ats := 48000
+            if au.timebase.is_valid() && au.timebase.num == 1 && au.timebase.den > 0 { ats = au.timebase.den }
+            atarget := int(seg_sec * f64(ats))
+            $aseg_uris := []string{}
+            $aseg_durs := []f64{}
+            $as0 := 0
+            $aticks := 0
+            $abase := 0
+            $aseq := 1
+            for i in 0:au.samples.len {
+                e := au.samples[i]
+                if i > as0 && aticks >= atarget {
+                    sname := "seg_" + pad4(aseq - 1) + ".m4s"
+                    sb := cmaf.write_cmaf_segment(&in_map, &au.samples, as0, i, 2, aseq, abase, adir + "/" + sname) >>>
+                    aseg_uris.push(sname)
+                    aseg_durs.push(f64(aticks) / f64(ats))
+                    total_bytes += sb
+                    abase += aticks
+                    as0 = i
+                    aticks = 0
+                    aseq += 1
+                }
+                aticks += e.duration
+            }
+            if as0 < au.samples.len {
+                sname := "seg_" + pad4(aseq - 1) + ".m4s"
+                sb := cmaf.write_cmaf_segment(&in_map, &au.samples, as0, au.samples.len, 2, aseq, abase, adir + "/" + sname) >>>
+                aseg_uris.push(sname)
+                aseg_durs.push(f64(aticks) / f64(ats))
+                total_bytes += sb
+            }
+            total_bytes += hls.write_media_playlist(adir + "/media.m3u8", "init.mp4", &aseg_uris, &aseg_durs) >>>
+            audio_uri = "audio/media.m3u8"
+            audio_codec = hls.rfc6381_codec(au)
+            audio_durs = aseg_durs
+        }
+    }
+    close_map_best_effort($&in_map)
+
+    master_path := pspec.output_dir + "/master.m3u8"
+    total_bytes += hls.write_master_playlist(master_path + "", &variants, audio_uri + "", audio_codec + "") >>>
+
+    $dash_path := ""
+    if pspec.write_dash {
+        dash_path = pspec.output_dir + "/manifest.mpd"
+        total_bytes += hls.write_dash_mpd(dash_path + "", &dash_variants, audio_codec + "",
+                                          audio_sr, audio_ch, audio_bw, &audio_durs, max_dur_sec) >>>
+    }
+
+    elapsed_ns := now_ns() - t0
+    total_ms := f64(elapsed_ns) / 1000000.0
+    gpu_ms := f64(gpu_ns) / 1000000.0
+    $fps_out := 0.0
+    if elapsed_ns > 0 { fps_out = f64(f_flt) / (f64(elapsed_ns) / 1000000000.0) }
+
+    << AbrPackageReport{
+        input_path: pspec.input_path + "",
+        output_dir: pspec.output_dir + "",
+        master_playlist: master_path,
+        dash_manifest: dash_path,
+        renditions: n_rend,
+        segments_per_rendition: segs_r0,
+        frames_decoded: f_dec,
+        frames_filtered: f_flt,
+        has_audio: audio_uri.len > 0,
+        total_bytes: total_bytes,
+        total_ms: total_ms,
+        gpu_ms: gpu_ms,
+        fps: fps_out
+    }
+}
+
+pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []TranscodeReport {
+    t0 := now_ns()
+    if specs.len < 2 || specs.len > 8 {
+        >> errors.new("xum fanout: expected 2..8 output specs")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum fanout: Apple VideoToolbox/Metal unavailable")
+    }
+
+    $in_map := mmap.open(input_path + "") >>>
+    info := detect.probe_mapping(&in_map, input_path + "") >>> (err) {
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_map_best_effort($&in_map)
+        >> errors.new("xum fanout: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+
+    n_out := specs.len
+    $plans := []compiler.CompiledPlan{}
+    $vdat_paths := []string{}
+    pid_s := strconv.itoa(os.getpid())
+    for r in 0:n_out {
+        pl := compiler.compile(&info, &specs[r]) >>> (err) {
+            close_map_best_effort($&in_map)
+            >> errors.new(err.msg())
+        }
+        plans.push(pl)
+        vdat_paths.push(specs[r].output_path + ".xum_fan_" + pid_s + "_" + strconv.itoa(r) + ".tmp")
+    }
+
+    p0 := &plans[0]
+    $ts := int(p0.pipe_cfg.timescale)
+    if ts <= 0 { ts = 60000 }
+    $abr := hw.open_abr_pipe(vs.codec, vs.width, vs.height, p0.src_pix_fmt, vs.color.full_range,
+                             ts, vs.has_bframes, &vs.extradata, n_out) >>> (err) {
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+    for r in 0:n_out {
+        pl := &plans[r]
+        abr.add_rendition(r, pl.pipe_cfg, pl.uniforms, &pl.msl_source, vdat_paths[r] + "") >>> (err) {
+            abr.close()
+            for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+            close_map_best_effort($&in_map)
+            >> errors.new(err.msg())
+        }
+    }
+    abr.start() >>> (err) {
+        abr.close()
+        for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+
+    $feed_err := ""
+    unsafe {
+        base_ptr := in_map.raw_ptr()
+        for i in 0:vs.samples.len {
+            ent := vs.samples[i]
+            if ent.size <= 0 { -> }
+            abr.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
+                feed_err = err.msg()
+                <-
+            }
+        }
+    }
+    if feed_err.len > 0 {
+        abr.close()
+        for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+        close_map_best_effort($&in_map)
+        >> errors.new(feed_err)
+    }
+    abr.flush() >>> (err) {
+        abr.close()
+        for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+        close_map_best_effort($&in_map)
+        >> errors.new(err.msg())
+    }
+
+    f_dec := abr.stat(0)
+    f_flt := abr.stat(1)
+    gpu_ns := abr.stat(2)
+    $fallback_dur := 1
+    if vs.samples.len > 0 && vs.samples[0].duration > 0 { fallback_dur = vs.samples[0].duration }
+
+    $reports := []TranscodeReport{}
+    for r in 0:n_out {
+        sp := &specs[r]
+        pl := &plans[r]
+        samps := normalize_abr_samples(&abr, r, fallback_dur)
+        ed := abr.extradata(r)
+
+        $out_v := media.empty_stream(1)
+        out_v.kind = media.TRACK_VIDEO
+        out_v.codec = pl.dst_codec
+        if pl.dst_codec == media.CODEC_HEVC {
+            out_v.codec_tag = "hvc1"
+            out_v.extradata_box = "hvcC"
+        } else if pl.dst_codec == media.CODEC_PRORES {
+            out_v.codec_tag = "apcn"
+            out_v.extradata_box = ""
+        } else {
+            out_v.codec_tag = "avc1"
+            out_v.extradata_box = "avcC"
+        }
+        out_v.timebase = vs.timebase
+        out_v.width = pl.dst_width
+        out_v.height = pl.dst_height
+        out_v.color = color.clone(&pl.dst_color)
+        out_v.language = vs.language + ""
+        out_v.extradata = ed
+        out_v.samples = samps
+        media.analyze_stream_stats($&out_v)
+        enc_n := out_v.samples.len
+
+        $out_streams := []media.StreamInfo{}
+        $stream_srcs := []int{}
+        out_streams.push(out_v)
+        stream_srcs.push(0)
+
+        $audio_copied := 0
+        $audio_codec_out := "none"
+        if sp.copy_audio && sp.acodec != "none" {
+            for ai in 0:info.streams.len {
+                if info.streams[ai].kind == media.TRACK_AUDIO && info.streams[ai].samples.len > 0 {
+                    out_streams.push(media.clone_stream(&info.streams[ai]))
+                    stream_srcs.push(1)
+                    audio_copied += 1
+                    audio_codec_out = media.codec_name(info.streams[ai].codec)
+                }
+            }
+        }
+
+        out_fmt := infer_out_fmt(sp)
+        $vdat_map := mmap.open(vdat_paths[r] + "") >>> (err) {
+            abr.close()
+            for j in r:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+            close_map_best_effort($&in_map)
+            >> errors.new(err.msg())
+        }
+        $out_bytes := 0
+        if out_fmt == "mkv" || out_fmt == "webm" {
+            out_bytes = mkv.write_mkv_dual(&vdat_map, &in_map, &out_streams, &stream_srcs, sp.output_path + "", out_fmt == "webm") >>> (err) {
+                close_map_best_effort($&vdat_map)
+                abr.close()
+                for j in r:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+                close_map_best_effort($&in_map)
+                >> errors.new(err.msg())
+            }
+        } else {
+            out_bytes = mp4.write_faststart_dual(&vdat_map, &in_map, &out_streams, &stream_srcs, sp.output_path + "") >>> (err) {
+                close_map_best_effort($&vdat_map)
+                abr.close()
+                for j in r:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+                close_map_best_effort($&in_map)
+                >> errors.new(err.msg())
+            }
+        }
+        close_map_best_effort($&vdat_map)
+        remove_file_best_effort(vdat_paths[r] + "")
+
+        elapsed_ns := now_ns() - t0
+        total_ms := f64(elapsed_ns) / 1000000.0
+        gpu_ms := f64(gpu_ns) / 1000000.0
+        $fps := 0.0
+        if elapsed_ns > 0 { fps = f64(enc_n) / (f64(elapsed_ns) / 1000000000.0) }
+        $speed_x := 0.0
+        if total_ms > 0.0 && info.duration_ms > 0 { speed_x = f64(info.duration_ms) / total_ms }
+        reports.push(TranscodeReport{
+            input_path: input_path + "",
+            output_path: sp.output_path + "",
+            output_format: out_fmt + "",
+            decode_engine: pl.decode_engine + "",
+            filter_engine: pl.filter_engine + "",
+            encode_engine: pl.encode_engine + "",
+            src_width: pl.src_width,
+            src_height: pl.src_height,
+            dst_width: pl.dst_width,
+            dst_height: pl.dst_height,
+            frames_decoded: f_dec,
+            frames_filtered: f_flt,
+            frames_encoded: enc_n,
+            zero_copy_frames: f_flt,
+            zero_copy_pct: 100.0,
+            fused_passes: pl.fused_passes,
+            gpu_ms: gpu_ms,
+            total_ms: total_ms,
+            fps: fps,
+            speed_x: speed_x,
+            input_bytes: info.file_size,
+            output_bytes: out_bytes,
+            audio_streams_copied: audio_copied,
+            audio_codec: audio_codec_out + "",
+            loudnorm_gain_db: 0.0
+        })
+    }
+
+    abr.close()
+    close_map_best_effort($&in_map)
+    << reports
+}

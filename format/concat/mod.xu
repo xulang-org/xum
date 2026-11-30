@@ -1,0 +1,159 @@
+@"github.com/xulang-org/xum/format/concat"
+
+#errors
+#os/mmap
+#strconv
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+
+// 100% Pure-Xu Zero-Copy Multi-File Seamless Concatenator (`xum concat`).
+// Eliminates FFmpeg's `-f concat -safe 0 -i list.txt` boilerplate and timestamp glitches:
+// probes all clips via `#os/mmap`, validates codec/geometry compatibility, aligns per-track
+// timelines (preserving B-frame reorder offsets across clip boundaries), and streams payloads
+// zero-copy into a Faststart MP4 with O(1) open file descriptors!
+
+pub struct ConcatReport {
+    pub inputs int
+    pub output_path string
+    pub streams_copied int
+    pub total_samples int
+    pub total_duration_ms int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+fn rescale_safe(v int, a rational.Rational, b rational.Rational, def int) int {
+    << rational.rescale(v, a, b) >>> (err) { << def }
+}
+
+pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
+    t0 := now_ns()
+    if input_paths.len < 2 {
+        >> errors.new("xum concat: requires at least 2 input files")
+    }
+
+    // Probe first file to establish canonical track layout
+    first := detect.probe_file(input_paths[0] + "") >>>
+    $out_streams := []media.StreamInfo{}
+    $sample_fids := [][]int{}
+    $dts_cursors := []int{}
+    $has_video := false
+    $ref_v_codec := 0
+    $ref_w := 0
+    $ref_h := 0
+    $ref_a_codec := 0
+    $has_audio := false
+
+    for i in 0:first.streams.len {
+        s := &first.streams[i]
+        if (s.kind == media.TRACK_VIDEO || s.kind == media.TRACK_AUDIO) && s.samples.len > 0 {
+            $meta := media.clone_stream_meta(s)
+            meta.edts_raw = []u8{}
+            out_streams.push(meta)
+            sample_fids.push([]int{})
+            dts_cursors.push(0)
+            if s.kind == media.TRACK_VIDEO && !has_video {
+                has_video = true
+                ref_v_codec = s.codec
+                ref_w = s.width
+                ref_h = s.height
+            } else if s.kind == media.TRACK_AUDIO && !has_audio {
+                has_audio = true
+                ref_a_codec = s.codec
+            }
+        }
+    }
+    if out_streams.len == 0 {
+        >> errors.new("xum concat: first input has no video or audio streams")
+    }
+
+    $total_samples := 0
+    for fi in 0:input_paths.len {
+        info := detect.probe_file(input_paths[fi] + "") >>>
+        // Match each canonical output stream by kind
+        $v_matched := false
+        $a_matched := false
+        for oi in 0:out_streams.len {
+            want_kind := out_streams[oi].kind
+            $src_idx := -1
+            for si in 0:info.streams.len {
+                st := &info.streams[si]
+                if st.kind == want_kind && st.samples.len > 0 {
+                    if want_kind == media.TRACK_VIDEO && !v_matched {
+                        v_matched = true
+                        src_idx = si
+                        <-
+                    } else if want_kind == media.TRACK_AUDIO && !a_matched {
+                        a_matched = true
+                        src_idx = si
+                        <-
+                    }
+                }
+            }
+            if src_idx < 0 { -> }
+            src := &info.streams[src_idx]
+            if want_kind == media.TRACK_VIDEO {
+                if src.codec != ref_v_codec || src.width != ref_w || src.height != ref_h {
+                    >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " video stream (" +
+                        media.codec_name(src.codec) + " " + strconv.itoa(src.width) + "x" + strconv.itoa(src.height) +
+                        ") does not match clip #1 (" + media.codec_name(ref_v_codec) + " " +
+                        strconv.itoa(ref_w) + "x" + strconv.itoa(ref_h) + ")")
+                }
+            } else if want_kind == media.TRACK_AUDIO {
+                if src.codec != ref_a_codec {
+                    >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " audio codec mismatch")
+                }
+            }
+
+            // Rescale clip samples into canonical output stream timebase and append continuously
+            dst_tb := out_streams[oi].timebase
+            src_tb := src.timebase
+            $clip_base_dts := src.samples[0].dts
+            $cur := dts_cursors[oi]
+            $clip_dur := 0
+
+            for j in 0:src.samples.len {
+                e := src.samples[j]
+                rel_dts := rescale_safe(e.dts - clip_base_dts, src_tb, dst_tb, 0)
+                rel_pts := rescale_safe(e.pts - clip_base_dts, src_tb, dst_tb, rel_dts)
+                $dur := rescale_safe(e.duration, src_tb, dst_tb, 1)
+                if dur <= 0 { dur = 1 }
+                out_streams[oi].samples.push(media.SampleEntry{
+                    offset: e.offset,
+                    size: e.size,
+                    pts: cur + rel_pts,
+                    dts: cur + rel_dts,
+                    duration: dur,
+                    is_key: e.is_key
+                })
+                sample_fids[oi].push(fi)
+                clip_dur += dur
+                total_samples += 1
+            }
+            dts_cursors[oi] = cur + clip_dur
+        }
+    }
+
+    $max_dur_ms := 0
+    for oi in 0:out_streams.len {
+        out_streams[oi].duration_ticks = 0
+        out_streams[oi].duration_ms = 0
+        media.analyze_stream_stats($&out_streams[oi])
+        if out_streams[oi].duration_ms > max_dur_ms { max_dur_ms = out_streams[oi].duration_ms }
+    }
+
+    out_bytes := mp4.write_faststart_multi(input_paths, &sample_fids, &out_streams, out_path + "") >>>
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << ConcatReport{
+        inputs: input_paths.len,
+        output_path: out_path + "",
+        streams_copied: out_streams.len,
+        total_samples: total_samples,
+        total_duration_ms: max_dur_ms,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

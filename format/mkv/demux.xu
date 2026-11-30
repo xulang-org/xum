@@ -1,0 +1,706 @@
+@"github.com/xulang-org/xum/format/mkv"
+
+#errors
+#os/mmap
+#strconv
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+
+// 100% Pure Xu, memory-safe, zero-copy EBML / Matroska / WebM demuxer.
+// Reads VINT IDs, sizes, tracks, color/HDR metadata, and Cluster blocks
+// directly from #os/mmap with strict bounds checking and zero media payload copies.
+
+// Canonical EBML / Matroska Element IDs
+const ID_EBML = 0x1A45DFA3
+const ID_DOCTYPE = 0x4282
+const ID_SEGMENT = 0x18538067
+const ID_INFO = 0x1549A966
+const ID_TIMESTAMP_SCALE = 0x2AD7B1
+const ID_DURATION = 0x4489
+const ID_TRACKS = 0x1654AE6B
+const ID_TRACK_ENTRY = 0xAE
+const ID_TRACK_NUMBER = 0xD7
+const ID_TRACK_TYPE = 0x83
+const ID_DEFAULT_DURATION = 0x23E383
+const ID_TRACK_NAME = 0x536E
+const ID_LANGUAGE = 0x22B59C
+const ID_LANGUAGE_BCP47 = 0x22B59D
+const ID_CODEC_ID = 0x86
+const ID_CODEC_PRIVATE = 0x63A2
+const ID_VIDEO = 0xE0
+const ID_PIXEL_WIDTH = 0xB0
+const ID_PIXEL_HEIGHT = 0xBA
+const ID_COLOUR = 0x55B0
+const ID_MATRIX_COEFF = 0x55B1
+const ID_BITS_PER_CHANNEL = 0x55B2
+const ID_RANGE = 0x55B9
+const ID_TRANSFER_CHAR = 0x55BA
+const ID_PRIMARIES = 0x55BB
+const ID_MAX_CLL = 0x55BC
+const ID_MAX_FALL = 0x55BD
+const ID_MASTERING = 0x55D0
+const ID_LUM_MAX = 0x55D9
+const ID_LUM_MIN = 0x55DA
+const ID_AUDIO = 0xE1
+const ID_SAMPLING_FREQ = 0xB5
+const ID_CHANNELS = 0x9F
+const ID_BIT_DEPTH = 0x6264
+const ID_CLUSTER = 0x1F43B675
+const ID_CLUSTER_TS = 0xE7
+const ID_SIMPLE_BLOCK = 0xA3
+const ID_BLOCK_GROUP = 0xA0
+const ID_BLOCK = 0xA1
+const ID_BLOCK_DURATION = 0x9B
+const ID_REFERENCE_BLOCK = 0xFB
+const ID_CHAPTERS = 0x1043A770
+const ID_EDITION_ENTRY = 0x45B9
+const ID_CHAPTER_ATOM = 0xB6
+const ID_CHAP_TIME_START = 0x91
+const ID_CHAP_DISPLAY = 0x80
+const ID_CHAP_STRING = 0x85
+
+struct VintResult {
+    val int
+    next int
+    unknown bool
+}
+
+fn read_vint_id(m &mmap.Mapping, pos int, limit int) VintResult {
+    if pos >= limit { >> errors.new("mkv: unexpected EOF reading element ID") }
+    b0 := int(m.byte_at(pos) >>>)
+    if b0 == 0 { >> errors.new("mkv: invalid zero VINT ID") }
+    $width := 1
+    $mask := 0x80
+    while (b0 & mask) == 0 && width < 4 {
+        mask = mask >> 1
+        width += 1
+    }
+    if (b0 & mask) == 0 || pos + width > limit {
+        >> errors.new("mkv: invalid or truncated VINT ID")
+    }
+    $val := b0
+    for i in 1:width {
+        b := int(m.byte_at(pos + i) >>>)
+        val = (val << 8) | b
+    }
+    << VintResult{val: val, next: pos + width, unknown: false}
+}
+
+fn read_vint_size(m &mmap.Mapping, pos int, limit int) VintResult {
+    if pos >= limit { >> errors.new("mkv: unexpected EOF reading element size") }
+    b0 := int(m.byte_at(pos) >>>)
+    if b0 == 0 { >> errors.new("mkv: invalid zero VINT size") }
+    $width := 1
+    $mask := 0x80
+    while (b0 & mask) == 0 && width < 8 {
+        mask = mask >> 1
+        width += 1
+    }
+    if (b0 & mask) == 0 || pos + width > limit {
+        >> errors.new("mkv: invalid or truncated VINT size")
+    }
+    $val := b0 & (mask - 1)
+    $all_ones := (val == (mask - 1))
+    for i in 1:width {
+        b := int(m.byte_at(pos + i) >>>)
+        if b != 0xff { all_ones = false }
+        val = (val << 8) | b
+    }
+    << VintResult{val: val, next: pos + width, unknown: all_ones}
+}
+
+fn read_ebml_uint(m &mmap.Mapping, pos int, n int) int {
+    if n <= 0 || n > 8 { << 0 }
+    $v := 0
+    for i in 0:n {
+        b := int(m.byte_at(pos + i) >>> (err) { << 0 })
+        v = (v << 8) | b
+    }
+    << v
+}
+
+fn read_ebml_float(m &mmap.Mapping, pos int, n int) f64 {
+    if n == 4 { << m.f32_be(pos) >>> (err) { << 0.0 } }
+    if n == 8 { << m.f64_be(pos) >>> (err) { << 0.0 } }
+    << 0.0
+}
+
+fn read_ebml_string(m &mmap.Mapping, pos int, n int) string {
+    if n <= 0 { << "" }
+    raw := m.string_at(pos, n) >>> (err) { << "" }
+    // Trim trailing NUL bytes per EBML string spec
+    $end := raw.len
+    while end > 0 && (raw[end - 1] & 255) == 0 { end -= 1 }
+    if end == 0 { << "" }
+    << raw[0:end] + ""
+}
+
+fn codec_from_mkv_id(cid &string) int {
+    if *cid == "V_MPEG4/ISO/AVC" { << media.CODEC_H264 }
+    if *cid == "V_MPEGH/ISO/HEVC" { << media.CODEC_HEVC }
+    if *cid == "V_AV1" { << media.CODEC_AV1 }
+    if *cid == "V_VP9" { << media.CODEC_VP9 }
+    if *cid == "V_VP8" { << media.CODEC_VP8 }
+    if *cid == "V_PRORES" { << media.CODEC_PRORES }
+    if *cid == "V_MPEG2" { << media.CODEC_MPEG2 }
+    if *cid == "V_MPEG4/ISO/ASP" || *cid == "V_MPEG4/ISO/SP" { << media.CODEC_MPEG4 }
+    if *cid == "V_MJPEG" { << media.CODEC_MJPEG }
+    if *cid == "A_AAC" || *cid == "A_AAC/MPEG4/LC" || *cid == "A_AAC/MPEG2/LC" || *cid == "A_AAC/MPEG4/SBR" { << media.CODEC_AAC }
+    if *cid == "A_OPUS" { << media.CODEC_OPUS }
+    if *cid == "A_FLAC" { << media.CODEC_FLAC }
+    if *cid == "A_VORBIS" { << media.CODEC_VORBIS }
+    if *cid == "A_MPEG/L3" { << media.CODEC_MP3 }
+    if *cid == "A_ALAC" { << media.CODEC_ALAC }
+    if *cid == "A_AC3" { << media.CODEC_AC3 }
+    if *cid == "A_EAC3" { << media.CODEC_EAC3 }
+    if *cid == "A_PCM/INT/LIT" || *cid == "A_PCM/INT/BIG" || *cid == "A_PCM/FLOAT/IEEE" { << media.CODEC_PCM }
+    if *cid == "S_TEXT/UTF8" { << media.CODEC_SRT }
+    if *cid == "S_TEXT/ASS" || *cid == "S_TEXT/SSA" { << media.CODEC_ASS }
+    if *cid == "S_TEXT/WEBVTT" { << media.CODEC_WEBVTT }
+    << media.CODEC_UNKNOWN
+}
+
+fn parse_colour(m &mmap.Mapping, start int, end int, s $&media.StreamInfo) int {
+    $pos := start
+    while pos < end {
+        id := read_vint_id(m, pos, end) >>> (err) { <- }
+        sz := read_vint_size(m, id.next, end) >>> (err) { <- }
+        $dstart := sz.next
+        $dend := dstart + sz.val
+        if sz.unknown || dend > end || dend < dstart { <- }
+        if id.val == ID_MATRIX_COEFF {
+            s.color.matrix = read_ebml_uint(m, dstart, sz.val)
+            s.color.explicit = true
+        } else if id.val == ID_BITS_PER_CHANNEL {
+            bd := read_ebml_uint(m, dstart, sz.val)
+            if bd > 0 { s.color.bit_depth = bd }
+        } else if id.val == ID_RANGE {
+            r := read_ebml_uint(m, dstart, sz.val)
+            s.color.full_range = (r == 2)
+            s.color.explicit = true
+        } else if id.val == ID_TRANSFER_CHAR {
+            s.color.transfer = read_ebml_uint(m, dstart, sz.val)
+            s.color.explicit = true
+        } else if id.val == ID_PRIMARIES {
+            s.color.primaries = read_ebml_uint(m, dstart, sz.val)
+            s.color.explicit = true
+        } else if id.val == ID_MAX_CLL {
+            s.color.max_cll = read_ebml_uint(m, dstart, sz.val)
+            s.color.has_cll = true
+        } else if id.val == ID_MAX_FALL {
+            s.color.max_fall = read_ebml_uint(m, dstart, sz.val)
+            s.color.has_cll = true
+        } else if id.val == ID_MASTERING {
+            s.color.has_mastering = true
+            $mp := dstart
+            while mp < dend {
+                mid := read_vint_id(m, mp, dend) >>> (err) { <- }
+                msz := read_vint_size(m, mid.next, dend) >>> (err) { <- }
+                md := msz.next
+                me := md + msz.val
+                if msz.unknown || me > dend { <- }
+                if mid.val == ID_LUM_MAX {
+                    s.color.mastering_max_nits = int(read_ebml_float(m, md, msz.val))
+                } else if mid.val == ID_LUM_MIN {
+                    s.color.mastering_min_nits_x10000 = int(read_ebml_float(m, md, msz.val) * 10000.0)
+                }
+                mp = me
+            }
+        }
+        pos = dend
+    }
+    << 0
+}
+
+fn read_bytes_or_empty(m &mmap.Mapping, off int, n int) []u8 {
+    << m.read_bytes(off, n) >>> (err) { << []u8{} }
+}
+
+fn parse_single_track(m &mmap.Mapping, start int, end int, ts_scale_ns int, streams $&[]media.StreamInfo, def_durs_ns $&[]int) {
+    $s := media.empty_stream(0)
+    // Timebase = ts_scale_ns / 1_000_000_000 (usually 1/1000)
+    s.timebase = rational.make(ts_scale_ns, 1000000000)
+    $def_dur_ns := 0
+    $pos := start
+    while pos < end {
+        id := read_vint_id(m, pos, end) >>> (err) { <- }
+        sz := read_vint_size(m, id.next, end) >>> (err) { <- }
+        dstart := sz.next
+        dend := dstart + sz.val
+        if sz.unknown || dend > end || dend < dstart { <- }
+        if id.val == ID_TRACK_NUMBER {
+            s.id = read_ebml_uint(m, dstart, sz.val)
+        } else if id.val == ID_TRACK_TYPE {
+            tt := read_ebml_uint(m, dstart, sz.val)
+            if tt == 1 { s.kind = media.TRACK_VIDEO }
+            else if tt == 2 { s.kind = media.TRACK_AUDIO }
+            else if tt == 17 { s.kind = media.TRACK_SUBTITLE }
+            else { s.kind = media.TRACK_DATA }
+        } else if id.val == ID_DEFAULT_DURATION {
+            def_dur_ns = read_ebml_uint(m, dstart, sz.val)
+        } else if id.val == ID_TRACK_NAME {
+            s.title = read_ebml_string(m, dstart, sz.val)
+        } else if id.val == ID_LANGUAGE || id.val == ID_LANGUAGE_BCP47 {
+            s.language = read_ebml_string(m, dstart, sz.val)
+        } else if id.val == ID_CODEC_ID {
+            cid := read_ebml_string(m, dstart, sz.val)
+            s.codec_tag = cid + ""
+            s.codec = codec_from_mkv_id(&cid)
+        } else if id.val == ID_CODEC_PRIVATE {
+            s.extradata = read_bytes_or_empty(m, dstart, sz.val)
+        } else if id.val == ID_VIDEO {
+            $vp := dstart
+            while vp < dend {
+                vid := read_vint_id(m, vp, dend) >>> (err) { <- }
+                vsz := read_vint_size(m, vid.next, dend) >>> (err) { <- }
+                vd := vsz.next
+                ve := vd + vsz.val
+                if vsz.unknown || ve > dend { <- }
+                if vid.val == ID_PIXEL_WIDTH { s.width = read_ebml_uint(m, vd, vsz.val) }
+                else if vid.val == ID_PIXEL_HEIGHT { s.height = read_ebml_uint(m, vd, vsz.val) }
+                else if vid.val == ID_COLOUR { parse_colour(m, vd, ve, $&s) }
+                vp = ve
+            }
+        } else if id.val == ID_AUDIO {
+            $ap := dstart
+            while ap < dend {
+                aid := read_vint_id(m, ap, dend) >>> (err) { <- }
+                asz := read_vint_size(m, aid.next, dend) >>> (err) { <- }
+                ad := asz.next
+                ae := ad + asz.val
+                if asz.unknown || ae > dend { <- }
+                if aid.val == ID_SAMPLING_FREQ { s.sample_rate = int(read_ebml_float(m, ad, asz.val)) }
+                else if aid.val == ID_CHANNELS { s.channels = read_ebml_uint(m, ad, asz.val) }
+                else if aid.val == ID_BIT_DEPTH { s.bits_per_sample = read_ebml_uint(m, ad, asz.val) }
+                ap = ae
+            }
+        }
+        pos = dend
+    }
+    // Parse codec private headers
+    if s.extradata.len > 0 {
+        if s.codec == media.CODEC_H264 {
+            s.extradata_box = "avcC"
+            bitstream.parse_avcc(&s.extradata, $&s)
+        } else if s.codec == media.CODEC_HEVC {
+            s.extradata_box = "hvcC"
+            bitstream.parse_hvcc(&s.extradata, $&s)
+        } else if s.codec == media.CODEC_AV1 {
+            s.extradata_box = "av1C"
+            bitstream.parse_av1c(&s.extradata, $&s)
+        } else if s.codec == media.CODEC_AAC {
+            s.extradata_box = "esds"
+            bitstream.parse_aac_config(&s.extradata, $&s)
+        } else if s.codec == media.CODEC_OPUS {
+            s.extradata_box = "dOps"
+            bitstream.parse_opus_config(&s.extradata, $&s)
+        }
+    }
+    streams.push(s)
+    def_durs_ns.push(def_dur_ns)
+}
+
+fn find_stream_idx(streams &[]media.StreamInfo, track_num int) int {
+    for i in 0:streams.len {
+        if streams[i].id == track_num { << i }
+    }
+    << -1
+}
+
+fn parse_block_payload(m &mmap.Mapping, start int, end int, cluster_ts int, is_simple bool, force_key bool, explicit_dur int, streams $&[]media.StreamInfo) int {
+    if start + 4 > end { << 0 }
+    tn := read_vint_size(m, start, end) >>> (err) { << 0 }
+    if tn.next + 3 > end { << 0 }
+    rel_u16 := m.u16_be(tn.next) >>> (err) { << 0 }
+    $rel_ts := rel_u16
+    if rel_ts >= 32768 { rel_ts -= 65536 }
+    flags := int(m.byte_at(tn.next + 2) >>> (err) { << 0 })
+    $is_key := force_key
+    if is_simple {
+        is_key = ((flags & 0x80) != 0)
+    }
+    lacing := (flags >> 1) & 3
+    payload_start := tn.next + 3
+    payload_size := end - payload_start
+    if payload_size < 0 { << 0 }
+
+    tidx := find_stream_idx(streams, tn.val)
+    if tidx < 0 { << 0 }
+    // For unlaced blocks (the vast majority of video/Opus/AAC frames), record zero-copy span directly.
+    // For laced blocks, record each sub-frame offset accurately when fixed/Xiph lacing is used.
+    pts := cluster_ts + rel_ts
+    if lacing == 0 {
+        streams[tidx].samples.push(media.SampleEntry{
+            offset: payload_start,
+            size: payload_size,
+            pts: pts,
+            dts: pts,
+            duration: explicit_dur,
+            is_key: is_key
+        })
+    } else if lacing == 2 && payload_start + 1 <= end {
+        // Fixed-size lacing
+        num_frames := int(m.byte_at(payload_start) >>> (err) { << 0 }) + 1
+        data_start := payload_start + 1
+        rem := end - data_start
+        if num_frames > 0 && rem > 0 {
+            fsize := rem / num_frames
+            for i in 0:num_frames {
+                streams[tidx].samples.push(media.SampleEntry{
+                    offset: data_start + i * fsize,
+                    size: fsize,
+                    pts: pts,
+                    dts: pts,
+                    duration: explicit_dur,
+                    is_key: is_key && i == 0
+                })
+            }
+        }
+    } else if lacing == 1 && payload_start + 1 <= end {
+        // Xiph lacing
+        num_frames := int(m.byte_at(payload_start) >>> (err) { << 0 }) + 1
+        $p := payload_start + 1
+        $fsizes := []int{}
+        $sum := 0
+        for i in 0:num_frames - 1 {
+            $fs := 0
+            while p < end {
+                b := int(m.byte_at(p) >>> (err) { << 0 })
+                p += 1
+                fs += b
+                if b != 255 { <- }
+            }
+            fsizes.push(fs)
+            sum += fs
+        }
+        last_sz := (end - p) - sum
+        if last_sz >= 0 {
+            fsizes.push(last_sz)
+            $off := p
+            for i in 0:fsizes.len {
+                if off + fsizes[i] <= end {
+                    streams[tidx].samples.push(media.SampleEntry{
+                        offset: off,
+                        size: fsizes[i],
+                        pts: pts,
+                        dts: pts,
+                        duration: explicit_dur,
+                        is_key: is_key && i == 0
+                    })
+                    off += fsizes[i]
+                }
+            }
+        }
+    } else {
+        // EBML lacing fallback: keep whole block
+        streams[tidx].samples.push(media.SampleEntry{
+            offset: payload_start,
+            size: payload_size,
+            pts: pts,
+            dts: pts,
+            duration: explicit_dur,
+            is_key: is_key
+        })
+    }
+    << 0
+}
+
+fn sort_ints(a $&[]int) {
+    // Shell sort (Ciura gaps): O(N log N) in-place, zero recursion stack risk.
+    gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+    n := a.len
+    for g in 0:gaps.len {
+        gap := gaps[g]
+        $i := gap
+        while i < n {
+            tmp := a[i]
+            $j := i
+            while j >= gap && a[j - gap] > tmp {
+                a[j] = a[j - gap]
+                j -= gap
+            }
+            a[j] = tmp
+            i += 1
+        }
+    }
+}
+
+fn fill_missing_durations(s $&media.StreamInfo, def_dur_ticks int) {
+    n := s.samples.len
+    if n == 0 { << }
+
+    // Check if presentation timestamps are out of order (B-frames in Matroska).
+    $out_of_order := false
+    for i in 1:n {
+        if s.samples[i].pts < s.samples[i - 1].pts {
+            out_of_order = true
+            <-
+        }
+    }
+    if out_of_order {
+        s.has_bframes = true
+        // Matroska stores frames in decode order with PTS timestamps.
+        // Sorting PTS yields the exact monotonic decode timeline (DTS) and durations;
+        // CTS = PTS - DTS (written as signed v1 ctts when remuxing to MP4).
+        $sorted_pts := []int{}
+        sorted_pts.reserve(n)
+        for i in 0:n { sorted_pts.push(s.samples[i].pts) }
+        sort_ints($&sorted_pts)
+        for i in 0:n {
+            s.samples[i].dts = sorted_pts[i]
+            if i + 1 < n {
+                diff := sorted_pts[i + 1] - sorted_pts[i]
+                if diff > 0 {
+                    s.samples[i].duration = diff
+                } else if def_dur_ticks > 0 {
+                    s.samples[i].duration = def_dur_ticks
+                } else {
+                    s.samples[i].duration = 1
+                }
+            } else if def_dur_ticks > 0 {
+                s.samples[i].duration = def_dur_ticks
+            } else if n > 1 && s.samples[n - 2].duration > 0 {
+                s.samples[i].duration = s.samples[n - 2].duration
+            } else {
+                s.samples[i].duration = 1
+            }
+        }
+        <<
+    }
+
+    for i in 0:n {
+        if s.samples[i].duration <= 0 {
+            if i + 1 < n {
+                diff := s.samples[i + 1].pts - s.samples[i].pts
+                if diff > 0 {
+                    s.samples[i].duration = diff
+                } else if def_dur_ticks > 0 {
+                    s.samples[i].duration = def_dur_ticks
+                }
+            } else if def_dur_ticks > 0 {
+                s.samples[i].duration = def_dur_ticks
+            } else if n > 1 && s.samples[n - 2].duration > 0 {
+                s.samples[i].duration = s.samples[n - 2].duration
+            }
+        }
+    }
+}
+
+// Parse an open mmap'd Matroska (.mkv) or WebM (.webm) file.
+pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
+    size := m.len()
+    if size < 4 { >> errors.new("mkv: file too small") }
+    $info := media.empty_container(path, "matroska", size)
+    $ts_scale_ns := 1000000
+    $seg_dur_ticks := 0.0
+    $def_durs_ns := []int{}
+    $cluster_count := 0
+
+    $pos := 0
+    while pos < size {
+        id := read_vint_id(m, pos, size) >>> (err) { <- }
+        sz := read_vint_size(m, id.next, size) >>> (err) { <- }
+        dstart := sz.next
+        $dend := size
+        if !sz.unknown {
+            dend = dstart + sz.val
+            if dend > size || dend < dstart { dend = size }
+        }
+        if id.val == ID_EBML {
+            info.box_tree.push("EBML @" + strconv.itoa(pos) + " (" + strconv.itoa(dend - pos) + "B)")
+            $ep := dstart
+            while ep < dend {
+                eid := read_vint_id(m, ep, dend) >>> (err) { <- }
+                esz := read_vint_size(m, eid.next, dend) >>> (err) { <- }
+                ed := esz.next
+                ee := ed + esz.val
+                if esz.unknown || ee > dend { <- }
+                if eid.val == ID_DOCTYPE {
+                    dt := read_ebml_string(m, ed, esz.val)
+                    info.major_brand = dt + ""
+                    if dt == "webm" { info.format_name = "webm" }
+                }
+                ep = ee
+            }
+        } else if id.val == ID_SEGMENT {
+            info.box_tree.push("Segment @" + strconv.itoa(pos) + " (" + strconv.itoa(dend - pos) + "B)")
+            $sp := dstart
+            while sp < dend {
+                sid := read_vint_id(m, sp, dend) >>> (err) { <- }
+                ssz := read_vint_size(m, sid.next, dend) >>> (err) { <- }
+                sd := ssz.next
+                $se := dend
+                if !ssz.unknown {
+                    se = sd + ssz.val
+                    if se > dend || se < sd { se = dend }
+                }
+                if sid.val == ID_INFO {
+                    info.box_tree.push("  Info @" + strconv.itoa(sp) + " (" + strconv.itoa(se - sp) + "B)")
+                    $ip := sd
+                    while ip < se {
+                        iid := read_vint_id(m, ip, se) >>> (err) { <- }
+                        isz := read_vint_size(m, iid.next, se) >>> (err) { <- }
+                        id0 := isz.next
+                        ie := id0 + isz.val
+                        if isz.unknown || ie > se { <- }
+                        if iid.val == ID_TIMESTAMP_SCALE {
+                            v := read_ebml_uint(m, id0, isz.val)
+                            if v > 0 { ts_scale_ns = v }
+                        } else if iid.val == ID_DURATION {
+                            seg_dur_ticks = read_ebml_float(m, id0, isz.val)
+                        }
+                        ip = ie
+                    }
+                } else if sid.val == ID_TRACKS {
+                    info.box_tree.push("  Tracks @" + strconv.itoa(sp) + " (" + strconv.itoa(se - sp) + "B)")
+                    $tp := sd
+                    while tp < se {
+                        tid := read_vint_id(m, tp, se) >>> (err) { <- }
+                        tsz := read_vint_size(m, tid.next, se) >>> (err) { <- }
+                        td := tsz.next
+                        te := td + tsz.val
+                        if tsz.unknown || te > se { <- }
+                        if tid.val == ID_TRACK_ENTRY {
+                            parse_single_track(m, td, te, ts_scale_ns, $&info.streams, $&def_durs_ns)
+                        }
+                        tp = te
+                    }
+                } else if sid.val == ID_CLUSTER {
+                    cluster_count += 1
+                    $cluster_ts := 0
+                    $cp := sd
+                    while cp < se {
+                        cid := read_vint_id(m, cp, se) >>> (err) { <- }
+                        csz := read_vint_size(m, cid.next, se) >>> (err) { <- }
+                        cd := csz.next
+                        $ce := se
+                        if !csz.unknown {
+                            ce = cd + csz.val
+                            if ce > se || ce < cd { ce = se }
+                        }
+                        if cid.val == ID_CLUSTER_TS {
+                            cluster_ts = read_ebml_uint(m, cd, ce - cd)
+                        } else if cid.val == ID_SIMPLE_BLOCK {
+                            parse_block_payload(m, cd, ce, cluster_ts, true, false, 0, $&info.streams)
+                        } else if cid.val == ID_BLOCK_GROUP {
+                            $blk_start := -1
+                            $blk_end := -1
+                            $blk_dur := 0
+                            $has_ref := false
+                            $bp := cd
+                            while bp < ce {
+                                bid := read_vint_id(m, bp, ce) >>> (err) { <- }
+                                bsz := read_vint_size(m, bid.next, ce) >>> (err) { <- }
+                                bd := bsz.next
+                                be := bd + bsz.val
+                                if bsz.unknown || be > ce { <- }
+                                if bid.val == ID_BLOCK { blk_start = bd blk_end = be }
+                                else if bid.val == ID_BLOCK_DURATION { blk_dur = read_ebml_uint(m, bd, bsz.val) }
+                                else if bid.val == ID_REFERENCE_BLOCK { has_ref = true }
+                                bp = be
+                            }
+                            if blk_start >= 0 && blk_end > blk_start {
+                                parse_block_payload(m, blk_start, blk_end, cluster_ts, false, !has_ref, blk_dur, $&info.streams)
+                            }
+                        }
+                        cp = ce
+                    }
+                } else if sid.val == ID_CHAPTERS {
+                    $edp := sd
+                    while edp < se {
+                        edid := read_vint_id(m, edp, se) >>> (err) { <- }
+                        edsz := read_vint_size(m, edid.next, se) >>> (err) { <- }
+                        edd := edsz.next
+                        ede := edd + edsz.val
+                        if edsz.unknown || ede > se || ede < edd { <- }
+                        if edid.val == ID_EDITION_ENTRY {
+                            $atp := edd
+                            while atp < ede {
+                                atid := read_vint_id(m, atp, ede) >>> (err) { <- }
+                                atsz := read_vint_size(m, atid.next, ede) >>> (err) { <- }
+                                atd := atsz.next
+                                ate := atd + atsz.val
+                                if atsz.unknown || ate > ede || ate < atd { <- }
+                                if atid.val == ID_CHAPTER_ATOM {
+                                    $st_ms := 0
+                                    $title := ""
+                                    $fp := atd
+                                    while fp < ate {
+                                        fid := read_vint_id(m, fp, ate) >>> (err) { <- }
+                                        fsz := read_vint_size(m, fid.next, ate) >>> (err) { <- }
+                                        fd := fsz.next
+                                        fe := fd + fsz.val
+                                        if fsz.unknown || fe > ate || fe < fd { <- }
+                                        if fid.val == ID_CHAP_TIME_START {
+                                            st_ms = read_ebml_uint(m, fd, fsz.val) / 1000000
+                                        } else if fid.val == ID_CHAP_DISPLAY {
+                                            $dp := fd
+                                            while dp < fe {
+                                                did := read_vint_id(m, dp, fe) >>> (err) { <- }
+                                                dsz := read_vint_size(m, did.next, fe) >>> (err) { <- }
+                                                dd := dsz.next
+                                                de := dd + dsz.val
+                                                if dsz.unknown || de > fe || de < dd { <- }
+                                                if did.val == ID_CHAP_STRING && title.len == 0 {
+                                                    title = read_ebml_string(m, dd, dsz.val)
+                                                }
+                                                dp = de
+                                            }
+                                        }
+                                        fp = fe
+                                    }
+                                    info.chapters.push(media.ChapterEntry{start_ms: st_ms, title: title})
+                                }
+                                atp = ate
+                            }
+                        }
+                        edp = ede
+                    }
+                }
+                if ssz.unknown { <- }
+                sp = se
+            }
+        }
+        if sz.unknown { <- }
+        pos = dend
+    }
+    if cluster_count > 0 {
+        info.box_tree.push("  Clusters: " + strconv.itoa(cluster_count) + " total")
+    }
+
+    $max_dur_ms := int(seg_dur_ticks * f64(ts_scale_ns) / 1000000.0)
+    for i in 0:info.streams.len {
+        $def_ticks := 0
+        if i < def_durs_ns.len && def_durs_ns[i] > 0 && ts_scale_ns > 0 {
+            def_ticks = def_durs_ns[i] / ts_scale_ns
+        }
+        fill_missing_durations($&info.streams[i], def_ticks)
+        $had_b := info.streams[i].has_bframes
+        media.analyze_stream_stats($&info.streams[i])
+        if had_b { info.streams[i].has_bframes = true }
+        if info.streams[i].duration_ms > max_dur_ms { max_dur_ms = info.streams[i].duration_ms }
+        if info.streams[i].kind == media.TRACK_VIDEO {
+            if info.streams[i].is_vfr {
+                info.diagnostics.push(media.Diagnostic{
+                    severity: "info",
+                    code: "VFR_DETECTED",
+                    message: "Track #" + strconv.itoa(info.streams[i].id) + " uses variable frame rate (VFR)"
+                })
+            }
+            if info.streams[i].color.is_hdr() {
+                info.diagnostics.push(media.Diagnostic{
+                    severity: "info",
+                    code: "HDR_STREAM",
+                    message: "Track #" + strconv.itoa(info.streams[i].id) + " carries " + info.streams[i].color.summary()
+                })
+            }
+        }
+    }
+
+    info.duration_ms = max_dur_ms
+    if info.duration_ms > 0 && info.file_size > 0 {
+        info.bitrate_bps = rational.mul_div(info.file_size * 8, 1000, info.duration_ms) >>> (err) { << info }
+    }
+    << info
+}

@@ -1,0 +1,349 @@
+@"github.com/xulang-org/xum/graph/dsl"
+
+#encoding/xun
+#errors
+#os
+#strconv
+#strings
+ir #"github.com/xulang-org/xum/graph/ir"
+
+// Declarative `.xun` Media Pipeline DSL Loader.
+// Replaces cryptic FFmpeg `-filter_complex "[0:v]scale=...[a];[a]..."` one-liners
+// with structured, readable, git-diffable `.xun` pipeline specifications parsed
+// natively with Xu stdlib `#encoding/xun`.
+
+fn parse_f64_str(raw &string) f64 {
+    s := raw + ""
+    if s.len == 0 { << 0.0 }
+    $sign := 1.0
+    $i := 0
+    if (s[0] & 255) == 45 { sign = -1.0 i = 1 }
+    else if (s[0] & 255) == 43 { i = 1 }
+    $whole := 0.0
+    $frac := 0.0
+    $scale := 0.1
+    $in_frac := false
+    while i < s.len {
+        c := s[i] & 255
+        if c == 46 {
+            in_frac = true
+        } else if c >= 48 && c <= 57 {
+            d := f64(c - 48)
+            if !in_frac { whole = whole * 10.0 + d }
+            else { frac = frac + d * scale scale = scale * 0.1 }
+        }
+        i += 1
+    }
+    << sign * (whole + frac)
+}
+
+pub fn parse_bitrate_kbps(raw &string) int {
+    s := strings.to_lower(raw)
+    if s.len == 0 { << 0 }
+    last := s[s.len - 1] & 255
+    if last == 109 { // 'm'
+        sub := s[0:s.len - 1] + ""
+        << int(parse_f64_str(&sub) * 1000.0)
+    }
+    if last == 107 { // 'k'
+        sub := s[0:s.len - 1] + ""
+        << int(parse_f64_str(&sub))
+    }
+    << int(parse_f64_str(&s))
+}
+
+pub fn parse_resize_into(raw &string, spec $&ir.TranscodeSpec) int {
+    s := strings.to_lower(raw)
+    if s == "4k" || s == "2160p" {
+        spec.dst_width = 3840
+        spec.dst_height = 2160
+        << 0
+    }
+    if s == "1440p" || s == "2k" {
+        spec.dst_width = 2560
+        spec.dst_height = 1440
+        << 0
+    }
+    if s == "1080p" || s == "fhd" {
+        spec.dst_width = 1920
+        spec.dst_height = 1080
+        << 0
+    }
+    if s == "720p" || s == "hd" {
+        spec.dst_width = 1280
+        spec.dst_height = 720
+        << 0
+    }
+    if s == "480p" || s == "sd" {
+        spec.dst_width = 854
+        spec.dst_height = 480
+        << 0
+    }
+    $sep := -1
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 120 || c == 58 { sep = i <- }
+    }
+    if sep <= 0 || sep + 1 >= s.len {
+        >> errors.new("invalid resize value '" + s + "' (use 1080p, 720p, 4k, or WxH)")
+    }
+    ws := s[0:sep] + ""
+    hs := s[sep + 1:s.len] + ""
+    w := strconv.atoi(ws) >>>
+    h := strconv.atoi(hs) >>>
+    spec.dst_width = w
+    spec.dst_height = h
+    << 0
+}
+
+pub fn parse_crop_into(raw &string, spec $&ir.TranscodeSpec) int {
+    s := raw + ""
+    parts := strings.split(&s, ":")
+    if parts.len != 4 {
+        >> errors.new("invalid crop value '" + s + "' (expected X:Y:W:H)")
+    }
+    spec.has_crop = true
+    p0 := parts[0] + ""
+    p1 := parts[1] + ""
+    p2 := parts[2] + ""
+    p3 := parts[3] + ""
+    spec.crop_x = strconv.atoi(p0) >>>
+    spec.crop_y = strconv.atoi(p1) >>>
+    spec.crop_w = strconv.atoi(p2) >>>
+    spec.crop_h = strconv.atoi(p3) >>>
+    << 0
+}
+
+fn apply_encode_fields(doc &xun.Doc, node int, spec $&ir.TranscodeSpec) int {
+    if node < 0 || !doc.is_dict(node) { << 0 }
+
+    n := doc.get(node, "vcodec")
+    if n >= 0 {
+        v := doc.as_str(n)
+        spec.vcodec = strings.to_lower(&v)
+    }
+    n2 := doc.get(node, "codec")
+    if n2 >= 0 {
+        v := doc.as_str(n2)
+        spec.vcodec = strings.to_lower(&v)
+    }
+    nb := doc.get(node, "bitrate")
+    if nb >= 0 {
+        v := doc.as_str(nb)
+        spec.bitrate_kbps = parse_bitrate_kbps(&v)
+    }
+    nq := doc.get(node, "quality")
+    if nq >= 0 { spec.quality = doc.as_f64(nq) }
+    npr := doc.get(node, "preset")
+    if npr >= 0 { spec.av1_preset = doc.as_int(npr) }
+    ncrf := doc.get(node, "crf")
+    if ncrf >= 0 { spec.crf = doc.as_int(ncrf) }
+    ntpsnr := doc.get(node, "target_psnr")
+    if ntpsnr >= 0 { spec.target_psnr = doc.as_f64(ntpsnr) }
+    ntssim := doc.get(node, "target_ssim")
+    if ntssim >= 0 { spec.target_ssim = doc.as_f64(ntssim) }
+    nd := doc.get(node, "bit_depth")
+    if nd >= 0 { spec.bit_depth = doc.as_int(nd) }
+    ng := doc.get(node, "gop")
+    if ng >= 0 { spec.gop_size = doc.as_int(ng) }
+    nbf := doc.get(node, "bframes")
+    if nbf >= 0 { spec.allow_bframes = doc.as_bool(nbf) }
+    nca := doc.get(node, "copy_audio")
+    if nca >= 0 { spec.copy_audio = doc.as_bool(nca) }
+    nac := doc.get(node, "acodec")
+    if nac >= 0 {
+        v := doc.as_str(nac)
+        spec.acodec = strings.to_lower(&v)
+        if spec.acodec == "none" { spec.copy_audio = false }
+    }
+    nab := doc.get(node, "abitrate")
+    if nab >= 0 {
+        v := doc.as_str(nab)
+        spec.abitrate_kbps = parse_bitrate_kbps(&v)
+    }
+    nln := doc.get(node, "loudnorm")
+    if nln >= 0 { spec.loudnorm_lufs = doc.as_f64(nln) }
+    nh := doc.get(node, "hdr")
+    if nh >= 0 {
+        v := doc.as_str(nh)
+        hm := strings.to_lower(&v)
+        if hm == "sdr" { spec.hdr_mode = ir.HDR_SDR }
+        else if hm == "preserve" || hm == "hdr10" { spec.hdr_mode = ir.HDR_PRESERVE }
+        else { spec.hdr_mode = ir.HDR_AUTO }
+    }
+    nt := doc.get(node, "tonemap")
+    if nt >= 0 {
+        v := doc.as_str(nt)
+        tm := strings.to_lower(&v)
+        if tm == "aces" { spec.tonemap_method = ir.TONEMAP_ACES }
+        else if tm == "hable" { spec.tonemap_method = ir.TONEMAP_HABLE }
+        else if tm == "reinhard" { spec.tonemap_method = ir.TONEMAP_REINHARD }
+        else if tm == "none" { spec.tonemap_method = ir.TONEMAP_NONE }
+        else { spec.tonemap_method = ir.TONEMAP_BT2390 }
+    }
+    np := doc.get(node, "peak_nits")
+    if np >= 0 { spec.peak_nits = doc.as_f64(np) }
+    << 0
+}
+
+fn apply_filter_fields(doc &xun.Doc, node int, spec $&ir.TranscodeSpec) int {
+    if node < 0 || !doc.is_dict(node) { << 0 }
+
+    nr := doc.get(node, "resize")
+    if nr >= 0 {
+        v := doc.as_str(nr)
+        parse_resize_into(&v, spec) >>>
+    }
+    nrf := doc.get(node, "reframe")
+    if nrf >= 0 {
+        v := doc.as_str(nrf)
+        parse_resize_into(&v, spec) >>>
+        spec.reframe_mode = ir.REFRAME_BLUR
+    }
+    npad := doc.get(node, "pad")
+    if npad >= 0 {
+        v := doc.as_str(npad)
+        parse_resize_into(&v, spec) >>>
+        spec.reframe_mode = ir.REFRAME_PAD
+    }
+    nbb := doc.get(node, "bg_blur")
+    if nbb >= 0 {
+        spec.bg_blur_sigma = doc.as_f64(nbb)
+        if spec.bg_blur_sigma > 0.01 && spec.reframe_mode == ir.REFRAME_PAD {
+            spec.reframe_mode = ir.REFRAME_BLUR
+        }
+    }
+    nsf := doc.get(node, "scale_filter")
+    if nsf >= 0 {
+        v := doc.as_str(nsf)
+        sf := strings.to_lower(&v)
+        if sf == "bicubic" { spec.scale_filter = ir.SCALE_BICUBIC }
+        else if sf == "lanczos" { spec.scale_filter = ir.SCALE_LANCZOS }
+        else { spec.scale_filter = ir.SCALE_BILINEAR }
+    }
+    nc := doc.get(node, "crop")
+    if nc >= 0 {
+        v := doc.as_str(nc)
+        parse_crop_into(&v, spec) >>>
+    }
+    ne := doc.get(node, "exposure")
+    if ne >= 0 { spec.exposure = doc.as_f64(ne) }
+    nco := doc.get(node, "contrast")
+    if nco >= 0 { spec.contrast = doc.as_f64(nco) }
+    ns := doc.get(node, "saturation")
+    if ns >= 0 { spec.saturation = doc.as_f64(ns) }
+    ng := doc.get(node, "gamma")
+    if ng >= 0 { spec.gamma = doc.as_f64(ng) }
+    nsh := doc.get(node, "sharpen")
+    if nsh >= 0 { spec.sharpen = doc.as_f64(nsh) }
+    nbl := doc.get(node, "blur")
+    if nbl >= 0 { spec.blur = doc.as_f64(nbl) }
+    ndn := doc.get(node, "denoise")
+    if ndn >= 0 { spec.denoise = doc.as_f64(ndn) }
+    ngr := doc.get(node, "grain")
+    if ngr >= 0 { spec.grain = doc.as_f64(ngr) }
+    ntmp := doc.get(node, "temp")
+    if ntmp >= 0 { spec.wb_temp = doc.as_f64(ntmp) }
+    ntnt := doc.get(node, "tint")
+    if ntnt >= 0 { spec.wb_tint = doc.as_f64(ntnt) }
+    nrot := doc.get(node, "rotate")
+    if nrot >= 0 { spec.rotate_deg = doc.as_int(nrot) }
+    ntc := doc.get(node, "timecode")
+    if ntc >= 0 { spec.burn_timecode = doc.as_bool(ntc) }
+    nred := doc.get(node, "redact")
+    if nred >= 0 { spec.redact_spec = doc.as_str(nred) }
+    nfx := doc.get(node, "fx")
+    if nfx >= 0 { spec.fx_spec = doc.as_str(nfx) }
+    nfxs := doc.get(node, "fx_start")
+    if nfxs >= 0 { spec.fx_start = doc.as_f64(nfxs) }
+    nfxe := doc.get(node, "fx_end")
+    if nfxe >= 0 { spec.fx_end = doc.as_f64(nfxe) }
+    nv := doc.get(node, "vignette")
+    if nv >= 0 { spec.vignette = doc.as_f64(nv) }
+    nlut := doc.get(node, "lut")
+    if nlut >= 0 { spec.lut_path = doc.as_str(nlut) }
+    novp := doc.get(node, "overlay")
+    if novp >= 0 { spec.overlay_path = doc.as_str(novp) }
+    nsub := doc.get(node, "subtitle")
+    if nsub >= 0 { spec.subtitle_path = doc.as_str(nsub) }
+    nbs := doc.get(node, "burn_sub")
+    if nbs >= 0 { spec.subtitle_path = doc.as_str(nbs) }
+    nsfs := doc.get(node, "sub_font_size")
+    if nsfs >= 0 { spec.sub_font_size = doc.as_int(nsfs) }
+    nsmb := doc.get(node, "sub_margin_bottom")
+    if nsmb >= 0 { spec.sub_margin_bottom = doc.as_int(nsmb) }
+    nfh := doc.get(node, "flip_h")
+    if nfh >= 0 { spec.flip_h = doc.as_bool(nfh) }
+    nfv := doc.get(node, "flip_v")
+    if nfv >= 0 { spec.flip_v = doc.as_bool(nfv) }
+    nob := doc.get(node, "overlay_badge")
+    if nob >= 0 { spec.overlay_badge = doc.as_bool(nob) }
+    noo := doc.get(node, "overlay_opacity")
+    if noo >= 0 { spec.overlay_opacity = doc.as_f64(noo) }
+    nop := doc.get(node, "overlay_pos")
+    if nop >= 0 {
+        v := doc.as_str(nop)
+        parts := strings.split(&v, ":")
+        if parts.len == 2 {
+            ox := parts[0] + ""
+            oy := parts[1] + ""
+            spec.overlay_x = strconv.atoi(ox) >>>
+            spec.overlay_y = strconv.atoi(oy) >>>
+        }
+    }
+    << 0
+}
+
+fn apply_parallel_fields(doc &xun.Doc, node int, spec $&ir.TranscodeSpec) {
+    if node < 0 || !doc.is_dict(node) { << }
+    nj := doc.get(node, "jobs")
+    if nj >= 0 {
+        vs := doc.as_str(nj)
+        low := strings.to_lower(&vs)
+        if low == "auto" { spec.jobs = 0 } else { spec.jobs = doc.as_int(nj) }
+    }
+    ncg := doc.get(node, "chunk_gops")
+    if ncg >= 0 { spec.chunk_gops = doc.as_int(ncg) }
+    nres := doc.get(node, "resume")
+    if nres >= 0 { spec.resume = doc.as_bool(nres) }
+    nks := doc.get(node, "keep_state")
+    if nks >= 0 { spec.keep_state = doc.as_bool(nks) }
+}
+
+pub fn parse_xun_spec(src &string) ir.TranscodeSpec {
+    doc := xun.parse(src)
+    if !doc.ok() {
+        >> errors.new("xun pipeline syntax error (line " + strconv.itoa(doc.error_line()) + "): " + doc.error())
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        >> errors.new("xun pipeline: root document must be a dictionary")
+    }
+    $spec := ir.default_spec()
+
+    ni := doc.get(root, "input")
+    if ni >= 0 { spec.input_path = doc.as_str(ni) }
+    no := doc.get(root, "output")
+    if no >= 0 { spec.output_path = doc.as_str(no) }
+    nf := doc.get(root, "format")
+    if nf >= 0 { spec.output_format = doc.as_str(nf) }
+
+    // Support both flat top-level keys and cleanly grouped `encode:` / `filters:` / `parallel:` sections
+    apply_encode_fields(&doc, root, $&spec) >>>
+    apply_filter_fields(&doc, root, $&spec) >>>
+    apply_parallel_fields(&doc, root, $&spec)
+
+    enc_node := doc.get(root, "encode")
+    if enc_node >= 0 { apply_encode_fields(&doc, enc_node, $&spec) >>> }
+    flt_node := doc.get(root, "filters")
+    if flt_node >= 0 { apply_filter_fields(&doc, flt_node, $&spec) >>> }
+    par_node := doc.get(root, "parallel")
+    if par_node >= 0 { apply_parallel_fields(&doc, par_node, $&spec) }
+
+    << spec
+}
+
+pub fn load_xun_file(path string) ir.TranscodeSpec {
+    raw := os.read(path + "") >>>
+    << parse_xun_spec(&raw) >>>
+}

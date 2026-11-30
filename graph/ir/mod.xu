@@ -1,0 +1,215 @@
+@"github.com/xulang-org/xum/graph/ir"
+
+// Declarative MediaGraph IR for xum's GPU-First Zero-Copy Graph Compiler.
+
+pub const SCALE_BILINEAR = 0
+pub const SCALE_BICUBIC = 1
+pub const SCALE_LANCZOS = 2
+
+pub const TONEMAP_NONE = 0
+pub const TONEMAP_BT2390 = 1
+pub const TONEMAP_ACES = 2
+pub const TONEMAP_HABLE = 3
+pub const TONEMAP_REINHARD = 4
+
+pub const HDR_AUTO = 0     // Preserve HDR on 10-bit HEVC; auto-tonemap HDR->BT.709 on 8-bit/H.264
+pub const HDR_SDR = 1      // Force SDR BT.709 output (auto-inserts tonemap if input is HDR)
+pub const HDR_PRESERVE = 2 // Preserve HDR10/HLG (requires 10-bit HEVC)
+
+pub const REFRAME_NONE = 0 // Standard stretch/aspect resize
+pub const REFRAME_PAD = 1  // Aspect-fit letterbox/pillarbox with solid black bars
+pub const REFRAME_BLUR = 2 // Aspect-fit foreground over zoomed 13-tap GPU bokeh blurred background (1 pass!)
+
+pub fn scale_filter_name(f int) string {
+    if f == SCALE_BICUBIC { << "bicubic" }
+    if f == SCALE_LANCZOS { << "lanczos" }
+    << "bilinear"
+}
+
+pub fn tonemap_name(m int) string {
+    if m == TONEMAP_BT2390 { << "bt2390" }
+    if m == TONEMAP_ACES { << "aces" }
+    if m == TONEMAP_HABLE { << "hable" }
+    if m == TONEMAP_REINHARD { << "reinhard" }
+    << "none"
+}
+
+// High-level user transcode & filter request compiled into a fused GPU pipeline.
+pub struct TranscodeSpec {
+    pub input_path string
+    pub output_path string
+    pub output_format string  // "" (auto) | "mp4" | "mkv"
+    pub backend string        // "auto" | "apple" | "portable"
+    pub hw_enc string         // "auto" | "on" | "off" | "force"
+
+    // Video encode target
+    pub vcodec string         // "hevc" | "h264" | "av1"
+    pub bitrate_kbps int      // <=0 uses quality/crf or default
+    pub quality f64           // 0.0 = use bitrate; 0.01..1.0 = hardware VBR quality
+    pub bit_depth int         // 0 (auto) | 8 | 10
+    pub allow_bframes bool
+    pub gop_size int          // <=0 = auto (60)
+    pub hdr_mode int          // HDR_AUTO | HDR_SDR | HDR_PRESERVE
+    pub copy_audio bool       // true by default (lossless audio passthrough)
+    pub acodec string         // "copy" | "opus" | "none"
+    pub abitrate_kbps int     // Audio bitrate in kbps when transcoding (default 128)
+    pub loudnorm_lufs f64     // <0.0 enables EBU R128 loudness normalization (e.g. -14.0 LUFS)
+    pub av1_preset int        // SVT-AV1 preset 0..13 (default 8)
+    pub crf int               // AV1 CRF 1..63 (default 32)
+    pub target_psnr f64       // >0: scene-adaptive per-chunk CRF binary search to meet target PSNR (dB)
+    pub target_ssim f64       // >0: scene-adaptive per-chunk CRF binary search to meet target SSIM (0..1)
+
+    // Filter pipeline parameters (all fused into 1 Metal Compute Pass!)
+    pub has_crop bool
+    pub crop_x int
+    pub crop_y int
+    pub crop_w int
+    pub crop_h int
+
+    pub dst_width int         // 0 = keep input (or crop) width; -1 = auto aspect
+    pub dst_height int        // 0 = keep input (or crop) height; -1 = auto aspect
+    pub scale_filter int      // SCALE_BILINEAR | SCALE_BICUBIC | SCALE_LANCZOS
+    pub reframe_mode int      // REFRAME_NONE | REFRAME_PAD | REFRAME_BLUR
+    pub bg_blur_sigma f64     // Background bokeh blur radius in px for REFRAME_BLUR (default 18.0)
+
+    pub tonemap_method int    // TONEMAP_NONE (auto) | BT2390 | ACES | HABLE | REINHARD
+    pub peak_nits f64         // <=0 = auto from MaxCLL/MDCV or 1000.0
+
+    pub exposure f64          // EV stops (0.0 = neutral)
+    pub contrast f64          // 1.0 = neutral
+    pub saturation f64        // 1.0 = neutral
+    pub gamma f64             // 1.0 = neutral
+    pub sharpen f64           // 0.0 = off, 0.0..1.0 = CAS sharpen
+    pub blur f64              // 0.0 = off, >0.0 = 9-tap Gaussian blur radius (px)
+    pub denoise f64           // 0.0 = off, 0.0..1.0 = GPU 5x5 edge-preserving bilateral denoise
+    pub grain f64             // 0.0 = off, 0.0..1.0 = animated organic film grain
+    pub wb_temp f64           // -1.0..+1.0 = white-balance color temperature (cool <-> warm)
+    pub wb_tint f64           // -1.0..+1.0 = white-balance green <-> magenta tint
+    pub vignette f64          // 0.0 = off, 0.0..1.0 = vignette strength
+    pub lut_path string       // Optional Adobe `.cube` 3D LUT file (hardware MTLTexture3D)
+    pub lut_rgba32f []f32     // Optional direct in-memory RGBA32F 3D LUT (bypasses .cube disk write/parse!)
+    pub lut_size int          // Dimension of lut_rgba32f (e.g. 17 or 33)
+    pub audio_energy []f32    // Optional per-frame normalized RMS energy curve [0..1] for audio-reactive GPU VFX
+    pub audio_bass []f32      // Optional per-frame normalized bass kick curve [0..1] for audio-reactive GPU VFX
+    pub rotate_deg int        // 0 | 90 | 180 | 270 (clockwise GPU rotation)
+    pub rotate_rad f64        // arbitrary clockwise GPU rotation in radians (0.0 = off)
+    pub burn_timecode bool    // Burn broadcast SMPTE HH:MM:SS:FF timecode HUD directly in GPU shader
+    pub redact_spec string    // Multi-zone GPU privacy redaction: "mosaic:x:y:w:h,blur:x:y:w:h,solid:x:y:w:h"
+    pub fx_spec string        // Stackable zero-copy GPU VFX chain or preset (e.g. "bloom:0.7,chromatic:0.5,letterbox:2.39")
+    pub fx_start f64          // Optional VFX activation start time in seconds (<=0 active from start)
+    pub fx_end f64            // Optional VFX deactivation end time in seconds (<=0 active until end)
+    pub fx_fade f64           // Smooth fade-in/out duration for time-windowed VFX (default 0.25s)
+    pub flip_h bool
+    pub flip_v bool
+
+    // Optional GPU RGBA watermark / overlay box or PNG image
+    pub overlay_path string
+    pub overlay_badge bool    // Built-in vector-crisp test/brand badge overlay without external file
+    pub overlay_x int
+    pub overlay_y int
+    pub overlay_w int
+    pub overlay_h int
+    pub overlay_opacity f64
+
+    // M4/M26: Optional SRT/WebVTT or inline rich CoreText GPU cues (karaoke/banner/CJK, 100% 0-copy!)
+    pub subtitle_path string
+    pub sub_cues_start []int
+    pub sub_cues_end []int
+    pub sub_cues_text []string
+    pub sub_font_size int     // <=0 = auto by resolution
+    pub sub_margin_bottom int // <=0 = auto (dst_h / 18)
+
+    // M2: Native M:N Multi-Core GOP-Parallel & Resumable Checkpointing
+    pub jobs int              // 1 = single pipeline; 0 = auto; >1 = N concurrent M:N chunk workers
+    pub jobs_explicit bool    // true when user explicitly passed -j / --jobs
+    pub chunk_gops int        // GOPs per chunk (<=0 = auto balanced)
+    pub resume bool           // Skip already-completed chunks in .xum-state
+    pub keep_state bool       // Retain .xum-state directory after completion (useful for testing/resume)
+    pub trim_start_ms int     // >0 = single-pass trim start offset in ms (avoids double-encode)
+    pub trim_duration_ms int  // >0 = single-pass trim duration in ms
+    pub encoder_opts string   // Optional `;`-separated libavcodec options (e.g. "profile=high;level=4.0;refs=3")
+}
+
+pub fn default_spec() TranscodeSpec {
+    << TranscodeSpec{
+        input_path: "",
+        output_path: "",
+        output_format: "",
+        backend: "auto",
+        hw_enc: "auto",
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        quality: 0.65,
+        bit_depth: 0,
+        allow_bframes: true,
+        gop_size: 60,
+        hdr_mode: HDR_AUTO,
+        copy_audio: true,
+        acodec: "copy",
+        abitrate_kbps: 128,
+        loudnorm_lufs: 0.0,
+        av1_preset: 8,
+        crf: 32,
+        target_psnr: 0.0,
+        target_ssim: 0.0,
+        has_crop: false,
+        crop_x: 0,
+        crop_y: 0,
+        crop_w: 0,
+        crop_h: 0,
+        dst_width: 0,
+        dst_height: 0,
+        scale_filter: SCALE_BILINEAR,
+        reframe_mode: REFRAME_NONE,
+        bg_blur_sigma: 18.0,
+        tonemap_method: TONEMAP_BT2390,
+        peak_nits: 0.0,
+        exposure: 0.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        gamma: 1.0,
+        sharpen: 0.0,
+        blur: 0.0,
+        denoise: 0.0,
+        grain: 0.0,
+        wb_temp: 0.0,
+        wb_tint: 0.0,
+        vignette: 0.0,
+        lut_path: "",
+        lut_rgba32f: []f32{},
+        lut_size: 0,
+        audio_energy: []f32{},
+        audio_bass: []f32{},
+        rotate_deg: 0,
+        rotate_rad: 0.0,
+        burn_timecode: false,
+        redact_spec: "",
+        fx_spec: "",
+        fx_start: 0.0,
+        fx_end: 0.0,
+        fx_fade: 0.25,
+        flip_h: false,
+        flip_v: false,
+        overlay_path: "",
+        overlay_badge: false,
+        overlay_x: 32,
+        overlay_y: 32,
+        overlay_w: 0,
+        overlay_h: 0,
+        overlay_opacity: 0.85,
+        subtitle_path: "",
+        sub_cues_start: []int{},
+        sub_cues_end: []int{},
+        sub_cues_text: []string{},
+        sub_font_size: 0,
+        sub_margin_bottom: 0,
+        jobs: 1,
+        jobs_explicit: false,
+        chunk_gops: 0,
+        resume: false,
+        keep_state: false,
+        trim_start_ms: 0,
+        trim_duration_ms: 0,
+        encoder_opts: ""
+    }
+}

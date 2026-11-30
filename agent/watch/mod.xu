@@ -1,0 +1,1394 @@
+@"github.com/xulang-org/xum/agent/watch"
+
+#encoding/base64
+#encoding/json
+#errors
+#ffi
+#image
+#image/png
+#math
+#os
+#os/mmap
+#simd
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+hw #"github.com/xulang-org/xum/codec/hw"
+metrics #"github.com/xulang-org/xum/metrics"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+visual #"github.com/xulang-org/xum/preview/visual"
+vision #"github.com/xulang-org/xum/graph/vision"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Multimodal Layered Media Reader (`run_watch`) & Cross-Modal Timeline Search (`run_find`).
+
+pub struct WatchOptions {
+    pub input_path string
+    pub sheet_path string
+    pub start_sec f64
+    pub end_sec f64
+    pub cols int
+    pub rows int
+    pub tile_w int
+    pub sub_path string
+    pub include_base64 bool
+    pub smart bool
+    pub max_tiles int
+}
+
+pub fn default_watch_options() WatchOptions {
+    << WatchOptions{
+        input_path: "",
+        sheet_path: "",
+        start_sec: 0.0,
+        end_sec: 0.0,
+        cols: 4,
+        rows: 3,
+        tile_w: 320,
+        sub_path: "",
+        include_base64: false,
+        smart: false,
+        max_tiles: 0
+    }
+}
+
+pub struct WatchReport {
+    pub input_path string
+    pub width int
+    pub height int
+    pub fps f64
+    pub duration_sec f64
+    pub vcodec string
+    pub acodec string
+    pub lufs f64
+    pub true_peak_dbtp f64
+    pub start_sec f64
+    pub end_sec f64
+    pub scenes []metrics.SceneSpan
+    pub silences []loudness.SilenceSpan
+    pub cues []subtitle.SubtitleCue
+    pub sheet visual.TimestampedSheetReport
+    pub sheet_base64 string
+    pub sampling_mode string
+    pub elapsed_ms f64
+}
+
+pub struct FindOptions {
+    pub input_path string
+    pub query string
+    pub event_kind string
+    pub sub_path string
+    pub ref_image_path string
+    pub threshold f64
+    pub export_edl string
+    pub max_hits int
+}
+
+pub fn default_find_options() FindOptions {
+    << FindOptions{
+        input_path: "",
+        query: "",
+        event_kind: "",
+        sub_path: "",
+        ref_image_path: "",
+        threshold: 0.75,
+        export_edl: "",
+        max_hits: 50
+    }
+}
+
+pub struct FindHit {
+    pub start_sec f64
+    pub end_sec f64
+    pub score f64
+    pub source string
+    pub label string
+}
+
+pub struct FindReport {
+    pub input_path string
+    pub total_hits int
+    pub hits []FindHit
+    pub edl_path string
+    pub elapsed_ms f64
+}
+
+fn close_map_w(m $&mmap.Mapping) {
+    m.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn rm_quiet_w(p string) {
+    os.remove(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn empty_sheet_report(input_path string) visual.TimestampedSheetReport {
+    << visual.TimestampedSheetReport{
+        input_path: input_path + "",
+        output_path: "",
+        start_sec: 0.0,
+        end_sec: 0.0,
+        cols: 0,
+        rows: 0,
+        tile_w: 0,
+        tile_h: 0,
+        width: 0,
+        height: 0,
+        tiles: []visual.SheetTileInfo{},
+        output_bytes: 0,
+        elapsed_ms: 0.0
+    }
+}
+
+fn try_loudness_watch(path string) loudness.LoudnessReport {
+    << loudness.analyze_file_loudness(path + "") >>> (err) {
+        _ := err.msg()
+        << loudness.LoudnessReport{
+            path: "",
+            sample_rate: 0,
+            channels: 0,
+            duration_sec: 0.0,
+            integrated_lufs: -70.0,
+            lra_lu: 0.0,
+            sample_peak_dbfs: -120.0,
+            true_peak_dbtp: -120.0,
+            elapsed_ms: 0.0
+        }
+    }
+}
+
+fn try_scenes_watch(path string, eff_start f64, eff_end f64, filter_range bool) []metrics.SceneSpan {
+    rep := metrics.detect_scenes(path + "", 0.28, 0.5, 0, "") >>> (err) {
+        _ := err.msg()
+        << []metrics.SceneSpan{}
+    }
+    $out := []metrics.SceneSpan{}
+    out.reserve(rep.scenes.len)
+    for i in 0:rep.scenes.len {
+        s := &rep.scenes[i]
+        if filter_range && (s.end_sec < eff_start || s.start_sec > eff_end) { -> }
+        out.push(metrics.SceneSpan{
+            id: s.id,
+            start_frame: s.start_frame,
+            end_frame: s.end_frame,
+            start_sec: s.start_sec,
+            end_sec: s.end_sec,
+            score: s.score,
+            thumb_path: s.thumb_path + ""
+        })
+    }
+    << out
+}
+
+fn try_silences_watch(path string, thresh_db f64, min_sec f64, eff_start f64, eff_end f64, filter_range bool) []loudness.SilenceSpan {
+    rep := loudness.detect_silence_file(path + "", thresh_db, min_sec) >>> (err) {
+        _ := err.msg()
+        << []loudness.SilenceSpan{}
+    }
+    $out := []loudness.SilenceSpan{}
+    out.reserve(rep.spans.len)
+    for i in 0:rep.spans.len {
+        sp := &rep.spans[i]
+        if filter_range && (sp.end_sec < eff_start || sp.start_sec > eff_end) { -> }
+        out.push(loudness.SilenceSpan{
+            start_sec: sp.start_sec,
+            end_sec: sp.end_sec,
+            duration_sec: sp.duration_sec
+        })
+    }
+    << out
+}
+
+fn parse_sub_cues_safe(sub_path string) []subtitle.SubtitleCue {
+    if sub_path.len == 0 { << []subtitle.SubtitleCue{} }
+    raw := os.read(sub_path + "") >>> (err) {
+        _ := err.msg()
+        << []subtitle.SubtitleCue{}
+    }
+    low := strings.to_lower(&sub_path)
+    if strings.has_suffix(&low, ".ass") || strings.has_suffix(&low, ".ssa") || strings.contains(&raw, "[Events]") {
+        << subtitle.parse_ass_subtitles(&raw)
+    }
+    << subtitle.parse_subtitles(&raw)
+}
+
+fn try_subtitles_watch(sub_path string, eff_start f64, eff_end f64, filter_range bool) []subtitle.SubtitleCue {
+    cues := parse_sub_cues_safe(sub_path + "")
+    if !filter_range { << cues }
+    $out := []subtitle.SubtitleCue{}
+    for i in 0:cues.len {
+        c := &cues[i]
+        s_sec := f64(c.start_ms) / 1000.0
+        e_sec := f64(c.end_ms) / 1000.0
+        if e_sec >= eff_start && s_sec <= eff_end {
+            out.push(subtitle.SubtitleCue{
+                start_ms: c.start_ms,
+                end_ms: c.end_ms,
+                text: c.text + ""
+            })
+        }
+    }
+    << out
+}
+
+fn try_sheet_watch(input_path string, out_png string, start_sec f64, end_sec f64, cols int, rows int, tile_w int) visual.TimestampedSheetReport {
+    << visual.generate_timestamped_sheet(input_path + "", out_png + "", start_sec, end_sec, cols, rows, tile_w) >>> (err) {
+        _ := err.msg()
+        << empty_sheet_report(input_path + "")
+    }
+}
+
+fn try_sheet_at_times_watch(input_path string, out_png string, times_sec &[]f64, cols int, tile_w int) visual.TimestampedSheetReport {
+    << visual.generate_timestamped_sheet_at_times(input_path + "", out_png + "", times_sec, cols, tile_w) >>> (err) {
+        _ := err.msg()
+        << empty_sheet_report(input_path + "")
+    }
+}
+
+fn sort_f64_asc_w(vals $&[]f64) {
+    n := vals.len
+    $i := 1
+    while i < n {
+        cur := vals[i]
+        $j := i - 1
+        while j >= 0 && vals[j] > cur {
+            j1 := j + 1
+            vals[j1] = vals[j]
+            j -= 1
+        }
+        jp := j + 1
+        vals[jp] = cur
+        i += 1
+    }
+}
+
+fn push_cand_in_range(cands $&[]f64, t f64, lo f64, hi f64) {
+    if t < lo - 0.001 || t > hi + 0.001 { << }
+    $ct := t
+    if ct < lo { ct = lo }
+    if ct > hi { ct = hi }
+    cands.push(ct)
+}
+
+fn select_smart_timestamps(
+    eff_start f64,
+    eff_end f64,
+    scenes &[]metrics.SceneSpan,
+    silences &[]loudness.SilenceSpan,
+    cues &[]subtitle.SubtitleCue,
+    budget int,
+    has_audio bool
+) []f64 {
+    $eff_b := budget
+    if eff_b < 1 { eff_b = 1 }
+    $span := eff_end - eff_start
+    if span < 0.0 { span = 0.0 }
+
+    $cands := []f64{}
+    for i in 0:scenes.len {
+        s := &scenes[i]
+        push_cand_in_range($&cands, s.start_sec, eff_start, eff_end)
+        push_cand_in_range($&cands, s.end_sec, eff_start, eff_end)
+        push_cand_in_range($&cands, (s.start_sec + s.end_sec) * 0.5, eff_start, eff_end)
+    }
+
+    if has_audio && span > 0.0 {
+        $sil_starts := []f64{}
+        $sil_ends := []f64{}
+        for i in 0:silences.len {
+            sp := &silences[i]
+            if sp.end_sec > eff_start && sp.start_sec < eff_end {
+                $ss := sp.start_sec
+                $se := sp.end_sec
+                if ss < eff_start { ss = eff_start }
+                if se > eff_end { se = eff_end }
+                if se > ss {
+                    sil_starts.push(ss)
+                    sil_ends.push(se)
+                }
+            }
+        }
+        // Sort silence intervals by start_sec
+        $si := 1
+        while si < sil_starts.len {
+            cs := sil_starts[si]
+            ce := sil_ends[si]
+            $sj := si - 1
+            while sj >= 0 && sil_starts[sj] > cs {
+                sj1 := sj + 1
+                sil_starts[sj1] = sil_starts[sj]
+                sil_ends[sj1] = sil_ends[sj]
+                sj -= 1
+            }
+            sjp := sj + 1
+            sil_starts[sjp] = cs
+            sil_ends[sjp] = ce
+            si += 1
+        }
+        $cur := eff_start
+        for i in 0:sil_starts.len {
+            ss := sil_starts[i]
+            se := sil_ends[i]
+            if ss - cur >= 0.1 {
+                push_cand_in_range($&cands, (cur + ss) * 0.5, eff_start, eff_end)
+            }
+            if se > cur { cur = se }
+        }
+        if eff_end - cur >= 0.1 {
+            push_cand_in_range($&cands, (cur + eff_end) * 0.5, eff_start, eff_end)
+        }
+    }
+
+    for i in 0:cues.len {
+        c := &cues[i]
+        mid := (f64(c.start_ms) + f64(c.end_ms)) / 2000.0
+        push_cand_in_range($&cands, mid, eff_start, eff_end)
+    }
+
+    sort_f64_asc_w($&cands)
+    $min_gap := span / f64(eff_b * 2)
+    if min_gap < 0.25 { min_gap = 0.25 }
+
+    $kept := []f64{}
+    for i in 0:cands.len {
+        t := cands[i]
+        if kept.len == 0 {
+            kept.push(t)
+        } else if t - kept[kept.len - 1] >= min_gap {
+            kept.push(t)
+        }
+    }
+
+    if kept.len > eff_b {
+        $sampled := []f64{}
+        sampled.reserve(eff_b)
+        if eff_b == 1 {
+            sampled.push(kept[kept.len / 2])
+        } else {
+            denom := eff_b - 1
+            for i in 0:eff_b {
+                $idx := 0
+                if denom > 0 { idx = (i * (kept.len - 1)) / denom }
+                sampled.push(kept[idx])
+            }
+        }
+        << sampled
+    }
+
+    if span <= 0.000001 {
+        if kept.len == 0 { kept.push(eff_start) }
+        << kept
+    }
+
+    while kept.len < eff_b {
+        $best_len := -1.0
+        $best_mid := eff_start
+        if kept.len == 0 {
+            best_len = eff_end - eff_start
+            best_mid = (eff_start + eff_end) * 0.5
+        } else {
+            d0 := kept[0] - eff_start
+            if d0 > best_len {
+                best_len = d0
+                best_mid = (eff_start + kept[0]) * 0.5
+            }
+            for i in 0:(kept.len - 1) {
+                di := kept[i + 1] - kept[i]
+                if di > best_len {
+                    best_len = di
+                    best_mid = (kept[i] + kept[i + 1]) * 0.5
+                }
+            }
+            dl := eff_end - kept[kept.len - 1]
+            if dl > best_len {
+                best_len = dl
+                best_mid = (kept[kept.len - 1] + eff_end) * 0.5
+            }
+        }
+        if best_len <= 0.000001 { <- }
+        kept.push(best_mid)
+        sort_f64_asc_w($&kept)
+    }
+
+    << kept
+}
+
+fn try_read_file_watch(path string) string {
+    << os.read(path + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+pub fn run_watch(opts &WatchOptions) WatchReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum watch: requires <input>")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_w($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_w($&m)
+
+    $vidx := -1
+    $aidx := -1
+    for i in 0:info.streams.len {
+        st := &info.streams[i]
+        if st.kind == media.TRACK_VIDEO && st.samples.len > 0 && vidx < 0 {
+            vidx = i
+        } else if st.kind == media.TRACK_AUDIO && st.samples.len > 0 && aidx < 0 {
+            aidx = i
+        }
+    }
+
+    $w := 0
+    $h := 0
+    $fps_val := 0.0
+    $vcodec := "none"
+    $acodec := "none"
+    $dur_sec := 0.0
+    if info.duration_ms > 0 { dur_sec = f64(info.duration_ms) / 1000.0 }
+
+    if vidx >= 0 {
+        vs := &info.streams[vidx]
+        w = vs.width
+        h = vs.height
+        fps_val = vs.fps.to_f64()
+        if fps_val <= 0.5 { fps_val = 30.0 }
+        vcodec = media.codec_name(vs.codec)
+        if dur_sec <= 0.0 {
+            if vs.duration_ms > 0 {
+                dur_sec = f64(vs.duration_ms) / 1000.0
+            } else if vs.samples.len > 0 {
+                dur_sec = f64(vs.samples.len) / fps_val
+            }
+        }
+    }
+    if aidx >= 0 {
+        au := &info.streams[aidx]
+        acodec = media.codec_name(au.codec)
+        if dur_sec <= 0.0 && au.duration_ms > 0 {
+            dur_sec = f64(au.duration_ms) / 1000.0
+        }
+    }
+
+    $lufs := -70.0
+    $tp_dbtp := -120.0
+    if aidx >= 0 {
+        lrep := try_loudness_watch(opts.input_path + "")
+        if lrep.sample_rate > 0 {
+            lufs = lrep.integrated_lufs
+            tp_dbtp = lrep.true_peak_dbtp
+            if dur_sec <= 0.0 && lrep.duration_sec > 0.0 {
+                dur_sec = lrep.duration_sec
+            }
+        }
+    }
+
+    $eff_start := opts.start_sec
+    if eff_start < 0.0 { eff_start = 0.0 }
+    if dur_sec > 0.0 && eff_start > dur_sec { eff_start = dur_sec }
+    $eff_end := opts.end_sec
+    if eff_end <= 0.0 || (dur_sec > 0.0 && eff_end > dur_sec) { eff_end = dur_sec }
+    if eff_end < eff_start { eff_end = eff_start }
+    filter_range := (opts.start_sec > 0.0 || opts.end_sec > 0.0) && dur_sec > 0.0
+
+    $scenes := []metrics.SceneSpan{}
+    if vidx >= 0 {
+        scenes = try_scenes_watch(opts.input_path + "", eff_start, eff_end, filter_range)
+    }
+
+    $silences := []loudness.SilenceSpan{}
+    if aidx >= 0 {
+        silences = try_silences_watch(opts.input_path + "", -35.0, 0.5, eff_start, eff_end, filter_range)
+    }
+
+    cues := try_subtitles_watch(opts.sub_path + "", eff_start, eff_end, filter_range)
+
+    $sampling_mode := "uniform"
+    if opts.smart { sampling_mode = "smart" }
+
+    $sheet := empty_sheet_report(opts.input_path + "")
+    $sheet_b64 := ""
+    if vidx >= 0 && (opts.sheet_path.len > 0 || opts.include_base64) {
+        $target_png := opts.sheet_path + ""
+        $is_temp := false
+        if target_png.len == 0 {
+            is_temp = true
+            target_png = platform.join_path(platform.temp_dir(), "xum_watch_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(now_ns() & 2147483647) + ".png")
+        }
+        if opts.smart {
+            $eff_cols := opts.cols
+            if eff_cols <= 0 { eff_cols = 4 }
+            $eff_rows := opts.rows
+            if eff_rows <= 0 { eff_rows = 3 }
+            $budget := eff_cols * eff_rows
+            if opts.max_tiles > 0 { budget = opts.max_tiles }
+            if budget < 1 { budget = 1 }
+            smart_times := select_smart_timestamps(eff_start, eff_end, &scenes, &silences, &cues, budget, aidx >= 0)
+            sheet = try_sheet_at_times_watch(opts.input_path + "", target_png + "", &smart_times, eff_cols, opts.tile_w)
+        } else {
+            sheet = try_sheet_watch(opts.input_path + "", target_png + "", opts.start_sec, opts.end_sec, opts.cols, opts.rows, opts.tile_w)
+        }
+        if sheet.output_bytes > 0 && opts.include_base64 {
+            raw_png := try_read_file_watch(target_png + "")
+            if raw_png.len > 0 {
+                sheet_b64 = base64.encode_to_string(raw_png)
+            }
+        }
+        if is_temp {
+            rm_quiet_w(target_png + "")
+            sheet.output_path = ""
+        }
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << WatchReport{
+        input_path: opts.input_path + "",
+        width: w,
+        height: h,
+        fps: fps_val,
+        duration_sec: dur_sec,
+        vcodec: vcodec,
+        acodec: acodec,
+        lufs: lufs,
+        true_peak_dbtp: tp_dbtp,
+        start_sec: eff_start,
+        end_sec: eff_end,
+        scenes: scenes,
+        silences: silences,
+        cues: cues,
+        sheet: sheet,
+        sheet_base64: sheet_b64,
+        sampling_mode: sampling_mode,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn format_watch_json(rep &WatchReport) string {
+    $out := "{\"metadata\":{\"input_path\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"width\":" + strconv.itoa(rep.width) +
+        ",\"height\":" + strconv.itoa(rep.height) +
+        ",\"fps\":" + cfmt.format_f2(rep.fps) +
+        ",\"duration_sec\":" + cfmt.format_f4(rep.duration_sec) +
+        ",\"vcodec\":" + cfmt.json_escape(&rep.vcodec) +
+        ",\"acodec\":" + cfmt.json_escape(&rep.acodec) +
+        ",\"start_sec\":" + cfmt.format_f4(rep.start_sec) +
+        ",\"end_sec\":" + cfmt.format_f4(rep.end_sec) + "}"
+
+    out = out + ",\"audio\":{\"lufs\":" + cfmt.format_f2(rep.lufs) +
+        ",\"true_peak_dbtp\":" + cfmt.format_f2(rep.true_peak_dbtp) + "}"
+
+    out = out + ",\"scenes\":["
+    for i in 0:rep.scenes.len {
+        s := &rep.scenes[i]
+        if i > 0 { out = out + "," }
+        out = out + "{\"id\":" + strconv.itoa(s.id) +
+            ",\"start_frame\":" + strconv.itoa(s.start_frame) +
+            ",\"end_frame\":" + strconv.itoa(s.end_frame) +
+            ",\"start_sec\":" + cfmt.format_f4(s.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f4(s.end_sec) +
+            ",\"score\":" + cfmt.format_f4(s.score) + "}"
+    }
+    out = out + "]"
+
+    out = out + ",\"silences\":["
+    for i in 0:rep.silences.len {
+        sp := &rep.silences[i]
+        if i > 0 { out = out + "," }
+        out = out + "{\"start_sec\":" + cfmt.format_f4(sp.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f4(sp.end_sec) +
+            ",\"duration_sec\":" + cfmt.format_f4(sp.duration_sec) + "}"
+    }
+    out = out + "]"
+
+    out = out + ",\"transcript_cues\":["
+    for i in 0:rep.cues.len {
+        c := &rep.cues[i]
+        if i > 0 { out = out + "," }
+        out = out + "{\"start_ms\":" + strconv.itoa(c.start_ms) +
+            ",\"end_ms\":" + strconv.itoa(c.end_ms) +
+            ",\"start_sec\":" + cfmt.format_f4(f64(c.start_ms) / 1000.0) +
+            ",\"end_sec\":" + cfmt.format_f4(f64(c.end_ms) / 1000.0) +
+            ",\"text\":" + cfmt.json_escape(&c.text) + "}"
+    }
+    out = out + "]"
+
+    sh := &rep.sheet
+    out = out + ",\"sheet\":{\"output_path\":" + cfmt.json_escape(&sh.output_path) +
+        ",\"start_sec\":" + cfmt.format_f4(sh.start_sec) +
+        ",\"end_sec\":" + cfmt.format_f4(sh.end_sec) +
+        ",\"cols\":" + strconv.itoa(sh.cols) +
+        ",\"rows\":" + strconv.itoa(sh.rows) +
+        ",\"tile_w\":" + strconv.itoa(sh.tile_w) +
+        ",\"tile_h\":" + strconv.itoa(sh.tile_h) +
+        ",\"width\":" + strconv.itoa(sh.width) +
+        ",\"height\":" + strconv.itoa(sh.height) +
+        ",\"output_bytes\":" + strconv.itoa(sh.output_bytes) +
+        ",\"tiles\":["
+    for i in 0:sh.tiles.len {
+        t := &sh.tiles[i]
+        if i > 0 { out = out + "," }
+        out = out + "{\"index\":" + strconv.itoa(t.index) +
+            ",\"col\":" + strconv.itoa(t.col) +
+            ",\"row\":" + strconv.itoa(t.row) +
+            ",\"time_sec\":" + cfmt.format_f4(t.time_sec) +
+            ",\"label\":" + cfmt.json_escape(&t.label) + "}"
+    }
+    out = out + "]}"
+
+    if rep.sheet_base64.len > 0 {
+        out = out + ",\"sheet_base64\":" + cfmt.json_escape(&rep.sheet_base64)
+    }
+
+    $smode := rep.sampling_mode + ""
+    if smode.len == 0 { smode = "uniform" }
+    out = out + ",\"sampling_mode\":" + cfmt.json_escape(&smode) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+    << out
+}
+
+// ===================== Cross-Modal Timeline Search (`run_find`) =====================
+
+fn compute_rgba_8x8_luma(rgba &[]u8, w int, h int) []int {
+    $grid := []int{}
+    if w <= 0 || h <= 0 || rgba.len < w * h * 4 { << grid }
+    for gy in 0:8 {
+        $y0 := (gy * h) / 8
+        $y1 := ((gy + 1) * h) / 8
+        if y1 <= y0 { y1 = y0 + 1 }
+        if y1 > h { y1 = h }
+        for gx in 0:8 {
+            $x0 := (gx * w) / 8
+            $x1 := ((gx + 1) * w) / 8
+            if x1 <= x0 { x1 = x0 + 1 }
+            if x1 > w { x1 = w }
+            $sum := 0
+            $cnt := 0
+            for py in y0:y1 {
+                row_off := py * w * 4
+                for px in x0:x1 {
+                    off := row_off + px * 4
+                    r := int(rgba[off])
+                    g := int(rgba[off + 1])
+                    b := int(rgba[off + 2])
+                    luma := (77 * r + 150 * g + 29 * b) >> 8
+                    sum += luma
+                    cnt += 1
+                }
+            }
+            if cnt > 0 { grid.push(sum / cnt) } else { grid.push(0) }
+        }
+    }
+    << grid
+}
+
+fn compute_rgb24_8x8_luma_ptr(rgb_ptr c_ptr, w int, h int) []int {
+    $grid := []int{}
+    if w <= 0 || h <= 0 { << grid }
+    unsafe {
+        if ffi.is_null(rgb_ptr) { << grid }
+        for gy in 0:8 {
+            $y0 := (gy * h) / 8
+            $y1 := ((gy + 1) * h) / 8
+            if y1 <= y0 { y1 = y0 + 1 }
+            if y1 > h { y1 = h }
+            for gx in 0:8 {
+                $x0 := (gx * w) / 8
+                $x1 := ((gx + 1) * w) / 8
+                if x1 <= x0 { x1 = x0 + 1 }
+                if x1 > w { x1 = w }
+                $sum := 0
+                $cnt := 0
+                for py in y0:y1 {
+                    row_off := py * w * 3
+                    for px in x0:x1 {
+                        off := row_off + px * 3
+                        r := int(ffi.read_u8(rgb_ptr, off))
+                        g := int(ffi.read_u8(rgb_ptr, off + 1))
+                        b := int(ffi.read_u8(rgb_ptr, off + 2))
+                        luma := (77 * r + 150 * g + 29 * b) >> 8
+                        sum += luma
+                        cnt += 1
+                    }
+                }
+                if cnt > 0 { grid.push(sum / cnt) } else { grid.push(0) }
+            }
+        }
+    }
+    << grid
+}
+
+fn compute_rgb24_8x8_luma_slice(rgb &[]u8, w int, h int) []int {
+    if w <= 0 || h <= 0 || rgb.len < w * h * 3 { << []int{} }
+    unsafe {
+        << compute_rgb24_8x8_luma_ptr(ffi.bytes_ptr(rgb), w, h)
+    }
+}
+
+fn compute_y_8x8_luma_ptr(y_ptr c_ptr, w int, h int) []int {
+    $grid := []int{}
+    if w <= 0 || h <= 0 { << grid }
+    unsafe {
+        if ffi.is_null(y_ptr) { << grid }
+        for gy in 0:8 {
+            $y0 := (gy * h) / 8
+            $y1 := ((gy + 1) * h) / 8
+            if y1 <= y0 { y1 = y0 + 1 }
+            if y1 > h { y1 = h }
+            for gx in 0:8 {
+                $x0 := (gx * w) / 8
+                $x1 := ((gx + 1) * w) / 8
+                if x1 <= x0 { x1 = x0 + 1 }
+                if x1 > w { x1 = w }
+                $sum := 0
+                $cnt := 0
+                for py in y0:y1 {
+                    row_off := py * w
+                    for px in x0:x1 {
+                        luma := int(ffi.read_u8(y_ptr, row_off + px))
+                        sum += luma
+                        cnt += 1
+                    }
+                }
+                if cnt > 0 { grid.push(sum / cnt) } else { grid.push(0) }
+            }
+        }
+    }
+    << grid
+}
+
+fn luma_grid_score(a &[]int, b &[]int) f64 {
+    if a.len != 64 || b.len != 64 { << 0.0 }
+    $sad := 0
+    for i in 0:64 {
+        $d := a[i] - b[i]
+        if d < 0 { d = 0 - d }
+        sad += d
+    }
+    mean_sad := f64(sad) / 64.0
+    $sc := 1.0 - (mean_sad / 255.0)
+    if sc < 0.0 { sc = 0.0 }
+    if sc > 1.0 { sc = 1.0 }
+    << sc
+}
+
+fn load_ref_image_grid(path string) []int {
+    raw_str := os.read(path + "") >>> (err) {
+        _ := err.msg()
+        << []int{}
+    }
+    if raw_str.len == 0 { << []int{} }
+    $raw_u8 := []u8{}
+    raw_u8.resize_zero(raw_str.len)
+    for i in 0:raw_str.len {
+        raw_u8[i] = u8(raw_str[i] & 255)
+    }
+    $iw := 0
+    $ih := 0
+    $rgba := hw.portable_img_decode_rgba32(&raw_u8, $&iw, $&ih)
+    if rgba.len >= iw * ih * 4 && iw > 0 && ih > 0 {
+        << compute_rgba_8x8_luma(&rgba, iw, ih)
+    }
+    img := png.decode_rgba8_string(&raw_str) >>> (err) {
+        _ := err.msg()
+        << []int{}
+    }
+    << compute_rgba_8x8_luma(&img.pix, img.rect.dx(), img.rect.dy())
+}
+
+fn sample_time_sec_find(vs &media.StreamInfo, idx int, min_pts int, tb_sec f64, fps_val f64) f64 {
+    if tb_sec > 0.0 {
+        $t := f64(vs.samples[idx].pts - min_pts) * tb_sec
+        if t < 0.0 { t = 0.0 }
+        << t
+    }
+    << f64(idx) / fps_val
+}
+
+fn run_find_ref_image(input_path string, ref_img_path string, thresh f64, hits $&[]FindHit) {
+    ref_grid := load_ref_image_grid(ref_img_path + "")
+    if ref_grid.len != 64 { << }
+
+    $m := mmap.open(input_path + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
+        _ := err.msg()
+        close_map_w($&m)
+        <<
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_map_w($&m)
+        <<
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        close_map_w($&m)
+        <<
+    }
+
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $tb_sec := 0.0
+    if vs.timebase.is_valid() { tb_sec = vs.timebase.to_f64() }
+    $min_pts := vs.samples[0].pts
+    $probe_n := vs.samples.len
+    if probe_n > 32 { probe_n = 32 }
+    for i in 1:probe_n {
+        if vs.samples[i].pts < min_pts { min_pts = vs.samples[i].pts }
+    }
+
+    $keys := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key { keys.push(i) }
+    }
+    if keys.len == 0 { keys.push(0) }
+
+    $step := 1
+    max_keys := 64
+    if keys.len > max_keys {
+        step = (keys.len + max_keys - 1) / max_keys
+        if step < 1 { step = 1 }
+    }
+
+    dw := 64
+    $dh := (dw * vs.height) / vs.width
+    if (dh & 1) == 1 { dh += 1 }
+    if dh < 16 { dh = 16 }
+
+    apple_ok := hw.apple_available()
+    port_ok := hw.portable_video_available()
+    frame_span := 1.0 / fps_val
+
+    if apple_ok && (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC) {
+        unsafe {
+            base_ptr := m.raw_ptr()
+            rgb_buf := ffi.malloc(dw * dh * 3)
+            $ki := 0
+            while ki < keys.len {
+                sidx := keys[ki]
+                ent := vs.samples[sidx]
+                rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                   ffi.offset(base_ptr, ent.offset), ent.size,
+                                                   dw, dh, rgb_buf)
+                if rc == 0 {
+                    fgrid := compute_rgb24_8x8_luma_ptr(rgb_buf, dw, dh)
+                    sc := luma_grid_score(&ref_grid, &fgrid)
+                    if sc >= thresh {
+                        t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
+                        $en := t_sec + 1.0
+                        if ki + step < keys.len {
+                            en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
+                        } else if frame_span > 0.0 {
+                            en = t_sec + 0.5
+                        }
+                        if en <= t_sec { en = t_sec + 0.5 }
+                        hits.push(FindHit{
+                            start_sec: t_sec,
+                            end_sec: en,
+                            score: sc,
+                            source: "image",
+                            label: "visual_match"
+                        })
+                    }
+                }
+                ki += step
+            }
+            ffi.free(rgb_buf)
+        }
+    } else if apple_ok && vs.codec == media.CODEC_AV1 {
+        y_sz := vs.width * vs.height
+        unsafe {
+            base_ptr := m.raw_ptr()
+            tmp_y := ffi.malloc(y_sz)
+            $ki := 0
+            while ki < keys.len {
+                sidx := keys[ki]
+                ent := vs.samples[sidx]
+                $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
+                    _ := err.msg()
+                    <-
+                }
+                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, 0, 0, 1, 60) >>> (err) {
+                    _ := err.msg()
+                    dec.close()
+                    <-
+                }
+                _ := dec.flush() >>> (err) {
+                    _ := err.msg()
+                    dec.close()
+                    <-
+                }
+                got := dec.pop_y_into(tmp_y, y_sz)
+                dec.close()
+                if got == y_sz {
+                    fgrid := compute_y_8x8_luma_ptr(tmp_y, vs.width, vs.height)
+                    sc := luma_grid_score(&ref_grid, &fgrid)
+                    if sc >= thresh {
+                        t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
+                        $en := t_sec + 0.5
+                        if ki + step < keys.len {
+                            en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
+                        }
+                        if en <= t_sec { en = t_sec + 0.5 }
+                        hits.push(FindHit{
+                            start_sec: t_sec,
+                            end_sec: en,
+                            score: sc,
+                            source: "image",
+                            label: "visual_match"
+                        })
+                    }
+                }
+                ki += step
+            }
+            ffi.free(tmp_y)
+        }
+    } else if port_ok {
+        $rgb := []u8{}
+        $dec_pts := 0
+        unsafe {
+            base_ptr := m.raw_ptr()
+            $ki := 0
+            while ki < keys.len {
+                sidx := keys[ki]
+                ent := vs.samples[sidx]
+                $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
+                    _ := err.msg()
+                    <-
+                }
+                _ := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                _ := pdec.flush()
+                prc := pdec.pop_rgb24($&rgb, $&dec_pts)
+                pdec.close()
+                if prc > 0 {
+                    fgrid := compute_rgb24_8x8_luma_slice(&rgb, dw, dh)
+                    sc := luma_grid_score(&ref_grid, &fgrid)
+                    if sc >= thresh {
+                        t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
+                        $en := t_sec + 0.5
+                        if ki + step < keys.len {
+                            en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
+                        }
+                        if en <= t_sec { en = t_sec + 0.5 }
+                        hits.push(FindHit{
+                            start_sec: t_sec,
+                            end_sec: en,
+                            score: sc,
+                            source: "image",
+                            label: "visual_match"
+                        })
+                    }
+                }
+                ki += step
+            }
+        }
+    }
+
+    close_map_w($&m)
+}
+
+fn sort_find_hits(hits $&[]FindHit) {
+    n := hits.len
+    $i := 1
+    while i < n {
+        cur_start := hits[i].start_sec
+        cur_end := hits[i].end_sec
+        cur_score := hits[i].score
+        cur_src := hits[i].source + ""
+        cur_lbl := hits[i].label + ""
+        $j := i - 1
+        while j >= 0 && hits[j].start_sec > cur_start {
+            j1 := j + 1
+            hits[j1] = FindHit{
+                start_sec: hits[j].start_sec,
+                end_sec: hits[j].end_sec,
+                score: hits[j].score,
+                source: hits[j].source + "",
+                label: hits[j].label + ""
+            }
+            j -= 1
+        }
+        jp := j + 1
+        hits[jp] = FindHit{
+            start_sec: cur_start,
+            end_sec: cur_end,
+            score: cur_score,
+            source: cur_src,
+            label: cur_lbl
+        }
+        i += 1
+    }
+}
+
+fn try_ocr_find(vo &vision.OcrOptions) vision.OcrReport {
+    << vision.run_ocr(vo) >>> (err) {
+        _ := err.msg()
+        << vision.OcrReport{
+            input_path: "",
+            frames_analyzed: 0,
+            unique_texts: 0,
+            entries: []vision.OcrEntry{},
+            srt_path: "",
+            backend_used: "",
+            elapsed_ms: 0.0
+        }
+    }
+}
+
+fn try_scenes_find(path string) metrics.ScenesReport {
+    << metrics.detect_scenes(path + "", 0.28, 0.5, 0, "") >>> (err) {
+        _ := err.msg()
+        << metrics.ScenesReport{
+            path: "", width: 0, height: 0, frames: 0, fps_src: 0.0,
+            threshold: 0.0, min_sec: 0.0, threads: 0,
+            scenes: []metrics.SceneSpan{}, elapsed_ms: 0.0, proc_fps: 0.0
+        }
+    }
+}
+
+fn try_silence_find(path string, thresh_db f64, min_sec f64) loudness.SilenceReport {
+    << loudness.detect_silence_file(path + "", thresh_db, min_sec) >>> (err) {
+        _ := err.msg()
+        << loudness.SilenceReport{
+            path: "", duration_sec: 0.0, threshold_db: thresh_db, min_sec: min_sec,
+            spans: []loudness.SilenceSpan{}, elapsed_ms: 0.0
+        }
+    }
+}
+
+fn try_anomalies_find(ao &metrics.AnomalyOptions) metrics.AnomalyReport {
+    << metrics.detect_anomalies(ao) >>> (err) {
+        _ := err.msg()
+        << metrics.AnomalyReport{
+            path: "", width: 0, height: 0, frames: 0, fps: 0.0, duration_sec: 0.0,
+            black_spans: []metrics.AnomalySpan{},
+            freeze_spans: []metrics.AnomalySpan{},
+            flash_spans: []metrics.AnomalySpan{},
+            total_black_sec: 0.0, total_freeze_sec: 0.0, verdict: "PASS",
+            elapsed_ms: 0.0, proc_fps: 0.0
+        }
+    }
+}
+
+fn try_decode_audio_find(path string) loudness.DecodedAudio {
+    << loudness.decode_file_audio_f32(path + "") >>> (err) {
+        _ := err.msg()
+        << loudness.DecodedAudio{sample_rate: 0, channels: 0, pcm: []f32{}}
+    }
+}
+
+pub fn run_find(opts &FindOptions) FindReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum find: requires <input>")
+    }
+
+    $hits := []FindHit{}
+
+    // 1. Text query search: subtitles + catch-safe ANE OCR fallback
+    q_trim := strings.trim_space(&opts.query)
+    q_low := strings.to_lower(&q_trim)
+    if q_low.len > 0 {
+        $sub_hits := 0
+        if opts.sub_path.len > 0 {
+            cues := parse_sub_cues_safe(opts.sub_path + "")
+            for i in 0:cues.len {
+                c := &cues[i]
+                t_low := strings.to_lower(&c.text)
+                if strings.contains(&t_low, q_low + "") {
+                    sub_hits += 1
+                    hits.push(FindHit{
+                        start_sec: f64(c.start_ms) / 1000.0,
+                        end_sec: f64(c.end_ms) / 1000.0,
+                        score: 1.0,
+                        source: "subtitle",
+                        label: c.text + ""
+                    })
+                }
+            }
+        }
+        if opts.sub_path.len == 0 || sub_hits < 3 {
+            $vo := vision.default_ocr_options()
+            vo.input_path = opts.input_path + ""
+            vo.sample_fps = 1.0
+            vo.fast = true
+            ocr_rep := try_ocr_find(&vo)
+            for i in 0:ocr_rep.entries.len {
+                e := &ocr_rep.entries[i]
+                t_low := strings.to_lower(&e.text)
+                if strings.contains(&t_low, q_low + "") {
+                    hits.push(FindHit{
+                        start_sec: e.time_sec,
+                        end_sec: e.time_sec + 1.0,
+                        score: e.conf,
+                        source: "ocr",
+                        label: e.text + ""
+                    })
+                }
+            }
+        }
+    }
+
+    // 2. Event-kind search: scene | silence | speech | black | freeze | flash | loud
+    ek_trim := strings.trim_space(&opts.event_kind)
+    ek := strings.to_lower(&ek_trim)
+    if ek.len > 0 {
+        if ek == "scene" || ek == "scenes" {
+            srep := try_scenes_find(opts.input_path + "")
+            for i in 0:srep.scenes.len {
+                s := &srep.scenes[i]
+                hits.push(FindHit{
+                    start_sec: s.start_sec,
+                    end_sec: s.end_sec,
+                    score: s.score,
+                    source: "scene",
+                    label: "scene_" + strconv.itoa(s.id)
+                })
+            }
+        } else if ek == "silence" || ek == "silences" {
+            sil_rep := try_silence_find(opts.input_path + "", -35.0, 0.5)
+            for i in 0:sil_rep.spans.len {
+                sp := &sil_rep.spans[i]
+                hits.push(FindHit{
+                    start_sec: sp.start_sec,
+                    end_sec: sp.end_sec,
+                    score: 1.0,
+                    source: "silence",
+                    label: "silence"
+                })
+            }
+        } else if ek == "speech" {
+            sil_rep := try_silence_find(opts.input_path + "", -35.0, 0.35)
+            dur := sil_rep.duration_sec
+            if dur > 0.0 {
+                $cur := 0.0
+                for i in 0:sil_rep.spans.len {
+                    sp := &sil_rep.spans[i]
+                    if sp.start_sec > cur {
+                        d := sp.start_sec - cur
+                        if d >= 0.25 {
+                            hits.push(FindHit{
+                                start_sec: cur,
+                                end_sec: sp.start_sec,
+                                score: 1.0,
+                                source: "speech",
+                                label: "speech"
+                            })
+                        }
+                    }
+                    if sp.end_sec > cur { cur = sp.end_sec }
+                }
+                if dur > cur {
+                    d := dur - cur
+                    if d >= 0.25 {
+                        hits.push(FindHit{
+                            start_sec: cur,
+                            end_sec: dur,
+                            score: 1.0,
+                            source: "speech",
+                            label: "speech"
+                        })
+                    }
+                }
+            }
+        } else if ek == "black" || ek == "freeze" || ek == "flash" {
+            $ao := metrics.default_anomaly_options()
+            ao.input_path = opts.input_path + ""
+            arep := try_anomalies_find(&ao)
+            if ek == "black" {
+                for i in 0:arep.black_spans.len {
+                    sp := &arep.black_spans[i]
+                    hits.push(FindHit{
+                        start_sec: sp.start_sec,
+                        end_sec: sp.end_sec,
+                        score: sp.peak_metric,
+                        source: "black",
+                        label: sp.kind + ""
+                    })
+                }
+            } else if ek == "freeze" {
+                for i in 0:arep.freeze_spans.len {
+                    sp := &arep.freeze_spans[i]
+                    hits.push(FindHit{
+                        start_sec: sp.start_sec,
+                        end_sec: sp.end_sec,
+                        score: sp.peak_metric,
+                        source: "freeze",
+                        label: sp.kind + ""
+                    })
+                }
+            } else {
+                for i in 0:arep.flash_spans.len {
+                    sp := &arep.flash_spans[i]
+                    hits.push(FindHit{
+                        start_sec: sp.start_sec,
+                        end_sec: sp.end_sec,
+                        score: sp.peak_metric,
+                        source: "flash",
+                        label: sp.kind + ""
+                    })
+                }
+            }
+        } else if ek == "loud" {
+            da := try_decode_audio_find(opts.input_path + "")
+            if da.sample_rate > 0 && da.channels > 0 && da.pcm.len > 0 {
+                ch := da.channels
+                sr := da.sample_rate
+                $n_frames := 0
+                if ch > 0 {
+                    n_frames = da.pcm.len / ch
+                }
+                $win := sr / 10
+                if win < 1 { win = 4800 }
+                $in_loud := false
+                $l_start := 0.0
+                $l_peak := -120.0
+                $pos := 0
+                while pos < n_frames {
+                    $end_f := pos + win
+                    if end_f > n_frames { end_f = n_frames }
+                    cnt := (end_f - pos) * ch
+                    $sum_sq := 0.0
+                    if cnt > 0 {
+                        start_i := pos * ch
+                        end_i := end_f * ch
+                        for k in start_i:end_i {
+                            v := f64(da.pcm[k])
+                            sum_sq = sum_sq + v * v
+                        }
+                        rms := math.sqrt(sum_sq / f64(cnt))
+                        $db := -120.0
+                        if rms > 1e-10 { db = 20.0 * math.log10(rms) }
+                        t_cur := f64(pos) / f64(sr)
+                        if db > -18.0 {
+                            if !in_loud {
+                                in_loud = true
+                                l_start = t_cur
+                                l_peak = db
+                            } else if db > l_peak {
+                                l_peak = db
+                            }
+                        } else if in_loud {
+                            in_loud = false
+                            if t_cur - l_start >= 0.1 {
+                                hits.push(FindHit{
+                                    start_sec: l_start,
+                                    end_sec: t_cur,
+                                    score: l_peak,
+                                    source: "loud",
+                                    label: "loud"
+                                })
+                            }
+                        }
+                    }
+                    pos = end_f
+                }
+                if in_loud {
+                    dur := f64(n_frames) / f64(sr)
+                    if dur - l_start >= 0.1 {
+                        hits.push(FindHit{
+                            start_sec: l_start,
+                            end_sec: dur,
+                            score: l_peak,
+                            source: "loud",
+                            label: "loud"
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Visual similarity search against reference image
+    if opts.ref_image_path.len > 0 {
+        $eff_thresh := opts.threshold
+        if eff_thresh <= 0.0 { eff_thresh = 0.75 }
+        run_find_ref_image(opts.input_path + "", opts.ref_image_path + "", eff_thresh, $&hits)
+    }
+
+    // 4. Sort chronologically, cap at max_hits, and optionally export xum timeline EDL JSON
+    sort_find_hits($&hits)
+    total_hits := hits.len
+    $eff_max := opts.max_hits
+    if eff_max <= 0 { eff_max = 50 }
+    $capped := []FindHit{}
+    $lim := hits.len
+    if lim > eff_max { lim = eff_max }
+    capped.reserve(lim)
+    for i in 0:lim {
+        h := &hits[i]
+        capped.push(FindHit{
+            start_sec: h.start_sec,
+            end_sec: h.end_sec,
+            score: h.score,
+            source: h.source + "",
+            label: h.label + ""
+        })
+    }
+
+    $edl_written := ""
+    if opts.export_edl.len > 0 {
+        $edl := "{\"clips\":["
+        for i in 0:capped.len {
+            h := &capped[i]
+            if i > 0 { edl = edl + "," }
+            $en := h.end_sec
+            if en <= h.start_sec { en = h.start_sec + 1.0 }
+            edl = edl + "{\"src\":" + cfmt.json_escape(&opts.input_path) +
+                ",\"input\":" + cfmt.json_escape(&opts.input_path) +
+                ",\"start\":" + cfmt.format_f4(h.start_sec) +
+                ",\"end\":" + cfmt.format_f4(en) + "}"
+        }
+        edl = edl + "]}\n"
+        os.write(opts.export_edl + "", edl + "") >>>
+        edl_written = opts.export_edl + ""
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << FindReport{
+        input_path: opts.input_path + "",
+        total_hits: total_hits,
+        hits: capped,
+        edl_path: edl_written,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn format_find_json(rep &FindReport) string {
+    $out := "{\"input_path\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"total_hits\":" + strconv.itoa(rep.total_hits) +
+        ",\"hits\":["
+    for i in 0:rep.hits.len {
+        h := &rep.hits[i]
+        if i > 0 { out = out + "," }
+        out = out + "{\"start_sec\":" + cfmt.format_f4(h.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f4(h.end_sec) +
+            ",\"score\":" + cfmt.format_f4(h.score) +
+            ",\"source\":" + cfmt.json_escape(&h.source) +
+            ",\"label\":" + cfmt.json_escape(&h.label) + "}"
+    }
+    out = out + "],\"edl_path\":" + cfmt.json_escape(&rep.edl_path) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+    << out
+}

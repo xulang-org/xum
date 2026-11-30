@@ -1,0 +1,487 @@
+@"github.com/xulang-org/xum/format/detect"
+
+#errors
+#os/mmap
+media #"github.com/xulang-org/xum/core/media"
+rational #"github.com/xulang-org/xum/core/rational"
+
+// Pure-Xu Zero-Copy Header Parsers for Standalone Audio & Image Formats
+// (WAV/RIFF, FLAC, MP3/ID3v2, PNG, JPEG) enabling instant `xum --ffprobe` and `xum probe`.
+
+fn make_base_container(path string, fmt_name string, sz int) media.ContainerInfo {
+    << media.ContainerInfo{
+        path: path + "",
+        format_name: fmt_name + "",
+        file_size: sz,
+        major_brand: "",
+        compatible_brands: []string{},
+        duration_ms: 0,
+        bitrate_bps: 0,
+        is_faststart: true,
+        is_fragmented: false,
+        moov_offset: 0,
+        mdat_offset: 0,
+        streams: []media.StreamInfo{},
+        diagnostics: []media.Diagnostic{},
+        box_tree: []string{},
+        tags: []media.TagEntry{},
+        chapters: []media.ChapterEntry{},
+        cover_offset: 0,
+        cover_size: 0,
+        cover_format: ""
+    }
+}
+
+fn rd_u8_q(m &mmap.Mapping, off int) int {
+    << int(m.byte_at(off) >>> (err) { << 0 })
+}
+
+fn rd_u16_be_q(m &mmap.Mapping, off int) int {
+    << m.u16_be(off) >>> (err) { << 0 }
+}
+
+fn rd_u16_le_q(m &mmap.Mapping, off int) int {
+    << m.u16_le(off) >>> (err) { << 0 }
+}
+
+fn rd_u32_be_q(m &mmap.Mapping, off int) int {
+    << m.u32_be(off) >>> (err) { << 0 }
+}
+
+fn rd_str_q(m &mmap.Mapping, off int, n int) string {
+    << m.string_at(off, n) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn rd_u32_le_q(m &mmap.Mapping, off int) int {
+    << m.u32_le(off) >>> (err) { << 0 }
+}
+
+pub fn parse_wav_header(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 44 { >> errors.new("xum/detect: WAV file too small") }
+    $info := make_base_container(path + "", "wav", sz)
+    $st := media.empty_stream(0)
+    st.kind = media.TRACK_AUDIO
+    st.codec = media.CODEC_PCM
+    st.codec_tag = "pcm"
+
+    $fmt_tag := 0
+    $ch := 0
+    $sr := 0
+    $byte_rate := 0
+    $bps := 0
+    $data_sz := 0
+    $pos := 12
+    while pos + 8 <= sz {
+        cid := rd_str_q(m, pos, 4)
+        if cid.len < 4 { <- }
+        $csz := rd_u32_le_q(m, pos + 4)
+        body := pos + 8
+        if body + csz > sz { csz = sz - body }
+        if cid == "fmt " && csz >= 16 {
+            fmt_tag = rd_u16_le_q(m, body)
+            ch = rd_u16_le_q(m, body + 2)
+            sr = rd_u32_le_q(m, body + 4)
+            byte_rate = rd_u32_le_q(m, body + 8)
+            bps = rd_u16_le_q(m, body + 14)
+        } else if cid == "data" {
+            data_sz = csz
+            <-
+        }
+        if csz < 0 { <- }
+        pos = body + csz
+        if (pos & 1) == 1 { pos += 1 }
+    }
+    if ch <= 0 || sr <= 0 {
+        >> errors.new("xum/detect: WAV missing valid fmt chunk")
+    }
+    if byte_rate <= 0 && bps > 0 {
+        byte_rate = (sr * ch * bps) / 8
+    }
+    st.channels = ch
+    st.sample_rate = sr
+    st.bits_per_sample = bps
+    if fmt_tag == 3 { st.profile = "IEEE float" } else { st.profile = "PCM" }
+    st.timebase = rational.make(1, sr)
+    if byte_rate > 0 {
+        st.bitrate_bps = byte_rate * 8
+        info.bitrate_bps = st.bitrate_bps
+        if data_sz > 0 {
+            dur := (data_sz * 1000) / byte_rate
+            st.duration_ms = dur
+            info.duration_ms = dur
+        }
+    }
+    st.total_bytes = data_sz
+    info.streams.push(st)
+    << info
+}
+
+pub fn parse_flac_header(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 42 { >> errors.new("xum/detect: FLAC file too small") }
+    hdr := rd_u32_be_q(m, 4)
+    btype := (hdr >> 24) & 0x7F
+    blen := hdr & 0xFFFFFF
+    if btype != 0 || blen < 34 {
+        >> errors.new("xum/detect: FLAC missing STREAMINFO block")
+    }
+    // STREAMINFO begins at byte 8; sample_rate/channels/bps/total_samples sit at +10..+17 (file offset 18..25)
+    b18 := rd_u8_q(m, 18)
+    b19 := rd_u8_q(m, 19)
+    b20 := rd_u8_q(m, 20)
+    b21 := rd_u8_q(m, 21)
+    b22 := rd_u8_q(m, 22)
+    b23 := rd_u8_q(m, 23)
+    b24 := rd_u8_q(m, 24)
+    b25 := rd_u8_q(m, 25)
+
+    sr := (b18 << 12) | (b19 << 4) | (b20 >> 4)
+    ch := ((b20 >> 1) & 7) + 1
+    bps := (((b20 & 1) << 4) | (b21 >> 4)) + 1
+    total_samples := ((b21 & 15) << 32) | (b22 << 24) | (b23 << 16) | (b24 << 8) | b25
+    if sr <= 0 { >> errors.new("xum/detect: FLAC invalid sample rate") }
+
+    $info := make_base_container(path + "", "flac", sz)
+    $st := media.empty_stream(0)
+    st.kind = media.TRACK_AUDIO
+    st.codec = media.CODEC_FLAC
+    st.codec_tag = "fLaC"
+    st.sample_rate = sr
+    st.channels = ch
+    st.bits_per_sample = bps
+    st.timebase = rational.make(1, sr)
+    st.duration_ticks = total_samples
+    if total_samples > 0 {
+        dur := (total_samples * 1000) / sr
+        st.duration_ms = dur
+        info.duration_ms = dur
+        if dur > 0 {
+            br := (sz * 8 * 1000) / dur
+            st.bitrate_bps = br
+            info.bitrate_bps = br
+        }
+    }
+    st.total_bytes = sz - 42
+    info.streams.push(st)
+    << info
+}
+
+fn mp3_sample_rate(ver int, sidx int) int {
+    if ver == 3 {
+        if sidx == 0 { << 44100 }
+        if sidx == 1 { << 48000 }
+        if sidx == 2 { << 32000 }
+    } else if ver == 2 {
+        if sidx == 0 { << 22050 }
+        if sidx == 1 { << 24000 }
+        if sidx == 2 { << 16000 }
+    } else if ver == 0 {
+        if sidx == 0 { << 11025 }
+        if sidx == 1 { << 12000 }
+        if sidx == 2 { << 8000 }
+    }
+    << 0
+}
+
+fn mp3_bitrate_kbps(ver int, layer int, bidx int) int {
+    if bidx <= 0 || bidx >= 15 { << 0 }
+    if ver == 3 && layer == 1 {
+        t := [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+        << t[bidx]
+    }
+    if ver != 3 && (layer == 1 || layer == 2) {
+        t := [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+        << t[bidx]
+    }
+    if ver == 3 && layer == 2 {
+        t := [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384]
+        << t[bidx]
+    }
+    if ver == 3 && layer == 3 {
+        t := [0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448]
+        << t[bidx]
+    }
+    t := [0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256]
+    << t[bidx]
+}
+
+pub fn is_valid_mp3_sync_at(m &mmap.Mapping, off int) bool {
+    sz := m.len()
+    if off < 0 || off + 4 > sz { << false }
+    b0 := rd_u8_q(m, off)
+    b1 := rd_u8_q(m, off + 1)
+    if b0 != 0xFF || (b1 & 0xE0) != 0xE0 { << false }
+    ver := (b1 >> 3) & 3
+    layer := (b1 >> 1) & 3
+    if ver == 1 || layer == 0 { << false }
+    b2 := rd_u8_q(m, off + 2)
+    bidx := (b2 >> 4) & 15
+    sidx := (b2 >> 2) & 3
+    << bidx >= 1 && bidx <= 14 && sidx >= 0 && sidx <= 2
+}
+
+pub fn parse_mp3_header(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 4 { >> errors.new("xum/detect: MP3 file too small") }
+    $start := 0
+    if sz >= 10 && rd_u8_q(m, 0) == 0x49 && rd_u8_q(m, 1) == 0x44 && rd_u8_q(m, 2) == 0x33 {
+        b5 := rd_u8_q(m, 5)
+        s0 := rd_u8_q(m, 6) & 0x7F
+        s1 := rd_u8_q(m, 7) & 0x7F
+        s2 := rd_u8_q(m, 8) & 0x7F
+        s3 := rd_u8_q(m, 9) & 0x7F
+        tag_sz := (s0 << 21) | (s1 << 14) | (s2 << 7) | s3
+        start = 10 + tag_sz
+        if (b5 & 0x10) != 0 { start += 10 }
+    }
+    $scan_lim := start + 32768
+    if scan_lim > sz - 4 { scan_lim = sz - 4 }
+    $foff := -1
+    $pos := start
+    while pos <= scan_lim {
+        if is_valid_mp3_sync_at(m, pos) {
+            foff = pos
+            <-
+        }
+        pos += 1
+    }
+    if foff < 0 { >> errors.new("xum/detect: MP3 MPEG audio sync frame not found") }
+
+    b1 := rd_u8_q(m, foff + 1)
+    b2 := rd_u8_q(m, foff + 2)
+    b3 := rd_u8_q(m, foff + 3)
+    ver := (b1 >> 3) & 3
+    layer := (b1 >> 1) & 3
+    bidx := (b2 >> 4) & 15
+    sidx := (b2 >> 2) & 3
+    mode := (b3 >> 6) & 3
+    sr := mp3_sample_rate(ver, sidx)
+    kbps := mp3_bitrate_kbps(ver, layer, bidx)
+    if sr <= 0 || kbps <= 0 { >> errors.new("xum/detect: MP3 invalid frame header") }
+    $ch := 2
+    if mode == 3 { ch = 1 }
+
+    // Check optional Xing/Info VBR header right after MPEG side information
+    $vbr_frames := 0
+    $side := 32
+    if ver == 3 && ch == 1 { side = 17 }
+    else if ver != 3 && ch == 2 { side = 17 }
+    else if ver != 3 && ch == 1 { side = 9 }
+    xoff := foff + 4 + side
+    if xoff + 12 <= sz {
+        xtag := rd_str_q(m, xoff, 4)
+        if xtag == "Xing" || xtag == "Info" {
+            xflags := rd_u32_be_q(m, xoff + 4)
+            if (xflags & 1) != 0 {
+                vbr_frames = rd_u32_be_q(m, xoff + 8)
+            }
+        }
+    }
+
+    $info := make_base_container(path + "", "mp3", sz)
+    $st := media.empty_stream(0)
+    st.kind = media.TRACK_AUDIO
+    st.codec = media.CODEC_MP3
+    st.codec_tag = "mp3"
+    st.sample_rate = sr
+    st.channels = ch
+    st.timebase = rational.make(1, sr)
+
+    $data_bytes := sz - foff
+    if data_bytes < 0 { data_bytes = 0 }
+    st.total_bytes = data_bytes
+    $dur_ms := 0
+    if vbr_frames > 0 {
+        $spf := 1152
+        if layer == 3 { spf = 384 }
+        else if ver != 3 && layer == 1 { spf = 576 }
+        dur_ms = (vbr_frames * spf * 1000) / sr
+        st.bitrate_bps = kbps * 1000
+        if dur_ms > 0 { st.bitrate_bps = (data_bytes * 8 * 1000) / dur_ms }
+    } else {
+        st.bitrate_bps = kbps * 1000
+        dur_ms = (data_bytes * 8) / kbps
+    }
+    st.duration_ms = dur_ms
+    info.duration_ms = dur_ms
+    info.bitrate_bps = st.bitrate_bps
+    info.streams.push(st)
+    << info
+}
+
+pub fn parse_png_header(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 25 { >> errors.new("xum/detect: PNG file too small") }
+    ihdr := rd_str_q(m, 12, 4)
+    if ihdr != "IHDR" { >> errors.new("xum/detect: PNG missing IHDR chunk") }
+    w := rd_u32_be_q(m, 16)
+    h := rd_u32_be_q(m, 20)
+    bdepth := rd_u8_q(m, 24)
+    if w <= 0 || h <= 0 { >> errors.new("xum/detect: PNG invalid dimensions") }
+    ctype := rd_u8_q(m, 25)
+    $sub := "rgb24"
+    if ctype == 6 || ctype == 4 { sub = "rgba" }
+    $pos := 8
+    $nframes := 1
+    $is_apng := false
+    for _ in 0:256 {
+        if pos + 12 > sz { <- }
+        clen := rd_u32_be_q(m, pos)
+        tag := rd_str_q(m, pos + 4, 4)
+        if tag == "acTL" && clen >= 8 && pos + 8 + clen <= sz {
+            nf := rd_u32_be_q(m, pos + 8)
+            if nf > 1 {
+                nframes = nf
+                is_apng = true
+            }
+            <-
+        }
+        if tag == "IEND" || tag == "IDAT" { <- }
+        step := 12 + clen
+        if step < 12 { <- }
+        pos += step
+    }
+
+    $fmt_n := "png_pipe"
+    if is_apng { fmt_n = "apng" }
+    $info := make_base_container(path + "", fmt_n + "", sz)
+    $st := media.empty_stream(0)
+    st.kind = media.TRACK_VIDEO
+    if is_apng {
+        st.codec = media.CODEC_APNG
+        st.codec_tag = "apng"
+    } else {
+        st.codec = media.CODEC_PNG
+        st.codec_tag = "png"
+    }
+    st.width = w
+    st.height = h
+    st.color.bit_depth = bdepth
+    st.color.chroma_subsampling = sub + ""
+    st.sample_count = nframes
+    st.total_bytes = sz
+    info.streams.push(st)
+    << info
+}
+
+fn rd_u24_le_q(m &mmap.Mapping, off int) int {
+    << rd_u8_q(m, off) | (rd_u8_q(m, off + 1) << 8) | (rd_u8_q(m, off + 2) << 16)
+}
+
+pub fn parse_webp_header(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 20 { >> errors.new("xum/detect: WebP file too small") }
+    if rd_str_q(m, 0, 4) != "RIFF" || rd_str_q(m, 8, 4) != "WEBP" {
+        >> errors.new("xum/detect: invalid RIFF WEBP header")
+    }
+    $pos := 12
+    $w := 0
+    $h := 0
+    $has_anim := false
+    $has_alpha := false
+    $frame_count := 0
+    $total_dur_ms := 0
+    while pos + 8 <= sz {
+        tag := rd_str_q(m, pos, 4)
+        if tag.len < 4 { <- }
+        $csz := rd_u32_le_q(m, pos + 4)
+        if csz < 0 { <- }
+        if pos + 8 + csz > sz { csz = sz - pos - 8 }
+        if tag == "VP8X" && csz >= 10 {
+            flags := rd_u8_q(m, pos + 8)
+            if (flags & 0x02) != 0 { has_anim = true }
+            if (flags & 0x10) != 0 { has_alpha = true }
+            w = 1 + rd_u24_le_q(m, pos + 12)
+            h = 1 + rd_u24_le_q(m, pos + 15)
+        } else if tag == "ANMF" && csz >= 16 {
+            frame_count += 1
+            total_dur_ms += rd_u24_le_q(m, pos + 20)
+        } else if tag == "VP8L" && csz >= 5 && w == 0 {
+            if rd_u8_q(m, pos + 8) == 0x2F {
+                b := rd_u32_le_q(m, pos + 9)
+                w = 1 + (b & 0x3FFF)
+                h = 1 + ((b >> 14) & 0x3FFF)
+                if ((b >> 28) & 1) != 0 { has_alpha = true }
+            }
+        } else if tag == "VP8 " && csz >= 10 && w == 0 {
+            if rd_u8_q(m, pos + 11) == 0x9D && rd_u8_q(m, pos + 12) == 0x01 && rd_u8_q(m, pos + 13) == 0x2A {
+                w = rd_u16_le_q(m, pos + 14) & 0x3FFF
+                h = rd_u16_le_q(m, pos + 16) & 0x3FFF
+            }
+        }
+        pos += 8 + csz + (csz & 1)
+    }
+    if w <= 0 || h <= 0 { >> errors.new("xum/detect: WebP invalid dimensions") }
+    if frame_count <= 0 { frame_count = 1 }
+
+    $fmt_n := "webp_pipe"
+    if has_anim && frame_count > 1 { fmt_n = "webp_anim" }
+    $info := make_base_container(path + "", fmt_n + "", sz)
+    info.duration_ms = total_dur_ms
+    $st := media.empty_stream(0)
+    st.kind = media.TRACK_VIDEO
+    st.codec = media.CODEC_WEBP
+    st.codec_tag = "webp"
+    st.width = w
+    st.height = h
+    st.color.bit_depth = 8
+    if has_alpha { st.color.chroma_subsampling = "rgba" } else { st.color.chroma_subsampling = "rgb24" }
+    st.sample_count = frame_count
+    st.duration_ms = total_dur_ms
+    st.total_bytes = sz
+    info.streams.push(st)
+    << info
+}
+
+pub fn parse_jpeg_header(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < 4 { >> errors.new("xum/detect: JPEG file too small") }
+    $pos := 2
+    $w := 0
+    $h := 0
+    $bdepth := 8
+    while pos + 2 <= sz {
+        if rd_u8_q(m, pos) != 0xFF {
+            pos += 1
+            ->
+        }
+        while pos < sz && rd_u8_q(m, pos) == 0xFF { pos += 1 }
+        if pos >= sz { <- }
+        marker := rd_u8_q(m, pos)
+        pos += 1
+        if marker == 0xD9 || marker == 0xDA { <- }
+        if marker == 0x00 || marker == 0x01 || marker == 0xD8 || (marker >= 0xD0 && marker <= 0xD7) {
+            ->
+        }
+        if pos + 2 > sz { <- }
+        seg_len := rd_u16_be_q(m, pos)
+        if seg_len < 2 || pos + seg_len > sz { <- }
+        if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 {
+            if seg_len >= 7 {
+                bdepth = rd_u8_q(m, pos + 2)
+                h = rd_u16_be_q(m, pos + 3)
+                w = rd_u16_be_q(m, pos + 5)
+            }
+            <-
+        }
+        pos += seg_len
+    }
+    if w <= 0 || h <= 0 { >> errors.new("xum/detect: JPEG missing SOF dimensions") }
+
+    $info := make_base_container(path + "", "image2", sz)
+    $st := media.empty_stream(0)
+    st.kind = media.TRACK_VIDEO
+    st.codec = media.CODEC_MJPEG
+    st.codec_tag = "mjpeg"
+    st.width = w
+    st.height = h
+    st.color.bit_depth = bdepth
+    st.sample_count = 1
+    st.total_bytes = sz
+    info.streams.push(st)
+    << info
+}

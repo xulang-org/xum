@@ -1,0 +1,183 @@
+@"github.com/xulang-org/xum/format/apng"
+
+#errors
+#os
+#compress/zlib
+#hash/crc32
+
+// 100% Pure-Xu Animated PNG (APNG / RGBA PNG) Encoder:
+// Emits lossless RGBA8 (color_type=6) or RGB8 (color_type=2) static PNG and
+// multi-frame APNG (IHDR + acTL + fcTL + IDAT/fdAT + IEND) with IEEE CRC-32.
+
+fn push_u32_be(out $&[]u8, v int) {
+    out.push(u8((v >> 24) & 255))
+    out.push(u8((v >> 16) & 255))
+    out.push(u8((v >> 8) & 255))
+    out.push(u8(v & 255))
+}
+
+fn push_u16_be(out $&[]u8, v int) {
+    out.push(u8((v >> 8) & 255))
+    out.push(u8(v & 255))
+}
+
+fn append_png_chunk(out $&[]u8, tag string, body &[]u8) {
+    push_u32_be(out, body.len)
+    $crc_s := make_string(4 + body.len)
+    for i in 0:4 {
+        b := tag[i] & 255
+        out.push(u8(b))
+        crc_s[i] = b
+    }
+    for i in 0:body.len {
+        b := int(body[i]) & 255
+        out.push(u8(b))
+        crc_s[4 + i] = b
+    }
+    sum := crc32.checksum_ieee(&crc_s)
+    push_u32_be(out, sum)
+}
+
+fn close_f_q(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn write_all_u8_file(out_path string, data &[]u8) int {
+    $fout := os.create(out_path + "") >>>
+    $off := 0
+    $blk := 65536
+    while off < data.len {
+        $n := data.len - off
+        if n > blk { n = blk }
+        $s := make_string(n)
+        for i in 0:n {
+            s[i] = int(data[off + i]) & 255
+        }
+        _ := fout.write(s) >>> (err) {
+            close_f_q($&fout)
+            >> errors.new(err.msg())
+        }
+        off += n
+    }
+    fout.close() >>>
+    << data.len
+}
+
+pub fn write_apng_rgba(out_path string, frames &[][]u8, w int, h int, delay_num int, delay_den int, has_alpha bool) int {
+    if frames.len == 0 || w <= 0 || h <= 0 {
+        >> errors.new("xum/apng: invalid frames or dimensions")
+    }
+    $dn := delay_num
+    $dd := delay_den
+    if dn < 1 { dn = 1 }
+    if dd < 1 { dd = 1 }
+
+    $out := []u8{}
+    out.reserve(4096 + frames.len * w * h * 2)
+    // PNG signature: 89 50 4E 47 0D 0A 1A 0A
+    out.push(u8(0x89)) out.push(u8(0x50)) out.push(u8(0x4E)) out.push(u8(0x47))
+    out.push(u8(0x0D)) out.push(u8(0x0A)) out.push(u8(0x1A)) out.push(u8(0x0A))
+
+    // IHDR (13 bytes)
+    $ihdr := []u8{}
+    push_u32_be($&ihdr, w)
+    push_u32_be($&ihdr, h)
+    ihdr.push(u8(8)) // bit depth
+    if has_alpha { ihdr.push(u8(6)) } else { ihdr.push(u8(2)) } // RGBA or RGB
+    ihdr.push(u8(0)) // compression
+    ihdr.push(u8(0)) // filter
+    ihdr.push(u8(0)) // interlace
+    append_png_chunk($&out, "IHDR", &ihdr)
+
+    is_anim := frames.len > 1
+    if is_anim {
+        $actl := []u8{}
+        push_u32_be($&actl, frames.len)
+        push_u32_be($&actl, 0) // loop forever
+        append_png_chunk($&out, "acTL", &actl)
+    }
+
+    $bpp := 3
+    if has_alpha { bpp = 4 }
+    row_bytes := w * bpp
+    raw_len := h * (1 + row_bytes)
+    $seq := 0
+
+    for fi in 0:frames.len {
+        fr := &frames[fi]
+        $raw := []u8{}
+        raw.resize_zero(raw_len)
+        is_src_rgba := fr.len >= w * h * 4
+        for y in 0:h {
+            dst_row := y * (1 + row_bytes)
+            raw[dst_row] = u8(0) // filter None
+            if has_alpha {
+                if is_src_rgba {
+                    src_row := y * w * 4
+                    for k in 0:row_bytes {
+                        raw[dst_row + 1 + k] = fr[src_row + k]
+                    }
+                } else if fr.len >= w * h * 3 {
+                    for x in 0:w {
+                        si := (y * w + x) * 3
+                        di := dst_row + 1 + x * 4
+                        raw[di] = fr[si]
+                        raw[di + 1] = fr[si + 1]
+                        raw[di + 2] = fr[si + 2]
+                        raw[di + 3] = u8(255)
+                    }
+                }
+            } else {
+                if is_src_rgba {
+                    for x in 0:w {
+                        si := (y * w + x) * 4
+                        di := dst_row + 1 + x * 3
+                        raw[di] = fr[si]
+                        raw[di + 1] = fr[si + 1]
+                        raw[di + 2] = fr[si + 2]
+                    }
+                } else if fr.len >= w * h * 3 {
+                    src_row := y * w * 3
+                    for k in 0:row_bytes {
+                        raw[dst_row + 1 + k] = fr[src_row + k]
+                    }
+                }
+            }
+        }
+
+        zdata := zlib.compress_bytes(&raw)
+        if is_anim {
+            $fctl := []u8{}
+            push_u32_be($&fctl, seq)
+            push_u32_be($&fctl, w)
+            push_u32_be($&fctl, h)
+            push_u32_be($&fctl, 0) // x_offset
+            push_u32_be($&fctl, 0) // y_offset
+            push_u16_be($&fctl, dn)
+            push_u16_be($&fctl, dd)
+            fctl.push(u8(0)) // dispose_op = NONE
+            fctl.push(u8(0)) // blend_op = SOURCE
+            append_png_chunk($&out, "fcTL", &fctl)
+            seq += 1
+        }
+        if fi == 0 {
+            append_png_chunk($&out, "IDAT", &zdata)
+        } else {
+            $fdat := []u8{}
+            fdat.reserve(4 + zdata.len)
+            push_u32_be($&fdat, seq)
+            for k in 0:zdata.len {
+                fdat.push(zdata[k])
+            }
+            append_png_chunk($&out, "fdAT", &fdat)
+            seq += 1
+        }
+    }
+
+    $empty := []u8{}
+    append_png_chunk($&out, "IEND", &empty)
+    << write_all_u8_file(out_path + "", &out) >>>
+}

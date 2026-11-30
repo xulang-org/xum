@@ -1,0 +1,472 @@
+@"github.com/xulang-org/xum/graph/colormatch"
+
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+ir #"github.com/xulang-org/xum/graph/ir"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+overlay #"github.com/xulang-org/xum/gpu_filter/overlay"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Hardware Multi-Camera / Reference Auto Color-Match & 3D LUT Studio Engine (`xum colormatch`):
+//   1. Hardware-decodes representative IDR keyframes (VideoToolbox RGB24) from `<source>` and `--ref`
+//      (supports both video MP4/MOV/MKV/TS AND reference PNG/JPEG stills via Pure-Xu decoder).
+//   2. Computes perceptually decorrelated Ruderman l-alpha-beta statistics (mean & std dev) and
+//      Reinhard et al. (2001) statistical color-transfer mapping.
+//   3. Synthesizes an industry-standard 33^3 Adobe `.cube` 3D LUT (`--export-lut`, DaVinci Resolve /
+//      Premiere / `xum run --lut` compatible).
+//   4. When `-o <out.mp4>` is specified, grades the full video in 1 single zero-copy Apple Metal
+//      `MTLTextureType3D` compute pass + VideoToolbox encode + 0-copy audio, and verifies the exact
+//      post-match Lab color distance reduction!
+
+pub struct ColorMatchOptions {
+    pub input_path string
+    pub ref_path string
+    pub output_path string     // optional if --export-lut is set
+    pub export_lut string      // optional path to save synthesized 33^3 .cube 3D LUT
+    pub strength f64           // 0.0..1.0 blend intensity (default 1.0)
+    pub lut_size int           // 17 | 33 (default)
+    pub sample_frames int      // IDR keyframes to analyze per video (default 6)
+    pub vcodec string          // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int
+    pub copy_audio bool        // default true
+}
+
+pub struct LabStats {
+    pub mean_l f64
+    pub mean_a f64
+    pub mean_b f64
+    pub std_l f64
+    pub std_a f64
+    pub std_b f64
+    pub frames_sampled int
+    pub pixels_sampled int
+}
+
+pub struct ColorMatchReport {
+    pub input_path string
+    pub ref_path string
+    pub output_path string
+    pub export_lut string
+    pub strength f64
+    pub lut_size int
+    pub src_stats LabStats
+    pub ref_stats LabStats
+    pub after_stats LabStats
+    pub before_lab_dist f64
+    pub after_lab_dist f64
+    pub improvement_pct f64
+    pub zero_copy_pct f64
+    pub frames_encoded int
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_colormatch_options() ColorMatchOptions {
+    << ColorMatchOptions{
+        input_path: "",
+        ref_path: "",
+        output_path: "",
+        export_lut: "",
+        strength: 1.0,
+        lut_size: 33,
+        sample_frames: 6,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        copy_audio: true
+    }
+}
+
+fn close_m_cm(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_cm(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn clamp_cm(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+pub struct Vec3 {
+    pub x f64
+    pub y f64
+    pub z f64
+}
+
+// Convert sRGB [0..1] -> Ruderman perceptual l-alpha-beta (natural log scale).
+pub fn srgb_to_lab(r f64, g f64, b f64) Vec3 {
+    rl := math.pow_f64(clamp_cm(r, 0.0, 1.0), 2.2)
+    gl := math.pow_f64(clamp_cm(g, 0.0, 1.0), 2.2)
+    bl := math.pow_f64(clamp_cm(b, 0.0, 1.0), 2.2)
+
+    $l_c := 0.3811 * rl + 0.5783 * gl + 0.0402 * bl
+    $m_c := 0.1967 * rl + 0.7244 * gl + 0.0782 * bl
+    $s_c := 0.0241 * rl + 0.1288 * gl + 0.8444 * bl
+    if l_c < 0.0005 { l_c = 0.0005 }
+    if m_c < 0.0005 { m_c = 0.0005 }
+    if s_c < 0.0005 { s_c = 0.0005 }
+
+    ll := math.log(l_c)
+    lm := math.log(m_c)
+    ls := math.log(s_c)
+
+    l_val := 0.5773502691896258 * (ll + lm + ls)
+    a_val := 0.4082482904638631 * (ll + lm - 2.0 * ls)
+    b_val := 0.7071067811865475 * (ll - lm)
+    << Vec3{x: l_val, y: a_val, z: b_val}
+}
+
+// Convert Ruderman perceptual l-alpha-beta -> sRGB [0..1].
+pub fn lab_to_srgb(l_val f64, a_val f64, b_val f64) Vec3 {
+    ll := 0.5773502691896258 * l_val + 0.4082482904638631 * a_val + 0.7071067811865475 * b_val
+    lm := 0.5773502691896258 * l_val + 0.4082482904638631 * a_val - 0.7071067811865475 * b_val
+    ls := 0.5773502691896258 * l_val - 0.8164965809277261 * a_val
+
+    l_c := math.exp(clamp_cm(ll, -10.0, 2.0))
+    m_c := math.exp(clamp_cm(lm, -10.0, 2.0))
+    s_c := math.exp(clamp_cm(ls, -10.0, 2.0))
+
+    rl := clamp_cm(4.4679 * l_c - 3.5873 * m_c + 0.1193 * s_c, 0.0, 1.0)
+    gl := clamp_cm(-1.2186 * l_c + 2.3809 * m_c - 0.1624 * s_c, 0.0, 1.0)
+    bl := clamp_cm(0.0497 * l_c - 0.2439 * m_c + 1.2045 * s_c, 0.0, 1.0)
+
+    inv_g := 1.0 / 2.2
+    << Vec3{
+        x: math.pow_f64(rl, inv_g),
+        y: math.pow_f64(gl, inv_g),
+        z: math.pow_f64(bl, inv_g)
+    }
+}
+
+pub fn lab_distance(a &LabStats, b &LabStats) f64 {
+    dl := a.mean_l - b.mean_l
+    da := a.mean_a - b.mean_a
+    db := a.mean_b - b.mean_b
+    dsl := a.std_l - b.std_l
+    dsa := a.std_a - b.std_a
+    dsb := a.std_b - b.std_b
+    << math.sqrt(dl * dl + da * da + db * db + 0.5 * (dsl * dsl + dsa * dsa + dsb * dsb))
+}
+
+fn fmt_f6_cm(v f64) string {
+    c := clamp_cm(v, 0.0, 1.0)
+    scaled := int(c * 1000000.0 + 0.5)
+    whole := scaled / 1000000
+    rem := scaled % 1000000
+    $fr := strconv.itoa(rem)
+    while fr.len < 6 { fr = "0" + fr }
+    << strconv.itoa(whole) + "." + fr
+}
+
+// Synthesize an in-memory RGBA32F 3D LUT directly (0 disk writes, 0 text parsing -> 3-5x faster!).
+pub fn build_match_lut32f(src &LabStats, ref_s &LabStats, strength f64, lut_size int) []f32 {
+    $sz := lut_size
+    if sz != 17 && sz != 33 { sz = 33 }
+    str := clamp_cm(strength, 0.0, 1.0)
+
+    $sl := src.std_l if sl < 0.05 { sl = 0.05 }
+    $sa := src.std_a if sa < 0.05 { sa = 0.05 }
+    $sb := src.std_b if sb < 0.05 { sb = 0.05 }
+
+    kl := clamp_cm(ref_s.std_l / sl, 0.45, 2.2)
+    ka := clamp_cm(ref_s.std_a / sa, 0.45, 2.2)
+    kb := clamp_cm(ref_s.std_b / sb, 0.45, 2.2)
+
+    $rgba := []f32{}
+    rgba.reserve(sz * sz * sz * 4)
+    denom := f64(sz - 1)
+    for bi in 0:sz {
+        b_in := f64(bi) / denom
+        for gi in 0:sz {
+            g_in := f64(gi) / denom
+            for ri in 0:sz {
+                r_in := f64(ri) / denom
+                lab := srgb_to_lab(r_in, g_in, b_in)
+                nl := (lab.x - src.mean_l) * kl + ref_s.mean_l
+                na := (lab.y - src.mean_a) * ka + ref_s.mean_a
+                nb := (lab.z - src.mean_b) * kb + ref_s.mean_b
+                mapped := lab_to_srgb(nl, na, nb)
+                rgba.push(f32(clamp_cm(r_in * (1.0 - str) + mapped.x * str, 0.0, 1.0)))
+                rgba.push(f32(clamp_cm(g_in * (1.0 - str) + mapped.y * str, 0.0, 1.0)))
+                rgba.push(f32(clamp_cm(b_in * (1.0 - str) + mapped.z * str, 0.0, 1.0)))
+                rgba.push(f32(1.0))
+            }
+        }
+    }
+    << rgba
+}
+
+// Serialize precomputed RGBA32F 3D LUT to Adobe `.cube` text only when `--export-lut` is requested.
+pub fn format_lut32f_cube(rgba &[]f32, lut_size int) string {
+    $lines := []string{}
+    n_entries := lut_size * lut_size * lut_size
+    lines.reserve(n_entries + 5)
+    lines.push("TITLE \"xum colormatch Ruderman l-alpha-beta\"")
+    lines.push("DOMAIN_MIN 0.000000 0.000000 0.000000")
+    lines.push("DOMAIN_MAX 1.000000 1.000000 1.000000")
+    lines.push("LUT_3D_SIZE " + strconv.itoa(lut_size))
+    for i in 0:n_entries {
+        o := i * 4
+        if o + 2 < rgba.len {
+            lines.push(fmt_f6_cm(f64(rgba[o])) + " " + fmt_f6_cm(f64(rgba[o + 1])) + " " + fmt_f6_cm(f64(rgba[o + 2])))
+        }
+    }
+    << strings.join(lines, "\n") + "\n"
+}
+
+// Synthesize an Adobe `.cube` 3D LUT implementing Reinhard l-alpha-beta statistical transfer.
+pub fn synthesize_match_cube(src &LabStats, ref_s &LabStats, strength f64, lut_size int) string {
+    $sz := lut_size
+    if sz != 17 && sz != 33 { sz = 33 }
+    rgba := build_match_lut32f(src, ref_s, strength, sz)
+    << format_lut32f_cube(&rgba, sz)
+}
+
+fn is_image_path(path &string) bool {
+    low := strings.to_lower(path)
+    << strings.has_suffix(&low, ".png") || strings.has_suffix(&low, ".jpg") || strings.has_suffix(&low, ".jpeg")
+}
+
+fn analyze_image_lab(path string) LabStats {
+    img := overlay.load_image_rgba(path + "") >>>
+    npix := img.width * img.height
+    if npix <= 0 { >> errors.new("xum colormatch: empty reference image: " + path) }
+    $step := npix / 16384
+    if step < 1 { step = 1 }
+
+    $sum_l := 0.0 $sum_a := 0.0 $sum_b := 0.0
+    $sq_l := 0.0 $sq_a := 0.0 $sq_b := 0.0
+    $cnt := 0
+    $p := 0
+    while p < npix {
+        o := p * 4
+        if o + 2 < img.rgba.len {
+            r := f64(int(img.rgba[o] & 255)) / 255.0
+            g := f64(int(img.rgba[o + 1] & 255)) / 255.0
+            b := f64(int(img.rgba[o + 2] & 255)) / 255.0
+            v := srgb_to_lab(r, g, b)
+            sum_l += v.x sum_a += v.y sum_b += v.z
+            sq_l += v.x * v.x sq_a += v.y * v.y sq_b += v.z * v.z
+            cnt += 1
+        }
+        p += step
+    }
+    if cnt <= 0 { >> errors.new("xum colormatch: failed to sample image pixels") }
+    fn_c := f64(cnt)
+    ml := sum_l / fn_c
+    ma := sum_a / fn_c
+    mb := sum_b / fn_c
+    $vl := sq_l / fn_c - ml * ml if vl < 0.0 { vl = 0.0 }
+    $va := sq_a / fn_c - ma * ma if va < 0.0 { va = 0.0 }
+    $vb := sq_b / fn_c - mb * mb if vb < 0.0 { vb = 0.0 }
+    << LabStats{
+        mean_l: ml, mean_a: ma, mean_b: mb,
+        std_l: math.sqrt(vl), std_a: math.sqrt(va), std_b: math.sqrt(vb),
+        frames_sampled: 1, pixels_sampled: cnt
+    }
+}
+
+fn analyze_video_lab(path string, max_frames int) LabStats {
+    $m := mmap.open(path + "") >>>
+    info := detect.probe_mapping(&m, path + "") >>> (err) {
+        close_m_cm($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 {
+            vidx = i
+        }
+    }
+    if vidx < 0 {
+        close_m_cm($&m)
+        >> errors.new("xum colormatch: no video stream found in " + path)
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_m_cm($&m)
+        >> errors.new("xum colormatch: invalid video dimensions in " + path)
+    }
+
+    // Gather IDR keyframe indices for rapid hardware sampling
+    $idrs := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key && vs.samples[i].size > 0 { idrs.push(i) }
+    }
+    if idrs.len == 0 && vs.samples.len > 0 { idrs.push(0) }
+
+    $n_pick := max_frames
+    if n_pick <= 0 { n_pick = 6 }
+    if n_pick > idrs.len { n_pick = idrs.len }
+
+    sw := 160
+    sh := 90
+    npix := sw * sh
+
+    $sum_l := 0.0 $sum_a := 0.0 $sum_b := 0.0
+    $sq_l := 0.0 $sq_a := 0.0 $sq_b := 0.0
+    $frames_ok := 0
+    $cnt := 0
+
+    unsafe {
+        rgb_ptr := ffi.malloc(npix * 3)
+        base := m.raw_ptr()
+        for k in 0:n_pick {
+            $pick_i := 0
+            if n_pick > 1 {
+                denom_p := n_pick - 1
+                if denom_p > 0 {
+                    pick_i = (k * (idrs.len - 1)) / denom_p
+                }
+            }
+            ent := vs.samples[idrs[pick_i]]
+            rc := hw.decode_keyframe_rgb24_ptr(vs.codec, w, h, &vs.extradata,
+                                               ffi.offset(base, ent.offset), ent.size, sw, sh, rgb_ptr)
+            if rc >= 0 {
+                frames_ok += 1
+                for p in 0:npix {
+                    o := p * 3
+                    r := f64(int(ffi.read_u8(rgb_ptr, o))) / 255.0
+                    g := f64(int(ffi.read_u8(rgb_ptr, o + 1))) / 255.0
+                    b := f64(int(ffi.read_u8(rgb_ptr, o + 2))) / 255.0
+                    v := srgb_to_lab(r, g, b)
+                    sum_l += v.x sum_a += v.y sum_b += v.z
+                    sq_l += v.x * v.x sq_a += v.y * v.y sq_b += v.z * v.z
+                    cnt += 1
+                }
+            }
+        }
+        ffi.free(rgb_ptr)
+    }
+    close_m_cm($&m)
+
+    if cnt <= 0 {
+        >> errors.new("xum colormatch: failed to hardware-decode reference frames from " + path)
+    }
+    fn_c := f64(cnt)
+    ml := sum_l / fn_c
+    ma := sum_a / fn_c
+    mb := sum_b / fn_c
+    $vl := sq_l / fn_c - ml * ml if vl < 0.0 { vl = 0.0 }
+    $va := sq_a / fn_c - ma * ma if va < 0.0 { va = 0.0 }
+    $vb := sq_b / fn_c - mb * mb if vb < 0.0 { vb = 0.0 }
+    << LabStats{
+        mean_l: ml, mean_a: ma, mean_b: mb,
+        std_l: math.sqrt(vl), std_a: math.sqrt(va), std_b: math.sqrt(vb),
+        frames_sampled: frames_ok, pixels_sampled: cnt
+    }
+}
+
+pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.ref_path.len == 0 {
+        >> errors.new("xum colormatch: requires <source.mp4> and --ref <ref.mp4|ref.png>")
+    }
+    if opts.output_path.len == 0 && opts.export_lut.len == 0 {
+        >> errors.new("xum colormatch: specify -o <output.mp4> and/or --export-lut <match.cube>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum colormatch: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $n_samp := opts.sample_frames
+    if n_samp <= 0 { n_samp = 3 }
+    $lsize := opts.lut_size
+    if lsize != 17 && lsize != 33 { lsize = 33 }
+    str := clamp_cm(opts.strength, 0.0, 1.0)
+
+    src_stats := analyze_video_lab(opts.input_path + "", n_samp) >>>
+    $ref_stats := LabStats{
+        mean_l: 0.0, mean_a: 0.0, mean_b: 0.0,
+        std_l: 0.0, std_a: 0.0, std_b: 0.0,
+        frames_sampled: 0, pixels_sampled: 0
+    }
+    if is_image_path(&opts.ref_path) {
+        ref_stats = analyze_image_lab(opts.ref_path + "") >>>
+    } else {
+        ref_stats = analyze_video_lab(opts.ref_path + "", n_samp) >>>
+    }
+
+    before_dist := lab_distance(&src_stats, &ref_stats)
+    // Build 3D LUT directly in memory (0 disk roundtrip unless --export-lut is requested!)
+    lut_f32 := build_match_lut32f(&src_stats, &ref_stats, str, lsize)
+
+    $out_bytes := 0
+    if opts.export_lut.len > 0 {
+        cube_text := format_lut32f_cube(&lut_f32, lsize)
+        out_bytes = cube_text.len
+        os.write(opts.export_lut + "", cube_text) >>>
+    }
+
+    $after_stats := src_stats
+    $after_dist := before_dist
+    $zc_pct := 0.0
+    $f_enc := 0
+    $efps := 0.0
+
+    $spec := ir.default_spec()
+    spec.input_path = opts.input_path + ""
+    spec.output_path = opts.output_path + ""
+    spec.lut_rgba32f = lut_f32
+    spec.lut_size = lsize
+    if opts.vcodec.len > 0 { spec.vcodec = opts.vcodec + "" }
+    spec.bitrate_kbps = opts.bitrate_kbps
+    spec.copy_audio = opts.copy_audio
+
+    if opts.output_path.len > 0 {
+        rep := scheduler.run_transcode(&spec) >>> (err) {
+            >> errors.new("xum colormatch: GPU 3D LUT pass failed: " + err.msg())
+        }
+
+        zc_pct = rep.zero_copy_pct
+        f_enc = rep.frames_encoded
+        out_bytes = rep.output_bytes
+        efps = rep.fps
+
+        after_stats = analyze_video_lab(opts.output_path + "", 2) >>> (err) {
+            << ColorMatchReport{
+                input_path: opts.input_path + "", ref_path: opts.ref_path + "",
+                output_path: opts.output_path + "", export_lut: opts.export_lut + "",
+                strength: str, lut_size: lsize, src_stats: src_stats, ref_stats: ref_stats,
+                after_stats: src_stats, before_lab_dist: before_dist, after_lab_dist: before_dist,
+                improvement_pct: 0.0, zero_copy_pct: zc_pct, frames_encoded: f_enc,
+                output_bytes: out_bytes, elapsed_ms: f64(now_ns() - t0) / 1000000.0, encode_fps: efps
+            }
+        }
+        after_dist = lab_distance(&after_stats, &ref_stats)
+    }
+
+    $imp_pct := 0.0
+    if before_dist > 0.0001 {
+        imp_pct = ((before_dist - after_dist) / before_dist) * 100.0
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << ColorMatchReport{
+        input_path: opts.input_path + "",
+        ref_path: opts.ref_path + "",
+        output_path: opts.output_path + "",
+        export_lut: opts.export_lut + "",
+        strength: str,
+        lut_size: lsize,
+        src_stats: src_stats,
+        ref_stats: ref_stats,
+        after_stats: after_stats,
+        before_lab_dist: before_dist,
+        after_lab_dist: after_dist,
+        improvement_pct: imp_pct,
+        zero_copy_pct: zc_pct,
+        frames_encoded: f_enc,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

@@ -1,0 +1,414 @@
+@"github.com/xulang-org/xum/protocol/studio"
+
+#errors
+#net
+#os
+#strconv
+#strings
+#sync/pool
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+inspect #"github.com/xulang-org/xum/format/inspect"
+metrics #"github.com/xulang-org/xum/metrics"
+key #"github.com/xulang-org/xum/dsp/key"
+beats #"github.com/xulang-org/xum/dsp/beats"
+audio_qc #"github.com/xulang-org/xum/dsp/audio_qc"
+hw #"github.com/xulang-org/xum/codec/hw"
+av1 #"github.com/xulang-org/xum/codec/av1"
+audio #"github.com/xulang-org/xum/codec/audio"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// 100% Pure-Xu Zero-Dependency Interactive Web Media Studio (`xum studio`):
+//   Built directly on `#net` TCP sockets with strict path-jail security.
+//   Serves an interactive Dark Studio Web App (with live SVG Bitrate Timeline Chart,
+//   12-bin Musical Chroma visualizer, and color-coded QC Badges) plus 8 JSON REST APIs:
+//     GET /api/health            -> GPU/ASIC/CPU/version/MCP status
+//     GET /api/files             -> Media files inside --dir
+//     GET /api/probe?file=X      -> Zero-copy container & stream telemetry
+//     GET /api/inspect?file=X    -> Zero-copy ISOBMFF Box Tree & GOP I/P/B map
+//     GET /api/bitrate?file=X    -> Zero-copy sliding-window bitrate curve
+//     GET /api/audio-qc?file=X   -> Broadcast Audio QC (LUFS, True Peak, Clipping, Phase, DR)
+//     GET /api/key?file=X        -> Musical Key / Camelot / 12-bin Chroma
+//     GET /api/beats?file=X      -> Audio BPM & beat grid
+//     GET /api/anomalies?file=X  -> Hardware Black/Freeze/PSE-Flash scan
+
+pub struct StudioOptions {
+    pub dir_path string
+    pub listen_addr string     // default "127.0.0.1:8787"
+    pub version string
+    pub max_requests int       // <=0 serve forever; >0 cleanly exit after N requests
+}
+
+pub fn default_studio_options() StudioOptions {
+    << StudioOptions{
+        dir_path: ".",
+        listen_addr: "127.0.0.1:8787",
+        version: cfmt.XUM_VERSION + "",
+        max_requests: 0
+    }
+}
+
+fn close_fd_st(fd int) {
+    if fd >= 0 { _ := net.conn_close(fd) >>> (err) { << } }
+}
+
+fn jesc_st(s &string) string {
+    $out := "\""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 34 { out = out + "\\\"" }
+        else if c == 92 { out = out + "\\\\" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c < 32 { out = out + " " }
+        else { out = out + string_from_byte(c) }
+    }
+    << out + "\""
+}
+
+fn f2_st(v f64) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 { neg = "-" av = 0.0 - av }
+    scaled := int(av * 100.0 + 0.5)
+    rem := scaled % 100
+    $fr := strconv.itoa(rem)
+    if fr.len < 2 { fr = "0" + fr }
+    << neg + strconv.itoa(scaled / 100) + "." + fr
+}
+
+fn bstr_st(b bool) string {
+    if b { << "true" }
+    << "false"
+}
+
+fn is_safe_filename(name &string) bool {
+    if name.len == 0 || name.len > 255 { << false }
+    if strings.contains(name, "..") || strings.contains(name, "/") || strings.contains(name, "\\") {
+        << false
+    }
+    << true
+}
+
+fn is_studio_media(name &string) bool {
+    low := strings.to_lower(name)
+    << strings.has_suffix(&low, ".mp4") || strings.has_suffix(&low, ".mov") ||
+       strings.has_suffix(&low, ".mkv") || strings.has_suffix(&low, ".webm") ||
+       strings.has_suffix(&low, ".ts") || strings.has_suffix(&low, ".wav") ||
+       strings.has_suffix(&low, ".m4a")
+}
+
+fn hex_val(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn url_decode(s &string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        c := s[i] & 255
+        if c == 37 && i + 2 < s.len {
+            h1 := hex_val(s[i + 1] & 255)
+            h2 := hex_val(s[i + 2] & 255)
+            if h1 >= 0 && h2 >= 0 {
+                out = out + string_from_byte(h1 * 16 + h2)
+                i += 3
+                ->
+            }
+        } else if c == 43 {
+            out = out + " "
+            i += 1
+            ->
+        }
+        out = out + string_from_byte(c)
+        i += 1
+    }
+    << out
+}
+
+fn query_param(target &string, key_name string) string {
+    qidx := strings.index_of(target, "?")
+    if qidx < 0 || qidx + 1 >= target.len { << "" }
+    qs := target[(qidx + 1):target.len] + ""
+    pairs := strings.split(&qs, "&")
+    pat := key_name + "="
+    for i in 0:pairs.len {
+        p := pairs[i] + ""
+        if strings.has_prefix(&p, pat) {
+            val := p[pat.len:p.len] + ""
+            << url_decode(&val)
+        }
+    }
+    << ""
+}
+
+fn build_studio_html(version &string, gpu &string) string {
+    $h := "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+    h = h + "<title>xum Studio v" + *version + "</title>"
+    h = h + "<style>:root{--bg:#0b1120;--panel:#111c33;--line:#1e293b;--fg:#e2e8f0;--muted:#94a3b8;--accent:#38bdf8;--ok:#34d399;--warn:#fbbf24;--fail:#f43f5e}"
+    h = h + "*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,Inter,sans-serif}"
+    h = h + "header{display:flex;justify-content:space-between;align-items:center;padding:14px 24px;border-bottom:1px solid var(--line);background:#0f172a}"
+    h = h + "h1{margin:0;font-size:18px;letter-spacing:.3px}h1 span{color:var(--accent)}"
+    h = h + ".badge{background:#172554;color:var(--accent);padding:4px 10px;border-radius:999px;font-size:12px;font-weight:600}"
+    h = h + ".pill{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:700;margin-right:8px}"
+    h = h + ".PASS{background:#064e3b;color:var(--ok)}.WARN{background:#451a03;color:var(--warn)}.FAIL{background:#4c0519;color:var(--fail)}"
+    h = h + "main{display:grid;grid-template-columns:270px 1fr;min-height:calc(100vh - 57px)}"
+    h = h + "aside{border-right:1px solid var(--line);padding:16px;background:#0d1526}"
+    h = h + ".file{padding:9px 12px;margin:4px 0;border-radius:8px;cursor:pointer;color:var(--fg);background:transparent;border:1px solid transparent;width:100%;text-align:left;font:inherit}"
+    h = h + ".file:hover,.file.active{background:var(--panel);border-color:var(--accent)}"
+    h = h + ".stage{padding:24px;display:flex;flex-direction:column;gap:14px}"
+    h = h + ".tabs{display:flex;flex-wrap:wrap;gap:8px}.tab{padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--fg);cursor:pointer;font-weight:600}"
+    h = h + ".tab.active{background:var(--accent);color:#0b1120;border-color:var(--accent)}"
+    h = h + "#viz{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:none}"
+    h = h + "pre{margin:0;padding:16px;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:auto;max-height:58vh;font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;color:#cbd5e1}"
+    h = h + "</style></head><body><header><h1><span>xum</span> Media Studio v" + *version + "</h1><div class='badge'>" + *gpu + " &middot; 72 MCP Tools</div></header>"
+    h = h + "<main><aside><div style='color:var(--muted);font-size:12px;margin-bottom:8px;text-transform:uppercase'>Workspace Media</div><div id='files'>Loading...</div></aside>"
+    h = h + "<section class='stage'><div class='tabs'>"
+    h = h + "<button class='tab active' onclick=\"setTab('probe',this)\">Probe</button>"
+    h = h + "<button class='tab' onclick=\"setTab('inspect',this)\">Box Tree &amp; GOP</button>"
+    h = h + "<button class='tab' onclick=\"setTab('bitrate',this)\">Bitrate SVG</button>"
+    h = h + "<button class='tab' onclick=\"setTab('audio-qc',this)\">Audio QC</button>"
+    h = h + "<button class='tab' onclick=\"setTab('key',this)\">Key &amp; Chroma</button>"
+    h = h + "<button class='tab' onclick=\"setTab('beats',this)\">BPM / Beats</button>"
+    h = h + "<button class='tab' onclick=\"setTab('anomalies',this)\">Anomalies</button>"
+    h = h + "</div><div id='viz'></div><pre id='out'>Select a media file on the left...</pre></section></main>"
+    h = h + "<script>let cur='',tab='probe';const PC=['C','C#','D','Eb','E','F','F#','G','Ab','A','Bb','B'];"
+    h = h + "async function loadFiles(){const r=await fetch('/api/files');const d=await r.json();const el=document.getElementById('files');el.innerHTML='';"
+    h = h + "d.files.forEach((f,i)=>{const b=document.createElement('button');b.className='file'+(i===0?' active':'');b.textContent=f;b.onclick=()=>{document.querySelectorAll('.file').forEach(x=>x.classList.remove('active'));b.classList.add('active');cur=f;runApi()};el.appendChild(b);if(i===0){cur=f;runApi()}});} "
+    h = h + "function setTab(t,btn){tab=t;document.querySelectorAll('.tab').forEach(x=>x.classList.remove('active'));btn.classList.add('active');runApi();} "
+    h = h + "function renderViz(d){const v=document.getElementById('viz');v.style.display='none';v.innerHTML='';"
+    h = h + "if(tab==='audio-qc'&&d.verdict){v.style.display='block';v.innerHTML='<span class=\"pill '+d.verdict+'\">'+d.verdict+'</span> LUFS: <b>'+d.integrated_lufs+'</b> &middot; TP: <b>'+d.true_peak_dbtp+' dBTP</b> &middot; Crest: <b>'+d.crest_factor_db+' dB</b> &middot; Phase: <b>'+d.phase_correlation+'</b> &middot; Clips: <b>'+d.clipped_runs+'</b>';}"
+    h = h + "else if(tab==='key'&&d.chroma){v.style.display='block';let s='<div style=\"margin-bottom:8px\">Key: <b>'+d.key+'</b> ('+d.camelot+' / '+d.open_key+')</div><svg width=\"100%\" height=\"110\" viewBox=\"0 0 600 110\">';d.chroma.forEach((c,i)=>{const bh=Math.max(4,c*80);s+='<rect x=\"'+(i*50+6)+'\" y=\"'+(90-bh)+'\" width=\"36\" height=\"'+bh+'\" rx=\"4\" fill=\"#38bdf8\"/><text x=\"'+(i*50+24)+'\" y=\"106\" text-anchor=\"middle\" fill=\"#94a3b8\" font-size=\"11\">'+PC[i]+'</text>';});v.innerHTML=s+'</svg>';}"
+    h = h + "else if(tab==='bitrate'&&d.windows&&d.windows.length){v.style.display='block';const mx=Math.max(1,...d.windows.map(w=>w.kbps));let pts='';d.windows.forEach((w,i)=>{const x=(i/Math.max(1,d.windows.length-1))*580+10;const y=95-(w.kbps/mx)*82;pts+=x+','+y+' ';});v.innerHTML='<div style=\"margin-bottom:6px\">Avg: <b>'+d.avg_kbps+' kbps</b> &middot; Peak: <b>'+d.max_kbps+' kbps</b> &middot; Burst: <b>'+d.burst_ratio+'x</b></div><svg width=\"100%\" height=\"105\" viewBox=\"0 0 600 105\"><polyline fill=\"none\" stroke=\"#38bdf8\" stroke-width=\"2.5\" points=\"'+pts+'\"/></svg>';}}"
+    h = h + "async function runApi(){if(!cur)return;const o=document.getElementById('out');o.textContent='Analyzing '+cur+'...';const r=await fetch('/api/'+tab+'?file='+encodeURIComponent(cur));const d=await r.json();renderViz(d);o.textContent=JSON.stringify(d,null,2);} loadFiles();</script></body></html>"
+    << h
+}
+
+fn handle_api_probe(full_path string) string {
+    info := detect.probe_file(full_path + "") >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    $j := "{\"path\":" + jesc_st(&info.path) +
+        ",\"format\":" + jesc_st(&info.format_name) +
+        ",\"file_size\":" + strconv.itoa(info.file_size) +
+        ",\"duration_ms\":" + strconv.itoa(info.duration_ms) +
+        ",\"faststart\":" + bstr_st(info.is_faststart) +
+        ",\"streams\":["
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if i > 0 { j = j + "," }
+        k_s := media.track_kind_name(s.kind)
+        c_s := media.codec_name(s.codec)
+        l_s := s.language + ""
+        j = j + "{\"id\":" + strconv.itoa(s.id) + ",\"kind\":" + jesc_st(&k_s) +
+            ",\"codec\":" + jesc_st(&c_s) + ",\"language\":" + jesc_st(&l_s) +
+            ",\"width\":" + strconv.itoa(s.width) + ",\"height\":" + strconv.itoa(s.height) +
+            ",\"samples\":" + strconv.itoa(s.samples.len) + "}"
+    }
+    << j + "]}"
+}
+
+fn handle_api_inspect(full_path string) string {
+    rep := inspect.inspect_file(full_path + "", 16) >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    << "{\"format\":" + jesc_st(&rep.format_name) +
+        ",\"file_size\":" + strconv.itoa(rep.file_size) +
+        ",\"is_faststart\":" + bstr_st(rep.is_faststart) +
+        ",\"moov_offset\":" + strconv.itoa(rep.moov_offset) +
+        ",\"mdat_offset\":" + strconv.itoa(rep.mdat_offset) +
+        ",\"overhead_pct\":" + f2_st(rep.overhead_pct) +
+        ",\"box_count\":" + strconv.itoa(rep.boxes.len) +
+        ",\"gop_count\":" + strconv.itoa(rep.gop_count) +
+        ",\"i_frames\":" + strconv.itoa(rep.i_frames) +
+        ",\"p_frames\":" + strconv.itoa(rep.p_frames) +
+        ",\"b_frames\":" + strconv.itoa(rep.b_frames) +
+        ",\"elapsed_ms\":" + f2_st(rep.elapsed_ms) + "}"
+}
+
+fn handle_api_bitrate(full_path string) string {
+    rep := metrics.analyze_file_bitrate(full_path + "", "video", 1.0, "") >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    $j := "{\"codec\":" + jesc_st(&rep.codec) +
+        ",\"avg_kbps\":" + f2_st(rep.avg_kbps) +
+        ",\"min_kbps\":" + f2_st(rep.min_kbps) +
+        ",\"p95_kbps\":" + f2_st(rep.p95_kbps) +
+        ",\"max_kbps\":" + f2_st(rep.max_kbps) +
+        ",\"burst_ratio\":" + f2_st(rep.burst_ratio) +
+        ",\"windows\":["
+    for i in 0:rep.windows.len {
+        if i > 0 { j = j + "," }
+        j = j + "{\"sec\":" + f2_st(rep.windows[i].t_sec) + ",\"kbps\":" + f2_st(rep.windows[i].kbps) + "}"
+    }
+    << j + "]}"
+}
+
+fn handle_api_audio_qc(full_path string) string {
+    rep := audio_qc.run_audio_qc(full_path + "") >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    $j := "{\"verdict\":" + jesc_st(&rep.verdict) +
+        ",\"integrated_lufs\":" + f2_st(rep.integrated_lufs) +
+        ",\"true_peak_dbtp\":" + f2_st(rep.true_peak_dbtp) +
+        ",\"crest_factor_db\":" + f2_st(rep.crest_factor_db) +
+        ",\"dc_offset\":" + f2_st(rep.dc_offset) +
+        ",\"clipped_runs\":" + strconv.itoa(rep.clipped_runs) +
+        ",\"phase_correlation\":" + f2_st(rep.phase_correlation) +
+        ",\"bandwidth_95_hz\":" + f2_st(rep.bandwidth_95_hz) +
+        ",\"issues\":["
+    for i in 0:rep.issues.len {
+        if i > 0 { j = j + "," }
+        j = j + jesc_st(&rep.issues[i])
+    }
+    << j + "]}"
+}
+
+fn handle_api_key(full_path string) string {
+    $ko := key.default_key_options()
+    ko.input_path = full_path + ""
+    rep := key.run_key(&ko) >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    $j := "{\"key\":" + jesc_st(&rep.key) + ",\"camelot\":" + jesc_st(&rep.camelot) +
+        ",\"open_key\":" + jesc_st(&rep.open_key) + ",\"relative_key\":" + jesc_st(&rep.relative_key) +
+        ",\"confidence\":" + f2_st(rep.confidence) + ",\"chroma\":["
+    for i in 0:rep.chroma.len {
+        if i > 0 { j = j + "," }
+        j = j + f2_st(rep.chroma[i])
+    }
+    << j + "]}"
+}
+
+fn handle_api_beats(full_path string) string {
+    $bo := beats.default_beats_options()
+    bo.input_path = full_path + ""
+    rep := beats.run_beats(&bo) >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    << "{\"bpm\":" + f2_st(rep.bpm) + ",\"confidence\":" + f2_st(rep.confidence) +
+        ",\"beat_count\":" + strconv.itoa(rep.beat_count) + ",\"downbeat_count\":" + strconv.itoa(rep.downbeat_count) + "}"
+}
+
+fn handle_api_anomalies(full_path string) string {
+    $ao := metrics.default_anomaly_options()
+    ao.input_path = full_path + ""
+    rep := metrics.detect_anomalies(&ao) >>> (err) {
+        em := err.msg()
+        << "{\"error\":" + jesc_st(&em) + "}"
+    }
+    << "{\"verdict\":" + jesc_st(&rep.verdict) + ",\"frames\":" + strconv.itoa(rep.frames) +
+        ",\"black_count\":" + strconv.itoa(rep.black_spans.len) +
+        ",\"freeze_count\":" + strconv.itoa(rep.freeze_spans.len) +
+        ",\"flash_count\":" + strconv.itoa(rep.flash_spans.len) +
+        ",\"proc_fps\":" + f2_st(rep.proc_fps) + "}"
+}
+
+fn send_http(fd int, status string, ctype string, body &string) {
+    resp := "HTTP/1.1 " + status + "\r\nContent-Type: " + ctype +
+        "\r\nContent-Length: " + strconv.itoa(body.len) +
+        "\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n" + *body
+    $off := 0
+    while off < resp.len {
+        sub := resp[off:resp.len] + ""
+        n := net.conn_write(fd, &sub) >>> (err) { << }
+        if n <= 0 { << }
+        off += n
+    }
+}
+
+pub fn serve_studio(opts &StudioOptions) int {
+    $dir := opts.dir_path + ""
+    if dir.len == 0 { dir = "." }
+    $addr := opts.listen_addr + ""
+    if addr.len == 0 { addr = "127.0.0.1:8787" }
+    $ver := opts.version + ""
+    if ver.len == 0 { ver = cfmt.XUM_VERSION + "" }
+    gpu := hw.apple_device_name()
+    html := build_studio_html(&ver, &gpu)
+
+    lfd := net.listen(addr + "") >>>
+    println("xum studio v" + ver + ": serving '" + dir + "' at http://" + addr + "/ (Pure-Xu HTTP/1.1 + SVG Studio)")
+
+    $served := 0
+    while true {
+        cfd := net.accept(lfd) >>> (err) { <- }
+        raw := net.conn_read(cfd, 8192) >>> (err) {
+            close_fd_st(cfd)
+            ->
+        }
+        $target := "/"
+        cr := strings.index_of(&raw, "\n")
+        $rline := raw + ""
+        if cr > 0 { rline = raw[0:cr] + "" }
+        toks := strings.split(&rline, " ")
+        if toks.len >= 2 { target = strings.trim_space(&toks[1]) }
+
+        if target == "/" || target == "/index.html" {
+            send_http(cfd, "200 OK", "text/html; charset=utf-8", &html)
+        } else if target == "/api/health" {
+            body := "{\"status\":\"ok\",\"version\":" + jesc_st(&ver) +
+                ",\"gpu\":" + jesc_st(&gpu) +
+                ",\"cpu_cores\":" + strconv.itoa(pool.cpu_count()) +
+                ",\"svt_av1\":" + bstr_st(av1.encoder_available()) +
+                ",\"libopus\":" + bstr_st(audio.opus_available()) +
+                ",\"mcp_tools\":132}"
+            send_http(cfd, "200 OK", "application/json", &body)
+        } else if target == "/api/files" {
+            listing := os.read_dir(dir + "") >>> (err) { << 0 }
+            lines := strings.split(&listing, "\n")
+            $j := "{\"dir\":" + jesc_st(&dir) + ",\"files\":["
+            $cnt := 0
+            for i in 0:lines.len {
+                nm := strings.trim_space(&lines[i])
+                if nm.len > 0 && is_studio_media(&nm) {
+                    if cnt > 0 { j = j + "," }
+                    j = j + jesc_st(&nm)
+                    cnt += 1
+                }
+            }
+            j = j + "]}"
+            send_http(cfd, "200 OK", "application/json", &j)
+        } else if strings.has_prefix(&target, "/api/probe") ||
+                  strings.has_prefix(&target, "/api/inspect") ||
+                  strings.has_prefix(&target, "/api/bitrate") ||
+                  strings.has_prefix(&target, "/api/audio-qc") ||
+                  strings.has_prefix(&target, "/api/key") ||
+                  strings.has_prefix(&target, "/api/beats") ||
+                  strings.has_prefix(&target, "/api/anomalies") {
+            fname := query_param(&target, "file")
+            if !is_safe_filename(&fname) {
+                err_b := "{\"error\":\"invalid or unsafe file parameter\"}"
+                send_http(cfd, "400 Bad Request", "application/json", &err_b)
+            } else {
+                full := dir + "/" + fname
+                $body := ""
+                if strings.has_prefix(&target, "/api/probe") { body = handle_api_probe(full + "") }
+                else if strings.has_prefix(&target, "/api/inspect") { body = handle_api_inspect(full + "") }
+                else if strings.has_prefix(&target, "/api/bitrate") { body = handle_api_bitrate(full + "") }
+                else if strings.has_prefix(&target, "/api/audio-qc") { body = handle_api_audio_qc(full + "") }
+                else if strings.has_prefix(&target, "/api/key") { body = handle_api_key(full + "") }
+                else if strings.has_prefix(&target, "/api/beats") { body = handle_api_beats(full + "") }
+                else { body = handle_api_anomalies(full + "") }
+                send_http(cfd, "200 OK", "application/json", &body)
+            }
+        } else {
+            nf := "{\"error\":\"not found\"}"
+            send_http(cfd, "404 Not Found", "application/json", &nf)
+        }
+        close_fd_st(cfd)
+        served += 1
+        if opts.max_requests > 0 && served >= opts.max_requests { <- }
+    }
+    close_fd_st(lfd)
+    << served
+}

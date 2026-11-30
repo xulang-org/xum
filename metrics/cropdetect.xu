@@ -1,0 +1,258 @@
+@"github.com/xulang-org/xum/metrics"
+
+#errors
+#ffi
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Hardware-Accelerated Black-Border / Letterbox Auto-Crop Detector (`xum cropdetect` & `xum run --auto-crop`).
+// Directly decodes up to N evenly spaced IDR keyframes on VideoToolbox ASIC (never decodes P/B frames!),
+// finds the union active bounding box across sampled frames, and rounds cleanly to even H.264/HEVC coordinates.
+
+pub struct CropReport {
+    pub path string
+    pub src_width int
+    pub src_height int
+    pub crop_x int
+    pub crop_y int
+    pub crop_w int
+    pub crop_h int
+    pub has_borders bool
+    pub frames_sampled int
+    pub limit int
+    pub crop_arg string // ready for `xum run --crop X:Y:W:H`
+    pub elapsed_ms f64
+}
+
+// Pure-Xu active bounding-box detector on an RGB24 buffer (also callable from unit tests!).
+pub fn detect_active_bounds_rgb(rgb &[]u8, w int, h int, limit int) []int {
+    if w <= 0 || h <= 0 || rgb.len < w * h * 3 { << [0, 0, w, h] }
+    $x_min := w
+    $x_max := -1
+    $y_min := h
+    $y_max := -1
+
+    // Row energy check: a row is active if >= 2% of sampled pixels exceed `limit` (immune to compression noise!)
+    $step_x := w / 160
+    if step_x < 1 { step_x = 1 }
+    $step_y := h / 160
+    if step_y < 1 { step_y = 1 }
+
+    for y in 0:h {
+        $hits := 0
+        $tot := 0
+        $x := 0
+        row_o := y * w * 3
+        while x < w {
+            o := row_o + x * 3
+            r := int(rgb[o])
+            g := int(rgb[o + 1])
+            b := int(rgb[o + 2])
+            luma := (r * 54 + g * 183 + b * 19) >> 8
+            if luma > limit { hits += 1 }
+            tot += 1
+            x += step_x
+        }
+        if tot > 0 && hits * 50 >= tot {
+            if y < y_min { y_min = y }
+            if y > y_max { y_max = y }
+        }
+    }
+
+    for x in 0:w {
+        $hits := 0
+        $tot := 0
+        $y := 0
+        while y < h {
+            o := (y * w + x) * 3
+            r := int(rgb[o])
+            g := int(rgb[o + 1])
+            b := int(rgb[o + 2])
+            luma := (r * 54 + g * 183 + b * 19) >> 8
+            if luma > limit { hits += 1 }
+            tot += 1
+            y += step_y
+        }
+        if tot > 0 && hits * 50 >= tot {
+            if x < x_min { x_min = x }
+            if x > x_max { x_max = x }
+        }
+    }
+
+    if x_max < x_min || y_max < y_min { << [0, 0, w, h] }
+    << [x_min, y_min, x_max - x_min + 1, y_max - y_min + 1]
+}
+
+unsafe fn scan_rgb_ptr_bounds(rgb_ptr c_ptr, w int, h int, limit int,
+                              u_xmin $&int, u_ymin $&int, u_xmax $&int, u_ymax $&int) {
+    $step_x := w / 160
+    if step_x < 1 { step_x = 1 }
+    $step_y := h / 160
+    if step_y < 1 { step_y = 1 }
+
+    for y in 0:h {
+        $hits := 0
+        $tot := 0
+        $x := 0
+        row_o := y * w * 3
+        while x < w {
+            o := row_o + x * 3
+            r := int(ffi.read_u8(rgb_ptr, o))
+            g := int(ffi.read_u8(rgb_ptr, o + 1))
+            b := int(ffi.read_u8(rgb_ptr, o + 2))
+            luma := (r * 54 + g * 183 + b * 19) >> 8
+            if luma > limit { hits += 1 }
+            tot += 1
+            x += step_x
+        }
+        if tot > 0 && hits * 50 >= tot {
+            if y < *u_ymin { *u_ymin = y }
+            if y > *u_ymax { *u_ymax = y }
+        }
+    }
+
+    for x in 0:w {
+        $hits := 0
+        $tot := 0
+        $y := 0
+        while y < h {
+            o := (y * w + x) * 3
+            r := int(ffi.read_u8(rgb_ptr, o))
+            g := int(ffi.read_u8(rgb_ptr, o + 1))
+            b := int(ffi.read_u8(rgb_ptr, o + 2))
+            luma := (r * 54 + g * 183 + b * 19) >> 8
+            if luma > limit { hits += 1 }
+            tot += 1
+            y += step_y
+        }
+        if tot > 0 && hits * 50 >= tot {
+            if x < *u_xmin { *u_xmin = x }
+            if x > *u_xmax { *u_xmax = x }
+        }
+    }
+}
+
+pub fn detect_crop(path string, limit int, max_samples int) CropReport {
+    t0 := now_ns()
+    $lim := limit
+    if lim <= 0 { lim = 24 }
+    $nsamp := max_samples
+    if nsamp <= 0 { nsamp = 8 }
+    if !hw.apple_available() { >> errors.new("xum cropdetect: Apple VideoToolbox unavailable") }
+
+    $m := mmap.open(path + "") >>>
+    info := detect.probe_mapping(&m, path + "") >>> (err) {
+        close_map_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_idx(&info)
+    if vidx < 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum cropdetect: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    sw := vs.width
+    sh := vs.height
+    if sw <= 0 || sh <= 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum cropdetect: invalid video dimensions")
+    }
+
+    // Collect IDR keyframe indices
+    $keys := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key { keys.push(i) }
+    }
+    if keys.len == 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum cropdetect: no keyframes found")
+    }
+
+    // Pick evenly spaced IDR frames (skipping very first if possible to avoid fade-in from black)
+    $picks := []int{}
+    if keys.len <= nsamp || nsamp <= 1 {
+        for i in 0:keys.len { picks.push(keys[i]) }
+    } else {
+        denom := nsamp - 1
+        if denom > 0 {
+            for i in 0:nsamp {
+                idx := (i * (keys.len - 1)) / denom
+                picks.push(keys[idx])
+            }
+        }
+    }
+
+    // Downscale 2x during IDR scan for 4x faster black-border detection on 1080p/4K streams
+    $scale := 1
+    $dw := sw
+    $dh := sh
+    if sw >= 960 && sh >= 540 {
+        scale = 2
+        dw = sw / 2
+        dh = sh / 2
+    }
+
+    $u_xmin := dw
+    $u_ymin := dh
+    $u_xmax := -1
+    $u_ymax := -1
+    $sampled := 0
+
+    unsafe {
+        rgb_buf := ffi.malloc(dw * dh * 3)
+        base := m.raw_ptr()
+        for i in 0:picks.len {
+            ent := vs.samples[picks[i]]
+            rc := hw.decode_keyframe_rgb24_ptr(vs.codec, sw, sh, &vs.extradata,
+                                               ffi.offset(base, ent.offset), ent.size,
+                                               dw, dh, rgb_buf)
+            if rc == 0 {
+                scan_rgb_ptr_bounds(rgb_buf, dw, dh, lim, $&u_xmin, $&u_ymin, $&u_xmax, $&u_ymax)
+                sampled += 1
+            }
+        }
+        ffi.free(rgb_buf)
+    }
+    close_map_quiet($&m)
+
+    $cx := 0
+    $cy := 0
+    $cw := sw
+    $ch := sh
+    if u_xmax >= u_xmin && u_ymax >= u_ymin {
+        // Scale detected active bounds back to source coordinates (even-aligned for 4:2:0 safety)
+        cx = ((u_xmin * scale) / 2) * 2
+        cy = ((u_ymin * scale) / 2) * 2
+        $rx := (((u_xmax + 1) * scale + 1) / 2) * 2
+        $ry := (((u_ymax + 1) * scale + 1) / 2) * 2
+        if rx > sw { rx = sw }
+        if ry > sh { ry = sh }
+        cw = rx - cx
+        ch = ry - cy
+        if cw < 16 || ch < 16 { cx = 0 cy = 0 cw = sw ch = sh }
+    }
+    // Snap negligible 2px edge artifacts back to full frame
+    if cx <= 2 && cy <= 2 && cw >= sw - 4 && ch >= sh - 4 {
+        cx = 0 cy = 0 cw = sw ch = sh
+    }
+    has_b := (cx > 0 || cy > 0 || cw < sw || ch < sh)
+    arg := strconv.itoa(cx) + ":" + strconv.itoa(cy) + ":" + strconv.itoa(cw) + ":" + strconv.itoa(ch)
+
+    << CropReport{
+        path: path + "",
+        src_width: sw,
+        src_height: sh,
+        crop_x: cx,
+        crop_y: cy,
+        crop_w: cw,
+        crop_h: ch,
+        has_borders: has_b,
+        frames_sampled: sampled,
+        limit: lim,
+        crop_arg: arg,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

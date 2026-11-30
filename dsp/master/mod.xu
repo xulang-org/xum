@@ -1,0 +1,558 @@
+@"github.com/xulang-org/xum/dsp/master"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// 100% Pure-Xu Pro Audio Mastering Engine (`xum master`):
+//   - Subsonic DC-blocking 2nd-order Butterworth HPF
+//   - Multi-band Studio Parametric EQ (RBJ low-shelf / peaking / high-shelf biquads)
+//   - Mastering Presets (`streaming`, `broadcast`, `club`, `vocal`, `warm`, `flat`) + custom `--eq`
+//   - Closed-loop ITU-R BS.1770-4 / EBU R128 Integrated Loudness normalization
+//   - 4x Catmull-Rom Cubic Inter-Sample Lookahead Brickwall True-Peak Limiter (`--ceiling -1.0 dBTP`)
+//   - 100% zero-copy video passthrough when mastering MP4/MOV/MKV/TS containers!
+
+pub struct EqBand {
+    pub kind int    // 0=peaking, 1=low-shelf, 2=high-shelf, 3=hpf
+    pub freq_hz f64
+    pub gain_db f64
+    pub q f64
+}
+
+pub struct MasterOptions {
+    pub input_path string
+    pub output_path string
+    pub preset string         // "streaming" | "broadcast" | "club" | "vocal" | "warm" | "flat"
+    pub eq_spec string        // optional "80:+2.0,250:-1.5,3500:+1.5,10000:+2.0"
+    pub target_lufs f64       // 0 = preset default (typically -14.0)
+    pub ceiling_dbtp f64      // 0 = preset default (typically -1.0 dBTP)
+    pub acodec string         // "aac" | "opus" | "wav"
+    pub abitrate_kbps int     // default 192
+}
+
+pub struct MasterReport {
+    pub input_path string
+    pub output_path string
+    pub preset string
+    pub eq_bands int
+    pub duration_sec f64
+    pub input_lufs f64
+    pub output_lufs f64
+    pub input_true_peak_dbtp f64
+    pub output_true_peak_dbtp f64
+    pub ceiling_dbtp f64
+    pub max_gain_reduction_db f64
+    pub video_zero_copy bool
+    pub audio_codec string
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_master_options() MasterOptions {
+    << MasterOptions{
+        input_path: "",
+        output_path: "",
+        preset: "streaming",
+        eq_spec: "",
+        target_lufs: 0.0,
+        ceiling_dbtp: 0.0,
+        acodec: "aac",
+        abitrate_kbps: 192
+    }
+}
+
+fn close_m_ma(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_ma(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn abs_f_m(v f64) f64 {
+    if v < 0.0 { << 0.0 - v }
+    << v
+}
+
+struct BiquadCoeffs {
+    b0 f64
+    b1 f64
+    b2 f64
+    a1 f64
+    a2 f64
+}
+
+fn design_biquad(band &EqBand, sr int) BiquadCoeffs {
+    $fc := band.freq_hz
+    nyq := f64(sr) * 0.48
+    if fc < 15.0 { fc = 15.0 }
+    if fc > nyq { fc = nyq }
+    $q := band.q
+    if q < 0.25 { q = 0.70710678 }
+    w0 := 2.0 * 3.141592653589793 * fc / f64(sr)
+    cw := math.cos(w0)
+    sw := math.sin(w0)
+    a_amp := math.pow_f64(10.0, band.gain_db / 40.0)
+
+    if band.kind == 3 {
+        // 2nd-order Butterworth High-Pass
+        alpha := sw / (2.0 * q)
+        a0 := 1.0 + alpha
+        << BiquadCoeffs{
+            b0: ((1.0 + cw) * 0.5) / a0,
+            b1: (-(1.0 + cw)) / a0,
+            b2: ((1.0 + cw) * 0.5) / a0,
+            a1: (-2.0 * cw) / a0,
+            a2: (1.0 - alpha) / a0
+        }
+    }
+    if band.kind == 1 {
+        // RBJ Low-Shelf
+        sa := math.sqrt(a_amp)
+        alpha := (sw * 0.5) * math.sqrt((a_amp + 1.0 / a_amp) * (1.0 / 0.85 - 1.0) + 2.0)
+        two_sa_al := 2.0 * sa * alpha
+        a0 := (a_amp + 1.0) + (a_amp - 1.0) * cw + two_sa_al
+        << BiquadCoeffs{
+            b0: (a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cw + two_sa_al)) / a0,
+            b1: (2.0 * a_amp * ((a_amp - 1.0) - (a_amp + 1.0) * cw)) / a0,
+            b2: (a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cw - two_sa_al)) / a0,
+            a1: (-2.0 * ((a_amp - 1.0) + (a_amp + 1.0) * cw)) / a0,
+            a2: ((a_amp + 1.0) + (a_amp - 1.0) * cw - two_sa_al) / a0
+        }
+    }
+    if band.kind == 2 {
+        // RBJ High-Shelf
+        sa := math.sqrt(a_amp)
+        alpha := (sw * 0.5) * math.sqrt((a_amp + 1.0 / a_amp) * (1.0 / 0.85 - 1.0) + 2.0)
+        two_sa_al := 2.0 * sa * alpha
+        a0 := (a_amp + 1.0) - (a_amp - 1.0) * cw + two_sa_al
+        << BiquadCoeffs{
+            b0: (a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cw + two_sa_al)) / a0,
+            b1: (-2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cw)) / a0,
+            b2: (a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cw - two_sa_al)) / a0,
+            a1: (2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cw)) / a0,
+            a2: ((a_amp + 1.0) - (a_amp - 1.0) * cw - two_sa_al) / a0
+        }
+    }
+    // Default (kind == 0): RBJ Peaking EQ
+    alpha := sw / (2.0 * q)
+    a0 := 1.0 + alpha / a_amp
+    << BiquadCoeffs{
+        b0: (1.0 + alpha * a_amp) / a0,
+        b1: (-2.0 * cw) / a0,
+        b2: (1.0 - alpha * a_amp) / a0,
+        a1: (-2.0 * cw) / a0,
+        a2: (1.0 - alpha / a_amp) / a0
+    }
+}
+
+fn apply_biquad_inplace(pcm $&[]f32, ch int, c &BiquadCoeffs) {
+    if ch <= 0 || pcm.len == 0 { << }
+    n := pcm.len / ch
+    for ci in 0:ch {
+        $x1 := 0.0
+        $x2 := 0.0
+        $y1 := 0.0
+        $y2 := 0.0
+        for i in 0:n {
+            idx := i * ch + ci
+            x0 := f64(pcm[idx])
+            y0 := c.b0 * x0 + c.b1 * x1 + c.b2 * x2 - c.a1 * y1 - c.a2 * y2
+            x2 = x1 x1 = x0
+            y2 = y1 y1 = y0
+            pcm[idx] = f32(y0)
+        }
+    }
+}
+
+fn parse_f64_m(raw &string) f64 {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << 0.0 }
+    v := strconv.parse_float(&s) >>> (err) { << 0.0 }
+    << v
+}
+
+pub fn parse_eq_spec(spec &string) []EqBand {
+    $bands := []EqBand{}
+    t := strings.trim_space(spec)
+    if t.len == 0 { << bands }
+    parts := strings.split(&t, ",")
+    for i in 0:parts.len {
+        if bands.len >= 8 { <- }
+        tok := strings.trim_space(&parts[i])
+        kv := strings.split(&tok, ":")
+        if kv.len < 2 { -> }
+        hz := parse_f64_m(&kv[0])
+        db := parse_f64_m(&kv[1])
+        if hz < 20.0 || hz > 20000.0 || abs_f_m(db) < 0.05 { -> }
+        $kind := 0
+        $q := 1.1
+        if hz <= 110.0 { kind = 1 q = 0.707 }
+        else if hz >= 8000.0 { kind = 2 q = 0.707 }
+        if kv.len >= 3 {
+            qv := parse_f64_m(&kv[2])
+            if qv >= 0.3 && qv <= 10.0 { q = qv }
+        }
+        bands.push(EqBand{kind: kind, freq_hz: hz, gain_db: db, q: q})
+    }
+    << bands
+}
+
+fn preset_bands(preset &string) []EqBand {
+    $b := []EqBand{}
+    p := strings.to_lower(preset)
+    if p == "flat" {
+        << b
+    }
+    if p == "broadcast" {
+        b.push(EqBand{kind: 3, freq_hz: 60.0, gain_db: 0.0, q: 0.707})
+        b.push(EqBand{kind: 0, freq_hz: 240.0, gain_db: -1.5, q: 1.2})
+        b.push(EqBand{kind: 0, freq_hz: 3200.0, gain_db: 1.8, q: 1.1})
+        b.push(EqBand{kind: 2, freq_hz: 10000.0, gain_db: 1.0, q: 0.707})
+        << b
+    }
+    if p == "club" {
+        b.push(EqBand{kind: 3, freq_hz: 32.0, gain_db: 0.0, q: 0.707})
+        b.push(EqBand{kind: 1, freq_hz: 85.0, gain_db: 3.0, q: 0.707})
+        b.push(EqBand{kind: 0, freq_hz: 400.0, gain_db: -1.2, q: 1.0})
+        b.push(EqBand{kind: 2, freq_hz: 10000.0, gain_db: 2.0, q: 0.707})
+        << b
+    }
+    if p == "vocal" {
+        b.push(EqBand{kind: 3, freq_hz: 80.0, gain_db: 0.0, q: 0.707})
+        b.push(EqBand{kind: 0, freq_hz: 250.0, gain_db: -2.0, q: 1.2})
+        b.push(EqBand{kind: 0, freq_hz: 3500.0, gain_db: 2.5, q: 1.2})
+        b.push(EqBand{kind: 2, freq_hz: 11000.0, gain_db: 1.5, q: 0.707})
+        << b
+    }
+    if p == "warm" {
+        b.push(EqBand{kind: 3, freq_hz: 30.0, gain_db: 0.0, q: 0.707})
+        b.push(EqBand{kind: 1, freq_hz: 120.0, gain_db: 2.0, q: 0.707})
+        b.push(EqBand{kind: 2, freq_hz: 9000.0, gain_db: -1.5, q: 0.707})
+        << b
+    }
+    // Default "streaming"
+    b.push(EqBand{kind: 3, freq_hz: 30.0, gain_db: 0.0, q: 0.707})
+    b.push(EqBand{kind: 1, freq_hz: 80.0, gain_db: 1.2, q: 0.707})
+    b.push(EqBand{kind: 0, freq_hz: 300.0, gain_db: -0.8, q: 1.1})
+    b.push(EqBand{kind: 2, freq_hz: 10000.0, gain_db: 1.5, q: 0.707})
+    << b
+}
+
+// 4x Catmull-Rom cubic inter-sample true peak estimate around sample index `i`
+fn cubic_true_peak_4x(pcm &[]f32, n int, ch int, i int, ci int) f64 {
+    $i0 := i - 1
+    if i0 < 0 { i0 = 0 }
+    i1 := i
+    $i2 := i + 1
+    if i2 >= n { i2 = n - 1 }
+    $i3 := i + 2
+    if i3 >= n { i3 = n - 1 }
+    y0 := f64(pcm[i0 * ch + ci])
+    y1 := f64(pcm[i1 * ch + ci])
+    y2 := f64(pcm[i2 * ch + ci])
+    y3 := f64(pcm[i3 * ch + ci])
+
+    $pk := abs_f_m(y1)
+    a2 := abs_f_m(y2)
+    if a2 > pk { pk = a2 }
+
+    // Evaluate Catmull-Rom spline at t = 0.25, 0.50, 0.75
+    a := -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3
+    b := y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3
+    c := -0.5 * y0 + 0.5 * y2
+    d := y1
+
+    ts := [0.25, 0.50, 0.75]
+    for k in 0:3 {
+        t := ts[k]
+        v := ((a * t + b) * t + c) * t + d
+        av := abs_f_m(v)
+        if av > pk { pk = av }
+    }
+    << pk
+}
+
+// Lookahead brickwall true-peak limiter guaranteeing <= ceiling_lin across 4x inter-sample peaks!
+// Returns maximum gain reduction applied in dB (positive number, e.g. 6.2 dB).
+pub fn apply_true_peak_limiter(pcm $&[]f32, sr int, ch int, ceiling_dbtp f64) f64 {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 { << 0.0 }
+    n := pcm.len / ch
+    if n <= 0 { << 0.0 }
+
+    // Leave tiny 0.08 dB safety margin for 4x FIR/polyphase filter overshoot in BS.1770-4 meter
+    ceil_lin := math.pow_f64(10.0, (ceiling_dbtp - 0.08) / 20.0)
+    $lookahead := (sr * 5) / 1000 // 5ms lookahead window
+    if lookahead < 8 { lookahead = 8 }
+    if lookahead > 512 { lookahead = 512 }
+
+    // Step 1: Compute per-frame linked stereo 4x true-peak envelope
+    $peaks := []f64{}
+    peaks.reserve(n)
+    for i in 0:n {
+        $mp := 0.0
+        for ci in 0:ch {
+            tp := cubic_true_peak_4x(pcm, n, ch, i, ci)
+            if tp > mp { mp = tp }
+        }
+        peaks.push(mp)
+    }
+
+    // Step 2: Sliding-window forward peak lookahead (O(N) monotonic deque via index head/tail)
+    $dq := []int{}
+    dq.reserve(n)
+    $win_pk := []f64{}
+    win_pk.reserve(n)
+    for i in 0:n {
+        dq.push(0)
+        win_pk.push(0.0)
+    }
+    $dq_head := 0
+    $dq_tail := 0
+    // Look ahead [i .. min(n-1, i + lookahead)] by scanning backward from n-1 -> 0
+    $k := n - 1
+    while k >= 0 {
+        cur := peaks[k]
+        while dq_tail > dq_head {
+            last_i := dq_tail - 1
+            if peaks[dq[last_i]] > cur { <- }
+            dq_tail -= 1
+        }
+        dq[dq_tail] = k
+        dq_tail += 1
+        while dq_tail > dq_head && dq[dq_head] > k + lookahead {
+            dq_head += 1
+        }
+        win_pk[k] = peaks[dq[dq_head]]
+        k -= 1
+    }
+
+    // Step 3: Smooth gain curve (instant attack into lookahead, 60ms release) + final hard safety clamp
+    rel_coeff := math.exp(-1.0 / (0.060 * f64(sr)))
+    atk_coeff := math.exp(-1.0 / (0.0012 * f64(sr)))
+    $gain := 1.0
+    $min_gain := 1.0
+    for i in 0:n {
+        pk := win_pk[i]
+        $req := 1.0
+        if pk > ceil_lin { req = ceil_lin / pk }
+        if req < gain {
+            gain = atk_coeff * gain + (1.0 - atk_coeff) * req
+            if req < gain && peaks[i] * gain > ceil_lin {
+                // Guarantee instantaneous sample protection
+                gain = ceil_lin / peaks[i]
+            }
+        } else {
+            gain = rel_coeff * gain + (1.0 - rel_coeff) * req
+        }
+        if gain < min_gain { min_gain = gain }
+        for ci in 0:ch {
+            idx_s := i * ch + ci
+            $v := f64(pcm[idx_s]) * gain
+            if v > ceil_lin { v = ceil_lin }
+            if v < -ceil_lin { v = -ceil_lin }
+            pcm[idx_s] = f32(v)
+        }
+    }
+    if min_gain >= 0.9999 { << 0.0 }
+    << -20.0 * math.log10(min_gain)
+}
+
+pub struct MasterPcmResult {
+    pub pcm []f32
+    pub input_lufs f64
+    pub output_lufs f64
+    pub input_true_peak_dbtp f64
+    pub output_true_peak_dbtp f64
+    pub max_gain_reduction_db f64
+    pub eq_bands int
+}
+
+pub fn master_pcm(pcm &[]f32, sr int, ch int, preset string, eq_spec string, target_lufs f64, ceiling_dbtp f64) MasterPcmResult {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 {
+        << MasterPcmResult{pcm: []f32{}, input_lufs: -70.0, output_lufs: -70.0, input_true_peak_dbtp: -96.0, output_true_peak_dbtp: -96.0, max_gain_reduction_db: 0.0, eq_bands: 0}
+    }
+    $buf := []f32{}
+    buf.reserve(pcm.len)
+    for i in 0:pcm.len { buf.push(pcm[i]) }
+    n := buf.len / ch
+
+    // Measure input LUFS & True Peak
+    $m_in := loudness.new_r128_meter(sr, ch)
+    m_in.feed_f32_slice(&buf, n)
+    in_rep := m_in.finalize("input", 0.0)
+
+    // Stage 1: Parametric EQ (preset + custom bands)
+    $bands := preset_bands(&preset)
+    custom := parse_eq_spec(&eq_spec)
+    for i in 0:custom.len { bands.push(custom[i]) }
+    for i in 0:bands.len {
+        co := design_biquad(&bands[i], sr)
+        apply_biquad_inplace($&buf, ch, &co)
+    }
+
+    // Stage 2: Closed-loop BS.1770-4 loudness gain + true-peak brickwall limiting
+    $m_eq := loudness.new_r128_meter(sr, ch)
+    m_eq.feed_f32_slice(&buf, n)
+    eq_rep := m_eq.finalize("eq", 0.0)
+
+    $tgt := target_lufs
+    if tgt >= 0.0 {
+        p := strings.to_lower(&preset)
+        if p == "broadcast" { tgt = -23.0 }
+        else if p == "club" { tgt = -9.0 }
+        else if p == "vocal" { tgt = -16.0 }
+        else { tgt = -14.0 }
+    }
+    $ceil := ceiling_dbtp
+    if ceil >= 0.0 {
+        p := strings.to_lower(&preset)
+        if p == "club" { ceil = -0.5 } else { ceil = -1.0 }
+    }
+
+    if eq_rep.integrated_lufs > -65.0 {
+        $g_db := tgt - eq_rep.integrated_lufs
+        if g_db > 24.0 { g_db = 24.0 }
+        if g_db < -24.0 { g_db = -24.0 }
+        g_lin := math.pow_f64(10.0, g_db / 20.0)
+        for i in 0:buf.len {
+            buf[i] = f32(f64(buf[i]) * g_lin)
+        }
+    }
+
+    gr_db := apply_true_peak_limiter($&buf, sr, ch, ceil)
+
+    // Measure final output LUFS & True Peak
+    $m_out := loudness.new_r128_meter(sr, ch)
+    m_out.feed_f32_slice(&buf, n)
+    out_rep := m_out.finalize("output", 0.0)
+
+    << MasterPcmResult{
+        pcm: buf,
+        input_lufs: in_rep.integrated_lufs,
+        output_lufs: out_rep.integrated_lufs,
+        input_true_peak_dbtp: in_rep.true_peak_dbtp,
+        output_true_peak_dbtp: out_rep.true_peak_dbtp,
+        max_gain_reduction_db: gr_db,
+        eq_bands: bands.len
+    }
+}
+
+pub fn run_master(opts &MasterOptions) MasterReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum master: requires <input> and -o <output>")
+    }
+
+    da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    sr := da.sample_rate
+    ch := da.channels
+    if sr <= 0 || ch <= 0 || da.pcm.len == 0 {
+        >> errors.new("xum master: invalid decoded audio")
+    }
+    dur_sec := f64(da.pcm.len / ch) / f64(sr)
+    $preset := strings.to_lower(&opts.preset)
+    if preset.len == 0 { preset = "streaming" }
+
+    $ceil_eff := opts.ceiling_dbtp
+    if ceil_eff >= 0.0 {
+        if preset == "club" { ceil_eff = -0.5 } else { ceil_eff = -1.0 }
+    }
+
+    mres := master_pcm(&da.pcm, sr, ch, preset + "", opts.eq_spec + "", opts.target_lufs, ceil_eff)
+    in_lufs := mres.input_lufs
+    out_lufs := mres.output_lufs
+    in_tp := mres.input_true_peak_dbtp
+    out_tp := mres.output_true_peak_dbtp
+    gr_db := mres.max_gain_reduction_db
+    nbands := mres.eq_bands
+
+    low_in := strings.to_lower(&opts.input_path)
+    low_out := strings.to_lower(&opts.output_path)
+    if strings.has_suffix(&low_out, ".wav") || strings.has_suffix(&low_in, ".wav") {
+        wb := wav.write_wav_pcm16(opts.output_path + "", sr, ch, &mres.pcm) >>>
+        << MasterReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            preset: preset,
+            eq_bands: nbands,
+            duration_sec: dur_sec,
+            input_lufs: in_lufs,
+            output_lufs: out_lufs,
+            input_true_peak_dbtp: in_tp,
+            output_true_peak_dbtp: out_tp,
+            ceiling_dbtp: ceil_eff,
+            max_gain_reduction_db: gr_db,
+            video_zero_copy: false,
+            audio_codec: "wav",
+            output_bytes: wb,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Container MP4/MOV/MKV/TS: 100% zero-copy video passthrough + mastered AAC/Opus!
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_ma($&m)
+        >> errors.new(err.msg())
+    }
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    $has_vid := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_vid = true
+        }
+    }
+
+    adat_path := opts.output_path + ".xum_msta_" + strconv.itoa(os.getpid()) + ".tmp"
+    $ac := strings.to_lower(&opts.acodec)
+    if ac.len == 0 || ac == "wav" { ac = "aac" }
+    $abr := opts.abitrate_kbps
+    if abr <= 0 { abr = 192 }
+    aenc := audio_enc.encode_pcm_audio(&mres.pcm, sr, ch, adat_path + "", ac, abr, 0.0, out_streams.len + 1) >>> (err) {
+        close_m_ma($&m)
+        >> errors.new(err.msg())
+    }
+    out_streams.push(media.clone_stream(&aenc.stream))
+    srcs.push(1)
+
+    $amap := mmap.open(adat_path + "") >>> (err) {
+        rm_q_ma(adat_path + "")
+        close_m_ma($&m)
+        >> errors.new(err.msg())
+    }
+    out_b := mp4.write_faststart_dual(&m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_m_ma($&amap)
+        rm_q_ma(adat_path + "")
+        close_m_ma($&m)
+        >> errors.new(err.msg())
+    }
+    close_m_ma($&amap)
+    rm_q_ma(adat_path + "")
+    close_m_ma($&m)
+
+    << MasterReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        preset: preset,
+        eq_bands: nbands,
+        duration_sec: dur_sec,
+        input_lufs: in_lufs,
+        output_lufs: out_lufs,
+        input_true_peak_dbtp: in_tp,
+        output_true_peak_dbtp: out_tp,
+        ceiling_dbtp: ceil_eff,
+        max_gain_reduction_db: gr_db,
+        video_zero_copy: has_vid,
+        audio_codec: aenc.codec_name + "",
+        output_bytes: out_b,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

@@ -1,0 +1,2060 @@
+@"github.com/xulang-org/xum/graph/vision"
+
+#errors
+#ffi
+#image
+#image/png
+#math
+#os
+#os/exec
+#os/mmap
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Apple Neural Engine (ANE) Vision & Zero-Copy Metal AI Video Processing Suite (M36):
+//   1. `run_ocr`          (`xum ocr`):         Multilingual CJK/English ANE OCR + optional SRT export
+//   2. `run_smart_thumb`  (`xum smart-thumb`): Single-pass ANE Hero Thumbnail selector -> PNG
+//   3. `run_auto_reframe` (`xum reframe`):     2-Pass ANE Face/Saliency -> Gaussian pan -> 0-copy Metal crop
+//   4. `run_auto_redact`  (`xum redact`):      2-Pass ANE Face/Saliency -> 0-copy Metal mosaic/blur/solid
+//   5. `run_bg_matte`     (`xum bokeh`/`bg`):  1-Pass ANE Person Segmentation -> 0-copy Metal bokeh/bg/VFX
+// All video-output engines preserve 10-bit HDR10/HLG (P010 BT.2020) when input is HDR & vcodec is HEVC,
+// and mux 100% lossless zero-copy audio passthrough into Faststart MP4.
+
+// ===================== 1. Options & Reports =====================
+
+pub struct OcrOptions {
+    pub input_path string
+    pub sample_fps f64
+    pub fast bool
+    pub srt_out string
+    pub langs string
+    pub backend string
+}
+
+pub struct OcrEntry {
+    pub time_sec f64
+    pub text string
+    pub conf f64
+    pub x f64
+    pub y f64
+    pub w f64
+    pub h f64
+}
+
+pub struct OcrReport {
+    pub input_path string
+    pub frames_analyzed int
+    pub unique_texts int
+    pub entries []OcrEntry
+    pub srt_path string
+    pub backend_used string
+    pub elapsed_ms f64
+}
+
+pub fn default_ocr_options() OcrOptions {
+    << OcrOptions{
+        input_path: "",
+        sample_fps: 1.0,
+        fast: false,
+        srt_out: "",
+        langs: "zh,en",
+        backend: "auto"
+    }
+}
+
+pub struct SmartThumbOptions {
+    pub input_path string
+    pub output_path string
+    pub samples int
+    pub width int
+}
+
+pub struct SmartThumbReport {
+    pub input_path string
+    pub output_path string
+    pub best_frame int
+    pub best_time_sec f64
+    pub hero_score f64
+    pub sharpness f64
+    pub luma f64
+    pub faces_found int
+    pub frames_scored int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_smart_thumb_options() SmartThumbOptions {
+    << SmartThumbOptions{
+        input_path: "",
+        output_path: "",
+        samples: 16,
+        width: 1280
+    }
+}
+
+pub struct AutoReframeOptions {
+    pub input_path string
+    pub output_path string
+    pub dst_width int
+    pub dst_height int
+    pub smooth_radius int
+    pub sample_step int
+    pub zoom f64
+    pub vcodec string
+    pub bitrate_kbps int
+}
+
+pub struct AutoReframeReport {
+    pub input_path string
+    pub output_path string
+    pub src_width int
+    pub src_height int
+    pub dst_width int
+    pub dst_height int
+    pub frames_encoded int
+    pub faces_detected_frames int
+    pub saliency_fallback_frames int
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub hdr10 bool
+    pub fps f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_auto_reframe_options() AutoReframeOptions {
+    << AutoReframeOptions{
+        input_path: "",
+        output_path: "",
+        dst_width: 1080,
+        dst_height: 1920,
+        smooth_radius: 15,
+        sample_step: 5,
+        zoom: 1.0,
+        vcodec: "hevc",
+        bitrate_kbps: 0
+    }
+}
+
+pub struct AutoRedactOptions {
+    pub input_path string
+    pub output_path string
+    pub style string
+    pub strength f64
+    pub pad f64
+    pub sample_step int
+    pub target string
+    pub vcodec string
+    pub bitrate_kbps int
+}
+
+pub struct AutoRedactReport {
+    pub input_path string
+    pub output_path string
+    pub style string
+    pub target string
+    pub frames_encoded int
+    pub frames_with_boxes int
+    pub total_boxes_redacted int
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub hdr10 bool
+    pub fps f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_auto_redact_options() AutoRedactOptions {
+    << AutoRedactOptions{
+        input_path: "",
+        output_path: "",
+        style: "mosaic",
+        strength: 18.0,
+        pad: 0.03,
+        sample_step: 3,
+        target: "faces",
+        vcodec: "hevc",
+        bitrate_kbps: 0
+    }
+}
+
+pub struct BgMatteOptions {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub strength f64
+    pub bg_color string
+    pub quality string
+    pub vcodec string
+    pub bitrate_kbps int
+}
+
+pub struct BgMatteReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub quality string
+    pub frames_encoded int
+    pub ane_frames int
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub hdr10 bool
+    pub fps f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_bg_matte_options() BgMatteOptions {
+    << BgMatteOptions{
+        input_path: "",
+        output_path: "",
+        mode: "bokeh",
+        strength: 1.0,
+        bg_color: "#0f172a",
+        quality: "balanced",
+        vcodec: "hevc",
+        bitrate_kbps: 0
+    }
+}
+
+// ===================== 2. Shared Helpers =====================
+
+struct CodecPlan {
+    src_codec_p int
+    dst_codec int
+    dst_codec_p int
+    ctag string
+    ebox string
+    is_hdr bool
+    out_col color.ColorMeta
+}
+
+struct SrtCueBuf {
+    start_sec f64
+    end_sec f64
+    text string
+}
+
+struct FrameBoxList {
+    frame_idx int
+    coords []f32
+}
+
+struct MuxPipeOut {
+    out_bytes int
+    frames_encoded int
+    ane_frames int
+    zero_copy_pct f64
+    audio_zero_copy bool
+}
+
+fn close_map_v(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_quiet_v(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn find_vid_v(info &media.ContainerInfo) int {
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 { << i }
+    }
+    << -1
+}
+
+fn clamp_v(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn abs_v(v f64) f64 {
+    if v < 0.0 { << 0.0 - v }
+    << v
+}
+
+fn list_has_str(arr &[]string, target &string) bool {
+    for i in 0:arr.len {
+        if arr[i] == *target { << true }
+    }
+    << false
+}
+
+fn pad2_v(n int) string {
+    if n < 10 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn pad3_v(n int) string {
+    if n < 10 { << "00" + strconv.itoa(n) }
+    if n < 100 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn fmt_srt_time(sec f64) string {
+    $ms := int(sec * 1000.0 + 0.5)
+    if ms < 0 { ms = 0 }
+    h := ms / 3600000
+    rem1 := ms % 3600000
+    m := rem1 / 60000
+    rem2 := rem1 % 60000
+    s := rem2 / 1000
+    mill := rem2 % 1000
+    << pad2_v(h) + ":" + pad2_v(m) + ":" + pad2_v(s) + "," + pad3_v(mill)
+}
+
+fn resolve_codec_plan(vs &media.StreamInfo, vcodec &string) CodecPlan {
+    vc_low := strings.to_lower(vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    if vc_low == "h264" || vc_low == "avc" {
+        dst_codec = media.CODEC_H264
+        ctag = "avc1"
+        ebox = "avcC"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES
+        ctag = "apcn"
+        ebox = ""
+    }
+
+    is_hdr_in := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    $is_hdr := is_hdr_in && dst_codec == media.CODEC_HEVC
+    $src_codec_p := vs.codec
+    $dst_codec_p := dst_codec
+    $out_col := color.bt709()
+
+    if is_hdr {
+        $hdr_f := 1
+        if vs.color.transfer == color.TRC_HLG { hdr_f = 2 }
+        src_codec_p = vs.codec | 256
+        dst_codec_p = dst_codec | (hdr_f << 8)
+        out_col = color.clone(&vs.color)
+        out_col.primaries = color.PRI_BT2020
+        out_col.matrix = color.MAT_BT2020_NCL
+        if hdr_f == 2 { out_col.transfer = color.TRC_HLG } else { out_col.transfer = color.TRC_PQ }
+        out_col.bit_depth = 10
+        out_col.full_range = false
+        out_col.explicit = true
+    }
+
+    << CodecPlan{
+        src_codec_p: src_codec_p,
+        dst_codec: dst_codec,
+        dst_codec_p: dst_codec_p,
+        ctag: ctag,
+        ebox: ebox,
+        is_hdr: is_hdr,
+        out_col: out_col
+    }
+}
+
+fn gaussian_smooth_1d(traj &[]f64, radius int) []f64 {
+    n := traj.len
+    if n == 0 { << []f64{} }
+    $r := radius
+    if r < 1 { r = 1 }
+    sigma := f64(r) * 0.5
+    inv_2s2 := 1.0 / (2.0 * sigma * sigma)
+    $kern := []f64{}
+    kern.reserve(2 * r + 1)
+    $ksum := 0.0
+    for k in 0:(2 * r + 1) {
+        d := f64(k - r)
+        w := math.exp(0.0 - (d * d) * inv_2s2)
+        kern.push(w)
+        ksum = ksum + w
+    }
+    for k in 0:kern.len { kern[k] = kern[k] / ksum }
+
+    $out := []f64{}
+    out.reserve(n)
+    for i in 0:n {
+        $acc := 0.0
+        for k in 0:kern.len {
+            $idx := i + k - r
+            if idx < 0 { idx = 0 }
+            if idx >= n { idx = n - 1 }
+            acc = acc + traj[idx] * kern[k]
+        }
+        out.push(acc)
+    }
+    << out
+}
+
+fn hex_nibble(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 97 && c <= 102 { << c - 97 + 10 }
+    if c >= 65 && c <= 70 { << c - 65 + 10 }
+    << -1
+}
+
+fn parse_bg_color_rgb(spec &string) []f64 {
+    low := strings.to_lower(spec)
+    clean := strings.trim_space(&low)
+    if clean == "green" || clean == "chroma" || clean == "greenscreen" {
+        << [0.0, 177.0 / 255.0, 64.0 / 255.0]
+    }
+    if clean == "blue" || clean == "bluescreen" {
+        << [0.0, 71.0 / 255.0, 187.0 / 255.0]
+    }
+    if clean == "white" { << [1.0, 1.0, 1.0] }
+    if clean == "black" { << [0.0, 0.0, 0.0] }
+    if clean == "gray" || clean == "grey" { << [31.0 / 255.0, 41.0 / 255.0, 55.0 / 255.0] }
+
+    $hex := clean + ""
+    if hex.len > 0 && (hex[0] & 255) == 35 {
+        hex = hex[1:hex.len] + ""
+    }
+    if hex.len == 6 {
+        r0 := hex_nibble(hex[0] & 255)
+        r1 := hex_nibble(hex[1] & 255)
+        g0 := hex_nibble(hex[2] & 255)
+        g1 := hex_nibble(hex[3] & 255)
+        b0 := hex_nibble(hex[4] & 255)
+        b1 := hex_nibble(hex[5] & 255)
+        if r0 >= 0 && r1 >= 0 && g0 >= 0 && g1 >= 0 && b0 >= 0 && b1 >= 0 {
+            << [f64(r0 * 16 + r1) / 255.0, f64(g0 * 16 + g1) / 255.0, f64(b0 * 16 + b1) / 255.0]
+        }
+    } else if hex.len == 3 {
+        r0 := hex_nibble(hex[0] & 255)
+        g0 := hex_nibble(hex[1] & 255)
+        b0 := hex_nibble(hex[2] & 255)
+        if r0 >= 0 && g0 >= 0 && b0 >= 0 {
+            << [f64(r0 * 17) / 255.0, f64(g0 * 17) / 255.0, f64(b0 * 17) / 255.0]
+        }
+    }
+    // Fallback studio slate (#0f172a)
+    << [15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0]
+}
+
+fn mux_vision_pipe_mp4(m &mmap.Mapping, info &media.ContainerInfo, vp $&hw.VisionPipe,
+                       plan &CodecPlan, dst_w int, dst_h int, out_ts int, dur_tick int,
+                       vdat_path string, out_path string) MuxPipeOut {
+    ed := vp.extradata()
+    scnt := vp.sample_count()
+    fc := vp.stat(0)
+    zc := vp.stat(1)
+    ane := vp.stat(2)
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        $sdur := vp.sample_field(i, 4)
+        if sdur <= 0 { sdur = dur_tick }
+        vsamps.push(media.SampleEntry{
+            offset: vp.sample_field(i, 0),
+            size: vp.sample_field(i, 1),
+            pts: vp.sample_field(i, 2),
+            dts: vp.sample_field(i, 3),
+            duration: sdur,
+            is_key: vp.sample_field(i, 5) != 0
+        })
+    }
+    vp.close()
+
+    if scnt == 0 {
+        rm_quiet_v(vdat_path + "")
+        >> errors.new("xum vision: encoder emitted 0 video frames")
+    }
+
+    $zc_pct := 100.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = plan.dst_codec
+    vstream.codec_tag = plan.ctag + ""
+    vstream.extradata_box = plan.ebox + ""
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = dst_w
+    vstream.height = dst_h
+    vstream.color = color.clone(&plan.out_col)
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    // Mux processed video (src 1) + lossless zero-copy audio passthrough (src 0)
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(1)
+    $has_aud := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && !has_aud {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_aud = true
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_quiet_v(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    out_bytes := mp4.write_faststart_dual(m, &vmap, &out_streams, &srcs, out_path + "") >>> (err) {
+        close_map_v($&vmap)
+        rm_quiet_v(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    close_map_v($&vmap)
+    rm_quiet_v(vdat_path + "")
+
+    $enc_frames := scnt
+    if fc > 0 { enc_frames = fc }
+    << MuxPipeOut{
+        out_bytes: out_bytes,
+        frames_encoded: enc_frames,
+        ane_frames: ane,
+        zero_copy_pct: zc_pct,
+        audio_zero_copy: has_aud
+    }
+}
+
+// ===================== 3. Engine 1: Multilingual ANE OCR & Cross-Platform Tesseract Fallback (`run_ocr`) =====================
+
+fn file_exists_non_dir_v(path string) bool {
+    if path.len == 0 { << false }
+    info := os.stat(path + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << !info.is_dir
+}
+
+fn get_path_env_v() string {
+    $p := os.getenv("PATH")
+    if p.len == 0 && platform.is_windows() {
+        p = os.getenv("Path")
+    }
+    << p
+}
+
+fn find_tesseract_bin() string {
+    env_bin := os.getenv("XUM_TESSERACT_BIN")
+    if env_bin.len > 0 && file_exists_non_dir_v(env_bin + "") {
+        << env_bin
+    }
+
+    path_env := get_path_env_v()
+    if path_env.len > 0 {
+        exe := platform.exe_name("tesseract")
+        sep := platform.path_list_sep()
+        dirs := strings.split(&path_env, sep)
+        for i in 0:dirs.len {
+            raw_d := dirs[i] + ""
+            $d := strings.trim_space(&raw_d)
+            if d.len >= 2 && (d[0] & 255) == 34 && (d[d.len - 1] & 255) == 34 {
+                d = d[1:d.len - 1] + ""
+            }
+            if d.len == 0 { -> }
+            cand := platform.join_path(d + "", exe + "")
+            if file_exists_non_dir_v(cand + "") {
+                << cand
+            }
+        }
+    }
+
+    if platform.is_macos() {
+        if file_exists_non_dir_v("/opt/homebrew/bin/tesseract") { << "/opt/homebrew/bin/tesseract" }
+        if file_exists_non_dir_v("/usr/local/bin/tesseract") { << "/usr/local/bin/tesseract" }
+    } else if platform.is_linux() {
+        if file_exists_non_dir_v("/usr/bin/tesseract") { << "/usr/bin/tesseract" }
+        if file_exists_non_dir_v("/usr/local/bin/tesseract") { << "/usr/local/bin/tesseract" }
+        if file_exists_non_dir_v("/snap/bin/tesseract") { << "/snap/bin/tesseract" }
+    } else if platform.is_windows() {
+        t_exe := platform.exe_name("tesseract")
+        pf := os.getenv("ProgramFiles")
+        if pf.len > 0 {
+            c0 := platform.join_path(platform.join_path(pf + "", "Tesseract-OCR"), t_exe + "")
+            if file_exists_non_dir_v(c0 + "") { << c0 }
+        }
+        if file_exists_non_dir_v("C:\\Program Files\\Tesseract-OCR\\tesseract.exe") {
+            << "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
+        }
+        if file_exists_non_dir_v("C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe") {
+            << "C:\\Program Files (x86)\\Tesseract-OCR\\tesseract.exe"
+        }
+        la := os.getenv("LOCALAPPDATA")
+        if la.len > 0 {
+            c1 := platform.join_path(platform.join_path(platform.join_path(la + "", "Programs"), "Tesseract-OCR"), t_exe + "")
+            if file_exists_non_dir_v(c1 + "") { << c1 }
+        }
+    }
+    << ""
+}
+
+pub fn ocr_backend_name() string {
+    if hw.vision_available() { << "apple-ane-vision" }
+    if find_tesseract_bin().len > 0 { << "tesseract-cli" }
+    << "unavailable"
+}
+
+fn map_single_tess_lang(tok &string) string {
+    low := strings.to_lower(tok)
+    t := strings.trim_space(&low)
+    if t.len == 0 { << "" }
+    if t == "en" || t == "en-us" || t == "en_us" || t == "en-gb" || t == "en_gb" || t == "eng" { << "eng" }
+    if t == "zh" || t == "zh-cn" || t == "zh_cn" || t == "zh-hans" || t == "zh_hans" || t == "chi_sim" { << "chi_sim" }
+    if t == "zh-tw" || t == "zh_tw" || t == "zh-hk" || t == "zh_hk" || t == "zh-hant" || t == "zh_hant" || t == "chi_tra" { << "chi_tra" }
+    if t == "ja" || t == "jp" || t == "ja-jp" || t == "jpn" { << "jpn" }
+    if t == "ko" || t == "kr" || t == "ko-kr" || t == "kor" { << "kor" }
+    if t == "fr" || t == "fr-fr" || t == "fra" { << "fra" }
+    if t == "de" || t == "de-de" || t == "deu" { << "deu" }
+    if t == "es" || t == "es-es" || t == "spa" { << "spa" }
+    if t == "ru" || t == "ru-ru" || t == "rus" { << "rus" }
+    if t == "ar" || t == "ara" { << "ara" }
+    if t == "pt" || t == "pt-br" || t == "pt-pt" || t == "por" { << "por" }
+    if t == "it" || t == "it-it" || t == "ita" { << "ita" }
+    << t
+}
+
+fn map_tess_langs(langs string) string {
+    trimmed := strings.trim_space(&langs)
+    if trimmed.len == 0 { << "eng" }
+    norm := strings.replace_all(&trimmed, "+", ",")
+    parts := strings.split(&norm, ",")
+    $seen := []string{}
+    $out := ""
+    for i in 0:parts.len {
+        raw := parts[i] + ""
+        mapped := map_single_tess_lang(&raw)
+        if mapped.len == 0 { -> }
+        if !list_has_str(&seen, &mapped) {
+            seen.push(mapped + "")
+            if out.len > 0 { out = out + "+" + mapped }
+            else { out = mapped + "" }
+        }
+    }
+    if out.len == 0 { << "eng" }
+    << out
+}
+
+fn exec_tesseract_stdout(tess_bin string, png_path string, tess_lang string) string {
+    cmd := exec.command(tess_bin + "", png_path + "", "stdout", "-l", tess_lang + "")
+    << cmd.output() >>>
+}
+
+fn run_tesseract_with_fallback(tess_bin string, png_path string, tess_langs string) string {
+    out1 := exec_tesseract_stdout(tess_bin + "", png_path + "", tess_langs + "") >>> (err) {
+        if tess_langs != "eng" {
+            out2 := exec_tesseract_stdout(tess_bin + "", png_path + "", "eng") >>> (err2) {
+                _ := err2.msg()
+                >> errors.new("xum ocr: tesseract failed (" + tess_langs + "): " + err.msg())
+            }
+            << out2
+        }
+        >> errors.new("xum ocr: tesseract failed: " + err.msg())
+    }
+    << out1
+}
+
+pub fn tesseract_ocr_png(png_path string, langs string) []string {
+    if png_path.len == 0 {
+        >> errors.new("xum ocr: image path is required")
+    }
+    if !file_exists_non_dir_v(png_path + "") {
+        >> errors.new("xum ocr: image file not found: " + png_path)
+    }
+    tess_bin := find_tesseract_bin()
+    if tess_bin.len == 0 {
+        >> errors.new("xum ocr: tesseract CLI not found (set XUM_TESSERACT_BIN or install tesseract)")
+    }
+    tess_langs := map_tess_langs(langs + "")
+    raw_out := run_tesseract_with_fallback(tess_bin + "", png_path + "", tess_langs + "") >>>
+
+    raw_lines := strings.split(&raw_out, "\n")
+    $lines := []string{}
+    for i in 0:raw_lines.len {
+        ln := raw_lines[i] + ""
+        clean := strings.trim_space(&ln)
+        if clean.len > 0 {
+            lines.push(clean)
+        }
+    }
+    << lines
+}
+
+fn is_ocr_image_path(path &string) bool {
+    low := strings.to_lower(path)
+    << strings.has_suffix(&low, ".png") ||
+       strings.has_suffix(&low, ".jpg") ||
+       strings.has_suffix(&low, ".jpeg")
+}
+
+fn rgb24_to_png_bytes_v(rgb &[]u8, w int, h int) string {
+    $img := image.new_rgba8(image.rect(0, 0, w, h))
+    npx := w * h
+    for k in 0:npx {
+        s3 := k * 3
+        d4 := k * 4
+        img.pix[d4] = rgb[s3]
+        img.pix[d4 + 1] = rgb[s3 + 1]
+        img.pix[d4 + 2] = rgb[s3 + 2]
+        img.pix[d4 + 3] = u8(255)
+    }
+    << png.encode_rgba8_string(&img) >>>
+}
+
+fn ocr_single_frame_tess(rgb &[]u8, w int, h int, fidx int, fps_val f64, cue_span f64,
+                         tmp_png string, langs string, srt_out string,
+                         entries $&[]OcrEntry, unique_seen $&[]string,
+                         prev_frame_texts &[]string, srt_cues $&[]SrtCueBuf) []string {
+    $safe_fps := fps_val
+    if safe_fps <= 0.5 { safe_fps = 30.0 }
+    t_sec := f64(fidx) / safe_fps
+    wb := hw.portable_img_save_png_rgb24(tmp_png + "", rgb, w, h)
+    if wb <= 0 {
+        png_bytes := rgb24_to_png_bytes_v(rgb, w, h) >>>
+        os.write(tmp_png + "", png_bytes + "") >>> (err) {
+            rm_quiet_v(tmp_png + "")
+            >> errors.new(err.msg())
+        }
+    }
+    lines := tesseract_ocr_png(tmp_png + "", langs + "") >>> (err) {
+        rm_quiet_v(tmp_png + "")
+        >> errors.new(err.msg())
+    }
+    rm_quiet_v(tmp_png + "")
+
+    $cur_texts := []string{}
+    $frame_block := ""
+    for li in 0:lines.len {
+        raw_ln := lines[li] + ""
+        txt := strings.trim_space(&raw_ln)
+        if txt.len == 0 { -> }
+        if !list_has_str(&cur_texts, &txt) {
+            cur_texts.push(txt + "")
+            if frame_block.len > 0 { frame_block = frame_block + "\n" + txt }
+            else { frame_block = txt + "" }
+        }
+        if !list_has_str(prev_frame_texts, &txt) {
+            entries.push(OcrEntry{
+                time_sec: t_sec,
+                text: txt + "",
+                conf: 1.0,
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0
+            })
+        }
+        if !list_has_str(unique_seen, &txt) {
+            unique_seen.push(txt + "")
+        }
+    }
+
+    if srt_out.len > 0 && frame_block.len > 0 {
+        $end_t := t_sec + cue_span
+        if end_t < t_sec + 0.25 { end_t = t_sec + 0.25 }
+        $merged := false
+        if srt_cues.len > 0 {
+            li := srt_cues.len - 1
+            if srt_cues[li].text == frame_block && (t_sec - srt_cues[li].end_sec) <= (cue_span * 1.5 + 0.05) {
+                srt_cues[li].end_sec = end_t
+                merged = true
+            }
+        }
+        if !merged {
+            srt_cues.push(SrtCueBuf{start_sec: t_sec, end_sec: end_t, text: frame_block})
+        }
+    }
+    << cur_texts
+}
+
+fn run_ocr_tesseract_video(opts &OcrOptions, t0 int) OcrReport {
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_v(&info)
+    if vidx < 0 {
+        close_map_v($&m)
+        >> errors.new("xum ocr: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_v($&m)
+        >> errors.new("xum ocr: invalid video dimensions")
+    }
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $sfps := opts.sample_fps
+    if sfps <= 0.0 { sfps = 1.0 }
+    $step := int(fps_val / sfps + 0.5)
+    if step < 1 { step = 1 }
+    cue_span := f64(step) / fps_val
+
+    $pdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    tmp_png := platform.join_path(platform.temp_dir(), "xum_ocr_" + strconv.itoa(os.getpid()) + ".png")
+    $rgb := []u8{}
+    $dec_pts := 0
+    $entries := []OcrEntry{}
+    $unique_seen := []string{}
+    $prev_frame_texts := []string{}
+    $srt_cues := []SrtCueBuf{}
+    $frames_analyzed := 0
+    $fidx := 0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        for i in 0:vs.samples.len {
+            ent := vs.samples[i]
+            if ent.size > 0 {
+                frc := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                if frc < 0 {
+                    loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
+                    <-
+                }
+            }
+            while pdec.ready() > 0 {
+                pop_rc := pdec.pop_rgb24($&rgb, $&dec_pts)
+                if pop_rc == 0 { <- }
+                if pop_rc < 0 {
+                    loop_err = "portable decoder pop_rgb24 failed (rc=" + strconv.itoa(pop_rc) + ")"
+                    <-
+                }
+                if (fidx % step) == 0 {
+                    frames_analyzed += 1
+                    prev_frame_texts = ocr_single_frame_tess(
+                        &rgb, w, h, fidx, fps_val, cue_span, tmp_png + "",
+                        opts.langs + "", opts.srt_out + "",
+                        $&entries, $&unique_seen, &prev_frame_texts, $&srt_cues
+                    ) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+                fidx += 1
+            }
+            if loop_err.len > 0 { <- }
+        }
+        if loop_err.len == 0 {
+            fl_rc := pdec.flush()
+            if fl_rc < 0 {
+                loop_err = "portable decoder flush failed (rc=" + strconv.itoa(fl_rc) + ")"
+            } else {
+                while pdec.ready() > 0 {
+                    pop_rc := pdec.pop_rgb24($&rgb, $&dec_pts)
+                    if pop_rc == 0 { <- }
+                    if pop_rc < 0 {
+                        loop_err = "portable decoder pop_rgb24 failed (rc=" + strconv.itoa(pop_rc) + ")"
+                        <-
+                    }
+                    if (fidx % step) == 0 {
+                        frames_analyzed += 1
+                        prev_frame_texts = ocr_single_frame_tess(
+                            &rgb, w, h, fidx, fps_val, cue_span, tmp_png + "",
+                            opts.langs + "", opts.srt_out + "",
+                            $&entries, $&unique_seen, &prev_frame_texts, $&srt_cues
+                        ) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
+                    }
+                    fidx += 1
+                }
+            }
+        }
+    }
+
+    pdec.close()
+    close_map_v($&m)
+    rm_quiet_v(tmp_png + "")
+
+    if loop_err.len > 0 {
+        >> errors.new("xum ocr: " + loop_err)
+    }
+
+    $srt_written := ""
+    if opts.srt_out.len > 0 {
+        $sb := ""
+        for ci in 0:srt_cues.len {
+            cue := &srt_cues[ci]
+            sb = sb + strconv.itoa(ci + 1) + "\n" +
+                 fmt_srt_time(cue.start_sec) + " --> " + fmt_srt_time(cue.end_sec) + "\n" +
+                 cue.text + "\n\n"
+        }
+        os.write(opts.srt_out + "", sb + "") >>>
+        srt_written = opts.srt_out + ""
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << OcrReport{
+        input_path: opts.input_path + "",
+        frames_analyzed: frames_analyzed,
+        unique_texts: unique_seen.len,
+        entries: entries,
+        srt_path: srt_written,
+        backend_used: "tesseract-cli",
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn run_ocr(opts &OcrOptions) OcrReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum ocr: requires <input>")
+    }
+
+    be_raw := strings.to_lower(&opts.backend)
+    $be := strings.trim_space(&be_raw)
+    if be.len == 0 { be = "auto" }
+
+    $use_tesseract := false
+    if be == "tesseract" || be == "tess" {
+        if find_tesseract_bin().len == 0 {
+            >> errors.new("xum ocr: tesseract CLI not found (set XUM_TESSERACT_BIN or install tesseract)")
+        }
+        if !is_ocr_image_path(&opts.input_path) && !hw.portable_video_available() {
+            >> errors.new("xum ocr: tesseract backend requires an image input (.png/.jpg/.jpeg) or portable video codec bridge")
+        }
+        use_tesseract = true
+    } else if be == "ane" || be == "apple" || be == "vision" {
+        if !hw.vision_available() {
+            >> errors.new("xum ocr: Apple Vision ANE backend unavailable")
+        }
+        use_tesseract = false
+    } else if be == "auto" {
+        if !hw.vision_available() {
+            if find_tesseract_bin().len == 0 {
+                >> errors.new("xum ocr: requires Apple Vision ANE (macOS) or Tesseract OCR CLI (Linux/Windows)")
+            }
+            if !is_ocr_image_path(&opts.input_path) && !hw.portable_video_available() {
+                >> errors.new("xum ocr: hardware video frame decode requires macOS VideoToolbox; on Linux/Windows pass pre-extracted image frames (e.g. xum ocr frame.png)")
+            }
+            use_tesseract = true
+        } else if is_ocr_image_path(&opts.input_path) {
+            if find_tesseract_bin().len == 0 {
+                >> errors.new("xum ocr: image input requires tesseract CLI (or pass a video file for Apple Vision ANE)")
+            }
+            use_tesseract = true
+        }
+    } else {
+        >> errors.new("xum ocr: unknown backend '" + opts.backend + "' (expected auto|ane|tesseract)")
+    }
+
+    if use_tesseract {
+        if !is_ocr_image_path(&opts.input_path) {
+            << run_ocr_tesseract_video(opts, t0) >>>
+        }
+        lines := tesseract_ocr_png(opts.input_path + "", opts.langs + "") >>>
+        $entries := []OcrEntry{}
+        $unique_seen := []string{}
+        $frame_block := ""
+        for li in 0:lines.len {
+            txt := lines[li] + ""
+            if txt.len == 0 { -> }
+            entries.push(OcrEntry{
+                time_sec: 0.0,
+                text: txt + "",
+                conf: 1.0,
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0
+            })
+            if !list_has_str(&unique_seen, &txt) {
+                unique_seen.push(txt + "")
+                if frame_block.len > 0 { frame_block = frame_block + "\n" + txt }
+                else { frame_block = txt + "" }
+            }
+        }
+        $srt_written := ""
+        if opts.srt_out.len > 0 {
+            $sb := ""
+            if frame_block.len > 0 {
+                sb = "1\n" + fmt_srt_time(0.0) + " --> " + fmt_srt_time(1.0) + "\n" + frame_block + "\n\n"
+            }
+            os.write(opts.srt_out + "", sb + "") >>>
+            srt_written = opts.srt_out + ""
+        }
+        elapsed_ms := f64(now_ns() - t0) / 1000000.0
+        << OcrReport{
+            input_path: opts.input_path + "",
+            frames_analyzed: 1,
+            unique_texts: unique_seen.len,
+            entries: entries,
+            srt_path: srt_written,
+            backend_used: "tesseract-cli",
+            elapsed_ms: elapsed_ms
+        }
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_v(&info)
+    if vidx < 0 {
+        close_map_v($&m)
+        >> errors.new("xum ocr: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_v($&m)
+        >> errors.new("xum ocr: invalid video dimensions")
+    }
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    $sfps := opts.sample_fps
+    if sfps <= 0.0 { sfps = 1.0 }
+    $step := int(fps_val / sfps + 0.5)
+    if step < 1 { step = 1 }
+    cue_span := f64(step) / fps_val
+
+    $ocr_flags := hw.VIS_FLAG_OCR
+    if opts.fast { ocr_flags = ocr_flags | hw.VIS_FLAG_OCR_FAST }
+
+    $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    if opts.langs.len > 0 {
+        _ := va.set_langs(opts.langs + "")
+    }
+
+    $entries := []OcrEntry{}
+    $unique_seen := []string{}
+    $prev_frame_texts := []string{}
+    $srt_cues := []SrtCueBuf{}
+    $frames_analyzed := 0
+    $fidx := 0
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := va.flush()
+            }
+
+            do_sample := (fidx % step) == 0
+            $fl := hw.VIS_FLAG_SKIP
+            if do_sample { fl = ocr_flags }
+            res := va.pop_step(fl)
+            if !res.ok { <- }
+
+            if do_sample {
+                frames_analyzed += 1
+                t_sec := f64(fidx) / fps_val
+                $cur_texts := []string{}
+                $frame_block := ""
+
+                for oi in 0:res.ocr.len {
+                    item := &res.ocr[oi]
+                    txt := strings.trim_space(&item.text)
+                    if txt.len == 0 { -> }
+                    if !list_has_str(&cur_texts, &txt) {
+                        cur_texts.push(txt + "")
+                        if frame_block.len > 0 { frame_block = frame_block + "\n" + txt }
+                        else { frame_block = txt + "" }
+                    }
+                    if !list_has_str(&prev_frame_texts, &txt) {
+                        entries.push(OcrEntry{
+                            time_sec: t_sec,
+                            text: txt + "",
+                            conf: item.conf,
+                            x: item.x,
+                            y: item.y,
+                            w: item.w,
+                            h: item.h
+                        })
+                    }
+                    if !list_has_str(&unique_seen, &txt) {
+                        unique_seen.push(txt + "")
+                    }
+                }
+
+                if opts.srt_out.len > 0 && frame_block.len > 0 {
+                    $end_t := t_sec + cue_span
+                    if end_t < t_sec + 0.25 { end_t = t_sec + 0.25 }
+                    $merged := false
+                    if srt_cues.len > 0 {
+                        li := srt_cues.len - 1
+                        if srt_cues[li].text == frame_block && (t_sec - srt_cues[li].end_sec) <= (cue_span * 1.5 + 0.05) {
+                            srt_cues[li].end_sec = end_t
+                            merged = true
+                        }
+                    }
+                    if !merged {
+                        srt_cues.push(SrtCueBuf{start_sec: t_sec, end_sec: end_t, text: frame_block})
+                    }
+                }
+                prev_frame_texts = cur_texts
+            }
+            fidx += 1
+        }
+    }
+    va.close()
+    close_map_v($&m)
+
+    $srt_written := ""
+    if opts.srt_out.len > 0 {
+        $sb := ""
+        for ci in 0:srt_cues.len {
+            cue := &srt_cues[ci]
+            sb = sb + strconv.itoa(ci + 1) + "\n" +
+                 fmt_srt_time(cue.start_sec) + " --> " + fmt_srt_time(cue.end_sec) + "\n" +
+                 cue.text + "\n\n"
+        }
+        os.write(opts.srt_out + "", sb + "") >>>
+        srt_written = opts.srt_out + ""
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << OcrReport{
+        input_path: opts.input_path + "",
+        frames_analyzed: frames_analyzed,
+        unique_texts: unique_seen.len,
+        entries: entries,
+        srt_path: srt_written,
+        backend_used: "apple-ane-vision",
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ===================== 4. Engine 2: ANE Hero Smart Thumbnail (`run_smart_thumb`) =====================
+
+pub fn run_smart_thumb(opts &SmartThumbOptions) SmartThumbReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum smart-thumb: requires <input> and -o <output.png>")
+    }
+    if !hw.vision_available() {
+        >> errors.new("xum smart-thumb: Apple Neural Engine Vision unavailable")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_v(&info)
+    if vidx < 0 {
+        close_map_v($&m)
+        >> errors.new("xum smart-thumb: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_v($&m)
+        >> errors.new("xum smart-thumb: invalid video dimensions")
+    }
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    $out_w := opts.width
+    if out_w <= 0 { out_w = 1280 }
+    if (out_w & 1) == 1 { out_w += 1 }
+    if out_w < 16 { out_w = 16 }
+    $out_h := (out_w * h) / w
+    if (out_h & 1) == 1 { out_h += 1 }
+    if out_h < 16 { out_h = 16 }
+
+    $n_samples := opts.samples
+    if n_samples <= 0 { n_samples = 16 }
+    $step := 1
+    if vs.samples.len > n_samples {
+        step = vs.samples.len / n_samples
+        if step < 1 { step = 1 }
+    }
+
+    $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    hero_flags := hw.VIS_FLAG_FACES | hw.VIS_FLAG_SALIENCY | hw.VIS_FLAG_HERO
+    rgb_bytes := out_w * out_h * 3
+    $best_frame := 0
+    $best_score := -1.0
+    $best_sharp := 0.0
+    $best_luma := 0.0
+    $best_faces := 0
+    $has_best_rgb := false
+    $best_rgb := make_bytes(rgb_bytes)
+    $frames_scored := 0
+    $fidx := 0
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := va.flush()
+            }
+
+            do_sample := (fidx % step) == 0
+            $fl := hw.VIS_FLAG_SKIP
+            if do_sample { fl = hero_flags }
+            res := va.pop_step(fl)
+            if !res.ok { <- }
+
+            if do_sample {
+                frames_scored += 1
+                if frames_scored == 1 || res.hero_score > best_score {
+                    rgb := va.copy_last_rgb24(out_w, out_h)
+                    if rgb.len >= rgb_bytes {
+                        best_score = res.hero_score
+                        best_frame = fidx
+                        best_sharp = res.sharpness
+                        best_luma = res.luma
+                        best_faces = res.num_faces
+                        if best_rgb.len < rgb_bytes { best_rgb = make_bytes(rgb_bytes) }
+                        ffi.memcpy(ffi.bytes_mut_ptr($&best_rgb), ffi.bytes_ptr(&rgb), rgb_bytes)
+                        has_best_rgb = true
+                    }
+                }
+            }
+            fidx += 1
+        }
+    }
+    va.close()
+    close_map_v($&m)
+
+    if frames_scored == 0 || !has_best_rgb {
+        >> errors.new("xum smart-thumb: failed to extract winning hero frame")
+    }
+
+    $out_bytes := hw.portable_img_save_png_rgb24(opts.output_path + "", &best_rgb, out_w, out_h)
+    if out_bytes <= 0 {
+        $img := image.new_rgba8(image.rect(0, 0, out_w, out_h))
+        for py in 0:out_h {
+            row_off := py * out_w * 3
+            for px in 0:out_w {
+                off := row_off + px * 3
+                img.set_rgba_u8(px, py, best_rgb[off], best_rgb[off + 1], best_rgb[off + 2], u8(255))
+            }
+        }
+        encoded := png.encode_rgba8_string(&img) >>>
+        os.write(opts.output_path + "", encoded + "") >>>
+        out_bytes = encoded.len
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << SmartThumbReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        best_frame: best_frame,
+        best_time_sec: f64(best_frame) / fps_val,
+        hero_score: best_score,
+        sharpness: best_sharp,
+        luma: best_luma,
+        faces_found: best_faces,
+        frames_scored: frames_scored,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ===================== 5. Engine 3: ANE Auto-Reframe (`run_auto_reframe`) =====================
+
+pub fn run_auto_reframe(opts &AutoReframeOptions) AutoReframeReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum auto-reframe: requires <input> and -o <output.mp4>")
+    }
+    if !hw.vision_available() {
+        >> errors.new("xum auto-reframe: Apple Neural Engine Vision unavailable")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_v(&info)
+    if vidx < 0 {
+        close_map_v($&m)
+        >> errors.new("xum auto-reframe: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_v($&m)
+        >> errors.new("xum auto-reframe: invalid video dimensions")
+    }
+
+    $dst_w := opts.dst_width
+    $dst_h := opts.dst_height
+    if dst_w <= 0 { dst_w = 1080 }
+    if dst_h <= 0 { dst_h = 1920 }
+    if (dst_w & 1) == 1 { dst_w += 1 }
+    if (dst_h & 1) == 1 { dst_h += 1 }
+    if dst_w < 16 { dst_w = 16 }
+    if dst_h < 16 { dst_h = 16 }
+
+    $rad := opts.smooth_radius
+    if rad < 1 { rad = 15 }
+    $step := opts.sample_step
+    if step < 1 { step = 5 }
+    $zoom := opts.zoom
+    if zoom < 1.0 { zoom = 1.0 }
+    if zoom > 4.0 { zoom = 4.0 }
+
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    fps_i := int(fps_val + 0.5)
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    // Pass 1: Strided ANE Face + Saliency Subject Center Tracking
+    $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    track_flags := hw.VIS_FLAG_FACES | hw.VIS_FLAG_SALIENCY
+    $samp_idx := []int{}
+    $samp_cx := []f64{}
+    $samp_cy := []f64{}
+    $faces_frames := 0
+    $saliency_frames := 0
+    $last_cx := 0.5
+    $last_cy := 0.5
+    $fcount := 0
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := va.flush()
+            }
+
+            do_sample := (fcount % step) == 0
+            $fl := hw.VIS_FLAG_SKIP
+            if do_sample { fl = track_flags }
+            res := va.pop_step(fl)
+            if !res.ok { <- }
+
+            if do_sample {
+                $cx := last_cx * 0.85 + 0.075
+                $cy := last_cy * 0.85 + 0.075
+                if res.num_faces > 0 {
+                    faces_frames += 1
+                    cx = clamp_v(res.subject_cx, 0.0, 1.0)
+                    cy = clamp_v(res.subject_cy, 0.0, 1.0)
+                    if cx == 0.0 && cy == 0.0 && res.boxes.len > 0 {
+                        $best_area := -1.0
+                        for bi in 0:res.boxes.len {
+                            b := &res.boxes[bi]
+                            if b.is_face && b.w * b.h > best_area {
+                                best_area = b.w * b.h
+                                cx = clamp_v(b.x + b.w * 0.5, 0.0, 1.0)
+                                cy = clamp_v(b.y + b.h * 0.5, 0.0, 1.0)
+                            }
+                        }
+                    }
+                } else if res.boxes.len > 0 {
+                    saliency_frames += 1
+                    cx = clamp_v(res.subject_cx, 0.0, 1.0)
+                    cy = clamp_v(res.subject_cy, 0.0, 1.0)
+                    if cx == 0.0 && cy == 0.0 {
+                        b0 := &res.boxes[0]
+                        cx = clamp_v(b0.x + b0.w * 0.5, 0.0, 1.0)
+                        cy = clamp_v(b0.y + b0.h * 0.5, 0.0, 1.0)
+                    }
+                }
+                last_cx = cx
+                last_cy = cy
+                samp_idx.push(fcount)
+                samp_cx.push(cx)
+                samp_cy.push(cy)
+            }
+            fcount += 1
+        }
+    }
+    va.close()
+
+    if fcount == 0 {
+        close_map_v($&m)
+        >> errors.new("xum auto-reframe: 0 frames decoded")
+    }
+
+    // Linearly interpolate (cx, cy) across every frame, then Gaussian smooth
+    $raw_cx := []f64{}
+    $raw_cy := []f64{}
+    raw_cx.reserve(fcount)
+    raw_cy.reserve(fcount)
+    if samp_idx.len == 0 {
+        for i in 0:fcount {
+            raw_cx.push(0.5)
+            raw_cy.push(0.5)
+        }
+    } else {
+        $si := 0
+        for fi in 0:fcount {
+            while si + 1 < samp_idx.len && samp_idx[si + 1] <= fi {
+                si += 1
+            }
+            if fi <= samp_idx[0] {
+                raw_cx.push(samp_cx[0])
+                raw_cy.push(samp_cy[0])
+            } else if si + 1 >= samp_idx.len {
+                li := samp_idx.len - 1
+                raw_cx.push(samp_cx[li])
+                raw_cy.push(samp_cy[li])
+            } else {
+                ni := si + 1
+                f0 := samp_idx[si]
+                f1 := samp_idx[ni]
+                $alpha := 0.0
+                if f1 > f0 { alpha = f64(fi - f0) / f64(f1 - f0) }
+                raw_cx.push(samp_cx[si] + (samp_cx[ni] - samp_cx[si]) * alpha)
+                raw_cy.push(samp_cy[si] + (samp_cy[ni] - samp_cy[si]) * alpha)
+            }
+        }
+    }
+
+    smooth_cx := gaussian_smooth_1d(&raw_cx, rad)
+    smooth_cy := gaussian_smooth_1d(&raw_cy, rad)
+
+    // Pass 2: 100% Zero-Copy Metal GPU Smooth-Pan Aspect Crop -> VideoToolbox Encode
+    plan := resolve_codec_plan(vs, &opts.vcodec)
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_refrv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $vp := hw.open_vision_pipe(plan.src_codec_p, plan.dst_codec_p, w, h, dst_w, dst_h,
+                               &vs.extradata, vs.has_bframes, hw.VPIPE_AUTO_REFRAME,
+                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    empty_boxes := []f32{}
+    $pts := 0
+    $out_f := 0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := vp.flush_dec()
+            }
+
+            $ti := out_f
+            if ti >= smooth_cx.len { ti = smooth_cx.len - 1 }
+            cx := clamp_v(smooth_cx[ti], 0.0, 1.0)
+            cy := clamp_v(smooth_cy[ti], 0.0, 1.0)
+            rc := vp.step(f32(cx), f32(cy), f32(zoom), f32(0.0), &empty_boxes, pts, dur_tick)
+            if rc == 1 { <- }
+            if rc < 0 {
+                loop_err = "VisionPipe step error " + strconv.itoa(rc)
+                <-
+            }
+            pts += dur_tick
+            out_f += 1
+        }
+    }
+
+    if loop_err.len > 0 {
+        vp.close()
+        rm_quiet_v(vdat_path + "")
+        close_map_v($&m)
+        >> errors.new("xum auto-reframe: " + loop_err)
+    }
+    vp.finish() >>> (err) {
+        vp.close()
+        rm_quiet_v(vdat_path + "")
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    mux := mux_vision_pipe_mp4(&m, &info, $&vp, &plan, dst_w, dst_h, out_ts, dur_tick,
+                               vdat_path + "", opts.output_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_v($&m)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(mux.frames_encoded) / (elapsed_ms / 1000.0) }
+
+    << AutoReframeReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        src_width: w,
+        src_height: h,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        frames_encoded: mux.frames_encoded,
+        faces_detected_frames: faces_frames,
+        saliency_fallback_frames: saliency_frames,
+        zero_copy_pct: mux.zero_copy_pct,
+        audio_zero_copy: mux.audio_zero_copy,
+        hdr10: plan.is_hdr,
+        fps: efps,
+        output_bytes: mux.out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ===================== 6. Engine 4: ANE Auto-Redact (`run_auto_redact`) =====================
+
+fn interp_redact_boxes(lists &[]FrameBoxList, frame_idx int, step int) []f32 {
+    $out := []f32{}
+    if lists.len == 0 { << out }
+    $k0 := 0
+    for i in 0:lists.len {
+        if lists[i].frame_idx <= frame_idx { k0 = i } else { <- }
+    }
+    b0 := &lists[k0]
+    k1 := k0 + 1
+    if k1 < lists.len {
+        b1 := &lists[k1]
+        if b0.coords.len == b1.coords.len && b0.coords.len >= 4 {
+            nb := b0.coords.len / 4
+            $alpha := 0.0
+            if b1.frame_idx > b0.frame_idx {
+                alpha = f64(frame_idx - b0.frame_idx) / f64(b1.frame_idx - b0.frame_idx)
+            }
+            out.reserve(nb * 4)
+            for bi in 0:nb {
+                o := bi * 4
+                x0 := f64(b0.coords[o])
+                y0 := f64(b0.coords[o + 1])
+                w0 := f64(b0.coords[o + 2])
+                h0 := f64(b0.coords[o + 3])
+                x1 := f64(b1.coords[o])
+                y1 := f64(b1.coords[o + 1])
+                w1 := f64(b1.coords[o + 2])
+                h1 := f64(b1.coords[o + 3])
+                dx := abs_v((x1 + w1 * 0.5) - (x0 + w0 * 0.5))
+                dy := abs_v((y1 + h1 * 0.5) - (y0 + h0 * 0.5))
+                if dx < 0.25 && dy < 0.25 {
+                    out.push(f32(x0 + (x1 - x0) * alpha))
+                    out.push(f32(y0 + (y1 - y0) * alpha))
+                    out.push(f32(w0 + (w1 - w0) * alpha))
+                    out.push(f32(h0 + (h1 - h0) * alpha))
+                } else {
+                    out.push(f32(x0))
+                    out.push(f32(y0))
+                    out.push(f32(w0))
+                    out.push(f32(h0))
+                }
+            }
+            << out
+        }
+        if b0.coords.len == 0 && b1.coords.len >= 4 && (b1.frame_idx - frame_idx) <= step {
+            out.reserve(b1.coords.len)
+            for j in 0:b1.coords.len { out.push(b1.coords[j]) }
+            << out
+        }
+    }
+    if b0.coords.len >= 4 {
+        out.reserve(b0.coords.len)
+        for j in 0:b0.coords.len { out.push(b0.coords[j]) }
+    }
+    << out
+}
+
+pub fn run_auto_redact(opts &AutoRedactOptions) AutoRedactReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum auto-redact: requires <input> and -o <output.mp4>")
+    }
+    if !hw.vision_available() {
+        >> errors.new("xum auto-redact: Apple Neural Engine Vision unavailable")
+    }
+
+    style_low := strings.to_lower(&opts.style)
+    $style_name := "mosaic"
+    $style_f := f32(0.0)
+    if style_low == "blur" {
+        style_name = "blur"
+        style_f = f32(1.0)
+    } else if style_low == "solid" || style_low == "black" || style_low == "box" {
+        style_name = "solid"
+        style_f = f32(2.0)
+    }
+
+    target_low := strings.to_lower(&opts.target)
+    $target_name := "faces"
+    $va_flags := hw.VIS_FLAG_FACES
+    if target_low == "saliency" {
+        target_name = "saliency"
+        va_flags = hw.VIS_FLAG_SALIENCY
+    } else if target_low == "both" || target_low == "all" {
+        target_name = "both"
+        va_flags = hw.VIS_FLAG_FACES | hw.VIS_FLAG_SALIENCY
+    }
+
+    $strength := opts.strength
+    if strength <= 0.0 { strength = 18.0 }
+    strength = clamp_v(strength, 2.0, 128.0)
+    $pad := opts.pad
+    if pad < 0.0 { pad = 0.0 }
+    if pad > 0.25 { pad = 0.25 }
+    $step := opts.sample_step
+    if step < 1 { step = 3 }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_v(&info)
+    if vidx < 0 {
+        close_map_v($&m)
+        >> errors.new("xum auto-redact: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_v($&m)
+        >> errors.new("xum auto-redact: invalid video dimensions")
+    }
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    fps_i := int(fps_val + 0.5)
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    // Pass 1: Strided ANE Box Detection
+    $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    $sampled := []FrameBoxList{}
+    $fcount := 0
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := va.flush()
+            }
+
+            do_sample := (fcount % step) == 0
+            $fl := hw.VIS_FLAG_SKIP
+            if do_sample { fl = va_flags }
+            res := va.pop_step(fl)
+            if !res.ok { <- }
+
+            if do_sample {
+                $coords := []f32{}
+                for bi in 0:res.boxes.len {
+                    if coords.len >= 64 { <- }
+                    b := &res.boxes[bi]
+                    $keep := false
+                    if target_name == "faces" { keep = b.is_face }
+                    else if target_name == "saliency" { keep = !b.is_face }
+                    else { keep = true }
+                    if keep && b.w > 0.001 && b.h > 0.001 {
+                        coords.push(f32(clamp_v(b.x, 0.0, 1.0)))
+                        coords.push(f32(clamp_v(b.y, 0.0, 1.0)))
+                        coords.push(f32(clamp_v(b.w, 0.0, 1.0)))
+                        coords.push(f32(clamp_v(b.h, 0.0, 1.0)))
+                    }
+                }
+                sampled.push(FrameBoxList{frame_idx: fcount, coords: coords})
+            }
+            fcount += 1
+        }
+    }
+    va.close()
+
+    if fcount == 0 {
+        close_map_v($&m)
+        >> errors.new("xum auto-redact: 0 frames decoded")
+    }
+
+    // Pass 2: 100% Zero-Copy Metal Multi-Box Redaction -> VideoToolbox Encode
+    plan := resolve_codec_plan(vs, &opts.vcodec)
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_redv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $vp := hw.open_vision_pipe(plan.src_codec_p, plan.dst_codec_p, w, h, w, h,
+                               &vs.extradata, vs.has_bframes, hw.VPIPE_AUTO_REDACT,
+                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    $pts := 0
+    $out_f := 0
+    $frames_with_boxes := 0
+    $total_boxes := 0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := vp.flush_dec()
+            }
+
+            fboxes := interp_redact_boxes(&sampled, out_f, step)
+            rc := vp.step(style_f, f32(strength), f32(pad), f32(0.0), &fboxes, pts, dur_tick)
+            if rc == 1 { <- }
+            if rc < 0 {
+                loop_err = "VisionPipe step error " + strconv.itoa(rc)
+                <-
+            }
+            nb := fboxes.len / 4
+            if nb > 0 {
+                frames_with_boxes += 1
+                total_boxes += nb
+            }
+            pts += dur_tick
+            out_f += 1
+        }
+    }
+
+    if loop_err.len > 0 {
+        vp.close()
+        rm_quiet_v(vdat_path + "")
+        close_map_v($&m)
+        >> errors.new("xum auto-redact: " + loop_err)
+    }
+    vp.finish() >>> (err) {
+        vp.close()
+        rm_quiet_v(vdat_path + "")
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    mux := mux_vision_pipe_mp4(&m, &info, $&vp, &plan, w, h, out_ts, dur_tick,
+                               vdat_path + "", opts.output_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_v($&m)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(mux.frames_encoded) / (elapsed_ms / 1000.0) }
+
+    << AutoRedactReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        style: style_name,
+        target: target_name,
+        frames_encoded: mux.frames_encoded,
+        frames_with_boxes: frames_with_boxes,
+        total_boxes_redacted: total_boxes,
+        zero_copy_pct: mux.zero_copy_pct,
+        audio_zero_copy: mux.audio_zero_copy,
+        hdr10: plan.is_hdr,
+        fps: efps,
+        output_bytes: mux.out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ===================== 7. Engine 5: ANE Portrait Bokeh & Background Matte (`run_bg_matte`) =====================
+
+pub fn run_bg_matte(opts &BgMatteOptions) BgMatteReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum bg-matte: requires <input> and -o <output.mp4>")
+    }
+    if !hw.vision_available() {
+        >> errors.new("xum bg-matte: Apple Neural Engine Vision unavailable")
+    }
+
+    qual_low := strings.to_lower(&opts.quality)
+    $qual_name := "balanced"
+    $qual_f := f32(1.0)
+    if qual_low == "fast" {
+        qual_name = "fast"
+        qual_f = f32(0.0)
+    } else if qual_low == "accurate" {
+        qual_name = "accurate"
+        qual_f = f32(2.0)
+    }
+
+    $strength := opts.strength
+    if strength <= 0.0 { strength = 1.0 }
+
+    $bokeh_rad := strength * 14.0
+    if strength > 4.0 { bokeh_rad = strength }
+    bokeh_rad = clamp_v(bokeh_rad, 2.0, 64.0)
+
+    mode_low := strings.to_lower(&opts.mode)
+    $mode_name := "bokeh"
+    $pipe_mode := hw.VPIPE_BOKEH
+    $p0 := f32(bokeh_rad)
+    $p1 := qual_f
+    $p2 := f32(0.15)
+    $p3 := f32(0.0)
+
+    if mode_low == "remove" || mode_low == "studio" {
+        mode_name = "remove"
+        pipe_mode = hw.VPIPE_BG_REMOVE
+        p0 = f32(-1.0)
+        p1 = f32(0.0)
+        p2 = f32(0.0)
+        p3 = qual_f
+    } else if mode_low == "color" || mode_low == "solid" {
+        mode_name = "color"
+        pipe_mode = hw.VPIPE_BG_REMOVE
+        rgb := parse_bg_color_rgb(&opts.bg_color)
+        p0 = f32(rgb[0])
+        p1 = f32(rgb[1])
+        p2 = f32(rgb[2])
+        p3 = qual_f
+    } else if mode_low == "noir-bg" || mode_low == "noir" {
+        mode_name = "noir-bg"
+        pipe_mode = hw.VPIPE_BG_FX
+        p0 = f32(0.0)
+        p1 = f32(clamp_v(strength, 0.05, 1.0))
+        p2 = qual_f
+        p3 = f32(0.0)
+    } else if mode_low == "cyber-bg" || mode_low == "cyber" {
+        mode_name = "cyber-bg"
+        pipe_mode = hw.VPIPE_BG_FX
+        p0 = f32(1.0)
+        p1 = f32(clamp_v(strength, 0.05, 1.0))
+        p2 = qual_f
+        p3 = f32(0.0)
+    } else if mode_low == "warm-bg" || mode_low == "warm" {
+        mode_name = "warm-bg"
+        pipe_mode = hw.VPIPE_BG_FX
+        p0 = f32(2.0)
+        p1 = f32(clamp_v(strength, 0.05, 1.0))
+        p2 = qual_f
+        p3 = f32(0.0)
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_v(&info)
+    if vidx < 0 {
+        close_map_v($&m)
+        >> errors.new("xum bg-matte: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_v($&m)
+        >> errors.new("xum bg-matte: invalid video dimensions")
+    }
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    fps_i := int(fps_val + 0.5)
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    plan := resolve_codec_plan(vs, &opts.vcodec)
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_bgmv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $vp := hw.open_vision_pipe(plan.src_codec_p, plan.dst_codec_p, w, h, w, h,
+                               &vs.extradata, vs.has_bframes, pipe_mode,
+                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    empty_boxes := []f32{}
+    $pts := 0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := vp.flush_dec()
+            }
+
+            rc := vp.step(p0, p1, p2, p3, &empty_boxes, pts, dur_tick)
+            if rc == 1 { <- }
+            if rc < 0 {
+                loop_err = "VisionPipe step error " + strconv.itoa(rc)
+                <-
+            }
+            pts += dur_tick
+        }
+    }
+
+    if loop_err.len > 0 {
+        vp.close()
+        rm_quiet_v(vdat_path + "")
+        close_map_v($&m)
+        >> errors.new("xum bg-matte: " + loop_err)
+    }
+    vp.finish() >>> (err) {
+        vp.close()
+        rm_quiet_v(vdat_path + "")
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+
+    mux := mux_vision_pipe_mp4(&m, &info, $&vp, &plan, w, h, out_ts, dur_tick,
+                               vdat_path + "", opts.output_path + "") >>> (err) {
+        close_map_v($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_v($&m)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(mux.frames_encoded) / (elapsed_ms / 1000.0) }
+
+    << BgMatteReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: mode_name,
+        quality: qual_name,
+        frames_encoded: mux.frames_encoded,
+        ane_frames: mux.ane_frames,
+        zero_copy_pct: mux.zero_copy_pct,
+        audio_zero_copy: mux.audio_zero_copy,
+        hdr10: plan.is_hdr,
+        fps: efps,
+        output_bytes: mux.out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

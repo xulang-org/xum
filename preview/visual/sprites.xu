@@ -1,0 +1,234 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+#image/png
+#os
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Hardware VideoToolbox Scrubbing Preview Sprite Sheet + WebVTT `#xywh=` Cue Generator (`xum sprites`).
+// Produces a tiled `sprites.png` + `sprites.vtt` drop-in compatible with Video.js, Plyr, Vidstack, JWPlayer!
+
+pub struct SpritesOptions {
+    pub input_path string
+    pub out_dir string
+    pub interval_sec f64 // default 1.0s
+    pub cols int         // default 5
+    pub tile_w int       // default 160
+    pub max_tiles int    // default 100
+}
+
+pub struct SpritesReport {
+    pub input_path string
+    pub sprite_png string
+    pub vtt_path string
+    pub tiles int
+    pub cols int
+    pub rows int
+    pub tile_w int
+    pub tile_h int
+    pub sheet_w int
+    pub sheet_h int
+    pub png_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_sprites_options() SpritesOptions {
+    << SpritesOptions{
+        input_path: "",
+        out_dir: "",
+        interval_sec: 1.0,
+        cols: 5,
+        tile_w: 160,
+        max_tiles: 100
+    }
+}
+
+fn p2_sp(n int) string {
+    if n < 10 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn p3_sp(n int) string {
+    if n < 10 { << "00" + strconv.itoa(n) }
+    if n < 100 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn fmt_vtt_ts(ms int) string {
+    $v := ms
+    if v < 0 { v = 0 }
+    h := v / 3600000
+    m := (v / 60000) % 60
+    s := (v / 1000) % 60
+    rem := v % 1000
+    << p2_sp(h) + ":" + p2_sp(m) + ":" + p2_sp(s) + "." + p3_sp(rem)
+}
+
+pub fn build_sprites_vtt(png_name string, count int, cols int, tw int, th int, interval_ms int, total_ms int) string {
+    $c := cols
+    if c < 1 { c = 1 }
+    $vtt := "WEBVTT\n\n"
+    for i in 0:count {
+        st := i * interval_ms
+        $et := (i + 1) * interval_ms
+        if et > total_ms && total_ms > st { et = total_ms }
+        if et <= st { et = st + interval_ms }
+        col := i % c
+        row := i / c
+        x := col * tw
+        y := row * th
+        vtt = vtt + fmt_vtt_ts(st) + " --> " + fmt_vtt_ts(et) + "\n" +
+            png_name + "#xywh=" + strconv.itoa(x) + "," + strconv.itoa(y) + "," +
+            strconv.itoa(tw) + "," + strconv.itoa(th) + "\n\n"
+    }
+    << vtt
+}
+
+pub fn generate_sprites(opts &SpritesOptions) SpritesReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.out_dir.len == 0 {
+        >> errors.new("xum sprites: requires <input> and -o <out_dir>")
+    }
+    os.mkdir_all(opts.out_dir + "") >>>
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_stream(&info)
+    if vidx < 0 {
+        close_map($&m)
+        >> errors.new("xum sprites: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        close_map($&m)
+        >> errors.new("xum sprites: invalid source dimensions")
+    }
+
+    $tw := opts.tile_w
+    if tw < 64 { tw = 160 }
+    if (tw & 1) == 1 { tw += 1 }
+    $th := (tw * vs.height) / vs.width
+    if (th & 1) == 1 { th += 1 }
+    if th < 36 { th = 36 }
+    $cols := opts.cols
+    if cols < 1 { cols = 5 }
+    $step_s := opts.interval_sec
+    if step_s <= 0.1 { step_s = 1.0 }
+    $limit := opts.max_tiles
+    if limit <= 0 { limit = 100 }
+
+    $src_fps := vs.fps.to_f64()
+    if src_fps <= 0.1 { src_fps = 30.0 }
+    $ts := 1000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+
+    $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, tw, th) >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+
+    frame_bytes := tw * th * 3
+    $tiles_raw := [][]u8{}
+    $dec_idx := 0
+    $next_t := 0.0
+
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(frame_bytes)
+        $fed := 0
+        $flushed := false
+        for p in 0:8 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                }
+            }
+        }
+        while tiles_raw.len < limit {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := dec.flush() >>> (err) { <- }
+            }
+            got := dec.pop_y_into(tmp, frame_bytes)
+            if got < frame_bytes { <- }
+            t_cur := f64(dec_idx) / src_fps
+            if t_cur + 0.0005 >= next_t {
+                $copy_b := []u8{}
+                copy_b.reserve(frame_bytes)
+                for k in 0:frame_bytes { copy_b.push(ffi.read_u8(tmp, k)) }
+                tiles_raw.push(copy_b)
+                next_t = next_t + step_s
+            }
+            dec_idx += 1
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    close_map($&m)
+
+    cnt := tiles_raw.len
+    if cnt == 0 { >> errors.new("xum sprites: 0 tiles decoded") }
+    rows := (cnt + cols - 1) / cols
+    sheet_w := cols * tw
+    sheet_h := rows * th
+    $sheet := image.new_rgba8(image.rect(0, 0, sheet_w, sheet_h))
+    sheet.fill_rgba(u8(10), u8(12), u8(16), u8(255))
+
+    for i in 0:cnt {
+        c := i % cols
+        r := i / cols
+        ox := c * tw
+        oy := r * th
+        tile := &tiles_raw[i]
+        for y in 0:th {
+            ro := y * tw * 3
+            for x in 0:tw {
+                o := ro + x * 3
+                sheet.set_rgba_u8(ox + x, oy + y, tile[o], tile[o + 1], tile[o + 2], u8(255))
+            }
+        }
+    }
+
+    png_path := opts.out_dir + "/sprites.png"
+    vtt_path := opts.out_dir + "/sprites.vtt"
+    $png_bytes := hw.portable_img_save_rgba8(png_path + "", &sheet.pix, sheet.rect.dx(), sheet.rect.dy())
+    if png_bytes <= 0 {
+        enc := png.encode_rgba8_string(&sheet) >>>
+        os.write(png_path + "", enc + "") >>>
+        png_bytes = enc.len
+    }
+    vtt := build_sprites_vtt("sprites.png", cnt, cols, tw, th, int(step_s * 1000.0 + 0.5), info.duration_ms)
+    os.write(vtt_path + "", vtt + "") >>>
+
+    << SpritesReport{
+        input_path: opts.input_path + "",
+        sprite_png: png_path,
+        vtt_path: vtt_path,
+        tiles: cnt,
+        cols: cols,
+        rows: rows,
+        tile_w: tw,
+        tile_h: th,
+        sheet_w: sheet_w,
+        sheet_h: sheet_h,
+        png_bytes: png_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

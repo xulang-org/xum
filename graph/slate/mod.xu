@@ -1,0 +1,248 @@
+@"github.com/xulang-org/xum/graph/slate"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// 100% Zero-Copy Procedural Metal GPU Broadcast Countdown Leader & Title Slate (`xum slate` v3.3):
+//   Renders a native 1080p/4K broadcast-spec SMPTE countdown leader (`5-4-3-2-1` with anti-aliased
+//   sweeping radar dial, SMPTE 7-bar color reference strip, crisp CoreText UTF-8/CJK vector title,
+//   client, spec & countdown digits, and exact 1-frame 1kHz SMPTE 2-pop flash+beep at T-2.0s)
+//   directly on Apple Metal GPU -> pooled NV12 IOSurface -> VideoToolbox HEVC/H.264/ProRes + AAC!
+
+pub struct SlateOptions {
+    pub output_path string
+    pub title string         // production title (default "XUM MASTER", supports UTF-8/CJK!)
+    pub client string        // client / reel label (default "BROADCAST")
+    pub seconds int          // countdown seconds (default 5, range 2..10)
+    pub width int            // default 1920
+    pub height int           // default 1080
+    pub fps int              // default 30
+    pub vcodec string        // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int     // <=0 quality mode
+    pub acodec string        // "aac" | "opus"
+}
+
+pub struct SlateReport {
+    pub output_path string
+    pub title string
+    pub client string
+    pub seconds int
+    pub width int
+    pub height int
+    pub fps int
+    pub frames_encoded int
+    pub zero_copy_pct f64
+    pub has_2pop bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_slate_options() SlateOptions {
+    << SlateOptions{
+        output_path: "",
+        title: "XUM MASTER",
+        client: "BROADCAST",
+        seconds: 5,
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        acodec: "aac"
+    }
+}
+
+fn close_m_sl(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_sl(p string) { os.remove(p + "") >>> (err) { << } }
+
+// Generate stereo PCM with exact 1-frame SMPTE 2-pop (1kHz @ -17 dBFS) at T-2.0s!
+pub fn generate_slate_audio(sr int, total_sec int, fps int) []f32 {
+    if sr <= 0 || total_sec <= 0 || fps <= 0 { << []f32{} }
+    n_frames := sr * total_sec
+    $pcm := []f32{}
+    pcm.reserve(n_frames * 2)
+    pop_start := (total_sec - 2) * sr
+    $pop_len := sr / fps
+    if pop_len < sr / 60 { pop_len = sr / 30 }
+    amp := 0.14
+    twopi := 2.0 * 3.141592653589793
+    for i in 0:n_frames {
+        $v := 0.0
+        if pop_start >= 0 && i >= pop_start && i < pop_start + pop_len {
+            v = math.sin(twopi * 1000.0 * f64(i - pop_start) / f64(sr)) * amp
+        }
+        fv := f32(v)
+        pcm.push(fv)
+        pcm.push(fv)
+    }
+    << pcm
+}
+
+pub fn run_slate(opts &SlateOptions) SlateReport {
+    t0 := now_ns()
+    if opts.output_path.len == 0 {
+        >> errors.new("xum slate: requires -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum slate: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $secs := opts.seconds
+    if secs < 2 { secs = 2 }
+    if secs > 10 { secs = 10 }
+    $w := opts.width
+    $h := opts.height
+    if w <= 0 { w = 1920 }
+    if h <= 0 { h = 1080 }
+    if (w & 1) == 1 { w += 1 }
+    if (h & 1) == 1 { h += 1 }
+    $fps := opts.fps
+    if fps <= 0 { fps = 30 }
+    if fps > 120 { fps = 120 }
+
+    $title := opts.title + ""
+    if title.len == 0 { title = "XUM MASTER" }
+    $client := opts.client + ""
+    if client.len == 0 { client = "BROADCAST" }
+
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    if vc_low == "h264" || vc_low == "avc" {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+    }
+
+    spec_line := strconv.itoa(w) + "x" + strconv.itoa(h) + " " + strconv.itoa(fps) + "fps BT.709"
+    ts := fps * 1000
+    dur_tick := 1000
+    total_frames := secs * fps
+
+    vdat_path := opts.output_path + ".xum_slv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $nle := hw.open_nle_pipe(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, 0.72, vdat_path + "") >>>
+    _ := nle.set_slate_hud(&title, &client, &spec_line)
+
+    pop_frame := (secs - 2) * fps
+    for fi in 0:total_frames {
+        sec_elapsed := fi / fps
+        count_num := secs - sec_elapsed
+        frac := f64(fi % fps) / f64(fps)
+        is_2pop := (fi == pop_frame)
+        nle.render_slate(count_num, frac, is_2pop, fi * dur_tick, dur_tick) >>> (err) {
+            nle.close()
+            rm_q_sl(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+
+    nle.finish() >>> (err) {
+        nle.close()
+        rm_q_sl(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    ed := nle.extradata()
+    scnt := nle.sample_count()
+    fc := nle.stat(0)
+    zc := nle.stat(1)
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: nle.sample_field(i, 0),
+            size: nle.sample_field(i, 1),
+            pts: nle.sample_field(i, 2),
+            dts: nle.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: nle.sample_field(i, 5) != 0
+        })
+    }
+    nle.close()
+    $zc_pct := 100.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = color.bt709()
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    // Encode exact SMPTE 2-pop audio track
+    pcm := generate_slate_audio(48000, secs, fps)
+    adat_path := opts.output_path + ".xum_sla_" + strconv.itoa(os.getpid()) + ".tmp"
+    $ac := strings.to_lower(&opts.acodec)
+    if ac.len == 0 { ac = "aac" }
+    aenc := audio_enc.encode_pcm_audio(&pcm, 48000, 2, adat_path + "", ac, 160, 0.0, 2) >>> (err) {
+        rm_q_sl(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+    out_streams.push(media.clone_stream(&aenc.stream))
+    srcs.push(1)
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_sl(vdat_path + "")
+        rm_q_sl(adat_path + "")
+        >> errors.new(err.msg())
+    }
+    $amap := mmap.open(adat_path + "") >>> (err) {
+        close_m_sl($&vmap)
+        rm_q_sl(vdat_path + "")
+        rm_q_sl(adat_path + "")
+        >> errors.new(err.msg())
+    }
+    out_bytes := mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_m_sl($&amap)
+        close_m_sl($&vmap)
+        rm_q_sl(vdat_path + "")
+        rm_q_sl(adat_path + "")
+        >> errors.new(err.msg())
+    }
+    close_m_sl($&amap)
+    close_m_sl($&vmap)
+    rm_q_sl(vdat_path + "")
+    rm_q_sl(adat_path + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(total_frames) / (elapsed_ms / 1000.0) }
+
+    << SlateReport{
+        output_path: opts.output_path + "",
+        title: title,
+        client: client,
+        seconds: secs,
+        width: w,
+        height: h,
+        fps: fps,
+        frames_encoded: total_frames,
+        zero_copy_pct: zc_pct,
+        has_2pop: true,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

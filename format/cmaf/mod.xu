@@ -1,0 +1,441 @@
+@"github.com/xulang-org/xum/format/cmaf"
+
+#errors
+#os
+#os/mmap
+media #"github.com/xulang-org/xum/core/media"
+
+// 100% Pure-Xu Zero-Copy ISO/IEC 23000-19 CMAF (fMP4) Packager.
+// Emits:
+//   - Initialization Segment (`init.mp4`): ftyp + moov(mvhd, trak/stsd, mvex/trex)
+//   - Media Segments (`seg_XXXX.m4s`): styp + moof(mfhd, traf/tfhd/tfdt/trun) + mdat
+// Media payloads are streamed directly from source #os/mmap via kernel `write_to_file` (0 copies).
+
+struct BoxBuf {
+    buf []u8
+}
+
+fn new_bb(cap int) BoxBuf {
+    $b := []u8{}
+    b.reserve(cap)
+    << BoxBuf{buf: b}
+}
+
+fn (w $&BoxBuf) put_u8(v int) { w.buf.push(u8(v & 255)) }
+fn (w $&BoxBuf) put_u16(v int) {
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+fn (w $&BoxBuf) put_u24(v int) {
+    w.buf.push(u8((v >> 16) & 255))
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+fn (w $&BoxBuf) put_u32(v int) {
+    w.buf.push(u8((v >> 24) & 255))
+    w.buf.push(u8((v >> 16) & 255))
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+fn (w $&BoxBuf) put_u64(v int) {
+    w.put_u32((v >> 32) & 0xffffffff)
+    w.put_u32(v & 0xffffffff)
+}
+fn (w $&BoxBuf) put_fourcc(s string) {
+    for i in 0:4 {
+        if i < s.len { w.buf.push(u8(s[i] & 255)) } else { w.buf.push(u8(32)) }
+    }
+}
+fn (w $&BoxBuf) put_zeros(n int) {
+    for i in 0:n { w.buf.push(u8(0)) }
+}
+fn (w $&BoxBuf) put_bytes(src &[]u8) {
+    for i in 0:src.len { w.buf.push(src[i]) }
+}
+
+fn wrap_box(typ string, body &[]u8) []u8 {
+    sz := 8 + body.len
+    $out := []u8{}
+    out.reserve(sz)
+    out.push(u8((sz >> 24) & 255))
+    out.push(u8((sz >> 16) & 255))
+    out.push(u8((sz >> 8) & 255))
+    out.push(u8(sz & 255))
+    for i in 0:4 { out.push(u8(typ[i] & 255)) }
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn wrap_fullbox(typ string, ver int, flags int, body &[]u8) []u8 {
+    sz := 12 + body.len
+    $out := []u8{}
+    out.reserve(sz)
+    out.push(u8((sz >> 24) & 255))
+    out.push(u8((sz >> 16) & 255))
+    out.push(u8((sz >> 8) & 255))
+    out.push(u8(sz & 255))
+    for i in 0:4 { out.push(u8(typ[i] & 255)) }
+    out.push(u8(ver & 255))
+    out.push(u8((flags >> 16) & 255))
+    out.push(u8((flags >> 8) & 255))
+    out.push(u8(flags & 255))
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn write_all_u8(f $&os.File, data &[]u8) int {
+    if data.len == 0 { << 0 }
+    $s := make_string(data.len)
+    for i in 0:data.len { s[i] = int(data[i]) }
+    _ := f.write(s) >>>
+    << data.len
+}
+
+fn build_esds_box(asc &[]u8) []u8 {
+    $d5 := new_bb(2 + asc.len)
+    d5.put_u8(5)
+    d5.put_u8(asc.len)
+    d5.put_bytes(asc)
+
+    $d4 := new_bb(15 + d5.buf.len)
+    d4.put_u8(4)
+    d4.put_u8(13 + d5.buf.len)
+    d4.put_u8(0x40)
+    d4.put_u8(0x15)
+    d4.put_u24(0)
+    d4.put_u32(192000)
+    d4.put_u32(192000)
+    d4.put_bytes(&d5.buf)
+
+    $d6 := new_bb(3)
+    d6.put_u8(6)
+    d6.put_u8(1)
+    d6.put_u8(2)
+
+    $d3 := new_bb(5 + d4.buf.len + d6.buf.len)
+    d3.put_u8(3)
+    d3.put_u8(3 + d4.buf.len + d6.buf.len)
+    d3.put_u16(1)
+    d3.put_u8(0)
+    d3.put_bytes(&d4.buf)
+    d3.put_bytes(&d6.buf)
+
+    << wrap_fullbox("esds", 0, 0, &d3.buf)
+}
+
+fn build_stsd(s &media.StreamInfo) []u8 {
+    $tag := "hvc1"
+    if s.codec_tag.len == 4 { tag = s.codec_tag + "" }
+    else if s.codec == media.CODEC_H264 { tag = "avc1" }
+    else if s.codec == media.CODEC_AV1 { tag = "av01" }
+    else if s.codec == media.CODEC_AAC { tag = "mp4a" }
+    else if s.codec == media.CODEC_OPUS { tag = "Opus" }
+
+    $e := new_bb(128)
+    if s.kind == media.TRACK_VIDEO {
+        e.put_zeros(6)
+        e.put_u16(1)
+        e.put_zeros(16)
+        e.put_u16(s.width)
+        e.put_u16(s.height)
+        e.put_u32(0x00480000)
+        e.put_u32(0x00480000)
+        e.put_u32(0)
+        e.put_u16(1)
+        e.put_zeros(32)
+        e.put_u16(0x0018)
+        e.put_u16(0xffff)
+        if s.extradata.len > 0 {
+            $bname := s.extradata_box + ""
+            if bname.len != 4 {
+                if s.codec == media.CODEC_HEVC { bname = "hvcC" }
+                else if s.codec == media.CODEC_H264 { bname = "avcC" }
+                else if s.codec == media.CODEC_AV1 { bname = "av1C" }
+            }
+            if bname.len == 4 {
+                cb := wrap_box(bname, &s.extradata)
+                e.put_bytes(&cb)
+            }
+        }
+        if s.color.explicit {
+            $colr := new_bb(11)
+            colr.put_fourcc("nclx")
+            colr.put_u16(s.color.primaries)
+            colr.put_u16(s.color.transfer)
+            colr.put_u16(s.color.matrix)
+            $fr := 0
+            if s.color.full_range { fr = 0x80 }
+            colr.put_u8(fr)
+            cb := wrap_box("colr", &colr.buf)
+            e.put_bytes(&cb)
+        }
+    } else {
+        e.put_zeros(6)
+        e.put_u16(1)
+        e.put_zeros(8)
+        $ch := s.channels
+        if ch <= 0 { ch = 2 }
+        $sr := s.sample_rate
+        if sr <= 0 { sr = 48000 }
+        e.put_u16(ch)
+        e.put_u16(16)
+        e.put_u32(0)
+        e.put_u32((sr & 0xffff) << 16)
+        if s.extradata.len > 0 && s.codec == media.CODEC_AAC {
+            eb := build_esds_box(&s.extradata)
+            e.put_bytes(&eb)
+        }
+    }
+    eb := wrap_box(tag, &e.buf)
+    $stsd := new_bb(4 + eb.len)
+    stsd.put_u32(1)
+    stsd.put_bytes(&eb)
+    << wrap_fullbox("stsd", 0, 0, &stsd.buf)
+}
+
+fn empty_fullbox_u32_zero(typ string) []u8 {
+    $b := new_bb(4)
+    b.put_u32(0)
+    << wrap_fullbox(typ, 0, 0, &b.buf)
+}
+
+// Write CMAF Initialization Segment (`init.mp4`): ftyp + moov(mvhd, trak, mvex/trex)
+pub fn write_cmaf_init(s &media.StreamInfo, track_id int, path string) int {
+    $ts := 1000
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den > 0 { ts = s.timebase.den }
+
+    $ftyp := new_bb(24)
+    ftyp.put_fourcc("isom")
+    ftyp.put_u32(512)
+    ftyp.put_fourcc("isom")
+    ftyp.put_fourcc("iso6")
+    ftyp.put_fourcc("cmfc")
+    ftyp.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp.buf)
+
+    // mvhd (v0, duration=0 for fragmented CMAF)
+    $mvhd := new_bb(96)
+    mvhd.put_u32(0) // creation
+    mvhd.put_u32(0) // mod
+    mvhd.put_u32(ts)
+    mvhd.put_u32(0) // duration = 0
+    mvhd.put_u32(0x00010000) // rate 1.0
+    mvhd.put_u16(0x0100)     // volume 1.0
+    mvhd.put_zeros(10)
+    // Identity matrix
+    mvhd.put_u32(0x00010000) mvhd.put_u32(0) mvhd.put_u32(0)
+    mvhd.put_u32(0) mvhd.put_u32(0x00010000) mvhd.put_u32(0)
+    mvhd.put_u32(0) mvhd.put_u32(0) mvhd.put_u32(0x40000000)
+    mvhd.put_zeros(24)
+    mvhd.put_u32(track_id + 1)
+    mvhd_box := wrap_fullbox("mvhd", 0, 0, &mvhd.buf)
+
+    // tkhd (v0, flags=3)
+    $tkhd := new_bb(80)
+    tkhd.put_u32(0) tkhd.put_u32(0)
+    tkhd.put_u32(track_id)
+    tkhd.put_u32(0) // reserved
+    tkhd.put_u32(0) // duration=0
+    tkhd.put_zeros(8)
+    tkhd.put_u16(0) // layer
+    tkhd.put_u16(0) // alt group
+    if s.kind == media.TRACK_AUDIO { tkhd.put_u16(0x0100) } else { tkhd.put_u16(0) }
+    tkhd.put_u16(0)
+    tkhd.put_u32(0x00010000) tkhd.put_u32(0) tkhd.put_u32(0)
+    tkhd.put_u32(0) tkhd.put_u32(0x00010000) tkhd.put_u32(0)
+    tkhd.put_u32(0) tkhd.put_u32(0) tkhd.put_u32(0x40000000)
+    if s.kind == media.TRACK_VIDEO {
+        tkhd.put_u32(s.width << 16)
+        tkhd.put_u32(s.height << 16)
+    } else {
+        tkhd.put_u32(0) tkhd.put_u32(0)
+    }
+    tkhd_box := wrap_fullbox("tkhd", 0, 3, &tkhd.buf)
+
+    // mdhd
+    $mdhd := new_bb(20)
+    mdhd.put_u32(0) mdhd.put_u32(0)
+    mdhd.put_u32(ts)
+    mdhd.put_u32(0)
+    mdhd.put_u16(0x55c4) // "und"
+    mdhd.put_u16(0)
+    mdhd_box := wrap_fullbox("mdhd", 0, 0, &mdhd.buf)
+
+    // hdlr
+    $hdlr := new_bb(32)
+    hdlr.put_u32(0)
+    if s.kind == media.TRACK_VIDEO { hdlr.put_fourcc("vide") } else { hdlr.put_fourcc("soun") }
+    hdlr.put_zeros(12)
+    hdlr.put_u8(0)
+    hdlr_box := wrap_fullbox("hdlr", 0, 0, &hdlr.buf)
+
+    // vmhd / smhd
+    $xmhd_box := []u8{}
+    if s.kind == media.TRACK_VIDEO {
+        $v := new_bb(8)
+        v.put_zeros(8)
+        xmhd_box = wrap_fullbox("vmhd", 0, 1, &v.buf)
+    } else {
+        $sm := new_bb(4)
+        sm.put_zeros(4)
+        xmhd_box = wrap_fullbox("smhd", 0, 0, &sm.buf)
+    }
+
+    // dinf / dref / url
+    $url_empty := []u8{}
+    url_box := wrap_fullbox("url ", 0, 1, &url_empty)
+    $dref := new_bb(4 + url_box.len)
+    dref.put_u32(1)
+    dref.put_bytes(&url_box)
+    dref_box := wrap_fullbox("dref", 0, 0, &dref.buf)
+    dinf_box := wrap_box("dinf", &dref_box)
+
+    // stbl (stsd + empty stts, stsc, stsz, stco)
+    stsd_box := build_stsd(s)
+    stts_box := empty_fullbox_u32_zero("stts")
+    stsc_box := empty_fullbox_u32_zero("stsc")
+    $stsz_b := new_bb(8)
+    stsz_b.put_u32(0)
+    stsz_b.put_u32(0)
+    stsz_box := wrap_fullbox("stsz", 0, 0, &stsz_b.buf)
+    stco_box := empty_fullbox_u32_zero("stco")
+
+    $stbl := new_bb(stsd_box.len + 128)
+    stbl.put_bytes(&stsd_box)
+    stbl.put_bytes(&stts_box)
+    stbl.put_bytes(&stsc_box)
+    stbl.put_bytes(&stsz_box)
+    stbl.put_bytes(&stco_box)
+    stbl_box := wrap_box("stbl", &stbl.buf)
+
+    $minf := new_bb(xmhd_box.len + dinf_box.len + stbl_box.len)
+    minf.put_bytes(&xmhd_box)
+    minf.put_bytes(&dinf_box)
+    minf.put_bytes(&stbl_box)
+    minf_box := wrap_box("minf", &minf.buf)
+
+    $mdia := new_bb(mdhd_box.len + hdlr_box.len + minf_box.len)
+    mdia.put_bytes(&mdhd_box)
+    mdia.put_bytes(&hdlr_box)
+    mdia.put_bytes(&minf_box)
+    mdia_box := wrap_box("mdia", &mdia.buf)
+
+    $trak := new_bb(tkhd_box.len + mdia_box.len)
+    trak.put_bytes(&tkhd_box)
+    trak.put_bytes(&mdia_box)
+    trak_box := wrap_box("trak", &trak.buf)
+
+    // mvex / trex
+    $trex := new_bb(20)
+    trex.put_u32(track_id)
+    trex.put_u32(1) // default_sample_description_index
+    trex.put_u32(0) // default_sample_duration
+    trex.put_u32(0) // default_sample_size
+    trex.put_u32(0) // default_sample_flags
+    trex_box := wrap_fullbox("trex", 0, 0, &trex.buf)
+    mvex_box := wrap_box("mvex", &trex_box)
+
+    $moov := new_bb(mvhd_box.len + trak_box.len + mvex_box.len)
+    moov.put_bytes(&mvhd_box)
+    moov.put_bytes(&trak_box)
+    moov.put_bytes(&mvex_box)
+    moov_box := wrap_box("moov", &moov.buf)
+
+    $f := os.create(path + "") >>>
+    $written := 0
+    written += write_all_u8($&f, &ftyp_box) >>>
+    written += write_all_u8($&f, &moov_box) >>>
+    f.close() >>>
+    << written
+}
+
+// Write one CMAF Media Segment (`seg_XXXX.m4s`): styp + moof(mfhd, traf/tfhd/tfdt/trun) + mdat (zero-copy!)
+pub fn write_cmaf_segment(src_map &mmap.Mapping, samples &[]media.SampleEntry,
+                          start_idx int, end_idx int, track_id int, seq_num int,
+                          base_decode_time int, path string) int {
+    cnt := end_idx - start_idx
+    if cnt <= 0 { >> errors.new("cmaf: empty segment") }
+
+    $styp := new_bb(20)
+    styp.put_fourcc("msdh")
+    styp.put_u32(0)
+    styp.put_fourcc("msdh")
+    styp.put_fourcc("msix")
+    styp.put_fourcc("cmfc")
+    styp_box := wrap_box("styp", &styp.buf)
+
+    // mfhd
+    $mfhd := new_bb(4)
+    mfhd.put_u32(seq_num)
+    mfhd_box := wrap_fullbox("mfhd", 0, 0, &mfhd.buf)
+
+    // tfhd (flags = 0x020000: default-base-is-moof)
+    $tfhd := new_bb(4)
+    tfhd.put_u32(track_id)
+    tfhd_box := wrap_fullbox("tfhd", 0, 0x020000, &tfhd.buf)
+
+    // tfdt (version 1, 64-bit baseMediaDecodeTime)
+    $tfdt := new_bb(8)
+    tfdt.put_u64(base_decode_time)
+    tfdt_box := wrap_fullbox("tfdt", 1, 0, &tfdt.buf)
+
+    // Compute exact moof size so trun data_offset points straight to mdat payload!
+    // trun: 12(fullbox) + 4(sample_count) + 4(data_offset) + cnt * 16(dur, sz, flags, cts)
+    trun_total := 12 + 8 + cnt * 16
+    traf_total := 8 + tfhd_box.len + tfdt_box.len + trun_total
+    moof_total := 8 + mfhd_box.len + traf_total
+    data_offset := moof_total + 8
+
+    // trun (version 1 signed cts, flags = 0x000F01)
+    $trun := new_bb(8 + cnt * 16)
+    trun.put_u32(cnt)
+    trun.put_u32(data_offset)
+    $mdat_payload := 0
+    for i in start_idx:end_idx {
+        e := samples[i]
+        $dur := e.duration
+        if dur <= 0 { dur = 1 }
+        $fl := 0x01010000 // non-sync, depends on other
+        if e.is_key { fl = 0x02000000 } // sync sample (IDR)
+        cts := e.pts - e.dts
+        trun.put_u32(dur)
+        trun.put_u32(e.size)
+        trun.put_u32(fl)
+        trun.put_u32(cts)
+        mdat_payload += e.size
+    }
+    trun_box := wrap_fullbox("trun", 1, 0x000F01, &trun.buf)
+
+    $traf := new_bb(traf_total)
+    traf.put_bytes(&tfhd_box)
+    traf.put_bytes(&tfdt_box)
+    traf.put_bytes(&trun_box)
+    traf_box := wrap_box("traf", &traf.buf)
+
+    $moof := new_bb(moof_total)
+    moof.put_bytes(&mfhd_box)
+    moof.put_bytes(&traf_box)
+    moof_box := wrap_box("moof", &moof.buf)
+
+    // mdat header (8 bytes)
+    $mdat_hdr := new_bb(8)
+    mdat_hdr.put_u32(8 + mdat_payload)
+    mdat_hdr.put_fourcc("mdat")
+
+    $f := os.create(path + "") >>>
+    $written := 0
+    written += write_all_u8($&f, &styp_box) >>>
+    written += write_all_u8($&f, &moof_box) >>>
+    written += write_all_u8($&f, &mdat_hdr.buf) >>>
+
+    // Zero-copy kernel streaming of every sample straight from mmap -> segment file
+    for i in start_idx:end_idx {
+        e := samples[i]
+        if e.size > 0 {
+            _ := src_map.write_to_file(&f, e.offset, e.size) >>>
+            written += e.size
+        }
+    }
+    f.close() >>>
+    << written
+}

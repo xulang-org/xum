@@ -1,0 +1,373 @@
+@"github.com/xulang-org/xum/gpu_filter/codegen"
+
+#strconv
+color #"github.com/xulang-org/xum/core/color"
+ir #"github.com/xulang-org/xum/graph/ir"
+
+// Cross-Platform Direct3D 12 HLSL Compute Shader 6.0 Fusion Generator.
+// Compiles the exact same xum `FusionConfig` MediaGraph IR into a single-pass
+// HLSL compute shader (`xum_fused_kernel`, `[numthreads(16, 16, 1)]`) targeting
+// Windows D3D12 Compute + Media Foundation / DXGI shared resources.
+
+fn hlsl_f(v f64) string {
+    << msl_f(v)
+}
+
+fn hlsl_ycbcr_to_rgb(matrix int) string {
+    $s := "float3 ycbcr_to_rgb(float y, float2 uv, uint full_range) {\n"
+    s = s + "    float fy = (full_range != 0u) ? y : (y - (16.0f / 255.0f)) * (255.0f / 219.0f);\n"
+    s = s + "    float cb = (full_range != 0u) ? (uv.x - 0.5f) : (uv.x - (128.0f / 255.0f)) * (255.0f / 224.0f);\n"
+    s = s + "    float cr = (full_range != 0u) ? (uv.y - 0.5f) : (uv.y - (128.0f / 255.0f)) * (255.0f / 224.0f);\n"
+    if matrix == color.MAT_BT2020_NCL || matrix == color.MAT_BT2020_CL {
+        s = s + "    return saturate(float3(fy + 1.474600f * cr, fy - 0.164553f * cb - 0.571353f * cr, fy + 1.881400f * cb));\n"
+    } else if matrix == color.MAT_SMPTE170M || matrix == color.MAT_BT470BG {
+        s = s + "    return saturate(float3(fy + 1.402000f * cr, fy - 0.344136f * cb - 0.714136f * cr, fy + 1.772000f * cb));\n"
+    } else {
+        s = s + "    return saturate(float3(fy + 1.574800f * cr, fy - 0.187324f * cb - 0.468124f * cr, fy + 1.855600f * cb));\n"
+    }
+    s = s + "}\n\n"
+    << s
+}
+
+fn hlsl_rgb_to_ycbcr(matrix int) string {
+    $s := "float3 rgb_to_ycbcr(float3 rgb, uint full_range) {\n"
+    s = s + "    rgb = saturate(rgb);\n"
+    if matrix == color.MAT_BT2020_NCL || matrix == color.MAT_BT2020_CL {
+        s = s + "    float y  =  0.262700f * rgb.r + 0.678000f * rgb.g + 0.059300f * rgb.b;\n"
+        s = s + "    float cb = -0.139630f * rgb.r - 0.360370f * rgb.g + 0.500000f * rgb.b;\n"
+        s = s + "    float cr =  0.500000f * rgb.r - 0.459786f * rgb.g - 0.040214f * rgb.b;\n"
+    } else if matrix == color.MAT_SMPTE170M || matrix == color.MAT_BT470BG {
+        s = s + "    float y  =  0.299000f * rgb.r + 0.587000f * rgb.g + 0.114000f * rgb.b;\n"
+        s = s + "    float cb = -0.168736f * rgb.r - 0.331264f * rgb.g + 0.500000f * rgb.b;\n"
+        s = s + "    float cr =  0.500000f * rgb.r - 0.418688f * rgb.g - 0.081312f * rgb.b;\n"
+    } else {
+        s = s + "    float y  =  0.212600f * rgb.r + 0.715200f * rgb.g + 0.072200f * rgb.b;\n"
+        s = s + "    float cb = -0.114572f * rgb.r - 0.385428f * rgb.g + 0.500000f * rgb.b;\n"
+        s = s + "    float cr =  0.500000f * rgb.r - 0.454153f * rgb.g - 0.045847f * rgb.b;\n"
+    }
+    s = s + "    if (full_range != 0u) return float3(y, cb + 0.5f, cr + 0.5f);\n"
+    s = s + "    return float3(y * (219.0f / 255.0f) + (16.0f / 255.0f),\n"
+    s = s + "                  cb * (224.0f / 255.0f) + (128.0f / 255.0f),\n"
+    s = s + "                  cr * (224.0f / 255.0f) + (128.0f / 255.0f));\n"
+    s = s + "}\n\n"
+    << s
+}
+
+fn hlsl_hdr_helpers(cfg &FusionConfig) string {
+    if !cfg.do_tonemap { << "" }
+    $s := ""
+    if cfg.src_transfer == color.TRC_PQ {
+        s = s + "float3 eotf_hdr_to_linear(float3 v) {\n"
+        s = s + "    static const float m1 = 0.1593017578125f;\n"
+        s = s + "    static const float m2 = 78.84375f;\n"
+        s = s + "    static const float c1 = 0.8359375f;\n"
+        s = s + "    static const float c2 = 18.8515625f;\n"
+        s = s + "    static const float c3 = 18.6875f;\n"
+        s = s + "    float3 vp = pow(max(v, 0.0f), 1.0f / m2);\n"
+        s = s + "    float3 num = max(vp - c1, 0.0f);\n"
+        s = s + "    float3 den = max(c2 - c3 * vp, 1e-6f);\n"
+        s = s + "    return pow(num / den, 1.0f / m1) * (10000.0f / 203.0f);\n"
+        s = s + "}\n\n"
+    } else {
+        s = s + "float3 eotf_hdr_to_linear(float3 v) {\n"
+        s = s + "    static const float a = 0.17883277f;\n"
+        s = s + "    static const float b = 0.28466892f;\n"
+        s = s + "    static const float c = 0.55991073f;\n"
+        s = s + "    float3 lo = (v * v) / 3.0f;\n"
+        s = s + "    float3 hi = (exp((v - c) / a) + b) / 12.0f;\n"
+        s = s + "    float3 lin = (v <= 0.5f) ? lo : hi;\n"
+        s = s + "    float ys = dot(lin, float3(0.2627f, 0.6780f, 0.0593f));\n"
+        s = s + "    return lin * pow(max(ys, 1e-6f), 0.2f) * (1000.0f / 203.0f);\n"
+        s = s + "}\n\n"
+    }
+
+    if cfg.tonemap_method == ir.TONEMAP_ACES {
+        s = s + "float3 apply_tonemap(float3 x, float peak_nits) {\n"
+        s = s + "    float3 a = x * (2.51f * x + 0.03f);\n"
+        s = s + "    float3 b = x * (2.43f * x + 0.59f) + 0.14f;\n"
+        s = s + "    return saturate(a / max(b, 1e-6f));\n"
+        s = s + "}\n\n"
+    } else if cfg.tonemap_method == ir.TONEMAP_HABLE {
+        s = s + "float hable_curve(float x) {\n"
+        s = s + "    return ((x * (0.15f * x + 0.05f) + 0.004f) / (x * (0.15f * x + 0.50f) + 0.06f)) - (0.02f / 0.30f);\n"
+        s = s + "}\n"
+        s = s + "float3 apply_tonemap(float3 x, float peak_nits) {\n"
+        s = s + "    float w = max(peak_nits / 203.0f, 1.0f);\n"
+        s = s + "    float inv_w = 1.0f / max(hable_curve(w), 1e-5f);\n"
+        s = s + "    return saturate(float3(hable_curve(x.r), hable_curve(x.g), hable_curve(x.b)) * inv_w);\n"
+        s = s + "}\n\n"
+    } else if cfg.tonemap_method == ir.TONEMAP_REINHARD {
+        s = s + "float3 apply_tonemap(float3 x, float peak_nits) {\n"
+        s = s + "    float w2 = max(peak_nits / 203.0f, 1.0f);\n"
+        s = s + "    w2 = w2 * w2;\n"
+        s = s + "    float l = max(dot(x, float3(0.2126f, 0.7152f, 0.0722f)), 1e-6f);\n"
+        s = s + "    float l_out = (l * (1.0f + l / w2)) / (1.0f + l);\n"
+        s = s + "    return saturate(x * (l_out / l));\n"
+        s = s + "}\n\n"
+    } else {
+        s = s + "float pq_oetf_scalar(float nits) {\n"
+        s = s + "    float l = saturate(nits / 10000.0f);\n"
+        s = s + "    float lm = pow(l, 0.1593017578125f);\n"
+        s = s + "    return pow((0.8359375f + 18.8515625f * lm) / (1.0f + 18.6875f * lm), 78.84375f);\n"
+        s = s + "}\n"
+        s = s + "float3 apply_tonemap(float3 x, float peak_nits) {\n"
+        s = s + "    float l_in = max(dot(x, float3(0.2627f, 0.6780f, 0.0593f)), 1e-6f);\n"
+        s = s + "    float e_in = pq_oetf_scalar(l_in * 203.0f);\n"
+        s = s + "    float max_lum = pq_oetf_scalar(max(peak_nits, 203.0f));\n"
+        s = s + "    float ks = 1.5f * pq_oetf_scalar(203.0f) - 0.5f * max_lum;\n"
+        s = s + "    float e_out = e_in;\n"
+        s = s + "    float sdr_max = pq_oetf_scalar(203.0f);\n"
+        s = s + "    if (e_in > ks && max_lum > ks + 1e-4f) {\n"
+        s = s + "        float t = saturate((e_in - ks) / (max_lum - ks));\n"
+        s = s + "        float t2 = t * t;\n"
+        s = s + "        float t3 = t2 * t;\n"
+        s = s + "        e_out = (2.0f * t3 - 3.0f * t2 + 1.0f) * ks + (t3 - 2.0f * t2 + t) * (max_lum - ks) + (-2.0f * t3 + 3.0f * t2) * sdr_max;\n"
+        s = s + "    }\n"
+        s = s + "    float ep = pow(saturate(e_out), 1.0f / 78.84375f);\n"
+        s = s + "    float l_out = pow(max(ep - 0.8359375f, 0.0f) / max(18.8515625f - 18.6875f * ep, 1e-6f), 1.0f / 0.1593017578125f) * (10000.0f / 203.0f);\n"
+        s = s + "    return saturate(x * (l_out / l_in));\n"
+        s = s + "}\n\n"
+    }
+
+    s = s + "float3 oetf_bt709(float3 l) {\n"
+    s = s + "    l = saturate(l);\n"
+    s = s + "    float3 lo = 4.5f * l;\n"
+    s = s + "    float3 hi = 1.099f * pow(max(l, 1e-6f), 0.45f) - 0.099f;\n"
+    s = s + "    return (l < 0.018f) ? lo : hi;\n"
+    s = s + "}\n\n"
+    << s
+}
+
+pub fn emit_d3d12_hlsl(cfg &FusionConfig) string {
+    $s := "// Target: D3D12 Compute Shader Model 6.0 (cs_6_0)\n"
+    s = s + "cbuffer XumUniforms : register(b0) {\n"
+    s = s + "    uint src_w;\n"
+    s = s + "    uint src_h;\n"
+    s = s + "    uint dst_w;\n"
+    s = s + "    uint dst_h;\n"
+    s = s + "    float crop_x;\n"
+    s = s + "    float crop_y;\n"
+    s = s + "    float crop_w;\n"
+    s = s + "    float crop_h;\n"
+    s = s + "    float exposure;\n"
+    s = s + "    float contrast;\n"
+    s = s + "    float saturation;\n"
+    s = s + "    float gamma;\n"
+    s = s + "    float sharpen;\n"
+    s = s + "    float vignette;\n"
+    s = s + "    float peak_nits;\n"
+    s = s + "    float ov_x;\n"
+    s = s + "    float ov_y;\n"
+    s = s + "    float ov_w;\n"
+    s = s + "    float ov_h;\n"
+    s = s + "    float ov_opacity;\n"
+    s = s + "    uint has_overlay;\n"
+    s = s + "    uint src_full_range;\n"
+    s = s + "    uint dst_full_range;\n"
+    s = s + "    uint has_lut3d;\n"
+    s = s + "    float sub_x;\n"
+    s = s + "    float sub_y;\n"
+    s = s + "    float sub_w;\n"
+    s = s + "    float sub_h;\n"
+    s = s + "    uint has_sub;\n"
+    s = s + "    float blur_radius;\n"
+    s = s + "    uint tc_frame_num;\n"
+    s = s + "    uint tc_fps;\n"
+    s = s + "    float audio_energy;\n"
+    s = s + "    float audio_bass;\n"
+    s = s + "    uint has_audio_reactive;\n"
+    s = s + "    uint pad_u0;\n"
+    s = s + "};\n\n"
+
+    s = s + "Texture2D<float> srcY : register(t0);\n"
+    s = s + "Texture2D<float2> srcUV : register(t1);\n"
+    s = s + "RWTexture2D<unorm float> dstY : register(u0);\n"
+    s = s + "RWTexture2D<unorm float2> dstUV : register(u1);\n"
+    if cfg.do_overlay { s = s + "Texture2D<float4> ovTex : register(t2);\n" }
+    if cfg.do_lut3d { s = s + "Texture3D<float4> lutTex : register(t3);\n" }
+    if cfg.do_sub { s = s + "Texture2D<float4> subTex : register(t4);\n" }
+    s = s + "SamplerState samp : register(s0);\n\n"
+
+    s = s + hlsl_ycbcr_to_rgb(cfg.src_matrix)
+    s = s + hlsl_rgb_to_ycbcr(cfg.dst_matrix)
+    s = s + hlsl_hdr_helpers(cfg)
+
+    if cfg.scale_filter == ir.SCALE_LANCZOS || cfg.scale_filter == ir.SCALE_BICUBIC {
+        s = s + "float3 sample_src_rgb(float2 uv) {\n"
+        s = s + "    float2 tex_size = float2((float)src_w, (float)src_h);\n"
+        s = s + "    float2 inv_size = 1.0f / max(tex_size, 1.0f);\n"
+        s = s + "    float2 pos = uv * tex_size - 0.5f;\n"
+        s = s + "    float2 f = frac(pos);\n"
+        s = s + "    float2 base = floor(pos) + 0.5f;\n"
+        s = s + "    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f));\n"
+        s = s + "    float2 w1 = 1.0f + f * f * (-2.5f + 1.5f * f);\n"
+        s = s + "    float2 w2 = f * (0.5f + f * (2.0f - 1.5f * f));\n"
+        s = s + "    float2 w3 = f * f * (-0.5f + 0.5f * f);\n"
+        s = s + "    float2 s12 = w1 + w2;\n"
+        s = s + "    float2 o12 = w2 / max(s12, 1e-5f);\n"
+        s = s + "    float2 tc0 = (base - 1.0f) * inv_size;\n"
+        s = s + "    float2 tc12 = (base + o12) * inv_size;\n"
+        s = s + "    float2 tc3 = (base + 2.0f) * inv_size;\n"
+        s = s + "    float y = (srcY.SampleLevel(samp, float2(tc12.x, tc0.y), 0.0f).r * s12.x * w0.y +\n"
+        s = s + "               srcY.SampleLevel(samp, float2(tc0.x, tc12.y), 0.0f).r * w0.x * s12.y +\n"
+        s = s + "               srcY.SampleLevel(samp, float2(tc12.x, tc12.y), 0.0f).r * s12.x * s12.y +\n"
+        s = s + "               srcY.SampleLevel(samp, float2(tc3.x, tc12.y), 0.0f).r * w3.x * s12.y +\n"
+        s = s + "               srcY.SampleLevel(samp, float2(tc12.x, tc3.y), 0.0f).r * s12.x * w3.y) /\n"
+        s = s + "              max(s12.x * w0.y + w0.x * s12.y + s12.x * s12.y + w3.x * s12.y + s12.x * w3.y, 1e-5f);\n"
+        s = s + "    float2 c = srcUV.SampleLevel(samp, uv, 0.0f).rg;\n"
+        s = s + "    return ycbcr_to_rgb(y, c, src_full_range);\n"
+        s = s + "}\n\n"
+    } else {
+        s = s + "float3 sample_src_rgb(float2 uv) {\n"
+        s = s + "    float y = srcY.SampleLevel(samp, uv, 0.0f).r;\n"
+        s = s + "    float2 c = srcUV.SampleLevel(samp, uv, 0.0f).rg;\n"
+        s = s + "    return ycbcr_to_rgb(y, c, src_full_range);\n"
+        s = s + "}\n\n"
+    }
+
+    s = s + "float3 eval_pixel(uint px, uint py) {\n"
+    s = s + "    float2 norm = (float2((float)px, (float)py) + 0.5f) / float2((float)dst_w, (float)dst_h);\n"
+    if cfg.rotate_deg == 90 { s = s + "    norm = float2(norm.y, 1.0f - norm.x);\n" }
+    else if cfg.rotate_deg == 180 { s = s + "    norm = float2(1.0f - norm.x, 1.0f - norm.y);\n" }
+    else if cfg.rotate_deg == 270 { s = s + "    norm = float2(1.0f - norm.y, norm.x);\n" }
+    if cfg.flip_h { s = s + "    norm.x = 1.0f - norm.x;\n" }
+    if cfg.flip_v { s = s + "    norm.y = 1.0f - norm.y;\n" }
+    s = s + emit_rot_rad_setup("hlsl", "(float)dst_w", "(float)dst_h", cfg.rotate_rad)
+
+    if cfg.reframe_mode != 0 {
+        s = s + "    static const float FG_X0 = " + hlsl_f(cfg.fg_x0) + ";\n"
+        s = s + "    static const float FG_Y0 = " + hlsl_f(cfg.fg_y0) + ";\n"
+        s = s + "    static const float FG_W  = " + hlsl_f(cfg.fg_w) + ";\n"
+        s = s + "    static const float FG_H  = " + hlsl_f(cfg.fg_h) + ";\n"
+        s = s + "    bool in_fg = (norm.x >= FG_X0 && norm.x <= (FG_X0 + FG_W) && norm.y >= FG_Y0 && norm.y <= (FG_Y0 + FG_H));\n"
+        s = s + "    float2 src_uv = float2(0.5f, 0.5f);\n"
+        s = s + "    float3 rgb = float3(0.0f, 0.0f, 0.0f);\n"
+        s = s + "    if (in_fg) {\n"
+        s = s + "        float2 fg_n = saturate((norm - float2(FG_X0, FG_Y0)) / max(float2(FG_W, FG_H), 1e-5f));\n"
+        s = s + "        src_uv = float2(crop_x + fg_n.x * crop_w, crop_y + fg_n.y * crop_h);\n"
+        s = s + "        rgb = sample_src_rgb(src_uv);\n"
+        s = s + "    } else {\n"
+        if cfg.reframe_mode == ir.REFRAME_BLUR {
+            s = s + "        float2 bg_uv = float2(crop_x + (" + hlsl_f(cfg.bg_x0) + " + norm.x * " + hlsl_f(cfg.bg_w) + ") * crop_w, crop_y + (" + hlsl_f(cfg.bg_y0) + " + norm.y * " + hlsl_f(cfg.bg_h) + ") * crop_h);\n"
+            s = s + "        float2 r1 = float2(" + hlsl_f(cfg.bg_blur_rad) + " / max((float)src_w, 1.0f), " + hlsl_f(cfg.bg_blur_rad) + " / max((float)src_h, 1.0f));\n"
+            s = s + "        rgb = (sample_src_rgb(bg_uv) * 0.28f + sample_src_rgb(bg_uv + float2(r1.x, 0.0f)) * 0.18f + sample_src_rgb(bg_uv - float2(r1.x, 0.0f)) * 0.18f + sample_src_rgb(bg_uv + float2(0.0f, r1.y)) * 0.18f + sample_src_rgb(bg_uv - float2(0.0f, r1.y)) * 0.18f) * 0.72f;\n"
+        }
+        s = s + "    }\n"
+    } else {
+        s = s + "    float2 src_uv = float2(crop_x + norm.x * crop_w, crop_y + norm.y * crop_h);\n"
+        s = s + "    float3 rgb = sample_src_rgb(src_uv);\n"
+        if rot_rad_active(cfg.rotate_rad) {
+            s = s + "    if (rot_oob) { rgb = float3(0.0f, 0.0f, 0.0f); }\n"
+        }
+    }
+
+    if cfg.do_sharpen {
+        if cfg.reframe_mode != 0 { s = s + "    if (in_fg) {\n" }
+        s = s + "    float2 du = float2(crop_w / max((float)dst_w, 1.0f), 0.0f);\n"
+        s = s + "    float2 dv = float2(0.0f, crop_h / max((float)dst_h, 1.0f));\n"
+        s = s + "    float3 n0 = sample_src_rgb(src_uv - du);\n"
+        s = s + "    float3 n1 = sample_src_rgb(src_uv + du);\n"
+        s = s + "    float3 n2 = sample_src_rgb(src_uv - dv);\n"
+        s = s + "    float3 n3 = sample_src_rgb(src_uv + dv);\n"
+        s = s + "    float3 blur = (n0 + n1 + n2 + n3) * 0.25f;\n"
+        s = s + "    rgb = saturate(rgb + (rgb - blur) * (sharpen * 1.5f));\n"
+        if cfg.reframe_mode != 0 { s = s + "    }\n" }
+    }
+
+    if cfg.do_tonemap {
+        s = s + "    float3 lin = eotf_hdr_to_linear(rgb);\n"
+        if cfg.do_gamut_2020_to_709 {
+            s = s + "    float3 lin709 = float3(\n"
+            s = s + "         1.6604910f * lin.r - 0.5876411f * lin.g - 0.0728499f * lin.b,\n"
+            s = s + "        -0.1245505f * lin.r + 1.1328999f * lin.g - 0.0083494f * lin.b,\n"
+            s = s + "        -0.0181508f * lin.r - 0.1005789f * lin.g + 1.1187297f * lin.b);\n"
+            s = s + "    lin = max(lin709, 0.0f);\n"
+        }
+        s = s + "    rgb = oetf_bt709(apply_tonemap(lin, peak_nits));\n"
+    }
+
+    if cfg.do_grade {
+        s = s + "    rgb = rgb * exp2(exposure);\n"
+        s = s + "    rgb = (rgb - 0.5f) * contrast + 0.5f;\n"
+        s = s + "    float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));\n"
+        s = s + "    rgb = lerp(float3(luma, luma, luma), rgb, saturation);\n"
+        s = s + "    rgb = pow(saturate(rgb), 1.0f / max(gamma, 0.05f));\n"
+    }
+
+    $atemp := cfg.wb_temp
+    if atemp < 0.0 { atemp = 0.0 - atemp }
+    $atint := cfg.wb_tint
+    if atint < 0.0 { atint = 0.0 - atint }
+    if atemp > 0.005 || atint > 0.005 {
+        $tc := cfg.wb_temp
+        if tc < -1.0 { tc = -1.0 }
+        if tc > 1.0 { tc = 1.0 }
+        $ti := cfg.wb_tint
+        if ti < -1.0 { ti = -1.0 }
+        if ti > 1.0 { ti = 1.0 }
+        rg := 1.0 + tc * 0.28 + ti * 0.12
+        gg := 1.0 - ti * 0.22
+        bg := 1.0 - tc * 0.28 + ti * 0.12
+        s = s + "    rgb = saturate(rgb * float3(" + hlsl_f(rg) + ", " + hlsl_f(gg) + ", " + hlsl_f(bg) + "));\n"
+    }
+
+    if cfg.do_lut3d {
+        s = s + "    if (has_lut3d != 0u) {\n"
+        s = s + "        uint lw = 1u; uint lh = 1u; uint ld = 1u;\n"
+        s = s + "        lutTex.GetDimensions(lw, lh, ld);\n"
+        s = s + "        float3 lsz = float3((float)lw, (float)lh, (float)ld);\n"
+        s = s + "        float3 luv = saturate(rgb) * ((lsz - 1.0f) / lsz) + (0.5f / lsz);\n"
+        s = s + "        rgb = saturate(lutTex.SampleLevel(samp, luv, 0.0f).rgb);\n"
+        s = s + "    }\n"
+    }
+
+    if cfg.do_vignette {
+        s = s + "    float2 dc = norm - 0.5f;\n"
+        s = s + "    float vig = 1.0f - clamp(dot(dc, dc) * 2.2f * vignette, 0.0f, 0.85f);\n"
+        s = s + "    rgb *= vig;\n"
+    }
+
+    if cfg.do_overlay {
+        s = s + "    if (has_overlay != 0u) {\n"
+        s = s + "        float2 o_uv = (float2((float)px, (float)py) - float2(ov_x, ov_y)) / max(float2(ov_w, ov_h), 1.0f);\n"
+        s = s + "        if (o_uv.x >= 0.0f && o_uv.x <= 1.0f && o_uv.y >= 0.0f && o_uv.y <= 1.0f) {\n"
+        s = s + "            float4 ov = ovTex.SampleLevel(samp, o_uv, 0.0f);\n"
+        s = s + "            rgb = lerp(rgb, ov.rgb, saturate(ov.a * ov_opacity));\n"
+        s = s + "        }\n"
+        s = s + "    }\n"
+    }
+
+    if cfg.do_sub {
+        s = s + "    if (has_sub != 0u) {\n"
+        s = s + "        float2 s_uv = (float2((float)px, (float)py) - float2(sub_x, sub_y)) / max(float2(sub_w, sub_h), 1.0f);\n"
+        s = s + "        if (s_uv.x >= 0.0f && s_uv.x <= 1.0f && s_uv.y >= 0.0f && s_uv.y <= 1.0f) {\n"
+        s = s + "            float4 sv = subTex.SampleLevel(samp, s_uv, 0.0f);\n"
+        s = s + "            rgb = saturate(sv.rgb + rgb * (1.0f - sv.a));\n"
+        s = s + "        }\n"
+        s = s + "    }\n"
+    }
+
+    s = s + "    return rgb_to_ycbcr(rgb, dst_full_range);\n"
+    s = s + "}\n\n"
+
+    s = s + "[numthreads(16, 16, 1)]\n"
+    s = s + "void xum_fused_kernel(uint3 gid_u3 : SV_DispatchThreadID) {\n"
+    s = s + "    uint2 gid = gid_u3.xy;\n"
+    s = s + "    uint x0 = gid.x * 2u;\n"
+    s = s + "    uint y0 = gid.y * 2u;\n"
+    s = s + "    if (x0 >= dst_w || y0 >= dst_h) return;\n"
+    s = s + "    uint x1 = min(x0 + 1u, dst_w - 1u);\n"
+    s = s + "    uint y1 = min(y0 + 1u, dst_h - 1u);\n"
+    s = s + "    float3 p00 = eval_pixel(x0, y0);\n"
+    s = s + "    float3 p10 = eval_pixel(x1, y0);\n"
+    s = s + "    float3 p01 = eval_pixel(x0, y1);\n"
+    s = s + "    float3 p11 = eval_pixel(x1, y1);\n"
+    s = s + "    dstY[uint2(x0, y0)] = p00.x;\n"
+    s = s + "    if (x0 + 1u < dst_w) dstY[uint2(x1, y0)] = p10.x;\n"
+    s = s + "    if (y0 + 1u < dst_h) dstY[uint2(x0, y1)] = p01.x;\n"
+    s = s + "    if (x0 + 1u < dst_w && y0 + 1u < dst_h) dstY[uint2(x1, y1)] = p11.x;\n"
+    s = s + "    float2 avg_uv = (p00.yz + p10.yz + p01.yz + p11.yz) * 0.25f;\n"
+    s = s + "    dstUV[gid] = avg_uv;\n"
+    s = s + "}\n"
+    << s
+}

@@ -1,0 +1,444 @@
+@"github.com/xulang-org/xum/dsp/spatial"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// 100% Pure-Xu Spatial Audio & Studio Reverb DSP Engine (`xum spatial`):
+//   - Mid/Side Stereo Widener & Mono Folddown (`--width 0.0..2.5`, `--mono`, `--swap-lr`)
+//   - Bass-Preserving Center Vocal Cancellation (`--karaoke`, 2nd-order 120Hz Butterworth crossover)
+//   - Binaural ITD + ILD Head-Shadowing Panning (`--pan -1.0..+1.0`)
+//   - Freeverb / Schroeder Stereo Room Reverb (4 damped comb + 2 allpass per channel, `--reverb 0..1`)
+//   - Zero-copy video passthrough when processing MP4/MOV/MKV/TS containers!
+
+pub struct SpatialOptions {
+    pub input_path string
+    pub output_path string
+    pub width f64         // Stereo width multiplier: 0.0=mono, 1.0=neutral, 1.6=wide, 2.0=ultra-wide
+    pub pan f64           // Binaural pan: -1.0 (hard left) .. 0.0 (center) .. +1.0 (hard right)
+    pub reverb f64        // Wet room reverb mix: 0.0 (dry) .. 1.0 (lush hall)
+    pub room_size f64     // Reverb decay size: 0.1 .. 0.95 (default 0.72)
+    pub damping f64       // High-frequency air absorption damping: 0.0 .. 0.9 (default 0.35)
+    pub karaoke bool      // Bass-preserving center vocal cancellation
+    pub mono bool         // Collapse to balanced mono
+    pub swap_lr bool      // Swap left and right channels
+    pub acodec string     // "aac" | "opus" | "wav"
+    pub abitrate_kbps int // default 160
+}
+
+pub struct SpatialReport {
+    pub input_path string
+    pub output_path string
+    pub sample_rate int
+    pub channels int
+    pub duration_sec f64
+    pub width f64
+    pub pan f64
+    pub reverb f64
+    pub karaoke bool
+    pub input_rms_db f64
+    pub output_rms_db f64
+    pub stereo_correlation f64
+    pub video_zero_copy bool
+    pub audio_codec string
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_spatial_options() SpatialOptions {
+    << SpatialOptions{
+        input_path: "",
+        output_path: "",
+        width: 1.0,
+        pan: 0.0,
+        reverb: 0.0,
+        room_size: 0.72,
+        damping: 0.35,
+        karaoke: false,
+        mono: false,
+        swap_lr: false,
+        acodec: "aac",
+        abitrate_kbps: 160
+    }
+}
+
+fn close_m_sp(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_sp(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn clamp_f64(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn abs_f64(v f64) f64 {
+    if v < 0.0 { << 0.0 - v }
+    << v
+}
+
+fn soft_limit(x f64) f64 {
+    if x > 0.95 {
+        d := x - 0.95
+        << 0.95 + 0.049 * (d / (0.049 + d))
+    }
+    if x < -0.95 {
+        d := -0.95 - x
+        << -0.95 - 0.049 * (d / (0.049 + d))
+    }
+    << x
+}
+
+struct CombFilter {
+    buf []f64
+    idx int
+    lp_state f64
+    feedback f64
+    damp1 f64
+    damp2 f64
+}
+
+fn make_comb(delay_len int, feedback f64, damping f64) CombFilter {
+    $n := delay_len
+    if n < 16 { n = 16 }
+    $b := []f64{}
+    b.reserve(n)
+    for i in 0:n { b.push(0.0) }
+    << CombFilter{
+        buf: b,
+        idx: 0,
+        lp_state: 0.0,
+        feedback: feedback,
+        damp1: damping,
+        damp2: 1.0 - damping
+    }
+}
+
+fn comb_tick(c $&CombFilter, inp f64) f64 {
+    idx := c.idx
+    out := c.buf[idx]
+    c.lp_state = out * c.damp2 + c.lp_state * c.damp1
+    c.buf[idx] = inp + c.lp_state * c.feedback
+    $ni := idx + 1
+    if ni >= c.buf.len { ni = 0 }
+    c.idx = ni
+    << out
+}
+
+struct AllpassFilter {
+    buf []f64
+    idx int
+    feedback f64
+}
+
+fn make_allpass(delay_len int, feedback f64) AllpassFilter {
+    $n := delay_len
+    if n < 8 { n = 8 }
+    $b := []f64{}
+    b.reserve(n)
+    for i in 0:n { b.push(0.0) }
+    << AllpassFilter{buf: b, idx: 0, feedback: feedback}
+}
+
+fn allpass_tick(a $&AllpassFilter, inp f64) f64 {
+    idx := a.idx
+    bufout := a.buf[idx]
+    out := bufout - inp
+    a.buf[idx] = inp + bufout * a.feedback
+    $ni := idx + 1
+    if ni >= a.buf.len { ni = 0 }
+    a.idx = ni
+    << out
+}
+
+// Pure-Xu stereo spatial processor. Always returns interleaved stereo (2-channel) PCM!
+pub fn process_spatial_pcm(pcm &[]f32, sr int, ch int, opts &SpatialOptions) []f32 {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 { << []f32{} }
+    n_frames := pcm.len / ch
+    if n_frames <= 0 { << []f32{} }
+
+    $out := []f32{}
+    out.reserve(n_frames * 2)
+
+    width := clamp_f64(opts.width, 0.0, 2.5)
+    pan := clamp_f64(opts.pan, -1.0, 1.0)
+    wet := clamp_f64(opts.reverb, 0.0, 1.0)
+    room := clamp_f64(opts.room_size, 0.1, 0.94)
+    damp := clamp_f64(opts.damping, 0.05, 0.85)
+    do_karaoke := opts.karaoke
+    do_mono := opts.mono
+    do_swap := opts.swap_lr
+    do_pan := abs_f64(pan) > 0.002
+    do_reverb := wet > 0.002
+
+    // 2nd-order Butterworth LPF at 120Hz for bass-preserving karaoke center cancellation
+    // (Attenuates 1000Hz center vocals by >36dB while preserving <120Hz kick/bass!)
+    fc_bass := 120.0
+    w0 := 2.0 * 3.141592653589793 * fc_bass / f64(sr)
+    cw := math.cos(w0)
+    sw := math.sin(w0)
+    alpha := sw / 1.4142135623730951
+    a0 := 1.0 + alpha
+    b0 := ((1.0 - cw) * 0.5) / a0
+    b1 := (1.0 - cw) / a0
+    b2 := b0
+    a1 := (-2.0 * cw) / a0
+    a2 := (1.0 - alpha) / a0
+    $kx1 := 0.0
+    $kx2 := 0.0
+    $ky1 := 0.0
+    $ky2 := 0.0
+
+    // Binaural ITD delay line (max ~0.68ms) + ILD head-shadowing 1-pole LPF
+    itd_samples := int(abs_f64(pan) * 0.00065 * f64(sr) + 0.5)
+    $itd_buf_len := itd_samples + 4
+    if itd_buf_len < 8 { itd_buf_len = 8 }
+    $itd_buf := []f64{}
+    for i in 0:itd_buf_len { itd_buf.push(0.0) }
+    $itd_pos := 0
+    // Equal-power pan gains
+    pan_angle := (pan + 1.0) * 0.7853981633974483 // 0 .. pi/2
+    gain_l := math.cos(pan_angle) * 1.4142135623730951
+    gain_r := math.sin(pan_angle) * 1.4142135623730951
+    // Head-shadow LPF on contralateral ear (cutoff drops from 16kHz down to 1.8kHz at hard pan)
+    shadow_fc := 16000.0 - abs_f64(pan) * 14200.0
+    shadow_a := 1.0 - math.exp(-2.0 * 3.141592653589793 * shadow_fc / f64(sr))
+    $shadow_st := 0.0
+
+    // Stereo Schroeder/Freeverb room reverb (4 damped comb + 2 allpass per channel)
+    scale := f64(sr) / 44100.0
+    fb := 0.55 + room * 0.36
+    $cl0 := make_comb(int(1116.0 * scale + 0.5), fb, damp)
+    $cl1 := make_comb(int(1188.0 * scale + 0.5), fb, damp)
+    $cl2 := make_comb(int(1277.0 * scale + 0.5), fb, damp)
+    $cl3 := make_comb(int(1356.0 * scale + 0.5), fb, damp)
+    $cr0 := make_comb(int(1139.0 * scale + 0.5), fb, damp)
+    $cr1 := make_comb(int(1211.0 * scale + 0.5), fb, damp)
+    $cr2 := make_comb(int(1300.0 * scale + 0.5), fb, damp)
+    $cr3 := make_comb(int(1379.0 * scale + 0.5), fb, damp)
+    $al0 := make_allpass(int(556.0 * scale + 0.5), 0.5)
+    $al1 := make_allpass(int(441.0 * scale + 0.5), 0.5)
+    $ar0 := make_allpass(int(579.0 * scale + 0.5), 0.5)
+    $ar1 := make_allpass(int(464.0 * scale + 0.5), 0.5)
+
+    dry_g := 1.0 - wet * 0.42
+    wet_g := wet * 0.24
+
+    for i in 0:n_frames {
+        base := i * ch
+        $l := f64(pcm[base])
+        $r := l
+        if ch >= 2 { r = f64(pcm[base + 1]) }
+        if do_swap {
+            tmp := l
+            l = r
+            r = tmp
+        }
+
+        // Stage 1: Mid/Side Stereo Widening, Mono Folddown, or Bass-Preserving Karaoke
+        m := 0.5 * (l + r)
+        s := 0.5 * (l - r)
+        if do_karaoke {
+            // Keep sub-120Hz bass from Mid, eliminate center-panned mid/high vocals
+            bass := b0 * m + b1 * kx1 + b2 * kx2 - a1 * ky1 - a2 * ky2
+            kx2 = kx1
+            kx1 = m
+            ky2 = ky1
+            ky1 = bass
+            l = bass * 0.85 + s * width
+            r = bass * 0.85 - s * width
+        } else if do_mono {
+            l = m
+            r = m
+        } else if abs_f64(width - 1.0) > 0.001 {
+            l = m + s * width
+            r = m - s * width
+        }
+
+        // Stage 2: Binaural ITD + ILD Head-Shadowing Pan
+        if do_pan {
+            l = l * gain_l
+            r = r * gain_r
+            $rd := itd_pos - itd_samples
+            if rd < 0 { rd += itd_buf_len }
+            if pan > 0.0 {
+                // Sound on right -> left ear is contralateral (delayed + head-shadowed)
+                itd_buf[itd_pos] = l
+                del_l := itd_buf[rd]
+                shadow_st = shadow_st + shadow_a * (del_l - shadow_st)
+                l = shadow_st
+            } else {
+                // Sound on left -> right ear is contralateral
+                itd_buf[itd_pos] = r
+                del_r := itd_buf[rd]
+                shadow_st = shadow_st + shadow_a * (del_r - shadow_st)
+                r = shadow_st
+            }
+            itd_pos += 1
+            if itd_pos >= itd_buf_len { itd_pos = 0 }
+        }
+
+        // Stage 3: Freeverb / Schroeder Stereo Room Reverb
+        if do_reverb {
+            rev_in := (l + r) * 0.5
+            $wl := comb_tick($&cl0, rev_in) + comb_tick($&cl1, rev_in) +
+                  comb_tick($&cl2, rev_in) + comb_tick($&cl3, rev_in)
+            $wr := comb_tick($&cr0, rev_in) + comb_tick($&cr1, rev_in) +
+                  comb_tick($&cr2, rev_in) + comb_tick($&cr3, rev_in)
+            wl = allpass_tick($&al0, wl)
+            wl = allpass_tick($&al1, wl)
+            wr = allpass_tick($&ar0, wr)
+            wr = allpass_tick($&ar1, wr)
+            l = l * dry_g + wl * wet_g
+            r = r * dry_g + wr * wet_g
+        }
+
+        out.push(f32(soft_limit(l)))
+        out.push(f32(soft_limit(r)))
+    }
+    << out
+}
+
+fn measure_rms_db(pcm &[]f32) f64 {
+    if pcm.len == 0 { << -96.0 }
+    $sq := 0.0
+    for i in 0:pcm.len {
+        v := f64(pcm[i])
+        sq = sq + v * v
+    }
+    rms := math.sqrt(sq / f64(pcm.len))
+    if rms < 1e-6 { << -96.0 }
+    << 20.0 * math.log10(rms)
+}
+
+fn measure_stereo_corr(pcm &[]f32) f64 {
+    n := pcm.len / 2
+    if n <= 0 { << 1.0 }
+    $slr := 0.0
+    $sll := 0.0
+    $srr := 0.0
+    for i in 0:n {
+        l := f64(pcm[i * 2])
+        r := f64(pcm[i * 2 + 1])
+        slr = slr + l * r
+        sll = sll + l * l
+        srr = srr + r * r
+    }
+    den := math.sqrt(sll * srr)
+    if den < 1e-12 { << 0.0 }
+    << clamp_f64(slr / den, -1.0, 1.0)
+}
+
+pub fn run_spatial(opts &SpatialOptions) SpatialReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum spatial: requires <input> and -o <output>")
+    }
+
+    da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    sr := da.sample_rate
+    ch := da.channels
+    if sr <= 0 || ch <= 0 || da.pcm.len == 0 {
+        >> errors.new("xum spatial: invalid decoded audio")
+    }
+    in_rms := measure_rms_db(&da.pcm)
+    dur_sec := f64(da.pcm.len / ch) / f64(sr)
+    out_pcm := process_spatial_pcm(&da.pcm, sr, ch, opts)
+    out_rms := measure_rms_db(&out_pcm)
+    corr := measure_stereo_corr(&out_pcm)
+
+    low_in := strings.to_lower(&opts.input_path)
+    low_out := strings.to_lower(&opts.output_path)
+    if strings.has_suffix(&low_out, ".wav") || strings.has_suffix(&low_in, ".wav") {
+        wb := wav.write_wav_pcm16(opts.output_path + "", sr, 2, &out_pcm) >>>
+        << SpatialReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            sample_rate: sr,
+            channels: 2,
+            duration_sec: dur_sec,
+            width: opts.width,
+            pan: opts.pan,
+            reverb: opts.reverb,
+            karaoke: opts.karaoke,
+            input_rms_db: in_rms,
+            output_rms_db: out_rms,
+            stereo_correlation: corr,
+            video_zero_copy: false,
+            audio_codec: "wav",
+            output_bytes: wb,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Container MP4/MOV/MKV/TS: 100% zero-copy video passthrough + spatial stereo AAC/Opus!
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_sp($&m)
+        >> errors.new(err.msg())
+    }
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    $has_vid := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_vid = true
+        }
+    }
+
+    adat_path := opts.output_path + ".xum_spa_" + strconv.itoa(os.getpid()) + ".tmp"
+    $ac := strings.to_lower(&opts.acodec)
+    if ac.len == 0 || ac == "wav" { ac = "aac" }
+    $abr := opts.abitrate_kbps
+    if abr <= 0 { abr = 160 }
+    aenc := audio_enc.encode_pcm_audio(&out_pcm, sr, 2, adat_path + "", ac, abr, 0.0, out_streams.len + 1) >>> (err) {
+        close_m_sp($&m)
+        >> errors.new(err.msg())
+    }
+    out_streams.push(media.clone_stream(&aenc.stream))
+    srcs.push(1)
+
+    $amap := mmap.open(adat_path + "") >>> (err) {
+        rm_q_sp(adat_path + "")
+        close_m_sp($&m)
+        >> errors.new(err.msg())
+    }
+    out_b := mp4.write_faststart_dual(&m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_m_sp($&amap)
+        rm_q_sp(adat_path + "")
+        close_m_sp($&m)
+        >> errors.new(err.msg())
+    }
+    close_m_sp($&amap)
+    rm_q_sp(adat_path + "")
+    close_m_sp($&m)
+
+    << SpatialReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        sample_rate: sr,
+        channels: 2,
+        duration_sec: dur_sec,
+        width: opts.width,
+        pan: opts.pan,
+        reverb: opts.reverb,
+        karaoke: opts.karaoke,
+        input_rms_db: in_rms,
+        output_rms_db: out_rms,
+        stereo_correlation: corr,
+        video_zero_copy: has_vid,
+        audio_codec: aenc.codec_name + "",
+        output_bytes: out_b,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

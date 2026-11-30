@@ -1,0 +1,359 @@
+@"github.com/xulang-org/xum/graph/reverse"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// O(1-GOP) Constant-Memory Hardware Video Reverse & Boomerang Engine (`xum reverse`).
+// Unlike FFmpeg's `-vf reverse` (which buffers EVERY uncompressed frame of the entire video in RAM!),
+// `xum reverse` walks IDR GOPs in reverse order, decoding ONLY ONE GOP at a time on VideoToolbox,
+// reversing that GOP's frames in-place, and encoding directly via Metal NV12 + VideoToolbox ASIC!
+
+pub struct ReverseOptions {
+    pub input_path string
+    pub output_path string
+    pub boomerang bool     // true = forward + seamless reversed ping-pong loop
+    pub vcodec string      // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int   // <=0 uses quality mode
+    pub acodec string      // "aac" | "opus" | "none"
+    pub abitrate_kbps int  // default 128
+}
+
+pub struct ReverseReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub width int
+    pub height int
+    pub gops_processed int
+    pub max_gop_frames int
+    pub frames_encoded int
+    pub zero_copy_pct f64
+    pub duration_sec f64
+    pub vcodec string
+    pub audio_codec string
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub fps f64
+}
+
+pub fn default_reverse_options() ReverseOptions {
+    << ReverseOptions{
+        input_path: "",
+        output_path: "",
+        boomerang: false,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        acodec: "aac",
+        abitrate_kbps: 128
+    }
+}
+
+fn close_m_r(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_r(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn find_vid_r(info &media.ContainerInfo) int {
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 { << i }
+    }
+    << -1
+}
+
+fn decode_and_emit_gop_zc(m &mmap.Mapping, vs &media.StreamInfo, nle &hw.NlePipe,
+                          s0 int, s1 int, ts int, w int, h int,
+                          rev bool, skip_first bool, start_pts int, dur_tick int) int {
+    $src_c := vs.codec
+    if vs.color.is_hdr() || vs.color.bit_depth >= 10 { src_c = vs.codec | 256 }
+    nle.open_src_burst(src_c, w, h, &vs.extradata, vs.has_bframes) >>>
+    unsafe {
+        base := m.raw_ptr()
+        for i in s0:s1 {
+            ent := vs.samples[i]
+            if ent.size > 0 {
+                _ := nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            }
+        }
+    }
+    << nle.emit_gop(rev, skip_first, start_pts, dur_tick) >>>
+}
+
+pub fn run_reverse(opts &ReverseOptions) ReverseReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum reverse: requires <input> and -o <output>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum reverse: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_r($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_r(&info)
+    if vidx < 0 {
+        close_m_r($&m)
+        >> errors.new("xum reverse: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_m_r($&m)
+        >> errors.new("xum reverse: invalid video dimensions")
+    }
+    $has_aud := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 { has_aud = true }
+    }
+
+    // Partition samples into IDR-aligned GOP spans
+    $gop_s := []int{}
+    $gop_e := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key || gop_s.len == 0 {
+            if gop_s.len > 0 { gop_e.push(i) }
+            gop_s.push(i)
+        }
+    }
+    if gop_s.len > 0 { gop_e.push(vs.samples.len) }
+
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    fps_i := int(fps_val + 0.5)
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+
+    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    $vc_name := "hevc"
+    if !is_hdr && (vc_low == "h264" || vc_low == "avc") {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+    }
+    $dst_codec_p := dst_codec
+    $out_col := color.bt709()
+    if is_hdr {
+        $hdr_f := 1
+        if vs.color.transfer == color.TRC_HLG { hdr_f = 2 }
+        dst_codec_p = dst_codec | (hdr_f << 8)
+        out_col = color.clone(&vs.color)
+        out_col.primaries = color.PRI_BT2020
+        out_col.matrix = color.MAT_BT2020_NCL
+        if hdr_f == 2 { out_col.transfer = color.TRC_HLG } else { out_col.transfer = color.TRC_PQ }
+        out_col.bit_depth = 10
+        out_col.full_range = false
+        out_col.explicit = true
+    }
+
+    vdat_path := opts.output_path + ".xum_revv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $nle := hw.open_nle_pipe(dst_codec_p, w, h, out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+        close_m_r($&m)
+        >> errors.new(err.msg())
+    }
+
+    // 100% Zero-Copy O(1-GOP) NV12 IOSurface Reversal (0 CPU video copies!)
+    $max_gop := 0
+    $pts := 0
+    $frames_out := 0
+    $loop_err := ""
+
+    // Pass A (only for --boomerang): forward playback
+    if opts.boomerang {
+        for gi in 0:gop_s.len {
+            em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, false, false, pts, dur_tick) >>> (err) {
+                loop_err = err.msg()
+                <-
+            }
+            if em > max_gop { max_gop = em }
+            pts += em * dur_tick
+            frames_out += em
+        }
+    }
+
+    // Pass B: Walk GOPs in reverse order (O(1-GOP) VRAM IOSurfaces, 0 CPU pixels!)
+    if loop_err.len == 0 {
+        $gi := gop_s.len - 1
+        $skip_first_rev := opts.boomerang
+        while gi >= 0 {
+            em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, true, skip_first_rev, pts, dur_tick) >>> (err) {
+                loop_err = err.msg()
+                <-
+            }
+            $gop_cnt := em
+            if skip_first_rev { gop_cnt += 1 skip_first_rev = false }
+            if gop_cnt > max_gop { max_gop = gop_cnt }
+            pts += em * dur_tick
+            frames_out += em
+            gi -= 1
+        }
+    }
+    close_m_r($&m)
+
+    if loop_err.len > 0 {
+        nle.close()
+        rm_q_r(vdat_path + "")
+        >> errors.new("xum reverse: " + loop_err)
+    }
+
+    nle.finish() >>> (err) {
+        nle.close()
+        rm_q_r(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+
+    ed := nle.extradata()
+    scnt := nle.sample_count()
+    fc := nle.stat(0)
+    zc := nle.stat(1)
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: nle.sample_field(i, 0),
+            size: nle.sample_field(i, 1),
+            pts: nle.sample_field(i, 2),
+            dts: nle.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: nle.sample_field(i, 5) != 0
+        })
+    }
+    nle.close()
+    $zc_pct := 100.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = out_col
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+
+    // Reverse audio PCM in Pure Xu (or forward + reversed for --boomerang)
+    $adat_path := ""
+    $ac_out := "none"
+    ac_low := strings.to_lower(&opts.acodec)
+    if has_aud && ac_low != "none" {
+        da := loudness.decode_file_audio_f32(opts.input_path + "") >>> (err) {
+            rm_q_r(vdat_path + "")
+            >> errors.new("xum reverse audio: " + err.msg())
+        }
+        sr := da.sample_rate
+        ch := da.channels
+        if sr > 0 && ch > 0 && da.pcm.len > 0 {
+            nf := da.pcm.len / ch
+            $apcm := []f32{}
+            if opts.boomerang {
+                apcm.reserve(nf * 2 * ch)
+                for i in 0:da.pcm.len { apcm.push(da.pcm[i]) }
+                $fi := nf - 1
+                while fi >= 0 {
+                    for c in 0:ch { apcm.push(da.pcm[fi * ch + c]) }
+                    fi -= 1
+                }
+            } else {
+                apcm.reserve(nf * ch)
+                $fi := nf - 1
+                while fi >= 0 {
+                    for c in 0:ch { apcm.push(da.pcm[fi * ch + c]) }
+                    fi -= 1
+                }
+            }
+            adat_path = opts.output_path + ".xum_reva_" + strconv.itoa(os.getpid()) + ".tmp"
+            $ac_use := ac_low
+            if ac_use.len == 0 { ac_use = "aac" }
+            aenc := audio_enc.encode_pcm_audio(&apcm, sr, ch, adat_path + "", ac_use, opts.abitrate_kbps, 0.0, 2) >>> (err) {
+                rm_q_r(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            out_streams.push(media.clone_stream(&aenc.stream))
+            srcs.push(1)
+            ac_out = aenc.codec_name + ""
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_r(vdat_path + "")
+        if adat_path.len > 0 { rm_q_r(adat_path + "") }
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            close_m_r($&vmap)
+            rm_q_r(vdat_path + "")
+            rm_q_r(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_r($&amap)
+            close_m_r($&vmap)
+            rm_q_r(vdat_path + "")
+            rm_q_r(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_r($&amap)
+        rm_q_r(adat_path + "")
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_r($&vmap)
+            rm_q_r(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_r($&vmap)
+    rm_q_r(vdat_path + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(frames_out) / (elapsed_ms / 1000.0) }
+    $mode_s := "reverse-o1gop"
+    if opts.boomerang { mode_s = "boomerang-o1gop" }
+
+    << ReverseReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: mode_s,
+        width: w,
+        height: h,
+        gops_processed: gop_s.len,
+        max_gop_frames: max_gop,
+        frames_encoded: frames_out,
+        zero_copy_pct: zc_pct,
+        duration_sec: f64(frames_out) / f64(fps_i),
+        vcodec: vc_name,
+        audio_codec: ac_out,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        fps: efps
+    }
+}

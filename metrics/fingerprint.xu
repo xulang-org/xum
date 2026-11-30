@@ -1,0 +1,440 @@
+@"github.com/xulang-org/xum/metrics"
+
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#strconv
+#strings
+#sync/pool
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Pure-Xu 2D-DCT Perceptual Video Fingerprint & Cross-Codec Deduplication (`xum fingerprint` / `xum dedup`).
+// Uses hardware VideoToolbox / dav1d Y-plane decoding sampled at fixed presentation timestamps,
+// computes 32x32 -> 8x8 2D DCT perceptual hashes (64-bit pHash) resilient to re-encoding (H.264/HEVC/AV1),
+// resolution scaling, bitrate changes, and temporal sub-clip trimming!
+
+pub struct FrameHash {
+    pub time_sec f64
+    pub hash int   // 64-bit pHash stored in signed 64-bit int
+    pub hex string
+}
+
+pub struct FingerprintReport {
+    pub path string
+    pub width int
+    pub height int
+    pub duration_sec f64
+    pub sample_interval_sec f64
+    pub hashes []FrameHash
+    pub elapsed_ms f64
+}
+
+pub struct MatchReport {
+    pub path_a string
+    pub path_b string
+    pub similarity f64      // 0.0 .. 1.0 (1.0 = identical)
+    pub best_offset_sec f64 // temporal offset of B inside A (or A inside B if negative)
+    pub matched_samples int
+    pub is_match bool
+    pub elapsed_ms f64
+}
+
+pub struct DedupMatch {
+    pub path_a string
+    pub path_b string
+    pub similarity f64
+    pub offset_sec f64
+}
+
+pub struct DedupReport {
+    pub dir_path string
+    pub files_scanned int
+    pub threshold f64
+    pub matches []DedupMatch
+    pub elapsed_ms f64
+}
+
+fn hex_u64(v int) string {
+    hex_chars := "0123456789abcdef"
+    $out := ""
+    for i in 0:16 {
+        shift := (15 - i) * 4
+        nib := (v >> shift) & 15
+        out = out + string_from_byte(hex_chars[nib] & 255)
+    }
+    << out
+}
+
+pub fn popcount64(x int) int {
+    $cnt := 0
+    for b in 0:64 {
+        if ((x >> b) & 1) != 0 { cnt += 1 }
+    }
+    << cnt
+}
+
+pub fn hamming_similarity(h1 int, h2 int) f64 {
+    dist := popcount64(h1 ^ h2)
+    << f64(64 - dist) / 64.0
+}
+
+// Compute 64-bit 2D-DCT pHash from a 32x32 grayscale array (0..255).
+pub fn dct_phash_32x32(grid &[]f64) int {
+    if grid.len < 1024 { << 0 }
+    // Mean-center the 32x32 luma block before 2D-DCT for exact brightness/exposure invariance!
+    $mean_y := 0.0
+    for i in 0:1024 { mean_y = mean_y + grid[i] }
+    mean_y = mean_y / 1024.0
+    $cen := []f64{}
+    cen.reserve(1024)
+    for i in 0:1024 { cen.push(grid[i] - mean_y) }
+
+    pi := 3.141592653589793
+    // Precompute 8x32 cosine table: cos((2*x + 1) * u * pi / 64)
+    $cos_t := []f64{}
+    cos_t.reserve(256)
+    for u in 0:8 {
+        for x in 0:32 {
+            cos_t.push(math.cos((f64(2 * x + 1) * f64(u) * pi) / 64.0))
+        }
+    }
+    // Separable 1D DCT along rows -> tmp[32][8]
+    $tmp := []f64{}
+    tmp.reserve(256)
+    for y in 0:32 {
+        row_o := y * 32
+        for u in 0:8 {
+            $sum := 0.0
+            cu := u * 32
+            for x in 0:32 {
+                sum = sum + cen[row_o + x] * cos_t[cu + x]
+            }
+            tmp.push(sum)
+        }
+    }
+    // 1D DCT along columns -> dct[8][8]
+    $dct := []f64{}
+    dct.reserve(64)
+    for v in 0:8 {
+        cv := v * 32
+        for u in 0:8 {
+            $sum := 0.0
+            for y in 0:32 {
+                sum = sum + tmp[y * 8 + u] * cos_t[cv + y]
+            }
+            dct.push(sum)
+        }
+    }
+    // Median of the 63 AC coefficients (skip DC at index 0 for brightness invariance!)
+    $ac := []f64{}
+    ac.reserve(63)
+    for i in 1:64 { ac.push(dct[i]) }
+    // Insertion sort on 63 elements
+    for i in 1:63 {
+        key := ac[i]
+        $j := i - 1
+        while j >= 0 && ac[j] > key {
+            ac[j + 1] = ac[j]
+            j -= 1
+        }
+        ac[j + 1] = key
+    }
+    med := ac[31]
+
+    $bits := 0
+    for i in 1:64 {
+        if dct[i] > med + 1e-4 {
+            bits = bits | (1 << i)
+        }
+    }
+    // Bit 0: coarse mean luma parity (> 128)
+    if mean_y > 128.0 { bits = bits | 1 }
+    << bits
+}
+
+unsafe fn phash_from_y_plane(y_ptr c_ptr, w int, h int) int {
+    $grid := []f64{}
+    grid.reserve(1024)
+    for gy in 0:32 {
+        y0 := (gy * h) / 32
+        $y1 := ((gy + 1) * h) / 32
+        if y1 <= y0 { y1 = y0 + 1 }
+        if y1 > h { y1 = h }
+        for gx in 0:32 {
+            x0 := (gx * w) / 32
+            $x1 := ((gx + 1) * w) / 32
+            if x1 <= x0 { x1 = x0 + 1 }
+            if x1 > w { x1 = w }
+            $sum := 0
+            $cnt := 0
+            // Area-average box filter (stride 2 on high-res for speed + anti-aliasing!)
+            $step_y := (y1 - y0) / 4
+            if step_y < 1 { step_y = 1 }
+            $step_x := (x1 - x0) / 4
+            if step_x < 1 { step_x = 1 }
+            $py := y0
+            while py < y1 {
+                roff := py * w
+                $px := x0
+                while px < x1 {
+                    sum += int(ffi.read_u8(y_ptr, roff + px))
+                    cnt += 1
+                    px += step_x
+                }
+                py += step_y
+            }
+            if cnt > 0 { grid.push(f64(sum) / f64(cnt)) } else { grid.push(0.0) }
+        }
+    }
+    << dct_phash_32x32(&grid)
+}
+
+pub fn fingerprint_video(path string, interval_sec f64) FingerprintReport {
+    t0 := now_ns()
+    $step_s := interval_sec
+    if step_s <= 0.05 { step_s = 0.5 }
+    if !hw.apple_available() { >> errors.new("xum fingerprint: Apple VideoToolbox unavailable") }
+
+    $m := mmap.open(path + "") >>>
+    info := detect.probe_mapping(&m, path + "") >>> (err) {
+        close_map_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_idx(&info)
+    if vidx < 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum fingerprint: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum fingerprint: invalid video dimensions")
+    }
+    $fps := vs.fps.to_f64()
+    if fps <= 0.1 { fps = 30.0 }
+    $ts := vs.timebase.den
+    if ts <= 0 { ts = 90000 }
+
+    $dec := hw.open_apple_decoder(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_quiet($&m)
+        >> errors.new(err.msg())
+    }
+
+    y_sz := w * h
+    $hashes := []FrameHash{}
+    $next_t := step_s * 0.5
+    $dec_idx := 0
+
+    unsafe {
+        ybuf := ffi.malloc(y_sz)
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+
+        for p in 0:10 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := dec.flush() >>> (err) { <- }
+            }
+            got := dec.pop_y_into(ybuf, y_sz)
+            if got < y_sz { <- }
+            t_cur := f64(dec_idx) / fps
+            if t_cur + 0.0005 >= next_t {
+                hv := phash_from_y_plane(ybuf, w, h)
+                hashes.push(FrameHash{time_sec: t_cur, hash: hv, hex: hex_u64(hv)})
+                next_t = next_t + step_s
+            }
+            dec_idx += 1
+        }
+        ffi.free(ybuf)
+    }
+
+    dec.close()
+    close_map_quiet($&m)
+
+    << FingerprintReport{
+        path: path + "",
+        width: w,
+        height: h,
+        duration_sec: f64(info.duration_ms) / 1000.0,
+        sample_interval_sec: step_s,
+        hashes: hashes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}
+
+// Sliding-window temporal subsequence alignment between two fingerprints (handles trimmed clips!)
+pub fn compare_fingerprints(a &FingerprintReport, b &FingerprintReport, threshold f64) MatchReport {
+    t0 := now_ns()
+    $th := threshold
+    if th <= 0.0 { th = 0.85 }
+    na := a.hashes.len
+    nb := b.hashes.len
+    if na == 0 || nb == 0 {
+        << MatchReport{
+            path_a: a.path + "", path_b: b.path + "",
+            similarity: 0.0, best_offset_sec: 0.0, matched_samples: 0, is_match: false,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    $best_sim := 0.0
+    $best_off := 0.0
+    $best_cnt := 0
+
+    // Slide shorter sequence across longer sequence (and allow overlap >= min(na, nb))
+    if nb <= na {
+        for shift in 0:(na - nb + 1) {
+            $sum_sim := 0.0
+            for k in 0:nb {
+                sum_sim = sum_sim + hamming_similarity(a.hashes[shift + k].hash, b.hashes[k].hash)
+            }
+            sim := sum_sim / f64(nb)
+            if sim > best_sim {
+                best_sim = sim
+                best_off = a.hashes[shift].time_sec - b.hashes[0].time_sec
+                best_cnt = nb
+            }
+        }
+    } else {
+        for shift in 0:(nb - na + 1) {
+            $sum_sim := 0.0
+            for k in 0:na {
+                sum_sim = sum_sim + hamming_similarity(a.hashes[k].hash, b.hashes[shift + k].hash)
+            }
+            sim := sum_sim / f64(na)
+            if sim > best_sim {
+                best_sim = sim
+                best_off = a.hashes[0].time_sec - b.hashes[shift].time_sec
+                best_cnt = na
+            }
+        }
+    }
+
+    << MatchReport{
+        path_a: a.path + "",
+        path_b: b.path + "",
+        similarity: best_sim,
+        best_offset_sec: best_off,
+        matched_samples: best_cnt,
+        is_match: best_sim >= th,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}
+
+struct FpWorkOut {
+    idx int
+    ok bool
+    rep FingerprintReport
+}
+
+fn fp_worker(idx int, path string, interval_sec f64, done chan FpWorkOut) {
+    r := fingerprint_video(path + "", interval_sec) >>> (err) {
+        done <- FpWorkOut{
+            idx: idx, ok: false,
+            rep: FingerprintReport{path: path + "", width: 0, height: 0, duration_sec: 0.0,
+                                   sample_interval_sec: interval_sec, hashes: []FrameHash{}, elapsed_ms: 0.0}
+        }
+        <<
+    }
+    done <- FpWorkOut{idx: idx, ok: true, rep: r}
+}
+
+fn is_vid_ext(name &string) bool {
+    low := strings.to_lower(name)
+    << strings.has_suffix(&low, ".mp4") || strings.has_suffix(&low, ".mov") ||
+       strings.has_suffix(&low, ".mkv") || strings.has_suffix(&low, ".webm") || strings.has_suffix(&low, ".ts")
+}
+
+pub fn dedup_directory(dir_path string, threshold f64, interval_sec f64) DedupReport {
+    t0 := now_ns()
+    $th := threshold
+    if th <= 0.0 { th = 0.85 }
+    $step := interval_sec
+    if step <= 0.05 { step = 0.5 }
+
+    // Pre-warm FFI on main thread before M:N workers
+    _ := hw.apple_available()
+
+    listing := os.read_dir(dir_path + "") >>>
+    lines := strings.split(&listing, "\n")
+    $files := []string{}
+    for i in 0:lines.len {
+        nm := strings.trim_space(&lines[i])
+        if nm.len > 0 && is_vid_ext(&nm) {
+            files.push(dir_path + "/" + nm)
+        }
+    }
+
+    $fps_list := []FpWorkOut{}
+    if files.len > 0 {
+        $procs := pool.cpu_count()
+        if procs > 4 { procs = 4 }
+        if procs > files.len { procs = files.len }
+        if procs < 1 { procs = 1 }
+        actual := pool.set_max_procs(procs)
+        done := chan FpWorkOut{cap: files.len}
+        for i in 0:files.len {
+            xu fp_worker(i, files[i] + "", step, done)
+        }
+        for i in 0:files.len {
+            r := <-done
+            fps_list.push(r)
+        }
+        if actual > 1 { pool.stop_scheduler() }
+    }
+
+    $valid_cnt := 0
+    for i in 0:fps_list.len {
+        if fps_list[i].ok && fps_list[i].rep.hashes.len > 0 { valid_cnt += 1 }
+    }
+
+    $matches := []DedupMatch{}
+    for i in 0:fps_list.len {
+        if !fps_list[i].ok || fps_list[i].rep.hashes.len == 0 { -> }
+        $j := i + 1
+        while j < fps_list.len {
+            if fps_list[j].ok && fps_list[j].rep.hashes.len > 0 {
+                m := compare_fingerprints(&fps_list[i].rep, &fps_list[j].rep, th)
+                if m.is_match {
+                    matches.push(DedupMatch{
+                        path_a: m.path_a + "",
+                        path_b: m.path_b + "",
+                        similarity: m.similarity,
+                        offset_sec: m.best_offset_sec
+                    })
+                }
+            }
+            j += 1
+        }
+    }
+
+    << DedupReport{
+        dir_path: dir_path + "",
+        files_scanned: valid_cnt,
+        threshold: th,
+        matches: matches,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

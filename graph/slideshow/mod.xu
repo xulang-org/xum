@@ -1,0 +1,472 @@
+@"github.com/xulang-org/xum/graph/slideshow"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+#sync/pool
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+overlay #"github.com/xulang-org/xum/gpu_filter/overlay"
+hw #"github.com/xulang-org/xum/codec/hw"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// GPU Hardware Slideshow (Ken Burns + Smooth Crossfade) & Image-Sequence Video Encoder (`xum slideshow`).
+// Decodes PNG/JPEG frames concurrently on native M:N CPU workers (`#image/png`, `#image/jpeg`),
+// renders Ken Burns affine zoom/pan + crossfade on Apple Metal directly into pooled zero-copy
+// NV12 IOSurfaces, and encodes on VideoToolbox hardware HEVC/H.264/ProRes ASIC + optional AAC audio!
+
+pub struct SlideshowOptions {
+    pub inputs []string       // image paths or a single directory
+    pub output_path string
+    pub width int             // default 1920
+    pub height int            // default 1080
+    pub fps int               // default 30
+    pub slide_sec f64         // duration per slide (ignored when seq_mode=true)
+    pub trans_sec f64         // crossfade duration between slides
+    pub ken_burns bool        // enable subtle zoom/pan animation
+    pub seq_mode bool         // true = 1 frame per input image (image-sequence encoder)
+    pub vcodec string         // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int      // <=0 uses quality mode
+    pub audio_path string     // optional BGM audio (WAV/MP4/MKV)
+    pub acodec string         // "aac" | "opus"
+}
+
+pub struct SlideshowReport {
+    pub output_path string
+    pub mode string
+    pub images_used int
+    pub width int
+    pub height int
+    pub fps int
+    pub frames_encoded int
+    pub duration_sec f64
+    pub vcodec string
+    pub has_audio bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_slideshow_options() SlideshowOptions {
+    << SlideshowOptions{
+        inputs: []string{},
+        output_path: "",
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        slide_sec: 2.0,
+        trans_sec: 0.5,
+        ken_burns: true,
+        seq_mode: false,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        audio_path: "",
+        acodec: "aac"
+    }
+}
+
+fn str_gt_s(a &string, b &string) bool {
+    $n := a.len
+    if b.len < n { n = b.len }
+    for i in 0:n {
+        ca := a[i] & 255
+        cb := b[i] & 255
+        if ca != cb { << ca > cb }
+    }
+    << a.len > b.len
+}
+
+fn sort_strings(arr $&[]string) {
+    n := arr.len
+    gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+    for g in 0:gaps.len {
+        gap := gaps[g]
+        $i := gap
+        while i < n {
+            tmp := arr[i] + ""
+            $j := i
+            while j >= gap {
+                jg := j - gap
+                if !str_gt_s(&arr[jg], &tmp) { <- }
+                arr[j] = arr[jg] + ""
+                j -= gap
+            }
+            arr[j] = tmp
+            i += 1
+        }
+    }
+}
+
+fn is_img_file(name &string) bool {
+    low := strings.to_lower(name)
+    << strings.has_suffix(&low, ".png") || strings.has_suffix(&low, ".jpg") || strings.has_suffix(&low, ".jpeg")
+}
+
+fn expand_inputs(raw &[]string) []string {
+    $out := []string{}
+    for i in 0:raw.len {
+        p := raw[i] + ""
+        // Try reading as directory first; if error, treat as single image path
+        listing := os.read_dir(p + "") >>> (err) {
+            out.push(p)
+            ->
+        }
+        lines := strings.split(&listing, "\n")
+        $dir_files := []string{}
+        for k in 0:lines.len {
+            nm := strings.trim_space(&lines[k])
+            if nm.len > 0 && is_img_file(&nm) {
+                dir_files.push(p + "/" + nm)
+            }
+        }
+        sort_strings($&dir_files)
+        for k in 0:dir_files.len { out.push(dir_files[k] + "") }
+    }
+    << out
+}
+
+struct ImgLoadOut {
+    idx int
+    ok bool
+    err_msg string
+    img overlay.OverlayImage
+}
+
+fn load_img_worker(idx int, path string, done chan ImgLoadOut) {
+    im := overlay.load_image_rgba(path + "") >>> (err) {
+        done <- ImgLoadOut{idx: idx, ok: false, err_msg: err.msg(), img: overlay.OverlayImage{width: 0, height: 0, rgba: []u8{}}}
+        <<
+    }
+    done <- ImgLoadOut{idx: idx, ok: true, err_msg: "", img: im}
+}
+
+fn load_images_parallel(paths &[]string, start int, count int) []ImgLoadOut {
+    $res := []ImgLoadOut{}
+    for i in 0:count {
+        res.push(ImgLoadOut{idx: i, ok: false, err_msg: "", img: overlay.OverlayImage{width: 0, height: 0, rgba: []u8{}}})
+    }
+    if count <= 1 {
+        if count == 1 {
+            im := overlay.load_image_rgba(paths[start] + "") >>>
+            res[0] = ImgLoadOut{idx: 0, ok: true, err_msg: "", img: im}
+        }
+        << res
+    }
+    $procs := pool.cpu_count()
+    if procs > count { procs = count }
+    if procs < 2 { procs = 2 }
+    actual := pool.set_max_procs(procs)
+    done := chan ImgLoadOut{cap: count}
+    for i in 0:count {
+        xu load_img_worker(i, paths[start + i] + "", done)
+    }
+    $first_err := ""
+    for i in 0:count {
+        r := <-done
+        if !r.ok && first_err.len == 0 { first_err = r.err_msg + "" }
+        ridx := r.idx
+        res[ridx] = r
+    }
+    if actual > 1 { pool.stop_scheduler() }
+    if first_err.len > 0 { >> errors.new("xum slideshow: " + first_err) }
+    << res
+}
+
+fn close_m_s(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_s(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn smoothstep(t f64) f64 {
+    $x := t
+    if x < 0.0 { x = 0.0 }
+    if x > 1.0 { x = 1.0 }
+    << x * x * (3.0 - 2.0 * x)
+}
+
+pub fn run_slideshow(opts &SlideshowOptions) SlideshowReport {
+    t0 := now_ns()
+    if opts.output_path.len == 0 { >> errors.new("xum slideshow: requires -o <output.mp4>") }
+    files := expand_inputs(&opts.inputs)
+    if files.len == 0 { >> errors.new("xum slideshow: no PNG/JPEG input images found") }
+
+    // Pre-warm FFI on main thread before any M:N workers
+    if !hw.apple_available() { >> errors.new("xum slideshow: Apple Metal/VideoToolbox unavailable") }
+
+    $w := opts.width
+    $h := opts.height
+    if w <= 0 { w = 1920 }
+    if h <= 0 { h = 1080 }
+    if (w & 1) == 1 { w += 1 }
+    if (h & 1) == 1 { h += 1 }
+    $fps := opts.fps
+    if fps <= 0 { fps = 30 }
+
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    $vc_name := "hevc"
+    if vc_low == "h264" || vc_low == "avc" {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+    }
+
+    ts := fps * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_ssv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $enc := hw.open_img_encoder(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, f32(0.72), vdat_path + "") >>>
+
+    $pts := 0
+    $frames := 0
+    $mode_str := "slideshow-kenburns"
+
+    if opts.seq_mode {
+        mode_str = "image-sequence"
+        // Stream batches of 16 images decoded in parallel across M:N CPU cores -> GPU VideoToolbox
+        batch_sz := 16
+        $pos := 0
+        while pos < files.len {
+            $take := files.len - pos
+            if take > batch_sz { take = batch_sz }
+            imgs := load_images_parallel(&files, pos, take) >>> (err) {
+                enc.close()
+                rm_q_s(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            for i in 0:imgs.len {
+                im := &imgs[i].img
+                enc.set_slot_rgba(0, &im.rgba, im.width, im.height) >>> (err) {
+                    enc.close()
+                    rm_q_s(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                enc.render_frame(f32(1.0), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0),
+                                 f32(0.0), false, pts, dur_tick) >>> (err) {
+                    enc.close()
+                    rm_q_s(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                pts += dur_tick
+                frames += 1
+            }
+            pos += take
+        }
+    } else {
+        if !opts.ken_burns { mode_str = "slideshow-crossfade" }
+        $s_sec := opts.slide_sec
+        if s_sec <= 0.1 { s_sec = 2.0 }
+        $t_sec := opts.trans_sec
+        if t_sec < 0.0 { t_sec = 0.0 }
+        if t_sec > s_sec * 0.45 { t_sec = s_sec * 0.45 }
+        $slide_f := int(s_sec * f64(fps) + 0.5)
+        if slide_f < 1 { slide_f = 1 }
+        trans_f := int(t_sec * f64(fps) + 0.5)
+
+        imgs := load_images_parallel(&files, 0, files.len) >>> (err) {
+            enc.close()
+            rm_q_s(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+
+        // Upload slide 0 into slot 0
+        enc.set_slot_rgba(0, &imgs[0].img.rgba, imgs[0].img.width, imgs[0].img.height) >>> (err) {
+            enc.close()
+            rm_q_s(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        $cur_a := 0
+        for s in 0:imgs.len {
+            if s != cur_a {
+                enc.set_slot_rgba(0, &imgs[s].img.rgba, imgs[s].img.width, imgs[s].img.height) >>> (err) {
+                    enc.close()
+                    rm_q_s(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                cur_a = s
+            }
+            has_next := (s + 1 < imgs.len && trans_f > 0)
+            if has_next {
+                sp1 := s + 1
+                enc.set_slot_rgba(1, &imgs[sp1].img.rgba, imgs[sp1].img.width, imgs[sp1].img.height) >>> (err) {
+                    enc.close()
+                    rm_q_s(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+            }
+            hold_f := slide_f
+            for fi in 0:hold_f {
+                prog_a := f64(fi) / f64(hold_f)
+                $sa := 1.0
+                $pax := 0.0
+                $pay := 0.0
+                if opts.ken_burns {
+                    // Alternate zoom-in / zoom-out + gentle horizontal drift
+                    if (s & 1) == 0 {
+                        sa = 1.0 + 0.10 * prog_a
+                        pax = -0.02 + 0.04 * prog_a
+                    } else {
+                        sa = 1.10 - 0.10 * prog_a
+                        pax = 0.02 - 0.04 * prog_a
+                    }
+                }
+                $bt := 0.0
+                $use_b := false
+                $sb := 1.0
+                $pbx := 0.0
+                if has_next && fi >= hold_f - trans_f {
+                    use_b = true
+                    tf := f64(fi - (hold_f - trans_f)) / f64(trans_f)
+                    bt = smoothstep(tf)
+                    if opts.ken_burns {
+                        if ((s + 1) & 1) == 0 { sb = 1.0 pbx = -0.02 } else { sb = 1.10 pbx = 0.02 }
+                    }
+                }
+                enc.render_frame(f32(sa), f32(pax), f32(pay), f32(sb), f32(pbx), f32(0.0),
+                                 f32(bt), use_b, pts, dur_tick) >>> (err) {
+                    enc.close()
+                    rm_q_s(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                pts += dur_tick
+                frames += 1
+            }
+        }
+    }
+
+    enc.finish() >>> (err) {
+        enc.close()
+        rm_q_s(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+
+    ed := enc.extradata()
+    scnt := enc.sample_count()
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: enc.sample_field(i, 0),
+            size: enc.sample_field(i, 1),
+            pts: enc.sample_field(i, 2),
+            dts: enc.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: enc.sample_field(i, 5) != 0
+        })
+    }
+    enc.close()
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = color.bt709()
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+    dur_sec := f64(frames) / f64(fps)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+
+    // Optional synced BGM audio (loop/trim to match exact video duration + 0.4s fade-out)
+    $adat_path := ""
+    if opts.audio_path.len > 0 {
+        da := loudness.decode_file_audio_f32(opts.audio_path + "") >>> (err) {
+            rm_q_s(vdat_path + "")
+            >> errors.new("xum slideshow --audio: " + err.msg())
+        }
+        sr := da.sample_rate
+        ch := da.channels
+        if sr > 0 && ch > 0 && da.pcm.len > 0 {
+            in_f := da.pcm.len / ch
+            if in_f > 0 {
+                tgt_f := int(dur_sec * f64(sr) + 0.5)
+                fade_f := int(0.4 * f64(sr))
+                $apcm := []f32{}
+                apcm.reserve(tgt_f * ch)
+                for i in 0:tgt_f {
+                    si := i % in_f
+                    $g := 1.0
+                    if fade_f > 0 && i >= tgt_f - fade_f {
+                        g = f64(tgt_f - i) / f64(fade_f)
+                    }
+                    for c in 0:ch {
+                        apcm.push(f32(f64(da.pcm[si * ch + c]) * g))
+                    }
+                }
+                adat_path = opts.output_path + ".xum_ssa_" + strconv.itoa(os.getpid()) + ".tmp"
+                $ac := strings.to_lower(&opts.acodec)
+                if ac.len == 0 { ac = "aac" }
+                aenc := audio_enc.encode_pcm_audio(&apcm, sr, ch, adat_path + "", ac, 128, -14.0, 2) >>> (err) {
+                    rm_q_s(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                out_streams.push(media.clone_stream(&aenc.stream))
+                srcs.push(1)
+            }
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_s(vdat_path + "")
+        if adat_path.len > 0 { rm_q_s(adat_path + "") }
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            close_m_s($&vmap)
+            rm_q_s(vdat_path + "")
+            rm_q_s(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_s($&amap)
+            close_m_s($&vmap)
+            rm_q_s(vdat_path + "")
+            rm_q_s(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_s($&amap)
+        rm_q_s(adat_path + "")
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_s($&vmap)
+            rm_q_s(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_s($&vmap)
+    rm_q_s(vdat_path + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(frames) / (elapsed_ms / 1000.0) }
+
+    << SlideshowReport{
+        output_path: opts.output_path + "",
+        mode: mode_str,
+        images_used: files.len,
+        width: w,
+        height: h,
+        fps: fps,
+        frames_encoded: frames,
+        duration_sec: dur_sec,
+        vcodec: vc_name,
+        has_audio: adat_path.len > 0,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

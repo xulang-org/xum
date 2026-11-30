@@ -1,0 +1,467 @@
+@"github.com/xulang-org/xum/metrics"
+
+#bytes/span
+#errors
+#ffi
+#image
+#image/png
+#math
+#os
+#os/mmap
+#simd
+#strconv
+#sync/pool
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// M:N Multi-Core Hardware-Decoded Scene Cut Detector (`xum scenes`).
+// Splits video on IDR keyframe boundaries across up to 4 concurrent Apple VideoToolbox
+// (or dav1d AV1) decode workers scheduled on native xu-dev M:N OS threads (`pool.set_max_procs`),
+// computing hybrid 64-bin Luma histogram L1 + spatial SAD per frame and stitching exact
+// cross-chunk boundary scores, with optional full-color RGB24 scene cover PNG export.
+
+const TINY_W = 64
+const TINY_H = 36
+const TINY_N = 2304
+
+pub struct SceneSpan {
+    pub id int
+    pub start_frame int
+    pub end_frame int
+    pub start_sec f64
+    pub end_sec f64
+    pub score f64
+    pub thumb_path string
+}
+
+pub struct ScenesReport {
+    pub path string
+    pub width int
+    pub height int
+    pub frames int
+    pub fps_src f64
+    pub threshold f64
+    pub min_sec f64
+    pub threads int
+    pub scenes []SceneSpan
+    pub elapsed_ms f64
+    pub proc_fps f64
+}
+
+struct SceneChunkJob {
+    id int
+    path string
+    vidx int
+    start_sample int
+    end_sample int
+}
+
+struct SceneChunkOut {
+    id int
+    ok bool
+    err_msg string
+    frames int
+    scores []f64
+    first_hist []int
+    last_hist []int
+    first_tiny []u8
+    last_tiny []u8
+}
+
+unsafe fn sample_hist_and_tiny(y_ptr c_ptr, w int, h int, hist $&[]int, tiny $&[]u8) int {
+    for i in 0:64 { hist[i] = 0 }
+    $cnt := 0
+    for ty in 0:TINY_H {
+        sy := (ty * h) / TINY_H
+        roff := sy * w
+        base_t := ty * TINY_W
+        for tx in 0:TINY_W {
+            sx := (tx * w) / TINY_W
+            v := int(ffi.read_u8(y_ptr, roff + sx))
+            tiny[base_t + tx] = u8(v)
+            hist[v >> 2] = hist[v >> 2] + 1
+            cnt += 1
+        }
+    }
+    << cnt
+}
+
+fn score_tiny_hist(hist_a &[]int, hist_b &[]int, tiny_a &[]u8, tiny_b &[]u8) f64 {
+    if hist_a.len < 64 || hist_b.len < 64 || tiny_a.len < TINY_N || tiny_b.len < TINY_N {
+        << 0.0
+    }
+    $hdiff := 0
+    for b in 0:64 {
+        $d := hist_a[b] - hist_b[b]
+        if d < 0 { d = 0 - d }
+        hdiff += d
+    }
+    hist_norm := f64(hdiff) / (2.0 * f64(TINY_N))
+
+    tsad := simd.sad_u8(tiny_a, tiny_b, TINY_N) >>> (err) {
+        _ := err
+        << 0.0
+    }
+    sad_norm := f64(tsad) / (f64(TINY_N) * 255.0)
+    << 0.50 * hist_norm + 0.50 * sad_norm
+}
+
+fn empty_chunk_err(id int, msg string) SceneChunkOut {
+    << SceneChunkOut{
+        id: id, ok: false, err_msg: msg, frames: 0,
+        scores: []f64{}, first_hist: []int{}, last_hist: []int{},
+        first_tiny: []u8{}, last_tiny: []u8{}
+    }
+}
+
+fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
+    $m := mmap.open(job.path + "") >>> (err) { << empty_chunk_err(job.id, err.msg()) }
+    info := detect.probe_mapping(&m, job.path + "") >>> (err) {
+        close_map_quiet($&m)
+        << empty_chunk_err(job.id, err.msg())
+    }
+    vidx := job.vidx
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    y_sz := w * h
+    $ts := vs.timebase.den
+    if ts <= 0 { ts = 90000 }
+
+    $dec := hw.open_apple_decoder(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+        close_map_quiet($&m)
+        << empty_chunk_err(job.id, err.msg())
+    }
+
+    $scores := []f64{}
+    scores.reserve(job.end_sample - job.start_sample + 4)
+    $first_hist := []int{}
+    $last_hist := []int{}
+    $cur_hist := []int{}
+    $prev_hist := []int{}
+    for i in 0:64 {
+        first_hist.push(0) last_hist.push(0) cur_hist.push(0) prev_hist.push(0)
+    }
+    $first_tiny := make_bytes(TINY_N)
+    $last_tiny := make_bytes(TINY_N)
+    $cur_tiny := make_bytes(TINY_N)
+    $prev_tiny := make_bytes(TINY_N)
+
+    $frames := 0
+    $loop_err := ""
+
+    unsafe {
+        ybuf := ffi.malloc(y_sz)
+        base := m.raw_ptr()
+        $fed := job.start_sample
+        $flushed := false
+
+        // Prime 10 frames ahead so VideoToolbox ASIC stays saturated
+        for p in 0:10 {
+            if fed < job.end_sample {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            }
+        }
+        if fed >= job.end_sample && !flushed && loop_err.len == 0 {
+            flushed = true
+            loop_err = flush_dec_err(&dec)
+        }
+
+        while loop_err.len == 0 {
+            if fed < job.end_sample {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            } else if !flushed {
+                flushed = true
+                loop_err = flush_dec_err(&dec)
+                if loop_err.len > 0 { <- }
+            }
+
+            got := dec.pop_y_into(ybuf, y_sz)
+            if got < y_sz { <- }
+
+            _ := sample_hist_and_tiny(ybuf, w, h, $&cur_hist, $&cur_tiny)
+            cur_sp := span.from_bytes(&cur_tiny)
+            if frames == 0 {
+                scores.push(0.0)
+                for b in 0:64 { first_hist[b] = cur_hist[b] }
+                _ := span.from_bytes_mut($&first_tiny).copy_from(&cur_sp)
+            } else {
+                sc := score_tiny_hist(&cur_hist, &prev_hist, &cur_tiny, &prev_tiny)
+                scores.push(sc)
+            }
+            for b in 0:64 { prev_hist[b] = cur_hist[b] }
+            _ := span.from_bytes_mut($&prev_tiny).copy_from(&cur_sp)
+            frames += 1
+        }
+        ffi.free(ybuf)
+    }
+
+    dec.close()
+    close_map_quiet($&m)
+    if loop_err.len > 0 { << empty_chunk_err(job.id, loop_err) }
+    for b in 0:64 { last_hist[b] = prev_hist[b] }
+    prev_sp := span.from_bytes(&prev_tiny)
+    _ := span.from_bytes_mut($&last_tiny).copy_from(&prev_sp)
+
+    << SceneChunkOut{
+        id: job.id, ok: true, err_msg: "", frames: frames,
+        scores: scores, first_hist: first_hist, last_hist: last_hist,
+        first_tiny: first_tiny, last_tiny: last_tiny
+    }
+}
+
+fn scene_worker_task(job SceneChunkJob, done chan SceneChunkOut) {
+    res := run_scene_chunk(&job)
+    done <- res
+}
+
+fn pad3(v int) string {
+    if v < 10 { << "00" + strconv.itoa(v) }
+    if v < 100 { << "0" + strconv.itoa(v) }
+    << strconv.itoa(v)
+}
+
+fn save_scene_rgb_cover(m &mmap.Mapping, vs &media.StreamInfo, frame_idx int, out_path string) {
+    if vs.samples.len == 0 || vs.width <= 0 || vs.height <= 0 { << }
+    // Locate nearest keyframe <= frame_idx (usually exact on scene cuts!)
+    $kidx := 0
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key {
+            if i <= frame_idx { kidx = i } else { <- }
+        }
+    }
+    tw := 320
+    $th := (tw * vs.height) / vs.width
+    if (th & 1) == 1 { th += 1 }
+    if th < 16 { th = 16 }
+
+    $img := image.new_rgba8(image.rect(0, 0, tw, th))
+    $ok := false
+    if vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC {
+        ent := vs.samples[kidx]
+        unsafe {
+            rgb := ffi.malloc(tw * th * 3)
+            rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                               ffi.offset(m.raw_ptr(), ent.offset), ent.size, tw, th, rgb)
+            if rc == 0 {
+                ok = true
+                _ := simd.rgb24_to_rgba32_ptr(rgb, ffi.bytes_mut_ptr($&img.pix), tw * th)
+            }
+            ffi.free(rgb)
+        }
+    }
+    if ok {
+        wb := hw.portable_img_save_rgba8(out_path + "", &img.pix, img.rect.dx(), img.rect.dy())
+        if wb <= 0 {
+            enc := png.encode_rgba8_string(&img) >>> (err) { << }
+            os.write(out_path + "", enc + "") >>> (err) { << }
+        }
+    }
+}
+
+pub fn detect_scenes(input_path string, threshold f64, min_sec f64, threads int, export_thumbs_dir string) ScenesReport {
+    t0 := now_ns()
+    $thresh := threshold
+    if thresh <= 0.0 { thresh = 0.28 }
+    $msec := min_sec
+    if msec < 0.0 { msec = 0.5 }
+    if !hw.apple_available() {
+        >> errors.new("xum scenes: Apple VideoToolbox unavailable")
+    }
+
+    $m := mmap.open(input_path + "") >>>
+    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
+        close_map_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_idx(&info)
+    if vidx < 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum scenes: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_quiet($&m)
+        >> errors.new("xum scenes: invalid video dimensions")
+    }
+    $fps_src := 30.0
+    if vs.fps.is_valid() && vs.fps.to_f64() > 0.5 { fps_src = vs.fps.to_f64() }
+    min_gap_frames := int(msec * fps_src)
+
+    // Partition video on IDR keyframe boundaries into up to 4 concurrent M:N HW decode workers
+    $keys := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key { keys.push(i) }
+    }
+    if keys.len == 0 || keys[0] != 0 {
+        $k2 := [0]
+        for i in 0:keys.len { k2.push(keys[i]) }
+        keys = k2
+    }
+
+    $workers := threads
+    if workers <= 0 {
+        nc := pool.cpu_count()
+        if nc >= 8 { workers = 4 } else if nc >= 4 { workers = 2 } else { workers = 1 }
+    }
+    if workers > 4 { workers = 4 }
+    if workers > keys.len { workers = keys.len }
+    if workers < 1 { workers = 1 }
+
+    $jobs := []SceneChunkJob{}
+    gpc := (keys.len + workers - 1) / workers
+    $gi := 0
+    $cid := 0
+    while gi < keys.len {
+        s0 := keys[gi]
+        next_gi := gi + gpc
+        $s1 := vs.samples.len
+        if next_gi < keys.len { s1 = keys[next_gi] }
+        if s1 > s0 {
+            jobs.push(SceneChunkJob{id: cid, path: input_path + "", vidx: vidx, start_sample: s0, end_sample: s1})
+            cid += 1
+        }
+        gi = next_gi
+    }
+
+    $results := []SceneChunkOut{}
+
+    if jobs.len == 1 {
+        results.push(run_scene_chunk(&jobs[0]))
+    } else {
+        procs := pool.set_max_procs(jobs.len)
+        done := chan SceneChunkOut{cap: jobs.len}
+        for i in 0:jobs.len {
+            jb := SceneChunkJob{
+                id: jobs[i].id, path: jobs[i].path + "", vidx: jobs[i].vidx,
+                start_sample: jobs[i].start_sample, end_sample: jobs[i].end_sample
+            }
+            xu scene_worker_task(jb, done)
+        }
+        for i in 0:jobs.len {
+            r := <-done
+            results.push(r)
+        }
+        if procs > 1 { pool.stop_scheduler() }
+    }
+
+    // Order chunk indices 0..jobs.len-1 by chunk id
+    $order := []int{}
+    for cid in 0:jobs.len {
+        $found := -1
+        for ri in 0:results.len {
+            if results[ri].id == cid { found = ri <- }
+        }
+        if found < 0 {
+            close_map_quiet($&m)
+            >> errors.new("xum scenes: missing chunk #" + strconv.itoa(cid))
+        }
+        if !results[found].ok {
+            close_map_quiet($&m)
+            >> errors.new("xum scenes: chunk #" + strconv.itoa(cid) + ": " + results[found].err_msg)
+        }
+        order.push(found)
+    }
+
+    // Stitch per-frame scores across chunks in exact sequential order, computing cross-chunk boundary scores
+    $all_scores := []f64{}
+    for ci in 0:order.len {
+        oi := order[ci]
+        rc := &results[oi]
+        for k in 0:rc.scores.len {
+            if k == 0 && ci > 0 {
+                prev_oi := order[ci - 1]
+                prev_c := &results[prev_oi]
+                bscore := score_tiny_hist(&rc.first_hist, &prev_c.last_hist, &rc.first_tiny, &prev_c.last_tiny)
+                all_scores.push(bscore)
+            } else {
+                all_scores.push(rc.scores[k])
+            }
+        }
+    }
+
+    if export_thumbs_dir.len > 0 {
+        os.mkdir_all(export_thumbs_dir + "") >>> (err) {
+            close_map_quiet($&m)
+            >> errors.new(err.msg())
+        }
+    }
+
+    $scenes := []SceneSpan{}
+    $cur_start := 0
+    $cur_score := 0.0
+    frames := all_scores.len
+    for fi in 1:frames {
+        if all_scores[fi] >= thresh && (fi - cur_start) >= min_gap_frames {
+            $tpath := ""
+            if export_thumbs_dir.len > 0 {
+                tpath = export_thumbs_dir + "/scene_" + pad3(scenes.len + 1) + ".png"
+                save_scene_rgb_cover(&m, vs, cur_start, tpath + "")
+            }
+            scenes.push(SceneSpan{
+                id: scenes.len + 1,
+                start_frame: cur_start,
+                end_frame: fi,
+                start_sec: f64(cur_start) / fps_src,
+                end_sec: f64(fi) / fps_src,
+                score: cur_score,
+                thumb_path: tpath
+            })
+            cur_start = fi
+            cur_score = all_scores[fi]
+        }
+    }
+    if frames > cur_start {
+        $tpath := ""
+        if export_thumbs_dir.len > 0 {
+            tpath = export_thumbs_dir + "/scene_" + pad3(scenes.len + 1) + ".png"
+            save_scene_rgb_cover(&m, vs, cur_start, tpath + "")
+        }
+        scenes.push(SceneSpan{
+            id: scenes.len + 1,
+            start_frame: cur_start,
+            end_frame: frames,
+            start_sec: f64(cur_start) / fps_src,
+            end_sec: f64(frames) / fps_src,
+            score: cur_score,
+            thumb_path: tpath
+        })
+    }
+
+    close_map_quiet($&m)
+    elapsed_ns := now_ns() - t0
+    elapsed_ms := f64(elapsed_ns) / 1000000.0
+    $pfps := 0.0
+    if elapsed_ns > 0 { pfps = f64(frames) / (f64(elapsed_ns) / 1000000000.0) }
+
+    << ScenesReport{
+        path: input_path + "",
+        width: w,
+        height: h,
+        frames: frames,
+        fps_src: fps_src,
+        threshold: thresh,
+        min_sec: msec,
+        threads: jobs.len,
+        scenes: scenes,
+        elapsed_ms: elapsed_ms,
+        proc_fps: pfps
+    }
+}

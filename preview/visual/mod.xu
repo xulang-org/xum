@@ -1,0 +1,1402 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+imgcol #image/color
+#image/png
+#math
+#os
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+metrics #"github.com/xulang-org/xum/metrics"
+
+// Visual Inspector & Diagnostic Image Generator:
+//   1. `generate_contact_sheet` (`xum thumb`): Direct IDR keyframe hardware VideoToolbox
+//      decoding (zero non-keyframe decode!) tiled into a crisp Pure-Xu PNG contact sheet.
+//   2. `generate_diff_heatmap` (`xum diff`): Decodes H.264 / HEVC / AV1 (dav1d) video pair,
+//      locates either the requested frame or the worst-PSNR frame automatically, and exports
+//      a 3-panel visual diagnostic PNG: [Reference | Distorted | Amplified Error Heatmap].
+
+pub struct ThumbReport {
+    pub input_path string
+    pub output_path string
+    pub cols int
+    pub rows int
+    pub tile_w int
+    pub tile_h int
+    pub width int
+    pub height int
+    pub tiles_decoded int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub struct DiffReport {
+    pub ref_path string
+    pub dist_path string
+    pub output_path string
+    pub frame_index int
+    pub psnr_db f64
+    pub ssim f64
+    pub mean_abs_err f64
+    pub max_abs_err int
+    pub amp f64
+    pub width int
+    pub height int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+fn close_map(m $&mmap.Mapping) {
+    m.close() >>> (err) { << }
+}
+
+fn find_video_stream(info &media.ContainerInfo) int {
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            << i
+        }
+    }
+    << -1
+}
+
+pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows int, tile_w int) ThumbReport {
+    t0 := now_ns()
+    $c := cols
+    $r := rows
+    $tw := tile_w
+    if c <= 0 { c = 4 }
+    if r <= 0 { r = 3 }
+    if tw <= 0 { tw = 320 }
+
+    $m := mmap.open(input_path + "") >>>
+    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_stream(&info)
+    if vidx < 0 {
+        close_map($&m)
+        >> errors.new("xum thumb: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        close_map($&m)
+        >> errors.new("xum thumb: invalid source dimensions")
+    }
+    $th := (tw * vs.height) / vs.width
+    if (th & 1) == 1 { th += 1 }
+    if th < 16 { th = 16 }
+
+    // Collect IDR keyframes
+    $keys := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key { keys.push(i) }
+    }
+    if keys.len == 0 { keys.push(0) }
+
+    n_tiles := c * r
+    sheet_w := c * tw
+    sheet_h := r * th
+    $img := image.new_rgba8(image.rect(0, 0, sheet_w, sheet_h))
+    img.fill_rgba(u8(15), u8(23), u8(42), u8(255))
+
+    $decoded := 0
+    if vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC {
+        unsafe {
+            base_ptr := m.raw_ptr()
+            rgb_buf := ffi.malloc(tw * th * 3)
+            for ti in 0:n_tiles {
+                $kpos := 0
+                tile_denom := n_tiles - 1
+                if tile_denom > 0 && keys.len > 1 {
+                    kpos = (ti * (keys.len - 1)) / tile_denom
+                }
+                sidx := keys[kpos]
+                ent := vs.samples[sidx]
+                rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                   ffi.offset(base_ptr, ent.offset), ent.size,
+                                                   tw, th, rgb_buf)
+                if rc == 0 {
+                    decoded += 1
+                    gx := (ti % c) * tw
+                    gy := (ti / c) * th
+                    for py in 0:th {
+                        for px in 0:tw {
+                            if px == 0 || py == 0 {
+                                img.set_rgba_u8(gx + px, gy + py, u8(30), u8(41), u8(59), u8(255))
+                            } else {
+                                off := (py * tw + px) * 3
+                                img.set_rgba_u8(gx + px, gy + py, ffi.read_u8(rgb_buf, off), ffi.read_u8(rgb_buf, off + 1), ffi.read_u8(rgb_buf, off + 2), u8(255))
+                            }
+                        }
+                    }
+                }
+            }
+            ffi.free(rgb_buf)
+        }
+    } else if vs.codec == media.CODEC_AV1 {
+        // AV1 keyframes decoded via dynamic dav1d (luma preview)
+        y_sz := vs.width * vs.height
+        unsafe {
+            base_ptr := m.raw_ptr()
+            tmp_y := ffi.malloc(y_sz)
+            for ti in 0:n_tiles {
+                $kpos := 0
+                tile_denom := n_tiles - 1
+                if tile_denom > 0 && keys.len > 1 {
+                    kpos = (ti * (keys.len - 1)) / tile_denom
+                }
+                ent := vs.samples[keys[kpos]]
+                $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
+                    <-
+                }
+                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, 0, 0, 1, 60) >>> (err) {
+                    dec.close()
+                    <-
+                }
+                _ := dec.flush() >>> (err) {
+                    dec.close()
+                    <-
+                }
+                got := dec.pop_y_into(tmp_y, y_sz)
+                dec.close()
+                if got == y_sz {
+                    decoded += 1
+                    gx := (ti % c) * tw
+                    gy := (ti / c) * th
+                    for py in 0:th {
+                        sy := (py * vs.height) / th
+                        for px in 0:tw {
+                            if px == 0 || py == 0 {
+                                img.set_rgba_u8(gx + px, gy + py, u8(30), u8(41), u8(59), u8(255))
+                            } else {
+                                sx := (px * vs.width) / tw
+                                yv := ffi.read_u8(tmp_y, sy * vs.width + sx)
+                                img.set_rgba_u8(gx + px, gy + py, yv, yv, yv, u8(255))
+                            }
+                        }
+                    }
+                }
+            }
+            ffi.free(tmp_y)
+        }
+    } else {
+        close_map($&m)
+        >> errors.new("xum thumb: unsupported video codec " + media.codec_name(vs.codec))
+    }
+
+    close_map($&m)
+    if decoded == 0 {
+        >> errors.new("xum thumb: failed to decode any keyframes")
+    }
+    $out_bytes := hw.portable_img_save_rgba8(out_png + "", &img.pix, img.rect.dx(), img.rect.dy())
+    if out_bytes <= 0 {
+        encoded := png.encode_rgba8_string(&img) >>>
+        os.write(out_png + "", encoded + "") >>>
+        out_bytes = encoded.len
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << ThumbReport{
+        input_path: input_path + "",
+        output_path: out_png + "",
+        cols: c,
+        rows: r,
+        tile_w: tw,
+        tile_h: th,
+        width: sheet_w,
+        height: sheet_h,
+        tiles_decoded: decoded,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+fn heatmap_color(norm f64) imgcol.RGBA {
+    // Rich thermal/inferno-inspired perceptual error ramp:
+    // 0.00: deep navy (11, 16, 32) -> 0.25: cyan (14, 165, 233) -> 0.55: yellow (250, 204, 21) -> 1.00: bright red (239, 68, 68)
+    $t := norm
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    $r := 0.0
+    $g := 0.0
+    $b := 0.0
+    if t < 0.25 {
+        k := t / 0.25
+        r = 11.0 + (14.0 - 11.0) * k
+        g = 16.0 + (165.0 - 16.0) * k
+        b = 32.0 + (233.0 - 32.0) * k
+    } else if t < 0.60 {
+        k := (t - 0.25) / 0.35
+        r = 14.0 + (250.0 - 14.0) * k
+        g = 165.0 + (204.0 - 165.0) * k
+        b = 233.0 + (21.0 - 233.0) * k
+    } else {
+        k := (t - 0.60) / 0.40
+        r = 250.0 + (239.0 - 250.0) * k
+        g = 204.0 + (48.0 - 204.0) * k
+        b = 21.0 + (48.0 - 21.0) * k
+    }
+    << imgcol.rgba8(int(r + 0.5), int(g + 0.5), int(b + 0.5), 255)
+}
+
+pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, target_frame int, amp f64) DiffReport {
+    t0 := now_ns()
+    $gain := amp
+    if gain <= 0.0 { gain = 6.0 }
+
+    $rm := mmap.open(ref_path + "") >>>
+    $dm := mmap.open(dist_path + "") >>> (err) {
+        close_map($&rm)
+        >> errors.new(err.msg())
+    }
+    rinfo := detect.probe_mapping(&rm, ref_path + "") >>> (err) {
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new(err.msg())
+    }
+    dinfo := detect.probe_mapping(&dm, dist_path + "") >>> (err) {
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new(err.msg())
+    }
+
+    ridx := find_video_stream(&rinfo)
+    didx := find_video_stream(&dinfo)
+    if ridx < 0 || didx < 0 {
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new("xum diff: both inputs must contain a video stream")
+    }
+    rv := &rinfo.streams[ridx]
+    dv := &dinfo.streams[didx]
+    if rv.width != dv.width || rv.height != dv.height {
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new("xum diff: resolution mismatch (" + strconv.itoa(rv.width) + "x" + strconv.itoa(rv.height) +
+            " vs " + strconv.itoa(dv.width) + "x" + strconv.itoa(dv.height) + ")")
+    }
+
+    w := rv.width
+    h := rv.height
+    y_sz := w * h
+    $n_pairs := rv.samples.len
+    if dv.samples.len < n_pairs { n_pairs = dv.samples.len }
+    if n_pairs <= 0 {
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new("xum diff: inputs contain 0 video frames")
+    }
+
+    $scan_limit := n_pairs
+    if target_frame >= 0 {
+        if target_frame >= n_pairs {
+            close_map($&dm)
+            close_map($&rm)
+            >> errors.new("xum diff: --frame " + strconv.itoa(target_frame) + " exceeds frame count " + strconv.itoa(n_pairs))
+        }
+        scan_limit = target_frame + 1
+    } else if scan_limit > 240 {
+        scan_limit = 240
+    }
+
+    $rdec := hw.open_apple_decoder(rv.codec, w, h, &rv.extradata, rv.has_bframes) >>> (err) {
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new(err.msg())
+    }
+    $ddec := hw.open_apple_decoder(dv.codec, w, h, &dv.extradata, dv.has_bframes) >>> (err) {
+        rdec.close()
+        close_map($&dm)
+        close_map($&rm)
+        >> errors.new(err.msg())
+    }
+
+    $rts := 60000
+    if rv.timebase.is_valid() && rv.timebase.num == 1 && rv.timebase.den > 0 { rts = rv.timebase.den }
+    $dts := 60000
+    if dv.timebase.is_valid() && dv.timebase.num == 1 && dv.timebase.den > 0 { dts = dv.timebase.den }
+
+    $best_ref := []u8{}
+    $best_dist := []u8{}
+    $best_idx := 0
+    $best_mse := -1.0
+    $frame_i := 0
+    $r_fed := 0
+    $d_fed := 0
+    $r_flushed := false
+    $d_flushed := false
+
+    unsafe {
+        rbase := rm.raw_ptr()
+        dbase := dm.raw_ptr()
+        rbuf := ffi.malloc(y_sz)
+        dbuf := ffi.malloc(y_sz)
+
+        while frame_i < scan_limit {
+            while r_fed < n_pairs && !rdec.ready() {
+                ent := rv.samples[r_fed]
+                r_fed += 1
+                if ent.size > 0 {
+                    _ := rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) { <- }
+                }
+            }
+            if r_fed >= n_pairs && !r_flushed {
+                _ := rdec.flush() >>> (err) { <- }
+                r_flushed = true
+            }
+
+            while d_fed < n_pairs && !ddec.ready() {
+                ent := dv.samples[d_fed]
+                d_fed += 1
+                if ent.size > 0 {
+                    _ := ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts) >>> (err) { <- }
+                }
+            }
+            if d_fed >= n_pairs && !d_flushed {
+                _ := ddec.flush() >>> (err) { <- }
+                d_flushed = true
+            }
+
+            rn := rdec.pop_y_into(rbuf, y_sz)
+            dn := ddec.pop_y_into(dbuf, y_sz)
+            if rn != y_sz || dn != y_sz { <- }
+
+            // Compute fast frame MSE (stride-4 subsample when scanning for worst frame, exact on target)
+            $take := false
+            if target_frame >= 0 {
+                if frame_i == target_frame { take = true }
+            } else {
+                $sq := 0
+                $k := 0
+                while k < y_sz {
+                    diff := int(ffi.read_u8(rbuf, k)) - int(ffi.read_u8(dbuf, k))
+                    sq += diff * diff
+                    k += 4
+                }
+                mse := f64(sq) / f64(y_sz / 4)
+                if best_mse < 0.0 || mse > best_mse {
+                    best_mse = mse
+                    take = true
+                }
+            }
+
+            if take {
+                best_idx = frame_i
+                best_ref = []u8{}
+                best_dist = []u8{}
+                best_ref.reserve(y_sz)
+                best_dist.reserve(y_sz)
+                for b in 0:y_sz {
+                    best_ref.push(ffi.read_u8(rbuf, b))
+                    best_dist.push(ffi.read_u8(dbuf, b))
+                }
+                if target_frame >= 0 { <- }
+            }
+            frame_i += 1
+        }
+        ffi.free(dbuf)
+        ffi.free(rbuf)
+    }
+
+    ddec.close()
+    rdec.close()
+    close_map($&dm)
+    close_map($&rm)
+
+    if best_ref.len != y_sz {
+        >> errors.new("xum diff: failed to decode target frame pair")
+    }
+
+    fm := metrics.eval_y_slices(&best_ref, &best_dist, w, h, 4)
+    $abs_sum := 0
+    $max_err := 0
+    for i in 0:y_sz {
+        $d := int(best_ref[i]) - int(best_dist[i])
+        if d < 0 { d = 0 - d }
+        abs_sum += d
+        if d > max_err { max_err = d }
+    }
+    mean_err := f64(abs_sum) / f64(y_sz)
+
+    // Render 3-panel visual diff: [Reference | Distorted | Amplified Error Heatmap]
+    $pw := w
+    $ph := h
+    if pw > 640 && w > 0 {
+        pw = 640
+        ph = (h * 640) / w
+        if (ph & 1) == 1 { ph += 1 }
+    }
+    if pw < 2 { pw = 2 }
+    if ph < 2 { ph = 2 }
+    out_w := pw * 3
+    out_h := ph
+    $img := image.new_rgba8(image.rect(0, 0, out_w, out_h))
+    div_col := imgcol.rgba8(56, 189, 248, 255)
+
+    for py in 0:ph {
+        $sy := 0
+        if ph > 0 { sy = (py * h) / ph }
+        row_off := sy * w
+        for px in 0:pw {
+            $sx := 0
+            if pw > 0 { sx = (px * w) / pw }
+            ry := int(best_ref[row_off + sx])
+            dy := int(best_dist[row_off + sx])
+            $ad := ry - dy
+            if ad < 0 { ad = 0 - ad }
+            hm := heatmap_color((f64(ad) * gain) / 255.0)
+            img.set_rgba_u8(px, py, u8(ry), u8(ry), u8(ry), u8(255))
+            img.set_rgba_u8(pw + px, py, u8(dy), u8(dy), u8(dy), u8(255))
+            img.set_rgba(pw * 2 + px, py, hm)
+        }
+        // Crisp 2px vertical separators
+        img.set_rgba(pw - 1, py, div_col)
+        img.set_rgba(pw, py, div_col)
+        img.set_rgba(pw * 2 - 1, py, div_col)
+        img.set_rgba(pw * 2, py, div_col)
+    }
+
+    $out_bytes := hw.portable_img_save_rgba8(out_png + "", &img.pix, img.rect.dx(), img.rect.dy())
+    if out_bytes <= 0 {
+        encoded := png.encode_rgba8_string(&img) >>>
+        os.write(out_png + "", encoded + "") >>>
+        out_bytes = encoded.len
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << DiffReport{
+        ref_path: ref_path + "",
+        dist_path: dist_path + "",
+        output_path: out_png + "",
+        frame_index: best_idx,
+        psnr_db: fm.psnr,
+        ssim: fm.ssim,
+        mean_abs_err: mean_err,
+        max_abs_err: max_err,
+        amp: gain,
+        width: out_w,
+        height: out_h,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub struct SheetTileInfo {
+    pub index int
+    pub col int
+    pub row int
+    pub time_sec f64
+    pub label string
+}
+
+pub struct TimestampedSheetReport {
+    pub input_path string
+    pub output_path string
+    pub start_sec f64
+    pub end_sec f64
+    pub cols int
+    pub rows int
+    pub tile_w int
+    pub tile_h int
+    pub width int
+    pub height int
+    pub tiles []SheetTileInfo
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+fn pad2_sheet(n int) string {
+    if n < 10 {
+        << "0" + strconv.itoa(n)
+    }
+    << strconv.itoa(n)
+}
+
+fn format_tile_timestamp(t_sec f64) string {
+    $sec_val := t_sec
+    if sec_val < 0.0 {
+        sec_val = 0.0
+    }
+    tenths_total := int(sec_val * 10.0 + 0.5)
+    tenths := tenths_total % 10
+    total_sec := tenths_total / 10
+    sec := total_sec % 60
+    mins := total_sec / 60
+    << "[" + pad2_sheet(mins) + ":" + pad2_sheet(sec) + "." + strconv.itoa(tenths) + "]"
+}
+
+fn glyph_5x7_rows(ch int) []int {
+    // Supported: '0'..'9', ':', '.', '[', ']', ' '
+    if ch == 48 { << [14, 17, 19, 21, 25, 17, 14] } // '0'
+    if ch == 49 { << [4, 12, 4, 4, 4, 4, 14] }      // '1'
+    if ch == 50 { << [14, 17, 1, 6, 8, 16, 31] }    // '2'
+    if ch == 51 { << [30, 1, 1, 14, 1, 1, 30] }     // '3'
+    if ch == 52 { << [2, 6, 10, 18, 31, 2, 2] }     // '4'
+    if ch == 53 { << [31, 16, 30, 1, 1, 17, 14] }   // '5'
+    if ch == 54 { << [14, 16, 16, 30, 17, 17, 14] } // '6'
+    if ch == 55 { << [31, 1, 2, 4, 8, 8, 8] }       // '7'
+    if ch == 56 { << [14, 17, 17, 14, 17, 17, 14] } // '8'
+    if ch == 57 { << [14, 17, 17, 15, 1, 1, 14] }   // '9'
+    if ch == 58 { << [0, 4, 4, 0, 4, 4, 0] }        // ':'
+    if ch == 46 { << [0, 0, 0, 0, 0, 4, 4] }        // '.'
+    if ch == 91 { << [14, 8, 8, 8, 8, 8, 14] }      // '['
+    if ch == 93 { << [14, 2, 2, 2, 2, 2, 14] }      // ']'
+    << [0, 0, 0, 0, 0, 0, 0]                        // ' '
+}
+
+fn draw_timestamp_pill(img $&image.RGBA8, gx int, gy int, tw int, th int, label &string) {
+    if label.len == 0 || tw <= 12 || th <= 12 { << }
+    $scale := 1
+    if tw >= 240 && th >= 120 {
+        scale = 2
+    }
+    char_w := 5 * scale
+    char_adv := 6 * scale
+    glyph_h := 7 * scale
+    pad_x := 4 * scale
+    pad_y := 3 * scale
+
+    text_w := label.len * char_adv - scale
+    $box_w := text_w + pad_x * 2
+    $box_h := glyph_h + pad_y * 2
+    $margin_x := 4 * scale
+    $margin_y := 4 * scale
+    if margin_x + box_w >= tw {
+        margin_x = 2
+    }
+    if margin_y + box_h >= th {
+        margin_y = 2
+    }
+    if margin_x + box_w > tw {
+        box_w = tw - margin_x
+    }
+    if margin_y + box_h > th {
+        box_h = th - margin_y
+    }
+    if box_w <= 4 || box_h <= 4 { << }
+
+    x0 := gx + margin_x
+    y0 := gy + margin_y
+
+    // Dark semi-opaque pill box (alpha-blended slate over tile pixels, 1px rounded corners)
+    for dy in 0:box_h {
+        for dx in 0:box_w {
+            is_corner := (dx == 0 || dx == box_w - 1) && (dy == 0 || dy == box_h - 1)
+            if !is_corner {
+                px := x0 + dx
+                py := y0 + dy
+                bg := img.at_rgba(px, py)
+                is_border := dx == 0 || dx == box_w - 1 || dy == 0 || dy == box_h - 1
+                if is_border {
+                    nr := (bg.r * 95 + 56 * 160) / 255
+                    ng := (bg.g * 95 + 189 * 160) / 255
+                    nb := (bg.b * 95 + 248 * 160) / 255
+                    img.set_rgba_u8(px, py, u8(nr), u8(ng), u8(nb), u8(255))
+                } else {
+                    nr := (bg.r * 55 + 15 * 200) / 255
+                    ng := (bg.g * 55 + 23 * 200) / 255
+                    nb := (bg.b * 55 + 42 * 200) / 255
+                    img.set_rgba_u8(px, py, u8(nr), u8(ng), u8(nb), u8(255))
+                }
+            }
+        }
+    }
+
+    // Draw crisp 5x7 glyphs inside the pill
+    tx0 := x0 + pad_x
+    ty0 := y0 + pad_y
+    for ci in 0:label.len {
+        ch := label[ci] & 255
+        rows := glyph_5x7_rows(ch)
+        cx := tx0 + ci * char_adv
+        if cx + char_w > x0 + box_w - 1 { <- }
+        for ry in 0:7 {
+            mask := rows[ry]
+            for rx in 0:5 {
+                bit := (mask >> (4 - rx)) & 1
+                if bit != 0 {
+                    for sy in 0:scale {
+                        for sx in 0:scale {
+                            px := cx + rx * scale + sx
+                            py := ty0 + ry * scale + sy
+                            if px < x0 + box_w - 1 && py < y0 + box_h - 1 {
+                                img.set_rgba_u8(px, py, u8(248), u8(250), u8(252), u8(255))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn blit_rgb24_to_tile(img $&image.RGBA8, gx int, gy int, tw int, th int, rgb_ptr c_ptr) {
+    unsafe {
+        for py in 0:th {
+            for px in 0:tw {
+                if px == 0 || py == 0 {
+                    img.set_rgba_u8(gx + px, gy + py, u8(30), u8(41), u8(59), u8(255))
+                } else {
+                    off := (py * tw + px) * 3
+                    img.set_rgba_u8(gx + px, gy + py, ffi.read_u8(rgb_ptr, off), ffi.read_u8(rgb_ptr, off + 1), ffi.read_u8(rgb_ptr, off + 2), u8(255))
+                }
+            }
+        }
+    }
+}
+
+fn blit_rgb24_slice_to_tile(img $&image.RGBA8, gx int, gy int, tw int, th int, rgb &[]u8) {
+    if rgb.len < tw * th * 3 { << }
+    for py in 0:th {
+        for px in 0:tw {
+            if px == 0 || py == 0 {
+                img.set_rgba_u8(gx + px, gy + py, u8(30), u8(41), u8(59), u8(255))
+            } else {
+                off := (py * tw + px) * 3
+                img.set_rgba_u8(gx + px, gy + py, rgb[off], rgb[off + 1], rgb[off + 2], u8(255))
+            }
+        }
+    }
+}
+
+fn blit_y_to_tile(img $&image.RGBA8, gx int, gy int, tw int, th int, y_ptr c_ptr, src_w int, src_h int) {
+    if tw <= 0 || th <= 0 || src_w <= 0 || src_h <= 0 { << }
+    unsafe {
+        for py in 0:th {
+            sy := (py * src_h) / th
+            for px in 0:tw {
+                if px == 0 || py == 0 {
+                    img.set_rgba_u8(gx + px, gy + py, u8(30), u8(41), u8(59), u8(255))
+                } else {
+                    sx := (px * src_w) / tw
+                    yv := ffi.read_u8(y_ptr, sy * src_w + sx)
+                    img.set_rgba_u8(gx + px, gy + py, yv, yv, yv, u8(255))
+                }
+            }
+        }
+    }
+}
+
+fn compute_sample_times(vs &media.StreamInfo) []f64 {
+    n := vs.samples.len
+    $times := []f64{}
+    times.reserve(n)
+    if n == 0 { << times }
+
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $tb_sec := 0.0
+    if vs.timebase.is_valid() {
+        tb_sec = vs.timebase.to_f64()
+    }
+
+    if tb_sec > 0.0 {
+        $min_pts := vs.samples[0].pts
+        $max_pts := vs.samples[0].pts
+        $probe_n := n
+        if probe_n > 32 { probe_n = 32 }
+        for i in 1:probe_n {
+            p := vs.samples[i].pts
+            if p < min_pts { min_pts = p }
+            if p > max_pts { max_pts = p }
+        }
+        if n == 1 || max_pts > min_pts {
+            for i in 0:n {
+                $t := f64(vs.samples[i].pts - min_pts) * tb_sec
+                if t < 0.0 { t = 0.0 }
+                times.push(t)
+            }
+            << times
+        }
+    }
+
+    for i in 0:n {
+        times.push(f64(i) / fps_val)
+    }
+    << times
+}
+
+fn sort_indices_by_time(indices $&[]int, times &[]f64) {
+    n := indices.len
+    $i := 1
+    while i < n {
+        cur := indices[i]
+        cur_t := times[cur]
+        $j := i - 1
+        while j >= 0 && times[indices[j]] > cur_t {
+            j1 := j + 1
+            indices[j1] = indices[j]
+            j -= 1
+        }
+        jp := j + 1
+        indices[jp] = cur
+        i += 1
+    }
+}
+
+fn sort_f64_asc(vals $&[]f64) {
+    n := vals.len
+    $i := 1
+    while i < n {
+        cur := vals[i]
+        $j := i - 1
+        while j >= 0 && vals[j] > cur {
+            j1 := j + 1
+            vals[j1] = vals[j]
+            j -= 1
+        }
+        jp := j + 1
+        vals[jp] = cur
+        i += 1
+    }
+}
+
+fn find_preceding_keyframe(all_keys &[]int, sample_idx int) int {
+    $idr := 0
+    for ki in 0:all_keys.len {
+        k := all_keys[ki]
+        if k <= sample_idx { idr = k } else { <- }
+    }
+    << idr
+}
+
+fn mark_tile_drawn(
+    img $&image.RGBA8,
+    ti int,
+    c int,
+    tw int,
+    th int,
+    t_sec f64,
+    tile_ok $&[]bool,
+    tile_times $&[]f64,
+    tile_labels $&[]string
+) {
+    $col_i := 0
+    $row_i := 0
+    if c > 0 {
+        col_i = ti % c
+        row_i = ti / c
+    }
+    gx := col_i * tw
+    gy := row_i * th
+    lbl := format_tile_timestamp(t_sec)
+    draw_timestamp_pill(img, gx, gy, tw, th, &lbl)
+    tile_ok[ti] = true
+    tile_times[ti] = t_sec
+    tile_labels[ti] = lbl
+}
+
+fn tile_origin_xy(ti int, c int, tw int, th int, out_gx $&int, out_gy $&int) {
+    $col_i := 0
+    $row_i := 0
+    if c > 0 {
+        col_i = ti % c
+        row_i = ti / c
+    }
+    *out_gx = col_i * tw
+    *out_gy = row_i * th
+}
+
+fn render_tile_sheet_samples(
+    m &mmap.Mapping,
+    vs &media.StreamInfo,
+    times &[]f64,
+    all_keys &[]int,
+    target_samples &[]int,
+    c int,
+    r int,
+    tw int,
+    th int,
+    out_png string,
+    input_path string,
+    eff_start f64,
+    eff_end f64,
+    t0 int
+) TimestampedSheetReport {
+    n_tiles := target_samples.len
+    if n_tiles <= 0 {
+        >> errors.new("xum watch: 0 target frames for timestamped sheet")
+    }
+    $eff_c := c
+    if eff_c <= 0 { eff_c = 1 }
+    $eff_r := r
+    if eff_r <= 0 { eff_r = 1 }
+
+    sheet_w := eff_c * tw
+    sheet_h := eff_r * th
+    $img := image.new_rgba8(image.rect(0, 0, sheet_w, sheet_h))
+    img.fill_rgba(u8(15), u8(23), u8(42), u8(255))
+
+    $tile_ok := []bool{}
+    $tile_times := []f64{}
+    $tile_labels := []string{}
+    tile_ok.reserve(n_tiles)
+    tile_times.reserve(n_tiles)
+    tile_labels.reserve(n_tiles)
+    for ti in 0:n_tiles {
+        tile_ok.push(false)
+        tile_times.push(0.0)
+        tile_labels.push("")
+    }
+
+    $all_targets_key := true
+    for ti in 0:n_tiles {
+        if !vs.samples[target_samples[ti]].is_key {
+            all_targets_key = false
+            <-
+        }
+    }
+
+    $decoded := 0
+    apple_ok := hw.apple_available()
+    port_ok := hw.portable_video_available()
+
+    if all_targets_key && apple_ok && (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC) {
+        unsafe {
+            base_ptr := m.raw_ptr()
+            rgb_buf := ffi.malloc(tw * th * 3)
+            for ti in 0:n_tiles {
+                sidx := target_samples[ti]
+                ent := vs.samples[sidx]
+                rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                   ffi.offset(base_ptr, ent.offset), ent.size,
+                                                   tw, th, rgb_buf)
+                if rc == 0 {
+                    decoded += 1
+                    $gx := 0
+                    $gy := 0
+                    tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                    blit_rgb24_to_tile($&img, gx, gy, tw, th, rgb_buf)
+                    mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                }
+            }
+            ffi.free(rgb_buf)
+        }
+    } else if all_targets_key && apple_ok && vs.codec == media.CODEC_AV1 {
+        y_sz := vs.width * vs.height
+        unsafe {
+            base_ptr := m.raw_ptr()
+            tmp_y := ffi.malloc(y_sz)
+            for ti in 0:n_tiles {
+                sidx := target_samples[ti]
+                ent := vs.samples[sidx]
+                $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
+                    <-
+                }
+                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, 0, 0, 1, 60) >>> (err) {
+                    dec.close()
+                    <-
+                }
+                _ := dec.flush() >>> (err) {
+                    dec.close()
+                    <-
+                }
+                got := dec.pop_y_into(tmp_y, y_sz)
+                dec.close()
+                if got == y_sz {
+                    decoded += 1
+                    $gx := 0
+                    $gy := 0
+                    tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                    blit_y_to_tile($&img, gx, gy, tw, th, tmp_y, vs.width, vs.height)
+                    mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                }
+            }
+            ffi.free(tmp_y)
+        }
+    } else {
+        is_apple_h26x := apple_ok && (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC)
+        is_apple_av1 := apple_ok && vs.codec == media.CODEC_AV1
+        if !is_apple_h26x && !is_apple_av1 && !port_ok {
+            >> errors.new("xum watch: no hardware or portable video decoder available for " + media.codec_name(vs.codec))
+        }
+
+        // Group target tiles by preceding IDR keyframe so each needed GOP is decoded once.
+        $tile_idr := []int{}
+        $unique_idrs := []int{}
+        tile_idr.reserve(n_tiles)
+        for ti in 0:n_tiles {
+            idr := find_preceding_keyframe(all_keys, target_samples[ti])
+            tile_idr.push(idr)
+            $seen := false
+            for ui in 0:unique_idrs.len {
+                if unique_idrs[ui] == idr {
+                    seen = true
+                    <-
+                }
+            }
+            if !seen { unique_idrs.push(idr) }
+        }
+
+        for ui in 0:unique_idrs.len {
+            idr := unique_idrs[ui]
+            $g_tiles := []int{}
+            $max_target := -1
+            for ti in 0:n_tiles {
+                if tile_idr[ti] == idr {
+                    g_tiles.push(ti)
+                    s := target_samples[ti]
+                    if s > max_target { max_target = s }
+                }
+            }
+            if g_tiles.len == 0 { -> }
+
+            if is_apple_h26x && max_target == idr && vs.samples[idr].is_key {
+                unsafe {
+                    base_ptr := m.raw_ptr()
+                    rgb_buf := ffi.malloc(tw * th * 3)
+                    ent := vs.samples[idr]
+                    rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                       ffi.offset(base_ptr, ent.offset), ent.size,
+                                                       tw, th, rgb_buf)
+                    if rc == 0 {
+                        for gi in 0:g_tiles.len {
+                            ti := g_tiles[gi]
+                            if !tile_ok[ti] {
+                                decoded += 1
+                                $gx := 0
+                                $gy := 0
+                                tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                blit_rgb24_to_tile($&img, gx, gy, tw, th, rgb_buf)
+                                mark_tile_drawn($&img, ti, eff_c, tw, th, times[idr], $&tile_ok, $&tile_times, $&tile_labels)
+                            }
+                        }
+                    }
+                    ffi.free(rgb_buf)
+                }
+                ->
+            }
+
+            $feed_end := max_target + 1
+            if vs.has_bframes && feed_end + 6 <= vs.samples.len {
+                feed_end = feed_end + 6
+            } else if vs.has_bframes {
+                feed_end = vs.samples.len
+            }
+            if feed_end > vs.samples.len { feed_end = vs.samples.len }
+
+            $pres_order := []int{}
+            for si in idr:feed_end { pres_order.push(si) }
+            sort_indices_by_time($&pres_order, times)
+
+            $g_ranks := []int{}
+            g_ranks.reserve(g_tiles.len)
+            for gi in 0:g_tiles.len {
+                want_s := target_samples[g_tiles[gi]]
+                $rank := 0
+                for pi in 0:pres_order.len {
+                    if pres_order[pi] == want_s {
+                        rank = pi
+                        <-
+                    }
+                }
+                g_ranks.push(rank)
+            }
+
+            if is_apple_h26x {
+                $ts := 90000
+                if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+                rgb_sz := tw * th * 3
+                $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, tw, th) >>>
+
+                unsafe {
+                    base_ptr := m.raw_ptr()
+                    rgb_buf := ffi.malloc(rgb_sz)
+                    $fed := idr
+                    $flushed := false
+                    $pop_rank := 0
+                    for p in 0:6 {
+                        if fed < feed_end {
+                            ent := vs.samples[fed]
+                            fed += 1
+                            if ent.size > 0 {
+                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                            }
+                        }
+                    }
+                    while pop_rank < pres_order.len {
+                        if fed < feed_end {
+                            ent := vs.samples[fed]
+                            fed += 1
+                            if ent.size > 0 {
+                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                            }
+                        } else if !flushed {
+                            flushed = true
+                            _ := dec.flush()
+                        }
+                        got := dec.pop_y_into(rgb_buf, rgb_sz)
+                        if got < rgb_sz { <- }
+                        for gi in 0:g_tiles.len {
+                            ti := g_tiles[gi]
+                            if !tile_ok[ti] && g_ranks[gi] == pop_rank {
+                                decoded += 1
+                                $gx := 0
+                                $gy := 0
+                                tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                blit_rgb24_to_tile($&img, gx, gy, tw, th, rgb_buf)
+                                sidx := target_samples[ti]
+                                mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                            }
+                        }
+                        pop_rank += 1
+                    }
+                    ffi.free(rgb_buf)
+                }
+                dec.close()
+            } else if is_apple_av1 {
+                $ts := 90000
+                if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+                y_sz := vs.width * vs.height
+                $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>>
+
+                unsafe {
+                    base_ptr := m.raw_ptr()
+                    tmp_y := ffi.malloc(y_sz)
+                    $fed := idr
+                    $flushed := false
+                    $pop_rank := 0
+                    while pop_rank < pres_order.len {
+                        if fed < feed_end {
+                            ent := vs.samples[fed]
+                            fed += 1
+                            if ent.size > 0 {
+                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                            }
+                        } else if !flushed {
+                            flushed = true
+                            _ := dec.flush()
+                        }
+                        got := dec.pop_y_into(tmp_y, y_sz)
+                        if got < y_sz { <- }
+                        for gi in 0:g_tiles.len {
+                            ti := g_tiles[gi]
+                            if !tile_ok[ti] && g_ranks[gi] == pop_rank {
+                                decoded += 1
+                                $gx := 0
+                                $gy := 0
+                                tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                blit_y_to_tile($&img, gx, gy, tw, th, tmp_y, vs.width, vs.height)
+                                sidx := target_samples[ti]
+                                mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                            }
+                        }
+                        pop_rank += 1
+                    }
+                    ffi.free(tmp_y)
+                }
+                dec.close()
+            } else {
+                $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, tw, th) >>>
+                $rgb := []u8{}
+                $dec_pts := 0
+                $pop_rank := 0
+                unsafe {
+                    base_ptr := m.raw_ptr()
+                    for si in idr:feed_end {
+                        ent := vs.samples[si]
+                        if ent.size > 0 {
+                            _ := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                        }
+                        while pdec.ready() > 0 {
+                            prc := pdec.pop_rgb24($&rgb, $&dec_pts)
+                            if prc <= 0 { <- }
+                            for gi in 0:g_tiles.len {
+                                ti := g_tiles[gi]
+                                if !tile_ok[ti] && g_ranks[gi] == pop_rank {
+                                    decoded += 1
+                                    $gx := 0
+                                    $gy := 0
+                                    tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                    blit_rgb24_slice_to_tile($&img, gx, gy, tw, th, &rgb)
+                                    sidx := target_samples[ti]
+                                    mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                                }
+                            }
+                            pop_rank += 1
+                        }
+                    }
+                    _ := pdec.flush()
+                    while pdec.ready() > 0 {
+                        prc := pdec.pop_rgb24($&rgb, $&dec_pts)
+                        if prc <= 0 { <- }
+                        for gi in 0:g_tiles.len {
+                            ti := g_tiles[gi]
+                            if !tile_ok[ti] && g_ranks[gi] == pop_rank {
+                                decoded += 1
+                                $gx := 0
+                                $gy := 0
+                                tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                blit_rgb24_slice_to_tile($&img, gx, gy, tw, th, &rgb)
+                                sidx := target_samples[ti]
+                                mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                            }
+                        }
+                        pop_rank += 1
+                    }
+                }
+                pdec.close()
+            }
+        }
+    }
+
+    if decoded == 0 {
+        >> errors.new("xum watch: failed to decode any frames for timestamped sheet")
+    }
+
+    $tiles := []SheetTileInfo{}
+    for ti in 0:n_tiles {
+        if tile_ok[ti] {
+            $col_i := 0
+            $row_i := 0
+            if eff_c > 0 {
+                col_i = ti % eff_c
+                row_i = ti / eff_c
+            }
+            tiles.push(SheetTileInfo{
+                index: ti,
+                col: col_i,
+                row: row_i,
+                time_sec: tile_times[ti],
+                label: tile_labels[ti] + ""
+            })
+        }
+    }
+
+    $out_bytes := hw.portable_img_save_rgba8(out_png + "", &img.pix, img.rect.dx(), img.rect.dy())
+    if out_bytes <= 0 {
+        encoded := png.encode_rgba8_string(&img) >>>
+        os.write(out_png + "", encoded + "") >>>
+        out_bytes = encoded.len
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << TimestampedSheetReport{
+        input_path: input_path + "",
+        output_path: out_png + "",
+        start_sec: eff_start,
+        end_sec: eff_end,
+        cols: eff_c,
+        rows: eff_r,
+        tile_w: tw,
+        tile_h: th,
+        width: sheet_w,
+        height: sheet_h,
+        tiles: tiles,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+fn compute_stream_duration_sec(info &media.ContainerInfo, vs &media.StreamInfo, times &[]f64) f64 {
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $dur := 0.0
+    if vs.duration_ms > 0 {
+        dur = f64(vs.duration_ms) / 1000.0
+    } else if info.duration_ms > 0 {
+        dur = f64(info.duration_ms) / 1000.0
+    }
+    if dur <= 0.0 {
+        $max_t := 0.0
+        for i in 0:times.len {
+            if times[i] > max_t { max_t = times[i] }
+        }
+        dur = max_t + (1.0 / fps_val)
+    }
+    << dur
+}
+
+fn find_nearest_sample_index(times &[]f64, target_t f64) int {
+    $best_idx := 0
+    $best_dist := 1e18
+    for si in 0:times.len {
+        $d := times[si] - target_t
+        if d < 0.0 { d = 0.0 - d }
+        if d < best_dist {
+            best_dist = d
+            best_idx = si
+        }
+    }
+    << best_idx
+}
+
+pub fn generate_timestamped_sheet_at_times(input_path string, out_png string, times_sec &[]f64, cols int, tile_w int) TimestampedSheetReport {
+    t0 := now_ns()
+    if times_sec.len == 0 {
+        >> errors.new("xum watch: times_sec must not be empty")
+    }
+    $c := cols
+    $tw := tile_w
+    if c <= 0 { c = 4 }
+    if tw <= 0 { tw = 320 }
+
+    $m := mmap.open(input_path + "") >>>
+    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_stream(&info)
+    if vidx < 0 {
+        close_map($&m)
+        >> errors.new("xum watch: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 {
+        close_map($&m)
+        >> errors.new("xum watch: invalid source dimensions or 0 samples")
+    }
+
+    $th := (tw * vs.height) / vs.width
+    if (th & 1) == 1 { th += 1 }
+    if th < 16 { th = 16 }
+
+    times := compute_sample_times(vs)
+    dur := compute_stream_duration_sec(&info, vs, &times)
+
+    $all_keys := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key { all_keys.push(i) }
+    }
+    if all_keys.len == 0 { all_keys.push(0) }
+
+    $sorted_times := []f64{}
+    sorted_times.reserve(times_sec.len)
+    for i in 0:times_sec.len {
+        $t := times_sec[i]
+        if t < 0.0 { t = 0.0 }
+        if dur > 0.0 && t > dur { t = dur }
+        sorted_times.push(t)
+    }
+    sort_f64_asc($&sorted_times)
+
+    n := sorted_times.len
+    $r := (n + c - 1) / c
+    if r <= 0 { r = 1 }
+    eff_start := sorted_times[0]
+    eff_end := sorted_times[n - 1]
+
+    $target_samples := []int{}
+    target_samples.reserve(n)
+    for i in 0:n {
+        target_samples.push(find_nearest_sample_index(&times, sorted_times[i]))
+    }
+
+    rep := render_tile_sheet_samples(&m, vs, &times, &all_keys, &target_samples, c, r, tw, th, out_png + "", input_path + "", eff_start, eff_end, t0) >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    close_map($&m)
+    << rep
+}
+
+pub fn generate_timestamped_sheet(input_path string, out_png string, start_sec f64, end_sec f64, cols int, rows int, tile_w int) TimestampedSheetReport {
+    t0 := now_ns()
+    $c := cols
+    $r := rows
+    $tw := tile_w
+    if c <= 0 { c = 4 }
+    if r <= 0 { r = 3 }
+    if tw <= 0 { tw = 320 }
+
+    $m := mmap.open(input_path + "") >>>
+    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_stream(&info)
+    if vidx < 0 {
+        close_map($&m)
+        >> errors.new("xum watch: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 {
+        close_map($&m)
+        >> errors.new("xum watch: invalid source dimensions or 0 samples")
+    }
+
+    $th := (tw * vs.height) / vs.width
+    if (th & 1) == 1 { th += 1 }
+    if th < 16 { th = 16 }
+
+    times := compute_sample_times(vs)
+    dur := compute_stream_duration_sec(&info, vs, &times)
+
+    $eff_start := start_sec
+    if eff_start < 0.0 { eff_start = 0.0 }
+    if eff_start > dur { eff_start = dur }
+    $eff_end := end_sec
+    if eff_end <= 0.0 || eff_end > dur { eff_end = dur }
+    if eff_end < eff_start { eff_end = eff_start }
+
+    // Collect keyframes in [eff_start, eff_end] (and all keyframes as fallback)
+    $all_keys := []int{}
+    $range_keys := []int{}
+    for i in 0:vs.samples.len {
+        if vs.samples[i].is_key {
+            all_keys.push(i)
+            t := times[i]
+            if t >= eff_start - 0.001 && t <= eff_end + 0.001 {
+                range_keys.push(i)
+            }
+        }
+    }
+    if all_keys.len == 0 { all_keys.push(0) }
+
+    n_tiles := c * r
+    $target_samples := []int{}
+    target_samples.reserve(n_tiles)
+
+    use_keyframes_only := range_keys.len > 1
+    for ti in 0:n_tiles {
+        $target_t := eff_start
+        if n_tiles > 1 && eff_end > eff_start {
+            target_t = eff_start + (f64(ti) * (eff_end - eff_start)) / f64(n_tiles - 1)
+        }
+        $best_idx := 0
+        $best_dist := 1e18
+        if use_keyframes_only {
+            for ki in 0:range_keys.len {
+                si := range_keys[ki]
+                $d := times[si] - target_t
+                if d < 0.0 { d = 0.0 - d }
+                if d < best_dist {
+                    best_dist = d
+                    best_idx = si
+                }
+            }
+        } else {
+            // Zoomed into a tight range with 0 or 1 keyframes: pick nearest samples inside [eff_start, eff_end]
+            $found_in_range := false
+            for si in 0:vs.samples.len {
+                t := times[si]
+                if t >= eff_start - 0.001 && t <= eff_end + 0.001 {
+                    $d := t - target_t
+                    if d < 0.0 { d = 0.0 - d }
+                    if !found_in_range || d < best_dist {
+                        best_dist = d
+                        best_idx = si
+                        found_in_range = true
+                    }
+                }
+            }
+            if !found_in_range {
+                best_idx = find_nearest_sample_index(&times, target_t)
+            }
+        }
+        target_samples.push(best_idx)
+    }
+
+    rep := render_tile_sheet_samples(&m, vs, &times, &all_keys, &target_samples, c, r, tw, th, out_png + "", input_path + "", eff_start, eff_end, t0) >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    close_map($&m)
+    << rep
+}

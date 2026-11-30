@@ -1,0 +1,1702 @@
+@"github.com/xulang-org/xum/dsp/transcribe"
+
+#encoding/json
+#errors
+#io
+#os
+#os/exec
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+wav #"github.com/xulang-org/xum/format/wav"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+captions #"github.com/xulang-org/xum/graph/captions"
+audio #"github.com/xulang-org/xum/codec/audio"
+
+// 100% Local Offline Speech-to-Text (ASR) & Word-Level Transcript Engine (`xum transcribe` v3.9):
+//   - Pure-Xu zero-FFmpeg audio extraction via dsp/loudness + format/wav (mono 16 kHz PCM16)
+//   - Cross-platform (macOS + Linux + Windows) direct os/exec Whisper CLI invocation (no /bin/sh)
+//   - Word-level timestamps + EN/ZH filler-word tagging (`is_filler_word`)
+//   - Round-trippable JSON, SRT, and WebVTT export + loader (`load_transcript_file`)
+//   - Optional one-command zero-copy CoreText karaoke caption burn via graph/captions (`--burn`)
+
+pub struct TranscriptWord {
+    pub word string
+    pub start_sec f64
+    pub end_sec f64
+    pub prob f64
+    pub is_filler bool
+}
+
+pub struct TranscriptSegment {
+    pub id int
+    pub start_sec f64
+    pub end_sec f64
+    pub text string
+    pub words []TranscriptWord
+}
+
+pub struct TranscribeOptions {
+    pub input_path string
+    pub model string          // "tiny" | "base" | "small" | "large-v3" (default "tiny")
+    pub language string       // "" (auto) | "en" | "zh" | ...
+    pub engine string         // "auto" | "whisper-cli" | "faster-whisper" | "whisper" | "mlx"
+    pub srt_out string
+    pub vtt_out string
+    pub json_out string
+    pub burn_out string       // optional: burn karaoke captions onto input video via graph/captions!
+    pub burn_theme string     // default "viral"
+}
+
+pub struct TranscribeReport {
+    pub input_path string
+    pub engine string
+    pub model string
+    pub language string
+    pub duration_sec f64
+    pub text string
+    pub segments []TranscriptSegment
+    pub words_count int
+    pub fillers_count int
+    pub srt_path string
+    pub vtt_path string
+    pub json_path string
+    pub burn_path string
+    pub elapsed_ms f64
+}
+
+pub fn default_transcribe_options() TranscribeOptions {
+    << TranscribeOptions{
+        input_path: "",
+        model: "tiny",
+        language: "",
+        engine: "auto",
+        srt_out: "",
+        vtt_out: "",
+        json_out: "",
+        burn_out: "",
+        burn_theme: "viral"
+    }
+}
+
+fn file_exists_non_dir(path string) bool {
+    if path.len == 0 { << false }
+    info := os.stat(path + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << !info.is_dir
+}
+
+fn get_path_env() string {
+    $p := os.getenv("PATH")
+    if p.len == 0 && platform.is_windows() {
+        p = os.getenv("Path")
+    }
+    << p
+}
+
+fn find_exe_in_path(exe_base string) string {
+    path_env := get_path_env()
+    if path_env.len == 0 { << "" }
+    exe := platform.exe_name(exe_base + "")
+    sep := platform.path_list_sep()
+    dirs := strings.split(&path_env, sep)
+    for i in 0:dirs.len {
+        raw_d := dirs[i] + ""
+        $d := strings.trim_space(&raw_d)
+        if d.len >= 2 && (d[0] & 255) == 34 && (d[d.len - 1] & 255) == 34 {
+            d = d[1:d.len - 1] + ""
+        }
+        if d.len == 0 { -> }
+        cand := platform.join_path(d + "", exe + "")
+        if file_exists_non_dir(cand + "") {
+            << cand
+        }
+    }
+    << ""
+}
+
+fn find_in_python_scripts_root(py_root string, exe string) string {
+    if py_root.len == 0 || !os.is_dir(py_root + "") { << "" }
+    ents := os.entries(py_root + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    for i in 0:ents.len {
+        if !ents[i].is_dir { -> }
+        sub := platform.join_path(py_root + "", ents[i].name + "")
+        scripts := platform.join_path(sub + "", "Scripts")
+        cand := platform.join_path(scripts + "", exe + "")
+        if file_exists_non_dir(cand + "") {
+            << cand
+        }
+    }
+    << ""
+}
+
+fn find_openai_whisper_bin() string {
+    // 1. Prefer standard `whisper` (whisper.exe on Windows) in PATH
+    p_whisper := find_exe_in_path("whisper")
+    if p_whisper.len > 0 { << p_whisper }
+
+    // 2. OS-specific standard install locations for `whisper`
+    home := os.home_dir()
+    if platform.is_macos() {
+        if file_exists_non_dir("/opt/homebrew/bin/whisper") {
+            << "/opt/homebrew/bin/whisper"
+        }
+        if file_exists_non_dir("/usr/local/bin/whisper") {
+            << "/usr/local/bin/whisper"
+        }
+        if home.len > 0 {
+            u := platform.join_path(platform.join_path(platform.join_path(home + "", ".local"), "bin"), "whisper")
+            if file_exists_non_dir(u + "") { << u }
+        }
+    } else if platform.is_linux() {
+        if file_exists_non_dir("/usr/local/bin/whisper") {
+            << "/usr/local/bin/whisper"
+        }
+        if file_exists_non_dir("/usr/bin/whisper") {
+            << "/usr/bin/whisper"
+        }
+        if home.len > 0 {
+            u := platform.join_path(platform.join_path(platform.join_path(home + "", ".local"), "bin"), "whisper")
+            if file_exists_non_dir(u + "") { << u }
+        }
+    } else if platform.is_windows() {
+        w_exe := platform.exe_name("whisper")
+        local_app := os.getenv("LOCALAPPDATA")
+        if local_app.len > 0 {
+            c1 := find_in_python_scripts_root(platform.join_path(platform.join_path(local_app + "", "Programs"), "Python"), w_exe + "")
+            if c1.len > 0 { << c1 }
+        }
+        if home.len > 0 {
+            h_py := platform.join_path(platform.join_path(platform.join_path(platform.join_path(home + "", "AppData"), "Local"), "Programs"), "Python")
+            c2 := find_in_python_scripts_root(h_py, w_exe + "")
+            if c2.len > 0 { << c2 }
+            h_roam := platform.join_path(platform.join_path(platform.join_path(home + "", "AppData"), "Roaming"), "Python")
+            c3 := find_in_python_scripts_root(h_roam, w_exe + "")
+            if c3.len > 0 { << c3 }
+            h_loc := platform.join_path(platform.join_path(platform.join_path(home + "", ".local"), "bin"), w_exe + "")
+            if file_exists_non_dir(h_loc + "") { << h_loc }
+        }
+        roam_app := os.getenv("APPDATA")
+        if roam_app.len > 0 {
+            c4 := find_in_python_scripts_root(platform.join_path(roam_app + "", "Python"), w_exe + "")
+            if c4.len > 0 { << c4 }
+        }
+    }
+    << ""
+}
+
+fn find_mlx_whisper_bin() string {
+    p_mlx := find_exe_in_path("mlx_whisper")
+    if p_mlx.len > 0 { << p_mlx }
+    if platform.is_macos() {
+        if file_exists_non_dir("/opt/homebrew/bin/mlx_whisper") {
+            << "/opt/homebrew/bin/mlx_whisper"
+        }
+        if file_exists_non_dir("/usr/local/bin/mlx_whisper") {
+            << "/usr/local/bin/mlx_whisper"
+        }
+        if file_exists_non_dir("/opt/anaconda3/bin/mlx_whisper") {
+            << "/opt/anaconda3/bin/mlx_whisper"
+        }
+    }
+    << ""
+}
+
+fn find_whisper_bin() string {
+    env_bin := os.getenv("XUM_WHISPER_BIN")
+    if env_bin.len > 0 && file_exists_non_dir(env_bin + "") {
+        << env_bin
+    }
+    p_w := find_openai_whisper_bin()
+    if p_w.len > 0 { << p_w }
+    << find_mlx_whisper_bin()
+}
+
+fn find_whisper_cli_bin() string {
+    env_bin := os.getenv("XUM_WHISPER_CLI_BIN")
+    if env_bin.len > 0 && file_exists_non_dir(env_bin + "") {
+        << env_bin
+    }
+    p1 := find_exe_in_path("whisper-cli")
+    if p1.len > 0 { << p1 }
+    p2 := find_exe_in_path("whisper-cpp")
+    if p2.len > 0 { << p2 }
+    if platform.is_macos() {
+        if file_exists_non_dir("/opt/homebrew/bin/whisper-cli") { << "/opt/homebrew/bin/whisper-cli" }
+        if file_exists_non_dir("/opt/homebrew/bin/whisper-cpp") { << "/opt/homebrew/bin/whisper-cpp" }
+        if file_exists_non_dir("/usr/local/bin/whisper-cli") { << "/usr/local/bin/whisper-cli" }
+        if file_exists_non_dir("/usr/local/bin/whisper-cpp") { << "/usr/local/bin/whisper-cpp" }
+    } else if platform.is_linux() {
+        if file_exists_non_dir("/usr/local/bin/whisper-cli") { << "/usr/local/bin/whisper-cli" }
+        if file_exists_non_dir("/usr/local/bin/whisper-cpp") { << "/usr/local/bin/whisper-cpp" }
+        if file_exists_non_dir("/usr/bin/whisper-cli") { << "/usr/bin/whisper-cli" }
+        if file_exists_non_dir("/usr/bin/whisper-cpp") { << "/usr/bin/whisper-cpp" }
+    }
+    << ""
+}
+
+fn find_ggml_model_file(model string) string {
+    env_m := os.getenv("XUM_WHISPER_MODEL")
+    if env_m.len > 0 && file_exists_non_dir(env_m + "") {
+        << env_m
+    }
+    if model.len > 0 && file_exists_non_dir(model + "") {
+        << model + ""
+    }
+    home := os.home_dir()
+    if home.len > 0 && model.len > 0 {
+        w_dir := platform.join_path(platform.join_path(home + "", ".cache"), "whisper")
+        cand := platform.join_path(w_dir, "ggml-" + model + ".bin")
+        if file_exists_non_dir(cand + "") { << cand }
+    }
+    << ""
+}
+
+fn find_python_bin() string {
+    env_py := os.getenv("XUM_PYTHON_BIN")
+    if env_py.len > 0 && file_exists_non_dir(env_py + "") {
+        << env_py
+    }
+    p_py := find_exe_in_path("python3")
+    if p_py.len > 0 { << p_py }
+    if file_exists_non_dir("/opt/anaconda3/bin/python3") { << "/opt/anaconda3/bin/python3" }
+    if file_exists_non_dir("/opt/homebrew/bin/python3") { << "/opt/homebrew/bin/python3" }
+    if file_exists_non_dir("/usr/bin/python3") { << "/usr/bin/python3" }
+    << ""
+}
+
+fn has_unix_faster_whisper_pkg(lib_dir string) bool {
+    if !os.is_dir(lib_dir + "") { << false }
+    ents := os.entries(lib_dir + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    for i in 0:ents.len {
+        if !ents[i].is_dir { -> }
+        nm := ents[i].name + ""
+        if strings.has_prefix(&nm, "python") {
+            sp := platform.join_path(platform.join_path(platform.join_path(lib_dir + "", nm + ""), "site-packages"), "faster_whisper")
+            if os.is_dir(sp + "") { << true }
+        }
+    }
+    << false
+}
+
+fn faster_whisper_pkg_exists(py_bin &string) bool {
+    if py_bin.len == 0 { << false }
+    bin_dir := platform.dir_of(py_bin)
+    prefix := platform.dir_of(&bin_dir)
+    lib_dir := platform.join_path(prefix + "", "lib")
+    if has_unix_faster_whisper_pkg(lib_dir + "") { << true }
+    win_sp := platform.join_path(platform.join_path(platform.join_path(prefix + "", "Lib"), "site-packages"), "faster_whisper")
+    if os.is_dir(win_sp + "") { << true }
+    << false
+}
+
+fn find_faster_whisper_python_bin() string {
+    $cands := []string{}
+    env_py := os.getenv("XUM_PYTHON_BIN")
+    if env_py.len > 0 && file_exists_non_dir(env_py + "") { cands.push(env_py) }
+    p_py := find_exe_in_path("python3")
+    if p_py.len > 0 { cands.push(p_py) }
+    if file_exists_non_dir("/opt/anaconda3/bin/python3") { cands.push("/opt/anaconda3/bin/python3") }
+    if file_exists_non_dir("/opt/homebrew/bin/python3") { cands.push("/opt/homebrew/bin/python3") }
+    if file_exists_non_dir("/usr/bin/python3") { cands.push("/usr/bin/python3") }
+    for i in 0:cands.len {
+        c := cands[i] + ""
+        if faster_whisper_pkg_exists(&c) { << c }
+    }
+    << ""
+}
+
+fn find_faster_whisper_any_cached() bool {
+    home := os.home_dir()
+    if home.len == 0 { << false }
+    hub := platform.join_path(platform.join_path(platform.join_path(home + "", ".cache"), "huggingface"), "hub")
+    if !os.is_dir(hub + "") { << false }
+    ents := os.entries(hub + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    for i in 0:ents.len {
+        if !ents[i].is_dir { -> }
+        nm := ents[i].name + ""
+        if strings.has_prefix(&nm, "models--Systran--faster-whisper-") {
+            << true
+        }
+    }
+    << false
+}
+
+fn find_faster_whisper_model_arg(model string) string {
+    env_m := os.getenv("XUM_FASTER_WHISPER_MODEL")
+    if env_m.len > 0 && (os.is_dir(env_m + "") || file_exists_non_dir(env_m + "")) {
+        << env_m
+    }
+    if model.len > 0 && os.is_dir(model + "") {
+        << model + ""
+    }
+    home := os.home_dir()
+    if home.len > 0 && model.len > 0 {
+        hub := platform.join_path(platform.join_path(platform.join_path(home + "", ".cache"), "huggingface"), "hub")
+        repo_dir := platform.join_path(hub, "models--Systran--faster-whisper-" + model)
+        if os.is_dir(repo_dir + "") {
+            << model + ""
+        }
+    }
+    << ""
+}
+
+fn faster_whisper_available() bool {
+    if find_faster_whisper_python_bin().len > 0 { << true }
+    << find_python_bin().len > 0 && find_faster_whisper_any_cached()
+}
+
+fn is_mlx_whisper_bin(bin_path &string) bool {
+    $start := 0
+    for i in 0:bin_path.len {
+        c := bin_path[i] & 255
+        if c == 47 || c == 92 { start = i + 1 }
+    }
+    base := bin_path[start:bin_path.len] + ""
+    low := strings.to_lower(&base)
+    << strings.contains(&low, "mlx_whisper")
+}
+
+fn build_whisper_cmd(whisper_bin string, args &[]string) exec.Cmd {
+    if platform.is_macos() {
+        cur_path := os.getenv("PATH")
+        if !strings.contains(&cur_path, "/opt/homebrew/bin") && os.is_dir("/opt/homebrew/bin") && file_exists_non_dir("/usr/bin/env") {
+            $env_path := "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            if cur_path.len > 0 {
+                env_path = cur_path + ":/opt/homebrew/bin:/usr/local/bin"
+            }
+            $ecmd := exec.command("/usr/bin/env", "PATH=" + env_path, whisper_bin + "")
+            for ai in 0:args.len {
+                ecmd.args.push(args[ai] + "")
+            }
+            << ecmd
+        }
+    }
+    $cmd := exec.command(whisper_bin + "")
+    for ai in 0:args.len {
+        cmd.args.push(args[ai] + "")
+    }
+    << cmd
+}
+
+pub fn transcribe_available() bool {
+    << find_whisper_cli_bin().len > 0 || faster_whisper_available() || find_whisper_bin().len > 0
+}
+
+pub fn transcribe_backends_json() string {
+    has_native := audio.whisper_native_available()
+    native_info := audio.whisper_system_info()
+    has_cli := find_whisper_cli_bin().len > 0
+    has_fw := faster_whisper_available()
+    has_whisper := find_openai_whisper_bin().len > 0
+    has_mlx := find_mlx_whisper_bin().len > 0
+    $pref := "none"
+    if has_cli { pref = "whisper-cli" }
+    else if has_fw { pref = "faster-whisper" }
+    else if has_whisper { pref = "whisper" }
+    else if has_mlx { pref = "mlx_whisper" }
+
+    $out := io.buffer()
+    _ := out.write_str("{\"whisper_native\":")
+    if has_native { _ := out.write_str("true") } else { _ := out.write_str("false") }
+    _ := out.write_str(",\"whisper_native_info\":")
+    _ := out.write_str(json.quote(&native_info))
+    _ := out.write_str(",\"whisper_cli\":")
+    if has_cli { _ := out.write_str("true") } else { _ := out.write_str("false") }
+    _ := out.write_str(",\"faster_whisper\":")
+    if has_fw { _ := out.write_str("true") } else { _ := out.write_str("false") }
+    _ := out.write_str(",\"whisper\":")
+    if has_whisper { _ := out.write_str("true") } else { _ := out.write_str("false") }
+    _ := out.write_str(",\"mlx_whisper\":")
+    if has_mlx { _ := out.write_str("true") } else { _ := out.write_str("false") }
+    _ := out.write_str(",\"preferred\":")
+    _ := out.write_str(json.quote(&pref))
+    _ := out.write_str("}")
+    << out.bytes()
+}
+
+fn cleanup_tmp_dir(path string) {
+    if path.len == 0 { << }
+    _ := os.remove_all(path + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn compact_tail(raw &string, max_chars int) string {
+    trimmed := strings.trim_space(raw)
+    if trimmed.len == 0 { << "" }
+    $start := 0
+    if trimmed.len > max_chars {
+        start = trimmed.len - max_chars
+    }
+    $out := io.buffer()
+    for i in start:trimmed.len {
+        c := trimmed[i] & 255
+        if c == 10 || c == 13 || c == 9 {
+            _ := out.write_byte(32)
+        } else {
+            _ := out.write_byte(c)
+        }
+    }
+    << out.bytes()
+}
+
+fn utf8_char_len(b int) int {
+    if b < 0x80 { << 1 }
+    if (b & 0xE0) == 0xC0 { << 2 }
+    if (b & 0xF0) == 0xE0 { << 3 }
+    if (b & 0xF8) == 0xF0 { << 4 }
+    << 1
+}
+
+fn is_ascii_alnum(c int) bool {
+    if c >= 48 && c <= 57 { << true }
+    if c >= 65 && c <= 90 { << true }
+    if c >= 97 && c <= 122 { << true }
+    << false
+}
+
+fn is_trim_punct_char(ch &string) bool {
+    if ch.len == 0 { << true }
+    if ch.len == 1 {
+        c := ch[0] & 255
+        << !is_ascii_alnum(c)
+    }
+    s := ch + ""
+    if s == "，" || s == "。" || s == "、" || s == "！" || s == "？" ||
+       s == "：" || s == "；" || s == "（" || s == "）" || s == "【" ||
+       s == "】" || s == "《" || s == "》" || s == "「" || s == "」" ||
+       s == "『" || s == "』" || s == "　" || s == "…" || s == "—" ||
+       s == "–" || s == "“" || s == "”" || s == "‘" || s == "’" ||
+       s == "～" || s == "·" {
+        << true
+    }
+    if ch.len == 2 && (ch[0] & 255) == 0xC2 && (ch[1] & 255) == 0xA0 {
+        << true
+    }
+    << false
+}
+
+fn split_utf8_chars(s &string) []string {
+    $out := []string{}
+    $i := 0
+    while i < s.len {
+        cl := utf8_char_len(s[i] & 255)
+        $end := i + cl
+        if end > s.len { end = s.len }
+        out.push(s[i:end] + "")
+        i = end
+    }
+    << out
+}
+
+fn normalize_token_for_filler(word &string) string {
+    chars := split_utf8_chars(word)
+    if chars.len == 0 { << "" }
+    $lo := 0
+    while lo < chars.len {
+        c := chars[lo] + ""
+        if !is_trim_punct_char(&c) { <- }
+        lo += 1
+    }
+    $hi := chars.len
+    while hi > lo {
+        c := chars[hi - 1] + ""
+        if !is_trim_punct_char(&c) { <- }
+        hi -= 1
+    }
+    if lo >= hi { << "" }
+    $out := io.buffer()
+    for i in lo:hi {
+        ch := chars[i] + ""
+        if ch.len == 1 {
+            b := ch[0] & 255
+            if b >= 65 && b <= 90 {
+                _ := out.write_byte(b + 32)
+            } else {
+                _ := out.write_byte(b)
+            }
+        } else {
+            _ := out.write(&ch)
+        }
+    }
+    << out.bytes()
+}
+
+pub fn is_filler_word(word &string) bool {
+    tok := normalize_token_for_filler(word)
+    if tok.len == 0 { << false }
+    if tok == "um" || tok == "uh" || tok == "umm" || tok == "uhh" ||
+       tok == "ummm" || tok == "uhhh" || tok == "er" || tok == "erm" ||
+       tok == "ah" || tok == "ahh" || tok == "hm" || tok == "hmm" ||
+       tok == "hmmm" {
+        << true
+    }
+    if tok == "嗯" || tok == "啊" || tok == "呃" || tok == "那个" || tok == "就是" {
+        << true
+    }
+    << false
+}
+
+fn char_weight(tok &string) int {
+    $w := 0
+    $p := 0
+    while p < tok.len {
+        cl := utf8_char_len(tok[p] & 255)
+        if cl >= 3 { w += 2 } else { w += 1 }
+        p += cl
+    }
+    if w <= 0 { << 1 }
+    << w
+}
+
+fn is_cjk_clause_punct(ch &string) bool {
+    s := ch + ""
+    << s == "，" || s == "。" || s == "、" || s == "！" || s == "？" ||
+       s == "：" || s == "；" || s == "…"
+}
+
+fn segment_cjk_token(tok &string, out $&[]string) {
+    chars := split_utf8_chars(tok)
+    $i := 0
+    while i < chars.len {
+        cur := chars[i] + ""
+        if is_cjk_clause_punct(&cur) {
+            if out.len > 0 {
+                last_idx := out.len - 1
+                out[last_idx] = out[last_idx] + cur
+            }
+            i += 1
+            ->
+        }
+        // Check 2-char ZH fillers first
+        if i + 1 < chars.len {
+            pair := chars[i] + chars[i + 1]
+            if pair == "那个" || pair == "就是" {
+                $piece := pair + ""
+                i += 2
+                while i < chars.len {
+                    nx := chars[i] + ""
+                    if !is_cjk_clause_punct(&nx) { <- }
+                    piece = piece + nx
+                    i += 1
+                }
+                out.push(piece)
+                ->
+            }
+        }
+        // Check 1-char ZH fillers
+        if cur == "嗯" || cur == "啊" || cur == "呃" {
+            $piece := cur + ""
+            i += 1
+            while i < chars.len {
+                nx := chars[i] + ""
+                if !is_cjk_clause_punct(&nx) { <- }
+                piece = piece + nx
+                i += 1
+            }
+            out.push(piece)
+            ->
+        }
+        // Group up to 2 non-punct, non-filler CJK characters
+        $piece := cur + ""
+        i += 1
+        if i < chars.len {
+            nx := chars[i] + ""
+            $nx_starts_filler := nx == "嗯" || nx == "啊" || nx == "呃"
+            if !nx_starts_filler && i + 1 < chars.len {
+                p2 := chars[i] + chars[i + 1]
+                if p2 == "那个" || p2 == "就是" { nx_starts_filler = true }
+            }
+            if !is_cjk_clause_punct(&nx) && !nx_starts_filler {
+                piece = piece + nx
+                i += 1
+            }
+        }
+        while i < chars.len {
+            nx := chars[i] + ""
+            if !is_cjk_clause_punct(&nx) { <- }
+            piece = piece + nx
+            i += 1
+        }
+        out.push(piece)
+    }
+}
+
+fn tokenize_text_words(txt &string) []string {
+    $raw := []string{}
+    $cur := io.buffer()
+    for i in 0:txt.len {
+        c := txt[i] & 255
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            if cur.len() > 0 {
+                raw.push(cur.bytes())
+                cur.reset()
+            }
+        } else {
+            _ := cur.write_byte(c)
+        }
+    }
+    if cur.len() > 0 {
+        raw.push(cur.bytes())
+    }
+
+    $out := []string{}
+    for ri in 0:raw.len {
+        tok := raw[ri] + ""
+        $cjk_chars := 0
+        $ascii_alnum := 0
+        $p := 0
+        while p < tok.len {
+            b := tok[p] & 255
+            cl := utf8_char_len(b)
+            if cl >= 3 { cjk_chars += 1 }
+            else if cl == 1 && is_ascii_alnum(b) { ascii_alnum += 1 }
+            p += cl
+        }
+        if cjk_chars >= 3 && ascii_alnum == 0 {
+            segment_cjk_token(&tok, $&out)
+        } else {
+            out.push(tok)
+        }
+    }
+    << out
+}
+
+fn synthesize_segment_words(text &string, start_sec f64, end_sec f64, default_prob f64) []TranscriptWord {
+    toks := tokenize_text_words(text)
+    if toks.len == 0 { << []TranscriptWord{} }
+    $st := start_sec
+    if st < 0.0 { st = 0.0 }
+    $et := end_sec
+    if et < st { et = st }
+    dur := et - st
+
+    $weights := []int{}
+    weights.reserve(toks.len)
+    $total_w := 0
+    for i in 0:toks.len {
+        tk := toks[i] + ""
+        wt := char_weight(&tk)
+        weights.push(wt)
+        total_w += wt
+    }
+    if total_w <= 0 { total_w = 1 }
+
+    $out := []TranscriptWord{}
+    out.reserve(toks.len)
+    $acc := 0
+    for i in 0:toks.len {
+        tk := toks[i] + ""
+        ws := st + dur * (f64(acc) / f64(total_w))
+        acc += weights[i]
+        $we := st + dur * (f64(acc) / f64(total_w))
+        if i == toks.len - 1 { we = et }
+        if we < ws { we = ws }
+        out.push(TranscriptWord{
+            word: tk + "",
+            start_sec: ws,
+            end_sec: we,
+            prob: default_prob,
+            is_filler: is_filler_word(&tk)
+        })
+    }
+    << out
+}
+
+fn downmix_and_resample_16k(pcm &[]f32, src_sr int, channels int) []f32 {
+    if src_sr <= 0 || channels <= 0 || pcm.len == 0 { << []f32{} }
+    num_frames := pcm.len / channels
+    if num_frames <= 0 { << []f32{} }
+
+    // Downmix interleaved channels to mono
+    $mono := []f32{}
+    mono.reserve(num_frames)
+    if channels == 1 {
+        for fi in 0:num_frames {
+            mono.push(pcm[fi])
+        }
+    } else {
+        inv_ch := 1.0 / f64(channels)
+        for fi in 0:num_frames {
+            base := fi * channels
+            $acc := 0.0
+            for c in 0:channels {
+                acc = acc + f64(pcm[base + c])
+            }
+            mono.push(f32(acc * inv_ch))
+        }
+    }
+
+    target_sr := 16000
+    if src_sr == target_sr {
+        << mono
+    }
+
+    $out_frames := int((f64(num_frames) * f64(target_sr)) / f64(src_sr) + 0.5)
+    if out_frames <= 0 { out_frames = 1 }
+    $out := []f32{}
+    out.reserve(out_frames)
+
+    // Exact 3:1 box-averaged decimation for 48 kHz -> 16 kHz (reduces speech aliasing)
+    if src_sr == 48000 && num_frames >= 3 {
+        for fi in 0:out_frames {
+            $i0 := fi * 3
+            if i0 >= num_frames { i0 = num_frames - 1 }
+            $i1 := i0 + 1
+            if i1 >= num_frames { i1 = num_frames - 1 }
+            $i2 := i0 + 2
+            if i2 >= num_frames { i2 = num_frames - 1 }
+            avg := (f64(mono[i0]) + f64(mono[i1]) + f64(mono[i2])) / 3.0
+            out.push(f32(avg))
+        }
+        << out
+    }
+
+    // General linear resampling to 16000 Hz
+    ratio := f64(src_sr) / f64(target_sr)
+    for fi in 0:out_frames {
+        src_pos := f64(fi) * ratio
+        $i0 := int(src_pos)
+        if i0 >= num_frames { i0 = num_frames - 1 }
+        $i1 := i0 + 1
+        if i1 >= num_frames { i1 = num_frames - 1 }
+        frac := src_pos - f64(i0)
+        v0 := f64(mono[i0])
+        v1 := f64(mono[i1])
+        out.push(f32(v0 + (v1 - v0) * frac))
+    }
+    << out
+}
+
+fn fmt_fixed(v f64, decimals int) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 {
+        neg = "-"
+        av = 0.0 - av
+    }
+    $scale := 100
+    if decimals == 3 { scale = 1000 }
+    else if decimals == 4 { scale = 10000 }
+    scaled := int(av * f64(scale) + 0.5)
+    if scaled == 0 { neg = "" }
+    whole := scaled / scale
+    rem := scaled % scale
+    $fr := strconv.itoa(rem)
+    while fr.len < decimals { fr = "0" + fr }
+    << neg + strconv.itoa(whole) + "." + fr
+}
+
+fn pad2(n int) string {
+    if n < 10 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn pad3(n int) string {
+    if n < 10 { << "00" + strconv.itoa(n) }
+    if n < 100 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn fmt_ts_ms(ms_in int, ms_sep string) string {
+    $ms := ms_in
+    if ms < 0 { ms = 0 }
+    h := ms / 3600000
+    m := (ms % 3600000) / 60000
+    s := (ms % 60000) / 1000
+    rem := ms % 1000
+    << pad2(h) + ":" + pad2(m) + ":" + pad2(s) + ms_sep + pad3(rem)
+}
+
+fn format_srt(segments &[]TranscriptSegment) string {
+    $out := io.buffer()
+    $cue_no := 0
+    for i in 0:segments.len {
+        seg := &segments[i]
+        txt := strings.trim_space(&seg.text)
+        if txt.len == 0 { -> }
+        cue_no += 1
+        $st_ms := int(seg.start_sec * 1000.0 + 0.5)
+        if st_ms < 0 { st_ms = 0 }
+        $et_ms := int(seg.end_sec * 1000.0 + 0.5)
+        if et_ms <= st_ms { et_ms = st_ms + 100 }
+        _ := out.write_str(strconv.itoa(cue_no) + "\n")
+        _ := out.write_str(fmt_ts_ms(st_ms, ",") + " --> " + fmt_ts_ms(et_ms, ",") + "\n")
+        _ := out.write(&txt)
+        _ := out.write_str("\n\n")
+    }
+    << out.bytes()
+}
+
+fn format_vtt(segments &[]TranscriptSegment) string {
+    $out := io.buffer()
+    _ := out.write_str("WEBVTT\n\n")
+    for i in 0:segments.len {
+        seg := &segments[i]
+        txt := strings.trim_space(&seg.text)
+        if txt.len == 0 { -> }
+        $st_ms := int(seg.start_sec * 1000.0 + 0.5)
+        if st_ms < 0 { st_ms = 0 }
+        $et_ms := int(seg.end_sec * 1000.0 + 0.5)
+        if et_ms <= st_ms { et_ms = st_ms + 100 }
+        _ := out.write_str(fmt_ts_ms(st_ms, ".") + " --> " + fmt_ts_ms(et_ms, ".") + "\n")
+        _ := out.write(&txt)
+        _ := out.write_str("\n\n")
+    }
+    << out.bytes()
+}
+
+pub fn format_transcript_json(rep &TranscribeReport) string {
+    $out := io.buffer()
+    _ := out.write_str("{\"input_path\":")
+    _ := out.write_str(json.quote(&rep.input_path))
+    _ := out.write_str(",\"engine\":")
+    _ := out.write_str(json.quote(&rep.engine))
+    _ := out.write_str(",\"model\":")
+    _ := out.write_str(json.quote(&rep.model))
+    _ := out.write_str(",\"language\":")
+    _ := out.write_str(json.quote(&rep.language))
+    _ := out.write_str(",\"duration_sec\":")
+    _ := out.write_str(fmt_fixed(rep.duration_sec, 3))
+    _ := out.write_str(",\"text\":")
+    _ := out.write_str(json.quote(&rep.text))
+    _ := out.write_str(",\"words_count\":")
+    _ := out.write_str(strconv.itoa(rep.words_count))
+    _ := out.write_str(",\"fillers_count\":")
+    _ := out.write_str(strconv.itoa(rep.fillers_count))
+    _ := out.write_str(",\"srt_path\":")
+    _ := out.write_str(json.quote(&rep.srt_path))
+    _ := out.write_str(",\"vtt_path\":")
+    _ := out.write_str(json.quote(&rep.vtt_path))
+    _ := out.write_str(",\"json_path\":")
+    _ := out.write_str(json.quote(&rep.json_path))
+    _ := out.write_str(",\"burn_path\":")
+    _ := out.write_str(json.quote(&rep.burn_path))
+    _ := out.write_str(",\"elapsed_ms\":")
+    _ := out.write_str(fmt_fixed(rep.elapsed_ms, 2))
+    _ := out.write_str(",\"segments\":[")
+
+    for si in 0:rep.segments.len {
+        seg := &rep.segments[si]
+        if si > 0 { _ := out.write_str(",") }
+        _ := out.write_str("{\"id\":")
+        _ := out.write_str(strconv.itoa(seg.id))
+        _ := out.write_str(",\"start_sec\":")
+        _ := out.write_str(fmt_fixed(seg.start_sec, 3))
+        _ := out.write_str(",\"end_sec\":")
+        _ := out.write_str(fmt_fixed(seg.end_sec, 3))
+        _ := out.write_str(",\"text\":")
+        _ := out.write_str(json.quote(&seg.text))
+        _ := out.write_str(",\"words\":[")
+        for wi in 0:seg.words.len {
+            wd := &seg.words[wi]
+            if wi > 0 { _ := out.write_str(",") }
+            _ := out.write_str("{\"word\":")
+            _ := out.write_str(json.quote(&wd.word))
+            _ := out.write_str(",\"start_sec\":")
+            _ := out.write_str(fmt_fixed(wd.start_sec, 3))
+            _ := out.write_str(",\"end_sec\":")
+            _ := out.write_str(fmt_fixed(wd.end_sec, 3))
+            _ := out.write_str(",\"prob\":")
+            _ := out.write_str(fmt_fixed(wd.prob, 4))
+            _ := out.write_str(",\"is_filler\":")
+            if wd.is_filler { _ := out.write_str("true") } else { _ := out.write_str("false") }
+            _ := out.write_str("}")
+        }
+        _ := out.write_str("]}")
+    }
+
+    _ := out.write_str("]}")
+    << out.bytes()
+}
+
+fn strip_utf8_bom(raw &string) string {
+    if raw.len >= 3 && (raw[0] & 255) == 0xEF && (raw[1] & 255) == 0xBB && (raw[2] & 255) == 0xBF {
+        << raw[3:raw.len] + ""
+    }
+    << raw + ""
+}
+
+fn j_str(doc &json.Doc, parent int, key string, def string) string {
+    n := doc.get(parent, key + "")
+    if n < 0 || !doc.is_string(n) { << def }
+    << doc.as_string(n) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn j_f64_any(doc &json.Doc, parent int, k1 string, k2 string, def f64) f64 {
+    n1 := doc.get(parent, k1 + "")
+    if n1 >= 0 && doc.is_number(n1) {
+        << doc.as_f64(n1) >>> (err) {
+            _ := err.msg()
+            << def
+        }
+    }
+    if k2.len > 0 {
+        n2 := doc.get(parent, k2 + "")
+        if n2 >= 0 && doc.is_number(n2) {
+            << doc.as_f64(n2) >>> (err) {
+                _ := err.msg()
+                << def
+            }
+        }
+    }
+    << def
+}
+
+fn j_int(doc &json.Doc, parent int, key string, def int) int {
+    n := doc.get(parent, key + "")
+    if n < 0 || !doc.is_number(n) { << def }
+    << doc.as_int(n) >>> (err) {
+        _ := err.msg()
+        << int(doc.number_f64(n))
+    }
+}
+
+fn j_bool(doc &json.Doc, parent int, key string, def bool) bool {
+    n := doc.get(parent, key + "")
+    if n < 0 || !doc.is_bool(n) { << def }
+    << doc.as_bool(n) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn normalize_single_line(s &string) string {
+    $out := io.buffer()
+    $prev_sp := false
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 13 || c == 10 || c == 9 || c == 32 {
+            if !prev_sp && out.len() > 0 {
+                _ := out.write_byte(32)
+                prev_sp = true
+            }
+        } else {
+            _ := out.write_byte(c)
+            prev_sp = false
+        }
+    }
+    res := out.bytes()
+    << strings.trim_space(&res)
+}
+
+fn resolve_faster_whisper_py() string {
+    py := find_faster_whisper_python_bin()
+    if py.len > 0 { << py }
+    if find_faster_whisper_any_cached() {
+        << find_python_bin()
+    }
+    << ""
+}
+
+fn parse_whisper_cli_transcription(doc &json.Doc, root int, tr_n int, fallback_path string) TranscribeReport {
+    $lang := ""
+    res_n := doc.get(root, "result")
+    if res_n >= 0 && doc.is_dict(res_n) {
+        lang = j_str(doc, res_n, "language", "")
+    }
+    if lang.len == 0 {
+        par_n := doc.get(root, "params")
+        if par_n >= 0 && doc.is_dict(par_n) {
+            p_lang := j_str(doc, par_n, "language", "")
+            if p_lang != "auto" { lang = p_lang }
+        }
+    }
+
+    $segments := []TranscriptSegment{}
+    $words_total := 0
+    $fillers_total := 0
+    $max_end := 0.0
+    $full_buf := io.buffer()
+
+    $seg_idx := 0
+    $cur := doc.firsts[tr_n]
+    while cur >= 0 {
+        if doc.is_dict(cur) {
+            $s_start := 0.0
+            $s_end := 0.0
+            off_n := doc.get(cur, "offsets")
+            if off_n >= 0 && doc.is_dict(off_n) {
+                s_start = f64(j_int(doc, off_n, "from", 0)) / 1000.0
+                s_end = f64(j_int(doc, off_n, "to", 0)) / 1000.0
+            }
+            if s_start < 0.0 { s_start = 0.0 }
+            if s_end < s_start { s_end = s_start }
+            raw_stxt := j_str(doc, cur, "text", "")
+            s_txt := strings.trim_space(&raw_stxt)
+
+            $seg_words := []TranscriptWord{}
+            toks_n := doc.get(cur, "tokens")
+            if toks_n >= 0 && doc.is_list(toks_n) {
+                $cur_word := ""
+                $cur_ws := s_start
+                $cur_we := s_start
+                $cur_p_sum := 0.0
+                $cur_p_cnt := 0
+                $tcur := doc.firsts[toks_n]
+                while tcur >= 0 {
+                    if doc.is_dict(tcur) {
+                        tok_raw := j_str(doc, tcur, "text", "")
+                        tok_trim := strings.trim_space(&tok_raw)
+                        is_special := tok_trim.len >= 2 && (tok_trim[0] & 255) == 91 && (tok_trim[tok_trim.len - 1] & 255) == 93
+                        if tok_raw.len > 0 && !is_special {
+                            $ts := cur_we
+                            $te := cur_we
+                            toff_n := doc.get(tcur, "offsets")
+                            if toff_n >= 0 && doc.is_dict(toff_n) {
+                                ts = f64(j_int(doc, toff_n, "from", int(cur_we * 1000.0))) / 1000.0
+                                te = f64(j_int(doc, toff_n, "to", int(ts * 1000.0))) / 1000.0
+                            }
+                            if ts < 0.0 { ts = 0.0 }
+                            if te < ts { te = ts }
+                            tp := j_f64_any(doc, tcur, "p", "probability", 1.0)
+                            starts_sp := (tok_raw[0] & 255) == 32 || (tok_raw[0] & 255) == 9
+                            if starts_sp && cur_word.len > 0 {
+                                wt := strings.trim_space(&cur_word)
+                                if wt.len > 0 {
+                                    $prob := 1.0
+                                    if cur_p_cnt > 0 { prob = cur_p_sum / f64(cur_p_cnt) }
+                                    seg_words.push(TranscriptWord{
+                                        word: wt, start_sec: cur_ws, end_sec: cur_we,
+                                        prob: prob, is_filler: is_filler_word(&wt)
+                                    })
+                                }
+                                cur_word = tok_trim + ""
+                                cur_ws = ts
+                                cur_we = te
+                                cur_p_sum = tp
+                                cur_p_cnt = 1
+                            } else {
+                                if cur_word.len == 0 {
+                                    cur_ws = ts
+                                    cur_p_sum = 0.0
+                                    cur_p_cnt = 0
+                                }
+                                cur_word = cur_word + tok_trim
+                                cur_we = te
+                                cur_p_sum = cur_p_sum + tp
+                                cur_p_cnt += 1
+                            }
+                        }
+                    }
+                    tcur = doc.nexts[tcur]
+                }
+                if cur_word.len > 0 {
+                    wt := strings.trim_space(&cur_word)
+                    if wt.len > 0 {
+                        $prob := 1.0
+                        if cur_p_cnt > 0 { prob = cur_p_sum / f64(cur_p_cnt) }
+                        seg_words.push(TranscriptWord{
+                            word: wt, start_sec: cur_ws, end_sec: cur_we,
+                            prob: prob, is_filler: is_filler_word(&wt)
+                        })
+                    }
+                }
+            }
+
+            if seg_words.len == 0 && s_txt.len > 0 {
+                seg_words = synthesize_segment_words(&s_txt, s_start, s_end, 1.0)
+            }
+            if s_txt.len == 0 && seg_words.len == 0 {
+                cur = doc.nexts[cur]
+                ->
+            }
+            for wi in 0:seg_words.len {
+                words_total += 1
+                if seg_words[wi].is_filler { fillers_total += 1 }
+                if seg_words[wi].end_sec > max_end { max_end = seg_words[wi].end_sec }
+            }
+            if s_end > max_end { max_end = s_end }
+            if full_buf.len() > 0 && s_txt.len > 0 { _ := full_buf.write_str(" ") }
+            _ := full_buf.write(&s_txt)
+            segments.push(TranscriptSegment{
+                id: seg_idx,
+                start_sec: s_start,
+                end_sec: s_end,
+                text: s_txt,
+                words: seg_words
+            })
+            seg_idx += 1
+        }
+        cur = doc.nexts[cur]
+    }
+
+    << TranscribeReport{
+        input_path: fallback_path + "",
+        engine: "whisper-cli",
+        model: "",
+        language: lang,
+        duration_sec: max_end,
+        text: full_buf.bytes(),
+        segments: segments,
+        words_count: words_total,
+        fillers_count: fillers_total,
+        srt_path: "",
+        vtt_path: "",
+        json_path: "",
+        burn_path: "",
+        elapsed_ms: 0.0
+    }
+}
+
+fn parse_transcript_json(raw &string, fallback_path string, set_json_path bool) TranscribeReport {
+    clean := strip_utf8_bom(raw)
+    doc := json.parse(&clean)
+    if !doc.ok() {
+        >> errors.new("xum transcribe: invalid JSON: " + doc.error())
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        >> errors.new("xum transcribe: transcript JSON root must be an object")
+    }
+
+    segs_chk := doc.get(root, "segments")
+    tr_chk := doc.get(root, "transcription")
+    if (segs_chk < 0 || !doc.is_list(segs_chk)) && tr_chk >= 0 && doc.is_list(tr_chk) {
+        << parse_whisper_cli_transcription(&doc, root, tr_chk, fallback_path + "")
+    }
+
+    input_path := j_str(&doc, root, "input_path", fallback_path + "")
+    engine := j_str(&doc, root, "engine", "whisper")
+    model := j_str(&doc, root, "model", "")
+    language := j_str(&doc, root, "language", "")
+    srt_path := j_str(&doc, root, "srt_path", "")
+    vtt_path := j_str(&doc, root, "vtt_path", "")
+    $json_path := j_str(&doc, root, "json_path", "")
+    if set_json_path && json_path.len == 0 { json_path = fallback_path + "" }
+    burn_path := j_str(&doc, root, "burn_path", "")
+    $dur_sec := j_f64_any(&doc, root, "duration_sec", "duration", 0.0)
+    elapsed_ms := j_f64_any(&doc, root, "elapsed_ms", "", 0.0)
+    raw_text := j_str(&doc, root, "text", "")
+    $full_text := strings.trim_space(&raw_text)
+
+    $segments := []TranscriptSegment{}
+    $words_total := 0
+    $fillers_total := 0
+    $max_end := 0.0
+
+    segs_n := doc.get(root, "segments")
+    if segs_n >= 0 && doc.is_list(segs_n) {
+        $seg_idx := 0
+        $scur := doc.firsts[segs_n]
+        while scur >= 0 {
+            if doc.is_dict(scur) {
+                sid := j_int(&doc, scur, "id", seg_idx)
+                $s_start := j_f64_any(&doc, scur, "start_sec", "start", 0.0)
+                if s_start < 0.0 { s_start = 0.0 }
+                $s_end := j_f64_any(&doc, scur, "end_sec", "end", s_start)
+                if s_end < s_start { s_end = s_start }
+                raw_stxt := j_str(&doc, scur, "text", "")
+                $s_txt := strings.trim_space(&raw_stxt)
+
+                $seg_words := []TranscriptWord{}
+                words_n := doc.get(scur, "words")
+                if words_n >= 0 && doc.is_list(words_n) {
+                    $wcur := doc.firsts[words_n]
+                    while wcur >= 0 {
+                        if doc.is_dict(wcur) {
+                            rw := j_str(&doc, wcur, "word", "")
+                            wt := strings.trim_space(&rw)
+                            if wt.len > 0 {
+                                $ws := j_f64_any(&doc, wcur, "start_sec", "start", s_start)
+                                if ws < 0.0 { ws = 0.0 }
+                                $we := j_f64_any(&doc, wcur, "end_sec", "end", ws)
+                                if we < ws { we = ws }
+                                wp := j_f64_any(&doc, wcur, "prob", "probability", 1.0)
+                                wf := j_bool(&doc, wcur, "is_filler", is_filler_word(&wt))
+                                seg_words.push(TranscriptWord{
+                                    word: wt,
+                                    start_sec: ws,
+                                    end_sec: we,
+                                    prob: wp,
+                                    is_filler: wf
+                                })
+                                if we > max_end { max_end = we }
+                            }
+                        }
+                        wcur = doc.nexts[wcur]
+                    }
+                }
+
+                // Synthesize proportional word timestamps when words[] is absent or empty
+                if seg_words.len == 0 && s_txt.len > 0 {
+                    seg_words = synthesize_segment_words(&s_txt, s_start, s_end, 1.0)
+                }
+
+                // Reconstruct segment text from words if text field was empty
+                if s_txt.len == 0 && seg_words.len > 0 {
+                    $sb := io.buffer()
+                    for wi in 0:seg_words.len {
+                        if wi > 0 { _ := sb.write_str(" ") }
+                        _ := sb.write(&seg_words[wi].word)
+                    }
+                    s_txt = sb.bytes()
+                }
+
+                for wi in 0:seg_words.len {
+                    words_total += 1
+                    if seg_words[wi].is_filler { fillers_total += 1 }
+                }
+                if s_end > max_end { max_end = s_end }
+
+                segments.push(TranscriptSegment{
+                    id: sid,
+                    start_sec: s_start,
+                    end_sec: s_end,
+                    text: s_txt,
+                    words: seg_words
+                })
+                seg_idx += 1
+            }
+            scur = doc.nexts[scur]
+        }
+    }
+
+    if full_text.len == 0 && segments.len > 0 {
+        $tb := io.buffer()
+        for si in 0:segments.len {
+            if segments[si].text.len == 0 { -> }
+            if tb.len() > 0 { _ := tb.write_str(" ") }
+            _ := tb.write(&segments[si].text)
+        }
+        full_text = tb.bytes()
+    }
+    if dur_sec <= 0.0 && max_end > 0.0 {
+        dur_sec = max_end
+    }
+
+    << TranscribeReport{
+        input_path: input_path,
+        engine: engine,
+        model: model,
+        language: language,
+        duration_sec: dur_sec,
+        text: full_text,
+        segments: segments,
+        words_count: words_total,
+        fillers_count: fillers_total,
+        srt_path: srt_path,
+        vtt_path: vtt_path,
+        json_path: json_path,
+        burn_path: burn_path,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn load_transcript_file(path string) TranscribeReport {
+    t0 := now_ns()
+    if path.len == 0 {
+        >> errors.new("xum transcribe: transcript file path is required")
+    }
+    raw_in := os.read(path + "") >>>
+    raw := strip_utf8_bom(&raw_in)
+    trimmed := strings.trim_space(&raw)
+    if trimmed.len == 0 {
+        >> errors.new("xum transcribe: transcript file is empty: " + path)
+    }
+
+    low := strings.to_lower(&path)
+    is_json := strings.has_suffix(&low, ".json") || (trimmed[0] & 255) == 123
+    if is_json {
+        << parse_transcript_json(&raw, path + "", true) >>>
+    }
+
+    // Parse SRT / WebVTT subtitles into proportional word-level transcript
+    cues := subtitle.parse_subtitles(&raw)
+    if cues.len == 0 {
+        >> errors.new("xum transcribe: no valid JSON or SRT/WebVTT cues found in " + path)
+    }
+
+    $segments := []TranscriptSegment{}
+    segments.reserve(cues.len)
+    $words_total := 0
+    $fillers_total := 0
+    $max_end := 0.0
+    $full_buf := io.buffer()
+
+    for ci in 0:cues.len {
+        cue := &cues[ci]
+        st_sec := f64(cue.start_ms) / 1000.0
+        et_sec := f64(cue.end_ms) / 1000.0
+        seg_txt := normalize_single_line(&cue.text)
+        if seg_txt.len == 0 { -> }
+        words := synthesize_segment_words(&seg_txt, st_sec, et_sec, 1.0)
+        for wi in 0:words.len {
+            words_total += 1
+            if words[wi].is_filler { fillers_total += 1 }
+        }
+        if et_sec > max_end { max_end = et_sec }
+        if full_buf.len() > 0 { _ := full_buf.write_str(" ") }
+        _ := full_buf.write(&seg_txt)
+        segments.push(TranscriptSegment{
+            id: ci,
+            start_sec: st_sec,
+            end_sec: et_sec,
+            text: seg_txt,
+            words: words
+        })
+    }
+
+    $srt_p := ""
+    $vtt_p := ""
+    if strings.has_suffix(&low, ".srt") { srt_p = path + "" }
+    else if strings.has_suffix(&low, ".vtt") { vtt_p = path + "" }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << TranscribeReport{
+        input_path: path + "",
+        engine: "subtitle",
+        model: "",
+        language: "",
+        duration_sec: max_end,
+        text: full_buf.bytes(),
+        segments: segments,
+        words_count: words_total,
+        fillers_count: fillers_total,
+        srt_path: srt_p,
+        vtt_path: vtt_p,
+        json_path: "",
+        burn_path: "",
+        elapsed_ms: elapsed_ms
+    }
+}
+
+fn run_faster_whisper_engine(py_bin string, wav_path string, model_arg string, lang string, out_json_path string) string {
+    py_script := "import json, sys, warnings\nwarnings.filterwarnings(\"ignore\")\ntry:\n    from faster_whisper import WhisperModel\n    wav_p, m_arg, lang_s, out_p = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]\n    model = WhisperModel(m_arg, device=\"cpu\", compute_type=\"int8\", local_files_only=True)\n    kw = {\"word_timestamps\": True}\n    if lang_s:\n        kw[\"language\"] = lang_s\n    segs_iter, info = model.transcribe(wav_p, **kw)\n    segs = []\n    texts = []\n    for idx, seg in enumerate(segs_iter):\n        st = (seg.text or \"\").strip()\n        if st:\n            texts.append(st)\n        words = []\n        if seg.words:\n            for w in seg.words:\n                words.append({\"word\": w.word, \"start\": float(w.start), \"end\": float(w.end), \"probability\": float(w.probability)})\n        segs.append({\"id\": idx, \"start\": float(seg.start), \"end\": float(seg.end), \"text\": seg.text or \"\", \"words\": words})\n    payload = {\"text\": \" \".join(texts), \"language\": getattr(info, \"language\", \"\") or \"\", \"duration\": float(getattr(info, \"duration\", 0.0) or 0.0), \"segments\": segs}\n    with open(out_p, \"w\", encoding=\"utf-8\") as f:\n        json.dump(payload, f, ensure_ascii=False)\nexcept Exception as e:\n    sys.stderr.write(\"faster-whisper error: \" + str(e) + \"\\n\")\n    sys.exit(1)\n"
+    $cmd := exec.command(py_bin + "")
+    cmd.args.push("-c")
+    cmd.args.push(py_script)
+    cmd.args.push(wav_path + "")
+    cmd.args.push(model_arg + "")
+    cmd.args.push(lang + "")
+    cmd.args.push(out_json_path + "")
+    cmd_out := cmd.combined_output() >>> (err) {
+        >> errors.new("xum transcribe: faster-whisper failed: " + err.msg())
+    }
+    raw_json := os.read(out_json_path + "") >>> (err) {
+        tail := compact_tail(&cmd_out, 320)
+        if tail.len > 0 {
+            >> errors.new("xum transcribe: missing faster-whisper JSON output (" + err.msg() + "): " + tail)
+        }
+        >> errors.new("xum transcribe: missing faster-whisper JSON output: " + err.msg())
+    }
+    << raw_json
+}
+
+fn run_whisper_cli_engine(cli_bin string, ggml_path string, wav_path string, lang string, out_prefix string) string {
+    $cmd := exec.command(cli_bin + "")
+    cmd.args.push("-m")
+    cmd.args.push(ggml_path + "")
+    cmd.args.push("-f")
+    cmd.args.push(wav_path + "")
+    cmd.args.push("-ojf")
+    cmd.args.push("-of")
+    cmd.args.push(out_prefix + "")
+    if lang.len > 0 {
+        cmd.args.push("-l")
+        cmd.args.push(lang + "")
+    }
+    cmd_out := cmd.combined_output() >>> (err) {
+        >> errors.new("xum transcribe: whisper-cli failed: " + err.msg())
+    }
+    out_json := out_prefix + ".json"
+    raw_json := os.read(out_json + "") >>> (err) {
+        tail := compact_tail(&cmd_out, 320)
+        if tail.len > 0 {
+            >> errors.new("xum transcribe: missing whisper-cli JSON output (" + err.msg() + "): " + tail)
+        }
+        >> errors.new("xum transcribe: missing whisper-cli JSON output: " + err.msg())
+    }
+    << raw_json
+}
+
+fn run_whisper_subproc_engine(whisper_bin string, wav_path string, tmp_dir string, tmp_json string, model string, lang string) string {
+    $args := []string{}
+    if is_mlx_whisper_bin(&whisper_bin) {
+        $mlx_model := model + ""
+        if !strings.contains(&mlx_model, "/") {
+            mlx_model = "mlx-community/whisper-" + model
+        }
+        args.push(wav_path + "")
+        args.push("--model")
+        args.push(mlx_model)
+        args.push("--word-timestamps")
+        args.push("True")
+        args.push("--output-format")
+        args.push("json")
+        args.push("--output-dir")
+        args.push(tmp_dir + "")
+        args.push("--fp16")
+        args.push("False")
+        if lang.len > 0 {
+            args.push("--language")
+            args.push(lang + "")
+        }
+    } else {
+        args.push(wav_path + "")
+        args.push("--model")
+        args.push(model + "")
+        args.push("--word_timestamps")
+        args.push("True")
+        args.push("--output_format")
+        args.push("json")
+        args.push("--output_dir")
+        args.push(tmp_dir + "")
+        args.push("--fp16")
+        args.push("False")
+        if lang.len > 0 {
+            args.push("--language")
+            args.push(lang + "")
+        }
+    }
+
+    cmd := build_whisper_cmd(whisper_bin + "", &args)
+    cmd_out := cmd.combined_output() >>> (err) {
+        >> errors.new("xum transcribe: whisper failed: " + err.msg())
+    }
+
+    raw_json := os.read(tmp_json + "") >>> (err) {
+        tail := compact_tail(&cmd_out, 320)
+        if tail.len > 0 {
+            >> errors.new("xum transcribe: missing whisper JSON output (" + err.msg() + "): " + tail)
+        }
+        >> errors.new("xum transcribe: missing whisper JSON output: " + err.msg())
+    }
+    << raw_json
+}
+
+pub fn run_transcribe(opts &TranscribeOptions) TranscribeReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum transcribe: input_path is required")
+    }
+
+    $eng := strings.to_lower(&opts.engine)
+    eng = strings.trim_space(&eng)
+    if eng.len == 0 { eng = "auto" }
+    if eng == "mlx_whisper" { eng = "mlx" }
+    if eng != "auto" && eng != "whisper-cli" && eng != "faster-whisper" && eng != "whisper" && eng != "mlx" {
+        >> errors.new("xum transcribe: unsupported engine '" + opts.engine + "' (supported: auto, whisper-cli, faster-whisper, whisper, mlx)")
+    }
+
+    $model := strings.trim_space(&opts.model)
+    if model.len == 0 { model = "tiny" }
+    lang := strings.trim_space(&opts.language)
+
+    $chosen_eng := eng + ""
+    $cli_bin := ""
+    $ggml_path := ""
+    $fw_py := ""
+    $fw_model := ""
+    $w_bin := ""
+
+    if eng == "auto" {
+        cli_bin = find_whisper_cli_bin()
+        if cli_bin.len > 0 {
+            ggml_path = find_ggml_model_file(model + "")
+        }
+        if cli_bin.len > 0 && ggml_path.len > 0 {
+            chosen_eng = "whisper-cli"
+        } else {
+            fw_model = find_faster_whisper_model_arg(model + "")
+            if fw_model.len > 0 {
+                fw_py = resolve_faster_whisper_py()
+            }
+            if fw_model.len > 0 && fw_py.len > 0 {
+                chosen_eng = "faster-whisper"
+            } else {
+                w_bin = find_whisper_bin()
+                if w_bin.len > 0 {
+                    if is_mlx_whisper_bin(&w_bin) {
+                        chosen_eng = "mlx"
+                    } else {
+                        chosen_eng = "whisper"
+                    }
+                } else {
+                    fw_py = resolve_faster_whisper_py()
+                    if fw_py.len > 0 {
+                        chosen_eng = "faster-whisper"
+                        if fw_model.len == 0 { fw_model = model + "" }
+                    } else {
+                        >> errors.new("xum transcribe: no local ASR backend available (checked: whisper-cli + ggml-" + model + ".bin, faster-whisper, whisper, mlx_whisper)")
+                    }
+                }
+            }
+        }
+    } else if eng == "whisper-cli" {
+        cli_bin = find_whisper_cli_bin()
+        if cli_bin.len == 0 {
+            >> errors.new("xum transcribe: whisper-cli binary not found (set XUM_WHISPER_CLI_BIN or install whisper-cpp)")
+        }
+        ggml_path = find_ggml_model_file(model + "")
+        if ggml_path.len == 0 {
+            >> errors.new("xum transcribe: ggml model not found for '" + model + "' (set XUM_WHISPER_MODEL or cache ~/.cache/whisper/ggml-" + model + ".bin)")
+        }
+    } else if eng == "faster-whisper" {
+        fw_py = resolve_faster_whisper_py()
+        if fw_py.len == 0 {
+            >> errors.new("xum transcribe: python3 with faster-whisper not found (set XUM_PYTHON_BIN or install faster-whisper)")
+        }
+        fw_model = find_faster_whisper_model_arg(model + "")
+        if fw_model.len == 0 {
+            >> errors.new("xum transcribe: cached faster-whisper model not found for '" + model + "' (set XUM_FASTER_WHISPER_MODEL or cache ~/.cache/huggingface/hub/models--Systran--faster-whisper-" + model + ")")
+        }
+    } else if eng == "whisper" {
+        env_w := os.getenv("XUM_WHISPER_BIN")
+        if env_w.len > 0 && file_exists_non_dir(env_w + "") {
+            w_bin = env_w
+        } else {
+            w_bin = find_openai_whisper_bin()
+        }
+        if w_bin.len == 0 {
+            >> errors.new("xum transcribe: local whisper binary not found (set XUM_WHISPER_BIN or install openai-whisper)")
+        }
+    } else if eng == "mlx" {
+        w_bin = find_mlx_whisper_bin()
+        if w_bin.len == 0 {
+            >> errors.new("xum transcribe: mlx_whisper binary not found (install mlx-whisper)")
+        }
+    }
+
+    // 1. Pure-Xu audio decode -> mono -> 16 kHz PCM16 WAV (0 FFmpeg dependency)
+    da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    if da.channels <= 0 || da.sample_rate <= 0 {
+        >> errors.new("xum transcribe: invalid decoded audio parameters")
+    }
+    num_frames := da.pcm.len / da.channels
+    if num_frames <= 0 {
+        >> errors.new("xum transcribe: input contains 0 audio frames")
+    }
+    duration_sec := f64(num_frames) / f64(da.sample_rate)
+
+    pcm16k := downmix_and_resample_16k(&da.pcm, da.sample_rate, da.channels)
+    if pcm16k.len == 0 {
+        >> errors.new("xum transcribe: failed to resample audio to 16000 Hz")
+    }
+
+    tmp_dir := platform.join_path(platform.temp_dir(), "xum_asr_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(now_ns()))
+    _ := os.mkdir_all(tmp_dir + "") >>>
+    tmp_wav := platform.join_path(tmp_dir + "", "audio.wav")
+    tmp_json := platform.join_path(tmp_dir + "", "audio.json")
+
+    _ := wav.write_wav_pcm16(tmp_wav + "", 16000, 1, &pcm16k) >>> (err) {
+        cleanup_tmp_dir(tmp_dir + "")
+        >> errors.new(err.msg())
+    }
+
+    // 2. Cross-platform ASR engine dispatch (whisper-cli / faster-whisper / whisper / mlx_whisper)
+    $raw_json := ""
+    if chosen_eng == "whisper-cli" {
+        cli_prefix := platform.join_path(tmp_dir + "", "cli_out")
+        raw_json = run_whisper_cli_engine(cli_bin + "", ggml_path + "", tmp_wav + "", lang + "", cli_prefix + "") >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new(err.msg())
+        }
+    } else if chosen_eng == "faster-whisper" {
+        raw_json = run_faster_whisper_engine(fw_py + "", tmp_wav + "", fw_model + "", lang + "", tmp_json + "") >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new(err.msg())
+        }
+    } else {
+        raw_json = run_whisper_subproc_engine(w_bin + "", tmp_wav + "", tmp_dir + "", tmp_json + "", model + "", lang + "") >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new(err.msg())
+        }
+    }
+
+    $rep := parse_transcript_json(&raw_json, opts.input_path + "", false) >>> (err) {
+        cleanup_tmp_dir(tmp_dir + "")
+        >> errors.new(err.msg())
+    }
+    rep.input_path = opts.input_path + ""
+    rep.engine = chosen_eng + ""
+    rep.model = model + ""
+    if rep.language.len == 0 && lang.len > 0 {
+        rep.language = lang + ""
+    }
+    rep.duration_sec = duration_sec
+    rep.srt_path = ""
+    rep.vtt_path = ""
+    rep.json_path = ""
+    rep.burn_path = ""
+
+    // 3. Export requested SRT / WebVTT files
+    $srt_payload := ""
+    if opts.srt_out.len > 0 || opts.burn_out.len > 0 {
+        srt_payload = format_srt(&rep.segments)
+    }
+    if opts.srt_out.len > 0 {
+        _ := os.write(opts.srt_out + "", srt_payload + "") >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new("xum transcribe: failed to write SRT: " + err.msg())
+        }
+        rep.srt_path = opts.srt_out + ""
+    }
+    if opts.vtt_out.len > 0 {
+        vtt_payload := format_vtt(&rep.segments)
+        _ := os.write(opts.vtt_out + "", vtt_payload + "") >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new("xum transcribe: failed to write WebVTT: " + err.msg())
+        }
+        rep.vtt_path = opts.vtt_out + ""
+    }
+
+    // 4. Optional one-command zero-copy karaoke caption burn via graph/captions
+    if opts.burn_out.len > 0 {
+        if srt_payload.len == 0 {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new("xum transcribe: cannot burn captions because transcript produced 0 speech segments")
+        }
+        $burn_srt := opts.srt_out + ""
+        if burn_srt.len == 0 {
+            burn_srt = platform.join_path(tmp_dir + "", "burn.srt")
+            _ := os.write(burn_srt + "", srt_payload + "") >>> (err) {
+                cleanup_tmp_dir(tmp_dir + "")
+                >> errors.new("xum transcribe: failed to write temp SRT for burn: " + err.msg())
+            }
+        }
+        $copts := captions.default_captions_options()
+        copts.input_path = opts.input_path + ""
+        copts.subtitle_path = burn_srt + ""
+        copts.output_path = opts.burn_out + ""
+        if opts.burn_theme.len > 0 {
+            copts.theme = opts.burn_theme + ""
+        }
+        _ := captions.run_captions(&copts) >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new("xum transcribe: burn captions failed: " + err.msg())
+        }
+        rep.burn_path = opts.burn_out + ""
+    }
+
+    rep.elapsed_ms = f64(now_ns() - t0) / 1000000.0
+
+    if opts.json_out.len > 0 {
+        rep.json_path = opts.json_out + ""
+        json_payload := format_transcript_json(&rep)
+        _ := os.write(opts.json_out + "", json_payload + "") >>> (err) {
+            cleanup_tmp_dir(tmp_dir + "")
+            >> errors.new("xum transcribe: failed to write JSON: " + err.msg())
+        }
+    }
+
+    cleanup_tmp_dir(tmp_dir + "")
+    << rep
+}

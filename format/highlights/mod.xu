@@ -1,0 +1,200 @@
+@"github.com/xulang-org/xum/format/highlights"
+
+#errors
+#math
+#strconv
+#strings
+trim #"github.com/xulang-org/xum/format/trim"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+
+// Smart Highlight Reel Generator (`xum highlights`):
+//   Mode 1 (`--ranges "0.5-2.0,4.0-5.5"`): Manual multi-span highlight reel compilation
+//   Mode 2 (`--auto-top N --clip-sec S`): Automatic top-N highest-energy highlight detection via
+//          sliding RMS audio energy windows, non-overlapping peak selection, chronological ordering,
+//          and zero-copy keyframe-snapped OR frame-accurate GPU + 10ms audio crossfade assembly!
+
+pub struct HighlightsOptions {
+    pub input_path string
+    pub output_path string
+    pub ranges_raw string  // e.g. "0.5-2.0,3.5-5.0"
+    pub auto_top int       // >0 picks top N energetic moments
+    pub clip_sec f64       // duration per auto highlight clip (default 2.0s)
+    pub accurate bool      // false = zero-copy ms; true = GPU + 10ms audio crossfade
+    pub acodec string      // "aac" | "opus"
+}
+
+pub struct HighlightsReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub clips_selected int
+    pub input_duration_sec f64
+    pub output_duration_sec f64
+    pub spans []trim.KeepSpan
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_highlights_options() HighlightsOptions {
+    << HighlightsOptions{
+        input_path: "",
+        output_path: "",
+        ranges_raw: "",
+        auto_top: 0,
+        clip_sec: 2.0,
+        accurate: false,
+        acodec: "aac"
+    }
+}
+
+fn parse_sec_f(raw &string) f64 {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << 0.0 }
+    $whole := 0.0
+    $frac := 0.0
+    $scale := 0.1
+    $inf := false
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 46 { inf = true }
+        else if c >= 48 && c <= 57 {
+            d := f64(c - 48)
+            if !inf { whole = whole * 10.0 + d }
+            else { frac = frac + d * scale scale = scale * 0.1 }
+        }
+    }
+    << whole + frac
+}
+
+pub fn parse_ranges_spec(raw &string) []trim.KeepSpan {
+    $out := []trim.KeepSpan{}
+    parts := strings.split(raw, ",")
+    for i in 0:parts.len {
+        p := strings.trim_space(&parts[i])
+        if p.len == 0 { -> }
+        segs := strings.split(&p, "-")
+        if segs.len >= 2 {
+            s := parse_sec_f(&segs[0])
+            e := parse_sec_f(&segs[1])
+            if e > s + 0.05 {
+                out.push(trim.KeepSpan{start_sec: s, end_sec: e})
+            }
+        }
+    }
+    << out
+}
+
+fn detect_top_energy_spans(path string, top_n int, clip_sec f64) []trim.KeepSpan {
+    da := loudness.decode_file_audio_f32(path + "") >>>
+    sr := da.sample_rate
+    ch := da.channels
+    if sr <= 0 || ch <= 0 || da.pcm.len == 0 {
+        >> errors.new("xum highlights: unable to decode audio for --auto-top")
+    }
+    n_frames := da.pcm.len / ch
+    dur_sec := f64(n_frames) / f64(sr)
+    $csec := clip_sec
+    if csec < 0.4 { csec = 2.0 }
+    if csec > dur_sec { csec = dur_sec }
+
+    // Compute RMS energy in 0.25s steps over sliding `clip_sec` windows
+    step_s := 0.25
+    step_f := int(step_s * f64(sr))
+    win_f := int(csec * f64(sr))
+    if step_f < 1 || win_f < 1 || win_f > n_frames {
+        << [trim.KeepSpan{start_sec: 0.0, end_sec: dur_sec}]
+    }
+
+    $cand_t := []f64{}
+    $cand_e := []f64{}
+    $pos := 0
+    while pos + win_f <= n_frames {
+        $e := 0.0
+        $k := 0
+        while k < win_f {
+            v := f64(da.pcm[(pos + k) * ch])
+            e = e + v * v
+            k += 8 // 6kHz stride: ultra-fast & accurate energy proxy
+        }
+        cand_t.push(f64(pos) / f64(sr))
+        cand_e.push(e)
+        pos += step_f
+    }
+
+    // Greedy non-overlapping top-N selection
+    $used := []bool{}
+    for i in 0:cand_t.len { used.push(false) }
+    $picked := []trim.KeepSpan{}
+    for pick in 0:top_n {
+        $best_i := -1
+        $best_e := -1.0
+        for i in 0:cand_e.len {
+            if !used[i] && cand_e[i] > best_e {
+                best_e = cand_e[i]
+                best_i = i
+            }
+        }
+        if best_i < 0 { <- }
+        st := cand_t[best_i]
+        et := st + csec
+        picked.push(trim.KeepSpan{start_sec: st, end_sec: et})
+        // Mask out overlapping windows
+        for i in 0:cand_t.len {
+            if cand_t[i] + csec > st && cand_t[i] < et {
+                used[i] = true
+            }
+        }
+    }
+
+    // Sort picked highlights chronologically
+    for i in 1:picked.len {
+        key := picked[i]
+        $j := i - 1
+        while j >= 0 && picked[j].start_sec > key.start_sec {
+            picked[j + 1] = picked[j]
+            j -= 1
+        }
+        picked[j + 1] = key
+    }
+    << picked
+}
+
+pub fn run_highlights(opts &HighlightsOptions) HighlightsReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum highlights: requires <input> and -o <output.mp4>")
+    }
+
+    $spans := []trim.KeepSpan{}
+    $mode := "manual-ranges"
+    if opts.ranges_raw.len > 0 {
+        spans = parse_ranges_spec(&opts.ranges_raw)
+    } else if opts.auto_top > 0 {
+        mode = "auto-energy-top" + strconv.itoa(opts.auto_top)
+        spans = detect_top_energy_spans(opts.input_path + "", opts.auto_top, opts.clip_sec) >>>
+    } else {
+        >> errors.new("xum highlights: specify --ranges \"0.5-2.0,3.5-5.0\" or --auto-top N")
+    }
+    if spans.len == 0 {
+        >> errors.new("xum highlights: no valid highlight ranges found")
+    }
+
+    $topts := trim.default_trim_options()
+    topts.input_path = opts.input_path + ""
+    topts.output_path = opts.output_path + ""
+    topts.accurate = opts.accurate
+    topts.acodec = opts.acodec + ""
+    trep := trim.run_trim_spans(&topts, &spans) >>>
+
+    << HighlightsReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: mode + "/" + trep.mode,
+        clips_selected: spans.len,
+        input_duration_sec: trep.input_duration_sec,
+        output_duration_sec: trep.kept_duration_sec,
+        spans: spans,
+        output_bytes: trep.output_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

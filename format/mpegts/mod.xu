@@ -1,0 +1,1022 @@
+@"github.com/xulang-org/xum/format/mpegts"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+
+// 100% Pure-Xu ISO/IEC 13818-1 MPEG-2 Transport Stream (.ts) Muxer & Demuxer.
+//   - Muxer: MP4/MKV (AVCC/HVCC + raw AAC) -> 188-byte MPEG-TS with CRC-32/MPEG-2 PAT/PMT,
+//     PCR adaptation fields, Annex-B SPS/PPS/VPS+AUD injection, ADTS framing, 90kHz PTS/DTS.
+//   - Demuxer: PAT/PMT/PES parser reconstructing H.264/HEVC avcC/hvcC + AAC ASC,
+//     keyframe/PTS/DTS timelines, and zero-error `.ts -> .mp4/.mkv` elementary extraction.
+
+const TS_PACKET_SIZE = 188
+const TS_SYNC_BYTE = 0x47
+const PID_PAT = 0x0000
+const PID_PMT = 0x1000
+const PID_VIDEO = 0x0100
+const PID_AUDIO = 0x0101
+
+const STYPE_MPEG2 = 0x02
+const STYPE_H264 = 0x1B
+const STYPE_HEVC = 0x24
+const STYPE_AAC  = 0x0F
+const STYPE_MP3  = 0x03
+const STYPE_AC3  = 0x81
+
+// ISO/IEC 13818-1 CRC-32/MPEG-2 (poly 0x04C11DB7, init 0xFFFFFFFF, MSB-first, no xorout)
+fn crc32_mpeg2(data &[]u8, start int, length int) int {
+    $crc := 0xffffffff
+    for i in start:(start + length) {
+        crc = crc ^ (int(data[i]) << 24)
+        for b in 0:8 {
+            if (crc & 0x80000000) != 0 {
+                crc = ((crc << 1) ^ 0x04c11db7) & 0xffffffff
+            } else {
+                crc = (crc << 1) & 0xffffffff
+            }
+        }
+    }
+    << crc & 0xffffffff
+}
+
+fn push_u8(buf $&[]u8, v int) { buf.push(u8(v & 255)) }
+fn push_u16_be(buf $&[]u8, v int) {
+    buf.push(u8((v >> 8) & 255))
+    buf.push(u8(v & 255))
+}
+fn push_u32_be(buf $&[]u8, v int) {
+    buf.push(u8((v >> 24) & 255))
+    buf.push(u8((v >> 16) & 255))
+    buf.push(u8((v >> 8) & 255))
+    buf.push(u8(v & 255))
+}
+
+fn push_start_code(buf $&[]u8) {
+    buf.push(u8(0)) buf.push(u8(0)) buf.push(u8(0)) buf.push(u8(1))
+}
+
+// Extract Annex-B parameter sets (SPS/PPS for H.264 avcC, VPS/SPS/PPS for HEVC hvcC)
+fn extract_param_sets_annexb(s &media.StreamInfo) []u8 {
+    $out := []u8{}
+    ed := &s.extradata
+    if s.codec == media.CODEC_H264 && ed.len >= 7 {
+        num_sps := int(ed[5]) & 0x1f
+        $pos := 6
+        for i in 0:num_sps {
+            if pos + 2 > ed.len { <- }
+            nlen := (int(ed[pos]) << 8) | int(ed[pos + 1])
+            pos += 2
+            if pos + nlen > ed.len { <- }
+            push_start_code($&out)
+            for k in 0:nlen { out.push(ed[pos + k]) }
+            pos += nlen
+        }
+        if pos < ed.len {
+            num_pps := int(ed[pos])
+            pos += 1
+            for i in 0:num_pps {
+                if pos + 2 > ed.len { <- }
+                nlen := (int(ed[pos]) << 8) | int(ed[pos + 1])
+                pos += 2
+                if pos + nlen > ed.len { <- }
+                push_start_code($&out)
+                for k in 0:nlen { out.push(ed[pos + k]) }
+                pos += nlen
+            }
+        }
+    } else if s.codec == media.CODEC_HEVC && ed.len >= 23 {
+        num_arr := int(ed[22])
+        $pos := 23
+        for a in 0:num_arr {
+            if pos + 3 > ed.len { <- }
+            num_nalus := (int(ed[pos + 1]) << 8) | int(ed[pos + 2])
+            pos += 3
+            for k in 0:num_nalus {
+                if pos + 2 > ed.len { <- }
+                nlen := (int(ed[pos]) << 8) | int(ed[pos + 1])
+                pos += 2
+                if pos + nlen > ed.len { <- }
+                push_start_code($&out)
+                for j in 0:nlen { out.push(ed[pos + j]) }
+                pos += nlen
+            }
+        }
+    } else if s.codec == media.CODEC_MPEG2 && ed.len > 0 {
+        for j in 0:ed.len { out.push(ed[j]) }
+    }
+    << out
+}
+
+fn aac_sr_to_idx(sr int) int {
+    rates := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    for i in 0:rates.len {
+        if rates[i] == sr { << i }
+    }
+    << 3 // 48000 Hz default
+}
+
+fn aac_idx_to_sr(idx int) int {
+    rates := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    if idx >= 0 && idx < rates.len { << rates[idx] }
+    << 48000
+}
+
+struct AdtsParams {
+    profile int // AOT - 1 (1 = AAC-LC)
+    sr_idx int
+    ch_cfg int
+}
+
+fn get_adts_params(s &media.StreamInfo) AdtsParams {
+    if s.extradata.len >= 2 {
+        b0 := int(s.extradata[0])
+        b1 := int(s.extradata[1])
+        aot := (b0 >> 3) & 0x1f
+        sr_idx := ((b0 & 7) << 1) | ((b1 >> 7) & 1)
+        ch_cfg := (b1 >> 3) & 0x0f
+        $prof := aot - 1
+        if prof < 0 || prof > 3 { prof = 1 }
+        << AdtsParams{profile: prof, sr_idx: sr_idx, ch_cfg: ch_cfg}
+    }
+    $ch := s.channels
+    if ch <= 0 { ch = 2 }
+    $sr := s.sample_rate
+    if sr <= 0 { sr = 48000 }
+    << AdtsParams{profile: 1, sr_idx: aac_sr_to_idx(sr), ch_cfg: ch}
+}
+
+fn push_adts_header(out $&[]u8, p &AdtsParams, raw_len int) {
+    fl := raw_len + 7
+    out.push(u8(0xFF))
+    out.push(u8(0xF1)) // MPEG-4, layer 0, no CRC
+    out.push(u8(((p.profile & 3) << 6) | ((p.sr_idx & 0x0f) << 2) | ((p.ch_cfg >> 2) & 1)))
+    out.push(u8(((p.ch_cfg & 3) << 6) | ((fl >> 11) & 3)))
+    out.push(u8((fl >> 3) & 0xff))
+    out.push(u8(((fl & 7) << 5) | 0x1f))
+    out.push(u8(0xFC))
+}
+
+fn ts_stream_type(codec int) int {
+    if codec == media.CODEC_MPEG2 { << STYPE_MPEG2 }
+    if codec == media.CODEC_H264 { << STYPE_H264 }
+    if codec == media.CODEC_HEVC { << STYPE_HEVC }
+    if codec == media.CODEC_AAC  { << STYPE_AAC }
+    if codec == media.CODEC_MP3  { << STYPE_MP3 }
+    if codec == media.CODEC_AC3  { << STYPE_AC3 }
+    << 0
+}
+
+fn emit_psi_packet(out $&[]u8, pid int, cc int, section &[]u8) {
+    start := out.len
+    out.push(u8(TS_SYNC_BYTE))
+    out.push(u8(0x40 | ((pid >> 8) & 0x1f))) // PUSI = 1
+    out.push(u8(pid & 0xff))
+    out.push(u8(0x10 | (cc & 0x0f)))         // payload only
+    out.push(u8(0x00))                       // pointer_field = 0
+    for i in 0:section.len { out.push(section[i]) }
+    while out.len - start < TS_PACKET_SIZE {
+        out.push(u8(0xff))
+    }
+}
+
+fn build_pat_section() []u8 {
+    $s := []u8{}
+    s.push(u8(0x00))       // table_id = PAT
+    // section_length = 13 (5 header + 4 prog + 4 crc)
+    s.push(u8(0xB0))
+    s.push(u8(13))
+    push_u16_be($&s, 1)    // transport_stream_id
+    s.push(u8(0xC1))       // version 0, current_next=1
+    s.push(u8(0x00))       // section_number
+    s.push(u8(0x00))       // last_section_number
+    push_u16_be($&s, 1)    // program_number = 1
+    push_u16_be($&s, 0xE000 | PID_PMT)
+    crc := crc32_mpeg2(&s, 0, s.len)
+    push_u32_be($&s, crc)
+    << s
+}
+
+fn build_pmt_section(pids &[]int, stypes &[]int, pcr_pid int) []u8 {
+    $s := []u8{}
+    s.push(u8(0x02)) // table_id = PMT
+    sec_len := 9 + pids.len * 5 + 4
+    s.push(u8(0xB0 | ((sec_len >> 8) & 0x0f)))
+    s.push(u8(sec_len & 0xff))
+    push_u16_be($&s, 1) // program_number = 1
+    s.push(u8(0xC1))    // version 0, current_next=1
+    s.push(u8(0x00))
+    s.push(u8(0x00))
+    push_u16_be($&s, 0xE000 | (pcr_pid & 0x1fff))
+    push_u16_be($&s, 0xF000) // program_info_length = 0
+    for i in 0:pids.len {
+        s.push(u8(stypes[i] & 0xff))
+        push_u16_be($&s, 0xE000 | (pids[i] & 0x1fff))
+        push_u16_be($&s, 0xF000) // ES_info_length = 0
+    }
+    crc := crc32_mpeg2(&s, 0, s.len)
+    push_u32_be($&s, crc)
+    << s
+}
+
+fn push_pes_ts(buf $&[]u8, prefix int, ts90k int) {
+    t := ts90k & 0x1ffffffff
+    buf.push(u8((prefix << 4) | (((t >> 30) & 7) << 1) | 1))
+    buf.push(u8((t >> 22) & 0xff))
+    buf.push(u8((((t >> 15) & 0x7f) << 1) | 1))
+    buf.push(u8((t >> 7) & 0xff))
+    buf.push(u8(((t & 0x7f) << 1) | 1))
+}
+
+fn emit_pes_packets(out $&[]u8, pid int, stream_id int, cc_in int,
+                    payload &[]u8, pts90k int, dts90k int, is_video bool,
+                    emit_pcr bool, pcr90k int) int {
+    // Build only the 14..19 byte PES header; stream payload directly without duplicating it!
+    $pes_hdr := []u8{}
+    pes_hdr.reserve(20)
+    pes_hdr.push(u8(0x00)) pes_hdr.push(u8(0x00)) pes_hdr.push(u8(0x01))
+    pes_hdr.push(u8(stream_id & 0xff))
+
+    has_dts := (dts90k != pts90k)
+    $hdr_data_len := 5
+    $pts_dts_flags := 0x80
+    if has_dts {
+        hdr_data_len = 10
+        pts_dts_flags = 0xC0
+    }
+    $pes_len := 3 + hdr_data_len + payload.len
+    if is_video || pes_len > 65535 { pes_len = 0 } // unbounded PES allowed for video
+    push_u16_be($&pes_hdr, pes_len)
+    pes_hdr.push(u8(0x80)) // MPEG-2 PES marker
+    pes_hdr.push(u8(pts_dts_flags))
+    pes_hdr.push(u8(hdr_data_len))
+    if has_dts {
+        push_pes_ts($&pes_hdr, 3, pts90k)
+        push_pes_ts($&pes_hdr, 1, dts90k)
+    } else {
+        push_pes_ts($&pes_hdr, 2, pts90k)
+    }
+
+    hlen := pes_hdr.len
+    total_len := hlen + payload.len
+    $cc := cc_in & 0x0f
+    $pos := 0
+    $first := true
+    while pos < total_len {
+        rem := total_len - pos
+        $need_pcr := first && emit_pcr
+        $pcr_bytes := 0
+        if need_pcr { pcr_bytes = 8 } // adapt_len(1) + flags(1) + pcr(6)
+        $max_pay := 184 - pcr_bytes
+        $take := rem
+        if take > max_pay { take = max_pay }
+        $stuff := max_pay - take
+
+        out.push(u8(TS_SYNC_BYTE))
+        $b1 := (pid >> 8) & 0x1f
+        if first { b1 = b1 | 0x40 }
+        out.push(u8(b1))
+        out.push(u8(pid & 0xff))
+
+        if need_pcr || stuff > 0 {
+            out.push(u8(0x30 | cc)) // adaptation + payload
+            if need_pcr {
+                alen := 7 + stuff
+                out.push(u8(alen))
+                out.push(u8(0x10)) // PCR flag
+                p := pcr90k & 0x1ffffffff
+                out.push(u8((p >> 25) & 0xff))
+                out.push(u8((p >> 17) & 0xff))
+                out.push(u8((p >> 9) & 0xff))
+                out.push(u8((p >> 1) & 0xff))
+                out.push(u8(((p & 1) << 7) | 0x7e))
+                out.push(u8(0x00))
+                for k in 0:stuff { out.push(u8(0xff)) }
+            } else if stuff == 1 {
+                out.push(u8(0x00)) // 1-byte adaptation field (length=0)
+            } else {
+                out.push(u8(stuff - 1))
+                out.push(u8(0x00)) // flags=0
+                for k in 0:(stuff - 2) { out.push(u8(0xff)) }
+            }
+        } else {
+            out.push(u8(0x10 | cc)) // payload only
+        }
+
+        // Emit header bytes then payload bytes directly
+        $rem_t := take
+        $p := pos
+        if p < hlen {
+            $ht := hlen - p
+            if ht > rem_t { ht = rem_t }
+            for k in 0:ht { out.push(pes_hdr[p + k]) }
+            p += ht
+            rem_t -= ht
+        }
+        if rem_t > 0 {
+            poff := p - hlen
+            for k in 0:rem_t { out.push(payload[poff + k]) }
+        }
+        pos += take
+        cc = (cc + 1) & 0x0f
+        first = false
+    }
+    << cc
+}
+
+fn rd_u32_be_map(m &mmap.Mapping, off int) int {
+    << m.u32_be(off) >>> (err) { << 0 }
+}
+
+fn rd_u16_be_map(m &mmap.Mapping, off int) int {
+    << m.u16_be(off) >>> (err) { << 0 }
+}
+
+fn rd_u8_map(m &mmap.Mapping, off int) int {
+    b := m.byte_at(off) >>> (err) { << 0 }
+    << int(b)
+}
+
+fn rd_str_map(m &mmap.Mapping, off int, n int) string {
+    << m.string_at(off, n) >>> (err) { << "" }
+}
+
+// Convert length-prefixed MP4/MKV NAL units from mmap into Annex-B payload
+fn convert_video_sample_to_annexb(m &mmap.Mapping, s &media.StreamInfo, ent &media.SampleEntry,
+                                  param_sets &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(ent.size + param_sets.len + 16)
+    if s.codec == media.CODEC_MPEG2 {
+        $has_seq := false
+        if ent.size >= 4 {
+            unsafe {
+                base := m.raw_ptr()
+                b0 := int(ffi.read_u8(base, ent.offset))
+                b1 := int(ffi.read_u8(base, ent.offset + 1))
+                b2 := int(ffi.read_u8(base, ent.offset + 2))
+                b3 := int(ffi.read_u8(base, ent.offset + 3))
+                if b0 == 0 && b1 == 0 && b2 == 1 && b3 == 0xB3 { has_seq = true }
+            }
+        }
+        if !has_seq && ent.is_key && param_sets.len > 0 {
+            for k in 0:param_sets.len { out.push(param_sets[k]) }
+        }
+        unsafe {
+            base := m.raw_ptr()
+            for k in 0:ent.size { out.push(ffi.read_u8(base, ent.offset + k)) }
+        }
+        << out
+    }
+    // Emit AUD so broadcast TS decoders cleanly delimit access units
+    if s.codec == media.CODEC_H264 {
+        push_start_code($&out)
+        out.push(u8(0x09)) out.push(u8(0xF0))
+    } else if s.codec == media.CODEC_HEVC {
+        push_start_code($&out)
+        out.push(u8(0x46)) out.push(u8(0x01)) out.push(u8(0x50))
+    }
+    if ent.is_key && param_sets.len > 0 {
+        for k in 0:param_sets.len { out.push(param_sets[k]) }
+    }
+
+    $nsz := s.nalu_len_size
+    if nsz != 1 && nsz != 2 && nsz != 4 { nsz = 4 }
+    $pos := ent.offset
+    end := ent.offset + ent.size
+    unsafe {
+        base := m.raw_ptr()
+        while pos + nsz <= end {
+            $nlen := 0
+            if nsz == 4 { nlen = rd_u32_be_map(m, pos) }
+            else if nsz == 2 { nlen = rd_u16_be_map(m, pos) }
+            else { nlen = rd_u8_map(m, pos) }
+            pos += nsz
+            if nlen <= 0 || pos + nlen > end { <- }
+            push_start_code($&out)
+            for k in 0:nlen { out.push(ffi.read_u8(base, pos + k)) }
+            pos += nlen
+        }
+    }
+    << out
+}
+
+fn write_u8_slice(f &os.File, data &[]u8) int {
+    if data.len == 0 { << 0 }
+    unsafe {
+        s := ffi.string_n(ffi.bytes_ptr(data), data.len)
+        << f.write(s) >>>
+    }
+}
+
+fn rescale_or(v int, a rational.Rational, b rational.Rational, def int) int {
+    << rational.rescale(v, a, b) >>> (err) { << def }
+}
+
+// Write a broadcast-compliant 188-byte MPEG-2 Transport Stream (.ts) from MP4/MKV streams.
+pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    $sel := []int{}
+    $pids := []int{}
+    $stypes := []int{}
+    $stream_ids := []int{}
+    $v_param_sets := [][]u8{}
+    $adts_list := []AdtsParams{}
+    $pcr_pid := -1
+    $next_vpid := PID_VIDEO
+    $next_apid := PID_AUDIO
+
+    for i in 0:streams.len {
+        s := &streams[i]
+        st := ts_stream_type(s.codec)
+        if st == 0 || s.samples.len == 0 { -> }
+        sel.push(i)
+        stypes.push(st)
+        if s.kind == media.TRACK_VIDEO {
+            pids.push(next_vpid)
+            if pcr_pid < 0 { pcr_pid = next_vpid }
+            next_vpid += 1
+            stream_ids.push(0xE0)
+            v_param_sets.push(extract_param_sets_annexb(s))
+            adts_list.push(AdtsParams{profile: 1, sr_idx: 3, ch_cfg: 2})
+        } else {
+            pids.push(next_apid)
+            next_apid += 1
+            stream_ids.push(0xC0)
+            v_param_sets.push([]u8{})
+            adts_list.push(get_adts_params(s))
+        }
+    }
+    if sel.len == 0 {
+        >> errors.new("mpegts mux: no TS-compatible streams (H.264, HEVC, AAC, MP3, AC3)")
+    }
+    if pcr_pid < 0 { pcr_pid = pids[0] }
+
+    pat := build_pat_section()
+    pmt := build_pmt_section(&pids, &stypes, pcr_pid)
+    tb90k := rational.make(1, 90000)
+    pcr_delay := 126000 // +1.4s initial PCR offset
+
+    $cursors := []int{}
+    $ccs := []int{}
+    for i in 0:sel.len {
+        cursors.push(0)
+        ccs.push(0)
+    }
+    $pat_cc := 0
+    $pmt_cc := 0
+    $last_pcr := -1000000
+
+    $fout := os.create(out_path + "") >>>
+    $chunk_buf := []u8{}
+    chunk_buf.reserve(512 * 1024)
+    $total_written := 0
+
+    // Emit initial PAT + PMT
+    emit_psi_packet($&chunk_buf, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
+    emit_psi_packet($&chunk_buf, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
+
+    while true {
+        $best := -1
+        $best_dts := 0
+        for k in 0:sel.len {
+            si := sel[k]
+            idx := cursors[k]
+            if idx < streams[si].samples.len {
+                dts90 := rescale_or(streams[si].samples[idx].dts, streams[si].timebase, tb90k, 0)
+                if best < 0 || dts90 < best_dts {
+                    best = k
+                    best_dts = dts90
+                }
+            }
+        }
+        if best < 0 { <- }
+
+        si := sel[best]
+        s := &streams[si]
+        idx := cursors[best]
+        ent := s.samples[idx]
+        cursors[best] = idx + 1
+
+        pts90 := rescale_or(ent.pts, s.timebase, tb90k, best_dts) + pcr_delay
+        dts90 := best_dts + pcr_delay
+        is_vid := (s.kind == media.TRACK_VIDEO)
+
+        if is_vid && ent.is_key && idx > 0 {
+            emit_psi_packet($&chunk_buf, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
+            emit_psi_packet($&chunk_buf, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
+        }
+
+        $payload := []u8{}
+        if is_vid {
+            payload = convert_video_sample_to_annexb(src, s, &ent, &v_param_sets[best])
+        } else if s.codec == media.CODEC_AAC {
+            payload.reserve(ent.size + 7)
+            push_adts_header($&payload, &adts_list[best], ent.size)
+            raw := rd_str_map(src, ent.offset, ent.size)
+            for j in 0:raw.len { payload.push(u8(raw[j] & 255)) }
+        } else {
+            payload.reserve(ent.size)
+            raw := rd_str_map(src, ent.offset, ent.size)
+            for j in 0:raw.len { payload.push(u8(raw[j] & 255)) }
+        }
+
+        do_pcr := (pids[best] == pcr_pid) && (ent.is_key || (dts90 - last_pcr >= 3600))
+        if do_pcr { last_pcr = dts90 }
+        $pcr_v := dts90 - 900
+        if pcr_v < 0 { pcr_v = 0 }
+
+        ccs[best] = emit_pes_packets($&chunk_buf, pids[best], stream_ids[best], ccs[best],
+                                     &payload, pts90, dts90, is_vid, do_pcr, pcr_v)
+
+        // Flush 512 KiB chunks to disk for minimal syscalls
+        if chunk_buf.len >= 512 * 1024 {
+            total_written += write_u8_slice(&fout, &chunk_buf) >>>
+            chunk_buf = []u8{}
+            chunk_buf.reserve(512 * 1024)
+        }
+    }
+
+    if chunk_buf.len > 0 {
+        total_written += write_u8_slice(&fout, &chunk_buf) >>>
+    }
+    fout.close() >>>
+    << total_written
+}
+
+// ===================== MPEG-TS Demuxer & Probe =====================
+
+fn parse_pes_ts(buf &[]u8, off int) int {
+    if off + 5 > buf.len { << -1 }
+    b0 := int(buf[off])
+    b1 := int(buf[off + 1])
+    b2 := int(buf[off + 2])
+    b3 := int(buf[off + 3])
+    b4 := int(buf[off + 4])
+    << (((b0 >> 1) & 7) << 30) | (b1 << 22) | (((b2 >> 1) & 0x7f) << 15) | (b3 << 7) | ((b4 >> 1) & 0x7f)
+}
+
+struct TsTrackAcc {
+    pid int
+    stream_type int
+    codec int
+    kind int
+    stream media.StreamInfo
+    cur_buf []u8
+    cur_pts int
+    cur_dts int
+    cur_off int
+    has_cur bool
+    sps []u8
+    pps []u8
+    vps []u8
+    adts_asc []u8
+    es_offset int
+    es_data []u8
+}
+
+fn build_avcc_from_sps_pps(sps &[]u8, pps &[]u8) []u8 {
+    if sps.len < 4 || pps.len == 0 { << []u8{} }
+    $b := []u8{}
+    b.push(u8(1))      // version
+    b.push(sps[1])     // profile_idc
+    b.push(sps[2])     // compat
+    b.push(sps[3])     // level_idc
+    b.push(u8(0xff))   // 4-byte NALU length size
+    b.push(u8(0xe1))   // 1 SPS
+    push_u16_be($&b, sps.len)
+    for i in 0:sps.len { b.push(sps[i]) }
+    b.push(u8(1))      // 1 PPS
+    push_u16_be($&b, pps.len)
+    for i in 0:pps.len { b.push(pps[i]) }
+    << b
+}
+
+fn build_hvcc_from_vps_sps_pps(vps &[]u8, sps &[]u8, pps &[]u8) []u8 {
+    if sps.len < 6 || pps.len == 0 { << []u8{} }
+    // Extract general_profile_tier_level (12 bytes starting at byte 3 of RBSP after 2-byte NAL header + 1 byte vps/sub/nest)
+    $raw := []u8{}
+    for i in 2:sps.len { raw.push(sps[i]) }
+    rbsp := bitstream.ebsp_to_rbsp(&raw)
+    $b := []u8{}
+    b.push(u8(1)) // configurationVersion
+    if rbsp.len >= 13 {
+        for i in 1:13 { b.push(rbsp[i]) }
+    } else {
+        for i in 0:12 { b.push(u8(0)) }
+    }
+    push_u16_be($&b, 0xF000) // min_spatial_segmentation_idc
+    b.push(u8(0xFC))         // parallelismType
+    b.push(u8(0xFD))         // chromaFormat = 1 (4:2:0)
+    b.push(u8(0xF8))         // bitDepthLumaMinus8
+    b.push(u8(0xF8))         // bitDepthChromaMinus8
+    push_u16_be($&b, 0)      // avgFrameRate
+    b.push(u8(0x0F))         // lengthSizeMinusOne = 3 (4 bytes)
+    $narr := 2
+    if vps.len > 0 { narr = 3 }
+    b.push(u8(narr))
+    if vps.len > 0 {
+        b.push(u8(0xA0 | 32)) // VPS
+        push_u16_be($&b, 1)
+        push_u16_be($&b, vps.len)
+        for i in 0:vps.len { b.push(vps[i]) }
+    }
+    b.push(u8(0xA0 | 33)) // SPS
+    push_u16_be($&b, 1)
+    push_u16_be($&b, sps.len)
+    for i in 0:sps.len { b.push(sps[i]) }
+    b.push(u8(0xA0 | 34)) // PPS
+    push_u16_be($&b, 1)
+    push_u16_be($&b, pps.len)
+    for i in 0:pps.len { b.push(pps[i]) }
+    << b
+}
+
+fn find_annexb_start(buf &[]u8, from int) int {
+    $i := from
+    while i + 3 <= buf.len {
+        if buf[i] == u8(0) && buf[i + 1] == u8(0) {
+            if buf[i + 2] == u8(1) { << i }
+            if i + 3 < buf.len && buf[i + 2] == u8(0) && buf[i + 3] == u8(1) { << i }
+        }
+        i += 1
+    }
+    << -1
+}
+
+fn flush_pes_unit(tr $&TsTrackAcc, collect_es bool) {
+    if !tr.has_cur || tr.cur_buf.len < 9 {
+        tr.cur_buf = []u8{}
+        tr.has_cur = false
+        <<
+    }
+    buf := &tr.cur_buf
+    if buf[0] != u8(0) || buf[1] != u8(0) || buf[2] != u8(1) {
+        tr.cur_buf = []u8{}
+        tr.has_cur = false
+        <<
+    }
+    flags := int(buf[7])
+    hdr_len := int(buf[8])
+    pay_start := 9 + hdr_len
+    if pay_start >= buf.len {
+        tr.cur_buf = []u8{}
+        tr.has_cur = false
+        <<
+    }
+
+    $pts := tr.cur_pts
+    $dts := tr.cur_dts
+    if (flags & 0x80) != 0 && 9 + 5 <= buf.len {
+        p := parse_pes_ts(buf, 9)
+        if p >= 0 { pts = p dts = p }
+    }
+    if (flags & 0xC0) == 0xC0 && 9 + 10 <= buf.len {
+        d := parse_pes_ts(buf, 14)
+        if d >= 0 { dts = d }
+    }
+
+    if tr.kind == media.TRACK_VIDEO {
+        // Parse Annex-B NAL units, capture VPS/SPS/PPS, detect IDR/CRA keyframes, convert to AVCC/HVCC if extracting
+        $is_key := false
+        $avcc_pkt := []u8{}
+        if collect_es { avcc_pkt.reserve(buf.len - pay_start + 16) }
+
+        $pos := find_annexb_start(buf, pay_start)
+        while pos >= 0 && pos < buf.len {
+            $sc_len := 3
+            if pos + 3 < buf.len && buf[pos + 2] == u8(0) && buf[pos + 3] == u8(1) { sc_len = 4 }
+            nal_start := pos + sc_len
+            next_sc := find_annexb_start(buf, nal_start)
+            $nal_end := buf.len
+            if next_sc >= 0 { nal_end = next_sc }
+            // Trim trailing zero padding bytes
+            while nal_end > nal_start && buf[nal_end - 1] == u8(0) && next_sc < 0 { nal_end -= 1 }
+            nlen := nal_end - nal_start
+            if nlen > 0 {
+                if tr.codec == media.CODEC_H264 {
+                    nt := int(buf[nal_start]) & 0x1f
+                    if nt == 5 { is_key = true }
+                    if nt == 7 && tr.sps.len == 0 {
+                        for k in nal_start:nal_end { tr.sps.push(buf[k]) }
+                    } else if nt == 8 && tr.pps.len == 0 {
+                        for k in nal_start:nal_end { tr.pps.push(buf[k]) }
+                    }
+                    if collect_es && nt != 9 { // drop AUD when converting to MP4 AVCC
+                        push_u32_be($&avcc_pkt, nlen)
+                        for k in nal_start:nal_end { avcc_pkt.push(buf[k]) }
+                    }
+                } else if tr.codec == media.CODEC_HEVC {
+                    nt := (int(buf[nal_start]) >> 1) & 0x3f
+                    if nt >= 16 && nt <= 21 { is_key = true }
+                    if nt == 32 && tr.vps.len == 0 {
+                        for k in nal_start:nal_end { tr.vps.push(buf[k]) }
+                    } else if nt == 33 && tr.sps.len == 0 {
+                        for k in nal_start:nal_end { tr.sps.push(buf[k]) }
+                    } else if nt == 34 && tr.pps.len == 0 {
+                        for k in nal_start:nal_end { tr.pps.push(buf[k]) }
+                    }
+                    if collect_es && nt != 35 { // drop AUD
+                        push_u32_be($&avcc_pkt, nlen)
+                        for k in nal_start:nal_end { avcc_pkt.push(buf[k]) }
+                    }
+                }
+            }
+            pos = next_sc
+        }
+
+        if collect_es {
+            if avcc_pkt.len > 0 {
+                for k in 0:avcc_pkt.len { tr.es_data.push(avcc_pkt[k]) }
+                tr.stream.samples.push(media.SampleEntry{
+                    offset: 0, size: avcc_pkt.len, pts: pts, dts: dts, duration: 0, is_key: is_key
+                })
+            }
+        } else {
+            tr.stream.samples.push(media.SampleEntry{
+                offset: tr.cur_off, size: buf.len - pay_start, pts: pts, dts: dts, duration: 0, is_key: is_key
+            })
+        }
+    } else if tr.codec == media.CODEC_AAC {
+        // Parse one or more ADTS frames inside the PES packet
+        $p := pay_start
+        $frame_pts := pts
+        while p + 7 <= buf.len {
+            if buf[p] != u8(0xFF) || (int(buf[p + 1]) & 0xF0) != 0xF0 {
+                p += 1
+                ->
+            }
+            prot_abs := int(buf[p + 1]) & 1
+            $hdr_sz := 7
+            if prot_abs == 0 { hdr_sz = 9 }
+            prof := (int(buf[p + 2]) >> 6) & 3
+            sr_idx := (int(buf[p + 2]) >> 2) & 0x0f
+            ch_cfg := ((int(buf[p + 2]) & 1) << 2) | ((int(buf[p + 3]) >> 6) & 3)
+            flen := ((int(buf[p + 3]) & 3) << 11) | (int(buf[p + 4]) << 3) | ((int(buf[p + 5]) >> 5) & 7)
+            if flen <= hdr_sz || p + flen > buf.len { <- }
+            $sr := aac_idx_to_sr(sr_idx)
+            if sr <= 0 { sr = 48000 }
+            if tr.adts_asc.len == 0 {
+                aot := prof + 1
+                b0 := ((aot & 0x1f) << 3) | ((sr_idx >> 1) & 7)
+                b1 := ((sr_idx & 1) << 7) | ((ch_cfg & 0x0f) << 3)
+                tr.adts_asc.push(u8(b0))
+                tr.adts_asc.push(u8(b1))
+                tr.stream.sample_rate = sr
+                if ch_cfg > 0 { tr.stream.channels = ch_cfg } else { tr.stream.channels = 2 }
+            }
+            raw_sz := flen - hdr_sz
+            frame_dur90 := (1024 * 90000) / sr
+            if collect_es {
+                for k in (p + hdr_sz):(p + flen) { tr.es_data.push(buf[k]) }
+                tr.stream.samples.push(media.SampleEntry{
+                    offset: 0, size: raw_sz, pts: frame_pts, dts: frame_pts, duration: frame_dur90, is_key: true
+                })
+            } else {
+                tr.stream.samples.push(media.SampleEntry{
+                    offset: tr.cur_off, size: raw_sz, pts: frame_pts, dts: frame_pts, duration: frame_dur90, is_key: true
+                })
+            }
+            frame_pts += frame_dur90
+            p += flen
+        }
+    } else {
+        raw_sz := buf.len - pay_start
+        if collect_es {
+            for k in pay_start:buf.len { tr.es_data.push(buf[k]) }
+            tr.stream.samples.push(media.SampleEntry{offset: 0, size: raw_sz, pts: pts, dts: dts, duration: 0, is_key: true})
+        } else {
+            tr.stream.samples.push(media.SampleEntry{offset: tr.cur_off, size: raw_sz, pts: pts, dts: dts, duration: 0, is_key: true})
+        }
+    }
+
+    tr.cur_buf = []u8{}
+    tr.has_cur = false
+}
+
+fn codec_for_ts_type(st int) int {
+    if st == STYPE_MPEG2 { << media.CODEC_MPEG2 }
+    if st == STYPE_H264 { << media.CODEC_H264 }
+    if st == STYPE_HEVC { << media.CODEC_HEVC }
+    if st == STYPE_AAC  { << media.CODEC_AAC }
+    if st == STYPE_MP3  { << media.CODEC_MP3 }
+    if st == STYPE_AC3  { << media.CODEC_AC3 }
+    << media.CODEC_UNKNOWN
+}
+
+fn kind_for_ts_type(st int) int {
+    if st == STYPE_MPEG2 || st == STYPE_H264 || st == STYPE_HEVC { << media.TRACK_VIDEO }
+    if st == STYPE_AAC || st == STYPE_MP3 || st == STYPE_AC3 { << media.TRACK_AUDIO }
+    << media.TRACK_UNKNOWN
+}
+
+fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path string) media.ContainerInfo {
+    sz := m.len()
+    if sz < TS_PACKET_SIZE * 2 {
+        >> errors.new("mpegts: file too small")
+    }
+    $pmt_pid := -1
+    $tracks := []TsTrackAcc{}
+
+    $pos := 0
+    while pos + TS_PACKET_SIZE <= sz {
+        // Re-sync if needed
+        if rd_u8_map(m, pos) != TS_SYNC_BYTE {
+            pos += 1
+            ->
+        }
+        b1 := rd_u8_map(m, pos + 1)
+        b2 := rd_u8_map(m, pos + 2)
+        b3 := rd_u8_map(m, pos + 3)
+        pusi := (b1 & 0x40) != 0
+        pid := ((b1 & 0x1f) << 8) | b2
+        afc := (b3 >> 4) & 3
+
+        $pay_off := pos + 4
+        if afc == 2 || afc == 0 {
+            pos += TS_PACKET_SIZE
+            ->
+        }
+        if afc == 3 {
+            alen := rd_u8_map(m, pay_off)
+            pay_off = pay_off + 1 + alen
+        }
+        pkt_end := pos + TS_PACKET_SIZE
+        if pay_off >= pkt_end {
+            pos += TS_PACKET_SIZE
+            ->
+        }
+
+        if pid == PID_PAT && pmt_pid < 0 && pusi {
+            ptr := rd_u8_map(m, pay_off)
+            sec := pay_off + 1 + ptr
+            if sec + 12 <= pkt_end && rd_u8_map(m, sec) == 0x00 {
+                sec_len := ((rd_u8_map(m, sec + 1) & 0x0f) << 8) | rd_u8_map(m, sec + 2)
+                end_s := sec + 3 + sec_len - 4
+                $p := sec + 8
+                while p + 4 <= end_s && p + 4 <= pkt_end {
+                    prog := (rd_u8_map(m, p) << 8) | rd_u8_map(m, p + 1)
+                    ppid := ((rd_u8_map(m, p + 2) & 0x1f) << 8) | rd_u8_map(m, p + 3)
+                    if prog != 0 {
+                        pmt_pid = ppid
+                        <-
+                    }
+                    p += 4
+                }
+            }
+        } else if pmt_pid > 0 && pid == pmt_pid && tracks.len == 0 && pusi {
+            ptr := rd_u8_map(m, pay_off)
+            sec := pay_off + 1 + ptr
+            if sec + 12 <= pkt_end && rd_u8_map(m, sec) == 0x02 {
+                sec_len := ((rd_u8_map(m, sec + 1) & 0x0f) << 8) | rd_u8_map(m, sec + 2)
+                prog_info_len := ((rd_u8_map(m, sec + 10) & 0x0f) << 8) | rd_u8_map(m, sec + 11)
+                end_s := sec + 3 + sec_len - 4
+                $p := sec + 12 + prog_info_len
+                $tid := 1
+                while p + 5 <= end_s && p + 5 <= pkt_end {
+                    st := rd_u8_map(m, p)
+                    epid := ((rd_u8_map(m, p + 1) & 0x1f) << 8) | rd_u8_map(m, p + 2)
+                    es_info_len := ((rd_u8_map(m, p + 3) & 0x0f) << 8) | rd_u8_map(m, p + 4)
+                    codec := codec_for_ts_type(st)
+                    kind := kind_for_ts_type(st)
+                    if codec != media.CODEC_UNKNOWN {
+                        $si := media.empty_stream(tid)
+                        si.kind = kind
+                        si.codec = codec
+                        si.timebase = rational.make(1, 90000)
+                        if codec == media.CODEC_H264 { si.codec_tag = "avc1" si.extradata_box = "avcC" }
+                        else if codec == media.CODEC_HEVC { si.codec_tag = "hvc1" si.extradata_box = "hvcC" }
+                        else if codec == media.CODEC_AAC { si.codec_tag = "mp4a" si.extradata_box = "esds" }
+                        tracks.push(TsTrackAcc{
+                            pid: epid, stream_type: st, codec: codec, kind: kind,
+                            stream: si, cur_buf: []u8{}, cur_pts: 0, cur_dts: 0, cur_off: 0, has_cur: false,
+                            sps: []u8{}, pps: []u8{}, vps: []u8{}, adts_asc: []u8{}, es_offset: 0, es_data: []u8{}
+                        })
+                        tid += 1
+                    }
+                    p = p + 5 + es_info_len
+                }
+            }
+        } else {
+            // Check elementary PIDs
+            for ti in 0:tracks.len {
+                if tracks[ti].pid == pid {
+                    if pusi {
+                        if tracks[ti].has_cur {
+                            flush_pes_unit($&tracks[ti], collect_es)
+                        }
+                        tracks[ti].has_cur = true
+                        tracks[ti].cur_off = pos
+                    }
+                    if tracks[ti].has_cur {
+                        chunk := rd_str_map(m, pay_off, pkt_end - pay_off)
+                        for k in 0:chunk.len { tracks[ti].cur_buf.push(u8(chunk[k] & 255)) }
+                    }
+                    <-
+                }
+            }
+        }
+        pos += TS_PACKET_SIZE
+    }
+
+    // Flush trailing PES units
+    for ti in 0:tracks.len {
+        if tracks[ti].has_cur {
+            flush_pes_unit($&tracks[ti], collect_es)
+        }
+    }
+
+    // Write contiguous ES file if requested (for zero-error `.ts -> .mp4/.mkv` remux!)
+    $es_total := 0
+    if collect_es {
+        // Compute exact sequential offsets per track in the ES file
+        $fout := os.create(es_out_path + "") >>>
+        // Notice: samples already stored global es_off interleaved across tracks!
+        // Wait: because tracks[ti].es_data only holds track ti's bytes, let's adjust sample offsets cleanly per track!
+        $file_off := 0
+        for ti in 0:tracks.len {
+            if tracks[ti].es_data.len > 0 {
+                // Rebase each sample of track ti from its running order within track ti
+                $cur_o := file_off
+                for si in 0:tracks[ti].stream.samples.len {
+                    tracks[ti].stream.samples[si].offset = cur_o
+                    cur_o += tracks[ti].stream.samples[si].size
+                }
+                es_total += write_u8_slice(&fout, &tracks[ti].es_data) >>>
+                file_off += tracks[ti].es_data.len
+            }
+        }
+        fout.close() >>>
+    }
+
+    // Finalize stream extradata, normalized timestamps, and durations
+    $info := media.empty_container(path + "", "mpegts", sz)
+    $min_dts := -1
+    for ti in 0:tracks.len {
+        if tracks[ti].stream.samples.len > 0 {
+            d0 := tracks[ti].stream.samples[0].dts
+            if min_dts < 0 || d0 < min_dts { min_dts = d0 }
+        }
+    }
+    if min_dts < 0 { min_dts = 0 }
+
+    $max_dur_ms := 0
+    for ti in 0:tracks.len {
+        tr := $&tracks[ti]
+        if tr.stream.samples.len == 0 { -> }
+        if tr.codec == media.CODEC_H264 && tr.sps.len > 0 && tr.pps.len > 0 {
+            avcc := build_avcc_from_sps_pps(&tr.sps, &tr.pps)
+            tr.stream.extradata = avcc
+            bitstream.parse_avcc(&tr.stream.extradata, $&tr.stream)
+        } else if tr.codec == media.CODEC_HEVC && tr.sps.len > 0 && tr.pps.len > 0 {
+            hvcc := build_hvcc_from_vps_sps_pps(&tr.vps, &tr.sps, &tr.pps)
+            tr.stream.extradata = hvcc
+            bitstream.parse_hvcc(&tr.stream.extradata, $&tr.stream)
+        } else if tr.codec == media.CODEC_AAC && tr.adts_asc.len >= 2 {
+            $asc := []u8{}
+            for k in 0:tr.adts_asc.len { asc.push(tr.adts_asc[k]) }
+            tr.stream.extradata = asc
+            bitstream.parse_aac_config(&tr.stream.extradata, $&tr.stream)
+        }
+
+        n := tr.stream.samples.len
+        for si in 0:n {
+            tr.stream.samples[si].pts = tr.stream.samples[si].pts - min_dts
+            tr.stream.samples[si].dts = tr.stream.samples[si].dts - min_dts
+            if tr.stream.samples[si].dts < 0 { tr.stream.samples[si].dts = 0 }
+        }
+        // Compute per-sample durations from DTS deltas
+        for si in 0:n {
+            if tr.stream.samples[si].duration <= 0 {
+                if si + 1 < n {
+                    d := tr.stream.samples[si + 1].dts - tr.stream.samples[si].dts
+                    if d > 0 { tr.stream.samples[si].duration = d } else { tr.stream.samples[si].duration = 1500 }
+                } else if si > 0 {
+                    tr.stream.samples[si].duration = tr.stream.samples[si - 1].duration
+                } else {
+                    tr.stream.samples[si].duration = 1500
+                }
+            }
+        }
+        media.analyze_stream_stats($&tr.stream)
+        if tr.stream.duration_ms > max_dur_ms { max_dur_ms = tr.stream.duration_ms }
+        info.streams.push(media.clone_stream(&tr.stream))
+    }
+
+    info.duration_ms = max_dur_ms
+    if max_dur_ms > 0 {
+        info.bitrate_bps = (sz * 8000) / max_dur_ms
+    }
+    << info
+}
+
+pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
+    << parse_internal(m, path, false, "") >>>
+}
+
+pub fn extract_to_elementary(m &mmap.Mapping, path string, es_out_path string) media.ContainerInfo {
+    << parse_internal(m, path, true, es_out_path) >>>
+}

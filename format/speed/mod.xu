@@ -1,0 +1,224 @@
+@"github.com/xulang-org/xum/format/speed"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+timestretch #"github.com/xulang-org/xum/dsp/timestretch"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Zero-Copy Video Speed Ramping + 100% Pure-Xu WSOLA Pitch-Preserving Audio Time-Stretch (`xum speed`):
+//   Rescales video presentation/decode timeline zero-copy (NO video re-encoding!) while running
+//   single-pass WSOLA pitch-preserving time-stretch (0.25x .. 4.0x) + AudioToolbox AAC / Opus!
+
+pub struct SpeedOptions {
+    pub input_path string
+    pub output_path string
+    pub rate f64           // 0.25 .. 4.0 (2.0 = 2x faster, 0.5 = 2x slower)
+    pub keep_pitch bool    // true = Pure-Xu WSOLA pitch-preserving; false = resample
+    pub acodec string      // "aac" | "opus" | "wav" | "none"
+    pub abitrate_kbps int  // default 128
+}
+
+pub struct SpeedReport {
+    pub input_path string
+    pub output_path string
+    pub rate f64
+    pub keep_pitch bool
+    pub video_zero_copy bool
+    pub audio_codec string
+    pub input_duration_sec f64
+    pub output_duration_sec f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_speed_options() SpeedOptions {
+    << SpeedOptions{
+        input_path: "",
+        output_path: "",
+        rate: 2.0,
+        keep_pitch: true,
+        acodec: "aac",
+        abitrate_kbps: 128
+    }
+}
+
+fn close_m_quiet(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_quiet(p string) { os.remove(p + "") >>> (err) { << } }
+
+pub fn run_speed(opts &SpeedOptions) SpeedReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum speed: requires <input> and -o <output>")
+    }
+    if opts.rate < 0.25 || opts.rate > 4.0 {
+        >> errors.new("xum speed: --rate must be between 0.25 and 4.0")
+    }
+
+    low_in := strings.to_lower(&opts.input_path)
+    low_out := strings.to_lower(&opts.output_path)
+
+    // Audio-only WAV -> WAV path
+    if strings.has_suffix(&low_in, ".wav") || strings.has_suffix(&low_out, ".wav") {
+        da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+        ch := da.channels
+        sr := da.sample_rate
+        if ch <= 0 || sr <= 0 { >> errors.new("xum speed: invalid audio format") }
+        in_dur := f64(da.pcm.len / ch) / f64(sr)
+        $stretched := []f32{}
+        if opts.keep_pitch {
+            stretched = timestretch.wsola_stretch(&da.pcm, sr, ch, opts.rate)
+        } else {
+            stretched = timestretch.resample_speed(&da.pcm, ch, opts.rate)
+        }
+        out_dur := f64(stretched.len / ch) / f64(sr)
+        out_b := wav.write_wav_pcm16(opts.output_path + "", sr, ch, &stretched) >>>
+        << SpeedReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            rate: opts.rate,
+            keep_pitch: opts.keep_pitch,
+            video_zero_copy: false,
+            audio_codec: "wav",
+            input_duration_sec: in_dur,
+            output_duration_sec: out_dur,
+            output_bytes: out_b,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Container MP4/MOV/MKV/TS -> Zero-Copy Speed-Scaled Video + WSOLA Pitch-Preserving Audio
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    in_dur := f64(info.duration_ms) / 1000.0
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    $has_vid := false
+    $has_aud := false
+    $out_dur := in_dur / opts.rate
+
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.kind == media.TRACK_VIDEO && s.samples.len > 0 && !has_vid {
+            has_vid = true
+            $vout := media.clone_stream_meta(s)
+            vout.edts_raw = []u8{}
+            base_dts := s.samples[0].dts
+            $dts_cur := 0
+            for j in 0:s.samples.len {
+                e := s.samples[j]
+                // Scale timestamps inversely by speed factor; maintain positive monotonic DTS
+                cts := e.pts - e.dts
+                scaled_cts := int(f64(cts) / opts.rate + 0.5)
+                $scaled_dur := int(f64(e.duration) / opts.rate + 0.5)
+                if scaled_dur < 1 { scaled_dur = 1 }
+                rel_dts := int(f64(e.dts - base_dts) / opts.rate + 0.5)
+                $ndts := rel_dts
+                if j > 0 && ndts <= dts_cur { ndts = dts_cur }
+                vout.samples.push(media.SampleEntry{
+                    offset: e.offset,
+                    size: e.size,
+                    pts: ndts + scaled_cts,
+                    dts: ndts,
+                    duration: scaled_dur,
+                    is_key: e.is_key
+                })
+                dts_cur = ndts + scaled_dur
+            }
+            // Recompute exact stts durations from consecutive scaled DTS so duration matches exact rate
+            for j in 0:vout.samples.len {
+                if j + 1 < vout.samples.len {
+                    d := vout.samples[j + 1].dts - vout.samples[j].dts
+                    if d > 0 { vout.samples[j].duration = d }
+                }
+            }
+            vout.duration_ticks = 0
+            vout.duration_ms = 0
+            media.analyze_stream_stats($&vout)
+            out_dur = f64(vout.duration_ms) / 1000.0
+            out_streams.push(vout)
+            srcs.push(0)
+        } else if s.kind == media.TRACK_AUDIO && s.samples.len > 0 {
+            has_aud = true
+        }
+    }
+
+    if !has_vid {
+        close_m_quiet($&m)
+        >> errors.new("xum speed: input has no video stream")
+    }
+
+    $adat_path := ""
+    $ac_out := "none"
+    ac_low := strings.to_lower(&opts.acodec)
+    if has_aud && ac_low != "none" {
+        da := loudness.decode_file_audio_f32(opts.input_path + "") >>> (err) {
+            close_m_quiet($&m)
+            >> errors.new(err.msg())
+        }
+        $stretched := []f32{}
+        if opts.keep_pitch {
+            stretched = timestretch.wsola_stretch(&da.pcm, da.sample_rate, da.channels, opts.rate)
+        } else {
+            stretched = timestretch.resample_speed(&da.pcm, da.channels, opts.rate)
+        }
+        if stretched.len > 0 {
+            adat_path = opts.output_path + ".xum_spda_" + strconv.itoa(os.getpid()) + ".tmp"
+            aenc := audio_enc.encode_pcm_audio(&stretched, da.sample_rate, da.channels, adat_path + "",
+                                               ac_low, opts.abitrate_kbps, 0.0, 2) >>> (err) {
+                close_m_quiet($&m)
+                >> errors.new(err.msg())
+            }
+            out_streams.push(media.clone_stream(&aenc.stream))
+            srcs.push(1)
+            ac_out = aenc.codec_name + ""
+        }
+    }
+
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            rm_quiet(adat_path + "")
+            close_m_quiet($&m)
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_quiet($&amap)
+            rm_quiet(adat_path + "")
+            close_m_quiet($&m)
+            >> errors.new(err.msg())
+        }
+        close_m_quiet($&amap)
+        rm_quiet(adat_path + "")
+    } else {
+        out_bytes = mp4.write_faststart(&m, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_quiet($&m)
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_quiet($&m)
+
+    << SpeedReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        rate: opts.rate,
+        keep_pitch: opts.keep_pitch,
+        video_zero_copy: true,
+        audio_codec: ac_out,
+        input_duration_sec: in_dur,
+        output_duration_sec: out_dur,
+        output_bytes: out_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

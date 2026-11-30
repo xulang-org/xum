@@ -1,0 +1,1191 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#errors
+#net/http
+#os
+#os/mmap
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+hw #"github.com/xulang-org/xum/codec/hw"
+detect #"github.com/xulang-org/xum/format/detect"
+mux #"github.com/xulang-org/xum/format/mux"
+rtsp #"github.com/xulang-org/xum/protocol/rtsp"
+udp #"github.com/xulang-org/xum/protocol/udp"
+
+pub struct IoStage {
+    pub temp_dir string
+    pub pipe_out_tmp string
+    pub pipe_out_active bool
+}
+
+pub fn is_pipe_input(p &string) bool {
+    low := strings.to_lower(p)
+    << low == "-" || low == "pipe:" || low == "pipe:0"
+}
+
+pub fn is_pipe_output(p &string) bool {
+    low := strings.to_lower(p)
+    << low == "-" || low == "pipe:" || low == "pipe:1"
+}
+
+pub fn is_http_url(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_prefix(&low, "http://") || strings.has_prefix(&low, "https://")
+}
+
+pub fn is_rtsp_url(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_prefix(&low, "rtsp://") || strings.has_prefix(&low, "rtsps://")
+}
+
+pub fn is_udp_url(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_prefix(&low, "udp://")
+}
+
+pub fn is_local_hls_input(p &string, infmt &string) bool {
+    if is_pipe_input(p) || is_http_url(p) || is_rtsp_url(p) || is_udp_url(p) { << false }
+    low_f := strings.to_lower(infmt)
+    if low_f == "hls" { << true }
+    low_p := strings.to_lower(p)
+    << strings.has_suffix(&low_p, ".m3u8")
+}
+
+pub fn is_local_dash_input(p &string, infmt &string) bool {
+    if is_pipe_input(p) || is_http_url(p) || is_rtsp_url(p) || is_udp_url(p) { << false }
+    low_f := strings.to_lower(infmt)
+    if low_f == "dash" { << true }
+    low_p := strings.to_lower(p)
+    << strings.has_suffix(&low_p, ".mpd")
+}
+
+fn format_to_ext(fmt &string, fallback string) string {
+    low := strings.to_lower(fmt)
+    if low == "matroska" || low == "mkv" { << ".mkv" }
+    if low == "webm" { << ".webm" }
+    if low == "flv" { << ".flv" }
+    if low == "avi" { << ".avi" }
+    if low == "ogg" { << ".ogg" }
+    if low == "mpegts" || low == "ts" { << ".ts" }
+    if low == "mp4" || low == "mov" || low == "ismv" || low == "fmp4" { << ".mp4" }
+    if low == "mp3" { << ".mp3" }
+    if low == "flac" { << ".flac" }
+    if low == "wav" { << ".wav" }
+    if low == "opus" { << ".opus" }
+    if low == "gif" { << ".gif" }
+    if low == "webp" { << ".webp" }
+    if low == "apng" { << ".apng" }
+    if low == "png" || low == "image2" { << ".png" }
+    if low == "mjpeg" { << ".jpg" }
+    if low == "rawvideo" { << ".raw" }
+    if low == "image2pipe" { << ".imgpipe" }
+    if low == "h264" { << ".h264" }
+    if low == "hevc" || low == "h265" { << ".h265" }
+    if low == "adts" || low == "aac" { << ".aac" }
+    if low == "srt" || low == "subrip" { << ".srt" }
+    if low == "webvtt" || low == "vtt" { << ".vtt" }
+    if low == "ass" || low == "ssa" { << ".ass" }
+    << fallback
+}
+
+fn byte_or0(m &mmap.Mapping, pos int) int {
+    b := m.byte_at(pos) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << int(b)
+}
+
+fn str_or_empty(m &mmap.Mapping, pos int, n int) string {
+    s := m.string_at(pos, n) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    << s
+}
+
+fn sniff_media_ext(path string) string {
+    $m := mmap.open(path + "") >>> (err) {
+        _ := err.msg()
+        << ".mp4"
+    }
+    n := m.len()
+    $ext := ".mp4"
+    if n >= 8 {
+        b0 := byte_or0(&m, 0)
+        b1 := byte_or0(&m, 1)
+        b2 := byte_or0(&m, 2)
+        b3 := byte_or0(&m, 3)
+        if b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3 {
+            $lim := n
+            if lim > 128 { lim = 128 }
+            hdr_s := str_or_empty(&m, 0, lim)
+            if strings.contains(&hdr_s, "webm") { ext = ".webm" } else { ext = ".mkv" }
+        } else if n >= 377 && b0 == 0x47 {
+            s1 := byte_or0(&m, 188)
+            s2 := byte_or0(&m, 376)
+            if s1 == 0x47 && s2 == 0x47 { ext = ".ts" }
+        } else {
+            h4 := str_or_empty(&m, 0, 4)
+            if h4 == "RIFF" && n >= 12 {
+                w4 := str_or_empty(&m, 8, 4)
+                if w4 == "WAVE" { ext = ".wav" }
+                else if w4 == "AVI " { ext = ".avi" }
+                else if w4 == "WEBP" { ext = ".webp" }
+            } else if h4 == "fLaC" {
+                ext = ".flac"
+            } else if h4 == "OggS" {
+                ext = ".ogg"
+            } else if h4 == "GIF8" {
+                ext = ".gif"
+            } else if b0 == 0x46 && b1 == 0x4C && b2 == 0x56 {
+                ext = ".flv"
+            } else if b0 == 0x89 && b1 == 0x50 && b2 == 0x4E && b3 == 0x47 {
+                ext = ".png"
+            } else if b0 == 0xFF && b1 == 0xD8 && b2 == 0xFF {
+                ext = ".jpg"
+            } else if (b0 == 0x49 && b1 == 0x44 && b2 == 0x33) || (b0 == 0xFF && (b1 & 0xE6) == 0xE2) {
+                ext = ".mp3"
+            }
+        }
+    }
+    m.close() >>> (err) {
+        _ := err.msg()
+        << ext
+    }
+    << ext
+}
+
+fn infer_ext_from_url(raw_url &string) string {
+    $u := raw_url + ""
+    $q := -1
+    for i in 0:u.len {
+        if (u[i] & 255) == 63 { q = i <- }
+    }
+    if q >= 0 { u = u[0:q] + "" }
+    low := strings.to_lower(&u)
+    if strings.has_suffix(&low, ".m3u8") { << ".m3u8" }
+    if strings.has_suffix(&low, ".mpd") { << ".mpd" }
+    if strings.has_suffix(&low, ".webp") { << ".webp" }
+    if strings.has_suffix(&low, ".apng") { << ".apng" }
+    if strings.has_suffix(&low, ".mp4") { << ".mp4" }
+    if strings.has_suffix(&low, ".mov") { << ".mp4" }
+    if strings.has_suffix(&low, ".m4a") { << ".m4a" }
+    if strings.has_suffix(&low, ".mkv") { << ".mkv" }
+    if strings.has_suffix(&low, ".webm") { << ".webm" }
+    if strings.has_suffix(&low, ".flv") { << ".flv" }
+    if strings.has_suffix(&low, ".avi") { << ".avi" }
+    if strings.has_suffix(&low, ".ogg") { << ".ogg" }
+    if strings.has_suffix(&low, ".ts") { << ".ts" }
+    if strings.has_suffix(&low, ".m2ts") { << ".ts" }
+    if strings.has_suffix(&low, ".wav") { << ".wav" }
+    if strings.has_suffix(&low, ".mp3") { << ".mp3" }
+    if strings.has_suffix(&low, ".flac") { << ".flac" }
+    if strings.has_suffix(&low, ".opus") { << ".opus" }
+    if strings.has_suffix(&low, ".png") { << ".png" }
+    if strings.has_suffix(&low, ".jpg") || strings.has_suffix(&low, ".jpeg") { << ".jpg" }
+    << ""
+}
+
+fn resolve_http_url(base_url &string, rel &string) string {
+    r := strings.trim_space(rel)
+    r_low := strings.to_lower(&r)
+    if strings.has_prefix(&r_low, "http://") || strings.has_prefix(&r_low, "https://") {
+        << r
+    }
+    // Strip query from base
+    $b := base_url + ""
+    $q := -1
+    for i in 0:b.len { if (b[i] & 255) == 63 { q = i <- } }
+    if q >= 0 { b = b[0:q] + "" }
+
+    // Find scheme://host boundary
+    $sc := -1
+    for i in 0:(b.len - 2) {
+        if (b[i] & 255) == 58 && (b[i + 1] & 255) == 47 && (b[i + 2] & 255) == 47 {
+            sc = i + 3
+            <-
+        }
+    }
+    if sc < 0 { << r }
+    $host_end := b.len
+    for i in sc:b.len {
+        if (b[i] & 255) == 47 { host_end = i <- }
+    }
+    origin := b[0:host_end] + ""
+    if strings.has_prefix(&r, "/") {
+        << origin + r
+    }
+    $last_slash := -1
+    for i in 0:b.len {
+        if (b[i] & 255) == 47 { last_slash = i }
+    }
+    if last_slash >= host_end {
+        << b[0:last_slash + 1] + r
+    }
+    << origin + "/" + r
+}
+
+fn parse_quoted_uri(line &string) string {
+    $p1 := -1
+    for i in 0:line.len {
+        if (line[i] & 255) == 34 { p1 = i <- }
+    }
+    if p1 < 0 { << "" }
+    $p2 := -1
+    for i in (p1 + 1):line.len {
+        if (line[i] & 255) == 34 { p2 = i <- }
+    }
+    if p2 > p1 + 1 { << line[p1 + 1:p2] + "" }
+    << ""
+}
+
+fn parse_bandwidth_attr(line &string) int {
+    low := strings.to_lower(line)
+    $idx := -1
+    key := "bandwidth="
+    for i in 0:(low.len - key.len + 1) {
+        sub := low[i:i + key.len] + ""
+        if sub == key { idx = i + key.len <- }
+    }
+    if idx < 0 { << 0 }
+    $v := 0
+    $k := idx
+    while k < low.len {
+        c := low[k] & 255
+        if c >= 48 && c <= 57 {
+            v = v * 10 + (c - 48)
+            k += 1
+        } else { <- }
+    }
+    << v
+}
+
+fn rm_dir_q(p string) {
+    if p.len == 0 { << }
+    _ := os.remove_all(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn close_fout_q(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn download_http_input(url_str string, temp_dir string, idx int) string {
+    $client := http.new_client()
+    client.max_response_bytes = 512 * 1024 * 1024
+    client.timeout_ns = 60000000000
+
+    resp := client.get(url_str + "") >>> (err) {
+        client.close_idle()
+        >> errors.new("xum --ffmpeg http input '" + url_str + "': " + err.msg())
+    }
+    if resp.status_code < 200 || resp.status_code >= 300 {
+        client.close_idle()
+        >> errors.new("xum --ffmpeg http input '" + url_str + "': HTTP " + strconv.itoa(resp.status_code))
+    }
+
+    url_ext := infer_ext_from_url(&url_str)
+    trim_b := strings.trim_space(&resp.body)
+    is_dash := (url_ext == ".mpd") || strings.contains(&trim_b, "<MPD")
+    if is_dash {
+        client.close_idle()
+        << stage_dash_mpd_input(url_str + "", true, resp.body + "", temp_dir + "", idx) >>>
+    }
+    is_hls := (url_ext == ".m3u8") || strings.has_prefix(&trim_b, "#EXTM3U")
+
+    if is_hls {
+        $pl_url := url_str + ""
+        $pl_body := resp.body + ""
+        lines0 := strings.split(&pl_body, "\n")
+        // If master playlist, select highest-bandwidth media playlist
+        $best_bw := -1
+        $best_uri := ""
+        for i in 0:lines0.len {
+            ln := strings.trim_space(&lines0[i])
+            if strings.has_prefix(&ln, "#EXT-X-STREAM-INF") {
+                bw := parse_bandwidth_attr(&ln)
+                $j := i + 1
+                while j < lines0.len {
+                    nxt := strings.trim_space(&lines0[j])
+                    if nxt.len > 0 && !strings.has_prefix(&nxt, "#") {
+                        if bw > best_bw {
+                            best_bw = bw
+                            best_uri = nxt
+                        }
+                        <-
+                    }
+                    j += 1
+                }
+            }
+        }
+        if best_uri.len > 0 {
+            pl_url = resolve_http_url(&pl_url, &best_uri)
+            r2 := client.get(pl_url + "") >>> (err) {
+                client.close_idle()
+                >> errors.new("xum --ffmpeg hls playlist '" + pl_url + "': " + err.msg())
+            }
+            if r2.status_code < 200 || r2.status_code >= 300 {
+                client.close_idle()
+                >> errors.new("xum --ffmpeg hls playlist '" + pl_url + "': HTTP " + strconv.itoa(r2.status_code))
+            }
+            pl_body = r2.body + ""
+        }
+
+        lines := strings.split(&pl_body, "\n")
+        $init_uri := ""
+        $segs := []string{}
+        for i in 0:lines.len {
+            ln := strings.trim_space(&lines[i])
+            if ln.len == 0 { -> }
+            if strings.has_prefix(&ln, "#EXT-X-MAP:") {
+                u := parse_quoted_uri(&ln)
+                if u.len > 0 { init_uri = resolve_http_url(&pl_url, &u) }
+            } else if !strings.has_prefix(&ln, "#") {
+                segs.push(resolve_http_url(&pl_url, &ln))
+            }
+        }
+        if segs.len == 0 {
+            client.close_idle()
+            >> errors.new("xum --ffmpeg hls: playlist contains 0 media segments")
+        }
+
+        $out_ext := ".ts"
+        if init_uri.len > 0 { out_ext = ".mp4" }
+        hls_path := platform.join_path(temp_dir + "", "hls_in_" + strconv.itoa(idx) + out_ext)
+        $fout := os.create(hls_path + "") >>> (err) {
+            client.close_idle()
+            >> err
+        }
+        if init_uri.len > 0 {
+            ri := client.get(init_uri + "") >>> (err) {
+                close_fout_q($&fout)
+                client.close_idle()
+                >> err
+            }
+            if ri.status_code < 200 || ri.status_code >= 300 {
+                close_fout_q($&fout)
+                client.close_idle()
+                >> errors.new("xum --ffmpeg hls init HTTP " + strconv.itoa(ri.status_code))
+            }
+            fout.write(ri.body) >>> (err) {
+                close_fout_q($&fout)
+                client.close_idle()
+                >> err
+            }
+        }
+        for si in 0:segs.len {
+            rs := client.get(segs[si] + "") >>> (err) {
+                close_fout_q($&fout)
+                client.close_idle()
+                >> err
+            }
+            if rs.status_code < 200 || rs.status_code >= 300 {
+                close_fout_q($&fout)
+                client.close_idle()
+                >> errors.new("xum --ffmpeg hls segment HTTP " + strconv.itoa(rs.status_code))
+            }
+            fout.write(rs.body) >>> (err) {
+                close_fout_q($&fout)
+                client.close_idle()
+                >> err
+            }
+        }
+        fout.close() >>>
+        client.close_idle()
+        << hls_path
+    }
+
+    client.close_idle()
+    raw_path := platform.join_path(temp_dir + "", "http_raw_" + strconv.itoa(idx) + url_ext)
+    os.write(raw_path + "", resp.body) >>>
+    if url_ext.len == 0 {
+        sniffed := sniff_media_ext(raw_path + "")
+        final_p := platform.join_path(temp_dir + "", "http_in_" + strconv.itoa(idx) + sniffed)
+        os.rename(raw_path + "", final_p + "") >>> (err) {
+            _ := err.msg()
+            << raw_path
+        }
+        << final_p
+    }
+    << raw_path
+}
+
+fn resolve_local_hls_uri(base_file &string, uri &string) string {
+    u := strings.trim_space(uri)
+    u_low := strings.to_lower(&u)
+    if strings.has_prefix(&u_low, "http://") || strings.has_prefix(&u_low, "https://") {
+        << u
+    }
+    if strings.has_prefix(&u, "/") || (u.len >= 2 && (u[1] & 255) == 58) {
+        << u
+    }
+    $last_sl := -1
+    for i in 0:base_file.len {
+        c := base_file[i] & 255
+        if c == 47 || c == 92 { last_sl = i }
+    }
+    if last_sl >= 0 {
+        << platform.join_path(base_file[0:last_sl] + "", u + "")
+    }
+    << u
+}
+
+fn parse_byterange_attr(ln &string, out_len $&int, out_off $&int) bool {
+    tr := strings.trim_space(ln)
+    if !strings.has_prefix(&tr, "#EXT-X-BYTERANGE:") { << false }
+    body := tr[17:tr.len] + ""
+    at_pos := strings.index_of(&body, "@")
+    if at_pos > 0 {
+        s0 := body[0:at_pos] + ""
+        s1 := body[(at_pos + 1):body.len] + ""
+        bl := strconv.atoi(s0) >>> (err) { << false }
+        bo := strconv.atoi(s1) >>> (err) { << false }
+        *out_len = bl
+        *out_off = bo
+        << bl > 0
+    }
+    s2 := body + ""
+    bl := strconv.atoi(s2) >>> (err) { << false }
+    *out_len = bl
+    *out_off = -1
+    << bl > 0
+}
+
+fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off $&int, fout $&os.File, client $&http.Client) int {
+    u_low := strings.to_lower(uri)
+    if strings.has_prefix(&u_low, "http://") || strings.has_prefix(&u_low, "https://") {
+        r := client.get(*uri + "") >>>
+        if r.status_code < 200 || r.status_code >= 300 {
+            >> errors.new("xum --ffmpeg local hls segment HTTP " + strconv.itoa(r.status_code))
+        }
+        fout.write(r.body) >>>
+        << r.body.len
+    }
+    $m := mmap.open(*uri + "") >>>
+    mlen := m.len()
+    $off := 0
+    $blen := mlen
+    if range_len > 0 {
+        if range_off >= 0 { off = range_off } else { off = *next_off }
+        if off < 0 { off = 0 }
+        if off > mlen { off = mlen }
+        blen = range_len
+        if off + blen > mlen { blen = mlen - off }
+        *next_off = off + blen
+    } else {
+        *next_off = 0
+    }
+    if blen > 0 {
+        chunk := m.string_at(off, blen) >>> (err) {
+            m.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        fout.write(chunk) >>> (err) {
+            m.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+    }
+    m.close() >>> (err) {
+        _ := err.msg()
+        << blen
+    }
+    << blen
+}
+
+fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
+    $pl_path := m3u8_path + ""
+    $pl_body := os.read(pl_path + "") >>>
+    lines0 := strings.split(&pl_body, "\n")
+    $best_bw := -1
+    $best_uri := ""
+    for i in 0:lines0.len {
+        ln := strings.trim_space(&lines0[i])
+        if strings.has_prefix(&ln, "#EXT-X-STREAM-INF") {
+            bw := parse_bandwidth_attr(&ln)
+            $j := i + 1
+            while j < lines0.len {
+                nxt := strings.trim_space(&lines0[j])
+                if nxt.len > 0 && !strings.has_prefix(&nxt, "#") {
+                    if bw > best_bw {
+                        best_bw = bw
+                        best_uri = nxt
+                    }
+                    <-
+                }
+                j += 1
+            }
+        }
+    }
+    if best_uri.len > 0 {
+        resolved := resolve_local_hls_uri(&pl_path, &best_uri)
+        if is_http_url(&resolved) {
+            << download_http_input(resolved + "", temp_dir + "", idx) >>>
+        }
+        pl_path = resolved + ""
+        pl_body = os.read(pl_path + "") >>>
+    }
+
+    lines := strings.split(&pl_body, "\n")
+    $init_uri := ""
+    $segs := []string{}
+    $seg_rlen := []int{}
+    $seg_roff := []int{}
+    $cur_rlen := 0
+    $cur_roff := -1
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { -> }
+        if strings.has_prefix(&ln, "#EXT-X-MAP:") {
+            u := parse_quoted_uri(&ln)
+            if u.len > 0 { init_uri = resolve_local_hls_uri(&pl_path, &u) }
+        } else if strings.has_prefix(&ln, "#EXT-X-BYTERANGE:") {
+            _ := parse_byterange_attr(&ln, $&cur_rlen, $&cur_roff)
+        } else if !strings.has_prefix(&ln, "#") {
+            segs.push(resolve_local_hls_uri(&pl_path, &ln))
+            seg_rlen.push(cur_rlen)
+            seg_roff.push(cur_roff)
+            cur_rlen = 0
+            cur_roff = -1
+        }
+    }
+    if segs.len == 0 {
+        >> errors.new("xum --ffmpeg hls: local playlist contains 0 media segments")
+    }
+
+    $out_ext := ".ts"
+    first_low := strings.to_lower(&segs[0])
+    if init_uri.len > 0 || strings.has_suffix(&first_low, ".m4s") || strings.has_suffix(&first_low, ".mp4") {
+        out_ext = ".mp4"
+    }
+    hls_path := platform.join_path(temp_dir + "", "hls_in_" + strconv.itoa(idx) + out_ext)
+    $fout := os.create(hls_path + "") >>>
+    $client := http.new_client()
+    client.max_response_bytes = 512 * 1024 * 1024
+    client.timeout_ns = 60000000000
+    $next_off := 0
+    if init_uri.len > 0 {
+        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, $&client) >>> (err) {
+            close_fout_q($&fout)
+            client.close_idle()
+            >> err
+        }
+    }
+    for si in 0:segs.len {
+        _ := append_local_or_http_seg(&segs[si], seg_rlen[si], seg_roff[si], $&next_off, $&fout, $&client) >>> (err) {
+            close_fout_q($&fout)
+            client.close_idle()
+            >> err
+        }
+    }
+    client.close_idle()
+    fout.close() >>>
+    << hls_path
+}
+
+fn find_ci_sub(hay &string, needle_low &string, start int) int {
+    low := strings.to_lower(hay)
+    if start < 0 || start + needle_low.len > low.len { << -1 }
+    for i in start:(low.len - needle_low.len + 1) {
+        if (low[i] & 255) == (needle_low[0] & 255) {
+            sub := low[i:i + needle_low.len] + ""
+            if sub == *needle_low { << i }
+        }
+    }
+    << -1
+}
+
+fn xml_attr_val(tag &string, key_low &string) string {
+    low := strings.to_lower(tag)
+    pat1 := *key_low + "=\""
+    pat2 := *key_low + "='"
+    $p := find_ci_sub(&low, &pat1, 0)
+    $q := 34
+    $klen := pat1.len
+    if p < 0 {
+        p = find_ci_sub(&low, &pat2, 0)
+        q = 39
+        klen = pat2.len
+    }
+    if p < 0 { << "" }
+    $st := p + klen
+    $ed := st
+    while ed < tag.len && (tag[ed] & 255) != q { ed += 1 }
+    if ed > st { << tag[st:ed] + "" }
+    << ""
+}
+
+fn extract_xml_tag_text(xml &string, tag_low &string) string {
+    op := "<" + *tag_low
+    cl := "</" + *tag_low + ">"
+    p0 := find_ci_sub(xml, &op, 0)
+    if p0 < 0 { << "" }
+    gt := find_ci_sub(xml, &">", p0)
+    if gt < 0 { << "" }
+    p1 := find_ci_sub(xml, &cl, gt + 1)
+    if p1 < 0 { << "" }
+    << strings.trim_space(&(xml[(gt + 1):p1] + ""))
+}
+
+fn collect_xml_blocks(xml &string, tag_low &string) []string {
+    $out := []string{}
+    op := "<" + *tag_low
+    cl := "</" + *tag_low + ">"
+    $pos := 0
+    while true {
+        p0 := find_ci_sub(xml, &op, pos)
+        if p0 < 0 || p0 + op.len >= xml.len { <- }
+        next_ch := xml[p0 + op.len] & 255
+        if next_ch != 32 && next_ch != 62 && next_ch != 9 && next_ch != 10 && next_ch != 13 {
+            pos = p0 + op.len
+            ->
+        }
+        p1 := find_ci_sub(xml, &cl, p0)
+        if p1 < 0 { <- }
+        out.push(xml[p0:p1 + cl.len] + "")
+        pos = p1 + cl.len
+    }
+    << out
+}
+
+fn parse_iso_dur_ms(s &string) int {
+    t := strings.to_lower(&strings.trim_space(s))
+    if !strings.has_prefix(&t, "pt") { << 0 }
+    $v := 0
+    $frac := 0
+    $fdiv := 1
+    $in_frac := false
+    $cur_ms := 0
+    for i in 2:t.len {
+        c := t[i] & 255
+        if c >= 48 && c <= 57 {
+            if in_frac {
+                if fdiv < 1000 {
+                    frac = frac * 10 + (c - 48)
+                    fdiv *= 10
+                }
+            } else {
+                v = v * 10 + (c - 48)
+            }
+        } else if c == 46 {
+            in_frac = true
+        } else {
+            $ms := 0
+            $fd := fdiv
+            if fd < 1 { fd = 1 }
+            ms = v * 1000 + (frac * 1000) / fd
+            if c == 104 { cur_ms += ms * 3600 }
+            else if c == 109 { cur_ms += ms * 60 }
+            else if c == 115 { cur_ms += ms }
+            v = 0 frac = 0 fdiv = 1 in_frac = false
+        }
+    }
+    << cur_ms
+}
+
+fn atoi_or_io(s string, def int) int {
+    << strconv.atoi(s) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn rm_file_io_q(p string) {
+    _ := os.remove(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn format_zero_padded(num int, width int) string {
+    $s := strconv.itoa(num)
+    while s.len < width { s = "0" + s }
+    << s
+}
+
+fn expand_dash_tmpl(tmpl &string, rep_id &string, num int, t_val int) string {
+    $out := ""
+    $i := 0
+    while i < tmpl.len {
+        if (tmpl[i] & 255) == 36 {
+            $end := i + 1
+            while end < tmpl.len && (tmpl[end] & 255) != 36 { end += 1 }
+            if end < tmpl.len {
+                tok := tmpl[(i + 1):end] + ""
+                if tok == "RepresentationID" {
+                    out = out + *rep_id
+                } else if tok == "Number" {
+                    out = out + strconv.itoa(num)
+                } else if tok == "Time" {
+                    out = out + strconv.itoa(t_val)
+                } else if strings.has_prefix(&tok, "Number%0") && strings.has_suffix(&tok, "d") && tok.len > 9 {
+                    w_str := tok[8:tok.len - 1] + ""
+                    w := atoi_or_io(w_str, 4)
+                    out = out + format_zero_padded(num, w)
+                } else {
+                    out.push_byte(36)
+                    out = out + tok
+                    out.push_byte(36)
+                }
+                i = end + 1
+                ->
+            }
+        }
+        out.push_byte(tmpl[i] & 255)
+        i += 1
+    }
+    << out
+}
+
+fn join_dash_rel(base_pfx &string, rel &string) string {
+    r := strings.trim_space(rel)
+    rl := strings.to_lower(&r)
+    if strings.has_prefix(&rl, "http://") || strings.has_prefix(&rl, "https://") || strings.has_prefix(&r, "/") || base_pfx.len == 0 {
+        << r
+    }
+    if strings.has_suffix(base_pfx, "/") { << *base_pfx + r }
+    << *base_pfx + "/" + r
+}
+
+fn resolve_dash_uri(mpd_source &string, is_http bool, base_pfx &string, rel &string) string {
+    joined := join_dash_rel(base_pfx, rel)
+    if is_http { << resolve_http_url(mpd_source, &joined) }
+    << resolve_local_hls_uri(mpd_source, &joined)
+}
+
+fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_dur_ms int,
+                         base_mpd &string, out_mp4 string, client $&http.Client) bool {
+    ad_gt := find_ci_sub(ad_xml, &">", 0)
+    $ad_open := ad_xml + ""
+    if ad_gt > 0 { ad_open = ad_xml[0:ad_gt + 1] + "" }
+    ad_base := extract_xml_tag_text(ad_xml, &"baseurl")
+    $base_p := join_dash_rel(base_mpd, &ad_base)
+
+    reps := collect_xml_blocks(ad_xml, &"representation")
+    if reps.len == 0 { << false }
+    $best_idx := 0
+    $best_bw := -1
+    for ri in 0:reps.len {
+        rb := reps[ri] + ""
+        rgt := find_ci_sub(&rb, &">", 0)
+        $ropen := rb + ""
+        if rgt > 0 { ropen = rb[0:rgt + 1] + "" }
+        bw_s := xml_attr_val(&ropen, &"bandwidth")
+        $bw := 0
+        if bw_s.len > 0 { bw = atoi_or_io(bw_s, 0) }
+        if bw > best_bw {
+            best_bw = bw
+            best_idx = ri
+        }
+    }
+    rep := reps[best_idx] + ""
+    r_gt := find_ci_sub(&rep, &">", 0)
+    $rep_open := rep + ""
+    if r_gt > 0 { rep_open = rep[0:r_gt + 1] + "" }
+    rep_id := xml_attr_val(&rep_open, &"id")
+    rep_base := extract_xml_tag_text(&rep, &"baseurl")
+    if rep_base.len > 0 { base_p = join_dash_rel(&base_p, &rep_base) }
+
+    $init_uri := ""
+    $segs := []string{}
+
+    // Find SegmentTemplate in Representation or AdaptationSet
+    $st_pos := find_ci_sub(&rep, &"<segmenttemplate", 0)
+    $st_src := rep + ""
+    if st_pos < 0 {
+        st_pos = find_ci_sub(ad_xml, &"<segmenttemplate", 0)
+        st_src = ad_xml + ""
+    }
+    if st_pos >= 0 {
+        st_end := find_ci_sub(&st_src, &">", st_pos)
+        if st_end > st_pos {
+            st_tag := st_src[st_pos:st_end + 1] + ""
+            init_t := xml_attr_val(&st_tag, &"initialization")
+            media_t := xml_attr_val(&st_tag, &"media")
+            ts_s := xml_attr_val(&st_tag, &"timescale")
+            dur_s := xml_attr_val(&st_tag, &"duration")
+            sn_s := xml_attr_val(&st_tag, &"startnumber")
+            $timescale := 1
+            if ts_s.len > 0 { timescale = atoi_or_io(ts_s, 1) }
+            if timescale <= 0 { timescale = 1 }
+            $start_num := 1
+            if sn_s.len > 0 { start_num = atoi_or_io(sn_s, 1) }
+            if init_t.len > 0 {
+                init_exp := expand_dash_tmpl(&init_t, &rep_id, start_num, 0)
+                init_uri = resolve_dash_uri(mpd_source, is_http, &base_p, &init_exp)
+            }
+            if media_t.len > 0 {
+                // Check SegmentTimeline
+                $tl_pos := find_ci_sub(&st_src, &"<segmenttimeline", st_pos)
+                if tl_pos >= 0 {
+                    $cur_t := 0
+                    $cur_n := start_num
+                    $spos := tl_pos
+                    while true {
+                        $p_s := find_ci_sub(&st_src, &"<s ", spos)
+                        p_s2 := find_ci_sub(&st_src, &"<s\t", spos)
+                        if p_s < 0 || (p_s2 >= 0 && p_s2 < p_s) { p_s = p_s2 }
+                        tl_end := find_ci_sub(&st_src, &"</segmenttimeline>", tl_pos)
+                        if p_s < 0 || (tl_end >= 0 && p_s > tl_end) { <- }
+                        gt_s := find_ci_sub(&st_src, &">", p_s)
+                        if gt_s < 0 { <- }
+                        stag := st_src[p_s:gt_s + 1] + ""
+                        t_str := xml_attr_val(&stag, &"t")
+                        d_str := xml_attr_val(&stag, &"d")
+                        r_str := xml_attr_val(&stag, &"r")
+                        if t_str.len > 0 { cur_t = atoi_or_io(t_str, cur_t) }
+                        $d_val := 0
+                        if d_str.len > 0 { d_val = atoi_or_io(d_str, 0) }
+                        $r_val := 0
+                        if r_str.len > 0 { r_val = atoi_or_io(r_str, 0) }
+                        if r_val < 0 { r_val = 0 }
+                        for _ in 0:(r_val + 1) {
+                            m_exp := expand_dash_tmpl(&media_t, &rep_id, cur_n, cur_t)
+                            segs.push(resolve_dash_uri(mpd_source, is_http, &base_p, &m_exp))
+                            cur_t += d_val
+                            cur_n += 1
+                        }
+                        spos = gt_s + 1
+                    }
+                } else if dur_s.len > 0 && mpd_dur_ms > 0 {
+                    d_val := atoi_or_io(dur_s, 0)
+                    if d_val > 0 {
+                        total_ticks := (mpd_dur_ms * timescale) / 1000
+                        $cnt := (total_ticks + d_val - 1) / d_val
+                        if cnt < 1 { cnt = 1 }
+                        if cnt > 10000 { cnt = 10000 }
+                        for k in 0:cnt {
+                            m_exp := expand_dash_tmpl(&media_t, &rep_id, start_num + k, k * d_val)
+                            segs.push(resolve_dash_uri(mpd_source, is_http, &base_p, &m_exp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback SegmentList (<Initialization sourceURL=.../> + <SegmentURL media=.../>)
+    if segs.len == 0 {
+        ip_p := find_ci_sub(&rep, &"<initialization", 0)
+        if ip_p >= 0 {
+            ip_e := find_ci_sub(&rep, &">", ip_p)
+            if ip_e > ip_p {
+                su := xml_attr_val(&(rep[ip_p:ip_e + 1] + ""), &"sourceurl")
+                if su.len > 0 { init_uri = resolve_dash_uri(mpd_source, is_http, &base_p, &su) }
+            }
+        }
+        $spos := 0
+        while true {
+            sp := find_ci_sub(&rep, &"<segmenturl", spos)
+            if sp < 0 { <- }
+            se := find_ci_sub(&rep, &">", sp)
+            if se < 0 { <- }
+            mu := xml_attr_val(&(rep[sp:se + 1] + ""), &"media")
+            if mu.len > 0 { segs.push(resolve_dash_uri(mpd_source, is_http, &base_p, &mu)) }
+            spos = se + 1
+        }
+    }
+
+    if segs.len == 0 { << false }
+    $fout := os.create(out_mp4 + "") >>>
+    $next_off := 0
+    if init_uri.len > 0 {
+        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, client) >>> (err) {
+            close_fout_q($&fout)
+            >> err
+        }
+    }
+    for si in 0:segs.len {
+        _ := append_local_or_http_seg(&segs[si], 0, -1, $&next_off, $&fout, client) >>> (err) {
+            close_fout_q($&fout)
+            >> err
+        }
+    }
+    fout.close() >>>
+    << true
+}
+
+fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_dir string, idx int) string {
+    $mpd_dur_ms := 0
+    mpd_pos := find_ci_sub(&mpd_xml, &"<mpd", 0)
+    if mpd_pos >= 0 {
+        mpd_end := find_ci_sub(&mpd_xml, &">", mpd_pos)
+        if mpd_end > mpd_pos {
+            dur_attr := xml_attr_val(&(mpd_xml[mpd_pos:mpd_end + 1] + ""), &"mediapresentationduration")
+            if dur_attr.len > 0 { mpd_dur_ms = parse_iso_dur_ms(&dur_attr) }
+        }
+    }
+    mpd_base := extract_xml_tag_text(&mpd_xml, &"baseurl")
+    ads := collect_xml_blocks(&mpd_xml, &"adaptationset")
+    if ads.len == 0 {
+        >> errors.new("xum --ffmpeg dash: MPD contains 0 AdaptationSets")
+    }
+
+    $client := http.new_client()
+    client.max_response_bytes = 512 * 1024 * 1024
+    client.timeout_ns = 60000000000
+
+    v_path := platform.join_path(temp_dir + "", "dash_v_" + strconv.itoa(idx) + ".mp4")
+    a_path := platform.join_path(temp_dir + "", "dash_a_" + strconv.itoa(idx) + ".mp4")
+    av_path := platform.join_path(temp_dir + "", "dash_av_" + strconv.itoa(idx) + ".mp4")
+    $has_v := false
+    $has_a := false
+
+    for ai in 0:ads.len {
+        ad := &ads[ai]
+        gt := find_ci_sub(ad, &">", 0)
+        $open_t := *ad + ""
+        if gt > 0 { open_t = ad[0:gt + 1] + "" }
+        ct := strings.to_lower(&xml_attr_val(&open_t, &"contenttype"))
+        mt := strings.to_lower(&xml_attr_val(&open_t, &"mimetype"))
+        $is_vid := (ct == "video") || strings.contains(&mt, "video")
+        $is_aud := (ct == "audio") || strings.contains(&mt, "audio")
+        if !is_vid && !is_aud {
+            if ai == 0 { is_vid = true } else if !has_a { is_aud = true }
+        }
+        if is_vid && !has_v {
+            has_v = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, v_path + "", $&client) >>> (err) {
+                client.close_idle()
+                >> err
+            }
+        } else if is_aud && !has_a {
+            has_a = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, a_path + "", $&client) >>> (err) {
+                client.close_idle()
+                >> err
+            }
+        }
+    }
+    client.close_idle()
+
+    if has_v && has_a {
+        $mo := mux.default_mux_options()
+        mo.video_path = v_path + ""
+        mo.audio_path = a_path + ""
+        mo.output_path = av_path + ""
+        _ := mux.run_mux(&mo) >>> (err) {
+            os.remove(v_path + "") >>> (e) { >> err }
+            os.remove(a_path + "") >>> (e) { >> err }
+            >> err
+        }
+        rm_file_io_q(v_path + "")
+        rm_file_io_q(a_path + "")
+        << av_path
+    }
+    if has_v { << v_path }
+    if has_a { << a_path }
+    >> errors.new("xum --ffmpeg dash: MPD contains 0 playable media segments")
+}
+
+pub fn stage_probe_manifest(path string, out_tdir $&string) string {
+    low_p := strings.to_lower(&path)
+    need := is_http_url(&path) || strings.has_suffix(&low_p, ".m3u8") || strings.has_suffix(&low_p, ".mpd")
+    if !need {
+        *out_tdir = ""
+        << path + ""
+    }
+    tdir := os.mkdir_temp(platform.temp_dir(), "xum_ffp_io_") >>>
+    *out_tdir = tdir + ""
+    if is_http_url(&path) {
+        << download_http_input(path + "", tdir + "", 0) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+    }
+    if strings.has_suffix(&low_p, ".m3u8") {
+        << stage_local_hls_input(path + "", tdir + "", 0) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+    }
+    body := os.read(path + "") >>> (err) {
+        rm_dir_q(tdir + "")
+        *out_tdir = ""
+        >> err
+    }
+    << stage_dash_mpd_input(path + "", false, body + "", tdir + "", 0) >>> (err) {
+        rm_dir_q(tdir + "")
+        *out_tdir = ""
+        >> err
+    }
+}
+
+pub fn cleanup_probe_manifest(tdir &string) {
+    if tdir.len > 0 { rm_dir_q(*tdir + "") }
+}
+
+fn infer_pipe_output_ext(plan &FfPlan) string {
+    if plan.output_format.len > 0 {
+        << format_to_ext(&plan.output_format, ".mp4")
+    }
+    if plan.is_frames || plan.vframes == 1 { << ".png" }
+    if plan.is_gif { << ".gif" }
+    ac := strings.to_lower(&plan.spec.acodec)
+    if ac == "mp3" { << ".mp3" }
+    if ac == "flac" { << ".flac" }
+    if ac == "wav" { << ".wav" }
+    if ac == "opus" && plan.no_video { << ".opus" }
+    vc := strings.to_lower(&plan.spec.vcodec)
+    if vc == "vp9" || vc == "vp8" { << ".webm" }
+    << ".mp4"
+}
+
+fn is_avi_needs_stage(plan &FfPlan, p &string) bool {
+    if plan.mode == "remux" || plan.mode == "sub_convert" || plan.is_capture { << false }
+    if is_pipe_input(p) || is_http_url(p) || is_rtsp_url(p) || is_image_seq_path(p) || has_glob_chars(p) { << false }
+    << sniff_media_ext(p + "") == ".avi"
+}
+
+pub fn stage_compat_io(plan $&FfPlan) IoStage {
+    $need := false
+    for i in 0:plan.inputs.len {
+        p := &plan.inputs[i].path
+        infmt := strings.to_lower(&plan.inputs[i].fmt)
+        skip_avi := (infmt == "lavfi" || infmt == "rawvideo" || infmt == "image2pipe" || infmt == "hls" || infmt == "dash" ||
+                     is_image_seq_path(p) || has_glob_chars(p) || is_local_hls_input(p, &infmt) || is_local_dash_input(p, &infmt) || is_udp_url(p))
+        if is_pipe_input(p) || is_http_url(p) || is_rtsp_url(p) || is_udp_url(p) ||
+           is_local_hls_input(p, &infmt) || is_local_dash_input(p, &infmt) ||
+           (!skip_avi && is_avi_needs_stage(plan, p)) {
+            need = true
+            <-
+        }
+    }
+    if !plan.is_null_out && is_pipe_output(&plan.output_path) {
+        need = true
+    }
+    if !need {
+        << IoStage{temp_dir: "", pipe_out_tmp: "", pipe_out_active: false}
+    }
+
+    tdir := os.mkdir_temp(platform.temp_dir(), "xum_ff_io_") >>>
+    for i in 0:plan.inputs.len {
+        p := plan.inputs[i].path + ""
+        if is_pipe_input(&p) {
+            raw_in := platform.join_path(tdir + "", "pipe_in_" + strconv.itoa(i) + ".bin")
+            nb := hw.stdin_to_file(raw_in + "") >>> (err) {
+                rm_dir_q(tdir + "")
+                >> errors.new("xum --ffmpeg pipe:0: " + err.msg())
+            }
+            if nb <= 0 {
+                rm_dir_q(tdir + "")
+                >> errors.new("xum --ffmpeg pipe:0: received 0 bytes from stdin")
+            }
+            $ext := format_to_ext(&plan.inputs[i].fmt, "")
+            if ext.len == 0 { ext = sniff_media_ext(raw_in + "") }
+            staged := platform.join_path(tdir + "", "pipe_in_" + strconv.itoa(i) + ext)
+            os.rename(raw_in + "", staged + "") >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        } else if is_http_url(&p) {
+            staged := download_http_input(p + "", tdir + "", i) >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        } else if is_rtsp_url(&p) {
+            $pull_sec := 5.0
+            if plan.spec.trim_duration_ms > 0 {
+                pull_sec = f64(plan.spec.trim_duration_ms) / 1000.0
+            } else if plan.inputs[i].t_ms > 0 {
+                pull_sec = f64(plan.inputs[i].t_ms) / 1000.0
+            }
+            staged := platform.join_path(tdir + "", "rtsp_in_" + strconv.itoa(i) + ".mp4")
+            _ := rtsp.pull_rtsp_to_mp4(p + "", staged + "", pull_sec, 8000) >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        } else if is_udp_url(&p) {
+            $pull_sec := 5.0
+            if plan.spec.trim_duration_ms > 0 {
+                pull_sec = f64(plan.spec.trim_duration_ms) / 1000.0
+            } else if plan.inputs[i].t_ms > 0 {
+                pull_sec = f64(plan.inputs[i].t_ms) / 1000.0
+            }
+            staged := platform.join_path(tdir + "", "udp_in_" + strconv.itoa(i) + ".ts")
+            _ := udp.pull_ts_udp(p + "", staged + "", pull_sec, 5000) >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        } else if is_local_hls_input(&p, &plan.inputs[i].fmt) {
+            staged := stage_local_hls_input(p + "", tdir + "", i) >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        } else if is_local_dash_input(&p, &plan.inputs[i].fmt) {
+            mpd_body := os.read(p + "") >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            staged := stage_dash_mpd_input(p + "", false, mpd_body + "", tdir + "", i) >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        } else if plan.inputs[i].fmt != "lavfi" && plan.inputs[i].fmt != "rawvideo" &&
+                  plan.inputs[i].fmt != "image2pipe" && !is_image_seq_path(&p) && !has_glob_chars(&p) && is_avi_needs_stage(plan, &p) {
+            staged := platform.join_path(tdir + "", "avi_in_" + strconv.itoa(i) + ".mp4")
+            ro := detect.RemuxOptions{
+                input_path: p + "",
+                output_path: staged + "",
+                output_format: "mp4",
+                no_video: false,
+                no_audio: false,
+                no_sub: false,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }
+            _ := detect.remux_file(&ro) >>> (err) {
+                rm_dir_q(tdir + "")
+                >> err
+            }
+            plan.inputs[i].path = staged + ""
+        }
+    }
+
+    if plan.inputs.len > 0 {
+        plan.spec.input_path = plan.inputs[0].path + ""
+        for k in 0:plan.outputs.len {
+            plan.outputs[k].spec.input_path = plan.inputs[0].path + ""
+        }
+    }
+
+    $p_out := ""
+    $p_act := false
+    if !plan.is_null_out && is_pipe_output(&plan.output_path) {
+        ext := infer_pipe_output_ext(plan)
+        p_out = platform.join_path(tdir + "", "pipe_out" + ext)
+        p_act = true
+        plan.stdout_pipe = true
+        plan.output_path = p_out + ""
+        plan.spec.output_path = p_out + ""
+        if plan.outputs.len > 0 {
+            plan.outputs[0].output_path = p_out + ""
+            plan.outputs[0].spec.output_path = p_out + ""
+        }
+    }
+    << IoStage{temp_dir: tdir + "", pipe_out_tmp: p_out + "", pipe_out_active: p_act}
+}
+
+pub fn finalize_compat_io(stage &IoStage, ok bool) int {
+    if ok && stage.pipe_out_active && stage.pipe_out_tmp.len > 0 {
+        _ := hw.file_to_stdout(stage.pipe_out_tmp + "") >>> (err) {
+            rm_dir_q(stage.temp_dir + "")
+            >> err
+        }
+    }
+    rm_dir_q(stage.temp_dir + "")
+    << 0
+}

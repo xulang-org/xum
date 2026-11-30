@@ -1,0 +1,393 @@
+@"github.com/xulang-org/xum/graph/coreml"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Apple CoreML Neural Engine (ANE / GPU / CPU) Zero-Copy Video Pipeline (M37):
+//   VideoToolbox HW Decode (NV12 BT.709 / 10-bit P010 HDR10)
+//     -> Metal Kernel 1 (YUV -> BGRA/Gray IOSurface bilinear resize)
+//     -> Apple CoreML Model Inference (`.mlmodel` / `.mlpackage` / `.mlmodelc`)
+//     -> Zero-Copy Metal Kernel 2 (bilinear resize + blend -> NV12 / P010 IOSurface)
+//     -> VideoToolbox HW Encode (HEVC 8/10-bit HDR10, H.264, ProRes)
+//     -> Faststart MP4 Mux with 100% lossless zero-copy audio passthrough.
+
+pub struct CoreMLOptions {
+    pub input_path string
+    pub output_path string
+    pub model_path string
+    pub units string         // "all" | "ane" | "gpu" | "cpu" (default "all")
+    pub blend f64            // 0.0..1.0 (default 1.0)
+    pub dst_width int        // 0 = match source
+    pub dst_height int       // 0 = match source
+    pub vcodec string        // "hevc" | "h264" | "prores" (default "hevc")
+    pub bitrate_kbps int     // 0 = auto
+}
+
+pub struct CoreMLReport {
+    pub input_path string
+    pub output_path string
+    pub model_path string
+    pub units string
+    pub blend f64
+    pub model_in_w int
+    pub model_in_h int
+    pub model_out_w int
+    pub model_out_h int
+    pub dst_width int
+    pub dst_height int
+    pub frames_encoded int
+    pub coreml_frames int
+    pub zero_copy_pct f64
+    pub audio_zero_copy bool
+    pub hdr10 bool
+    pub fps f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_coreml_options() CoreMLOptions {
+    << CoreMLOptions{
+        input_path: "",
+        output_path: "",
+        model_path: "",
+        units: "all",
+        blend: 1.0,
+        dst_width: 0,
+        dst_height: 0,
+        vcodec: "hevc",
+        bitrate_kbps: 0
+    }
+}
+
+pub fn inspect_model(model_path string) string {
+    if model_path.len == 0 {
+        >> errors.new("xum coreml: requires <model_path>")
+    }
+    if !hw.coreml_available() {
+        >> errors.new("xum coreml: Apple CoreML ANE bridge unavailable")
+    }
+    << hw.coreml_inspect(model_path + "") >>>
+}
+
+// ===================== Internal Helpers =====================
+
+struct CoreMLCodecPlan {
+    src_codec_p int
+    dst_codec int
+    dst_codec_p int
+    ctag string
+    ebox string
+    is_hdr bool
+    out_col color.ColorMeta
+}
+
+fn close_map_c(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_quiet_c(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn find_vid_c(info &media.ContainerInfo) int {
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 { << i }
+    }
+    << -1
+}
+
+fn resolve_codec_plan_c(vs &media.StreamInfo, vcodec &string) CoreMLCodecPlan {
+    vc_low := strings.to_lower(vcodec)
+    $dst_codec := media.CODEC_HEVC
+    $ctag := "hvc1"
+    $ebox := "hvcC"
+    if vc_low == "h264" || vc_low == "avc" {
+        dst_codec = media.CODEC_H264
+        ctag = "avc1"
+        ebox = "avcC"
+    } else if vc_low == "prores" {
+        dst_codec = media.CODEC_PRORES
+        ctag = "apcn"
+        ebox = ""
+    }
+
+    is_hdr_in := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    $is_hdr := is_hdr_in && dst_codec == media.CODEC_HEVC
+    $src_codec_p := vs.codec
+    $dst_codec_p := dst_codec
+    $out_col := color.bt709()
+
+    if is_hdr {
+        $hdr_f := 1
+        if vs.color.transfer == color.TRC_HLG { hdr_f = 2 }
+        src_codec_p = vs.codec | 256
+        dst_codec_p = dst_codec | (hdr_f << 8)
+        out_col = color.clone(&vs.color)
+        out_col.primaries = color.PRI_BT2020
+        out_col.matrix = color.MAT_BT2020_NCL
+        if hdr_f == 2 { out_col.transfer = color.TRC_HLG } else { out_col.transfer = color.TRC_PQ }
+        out_col.bit_depth = 10
+        out_col.full_range = false
+        out_col.explicit = true
+    }
+
+    << CoreMLCodecPlan{
+        src_codec_p: src_codec_p,
+        dst_codec: dst_codec,
+        dst_codec_p: dst_codec_p,
+        ctag: ctag,
+        ebox: ebox,
+        is_hdr: is_hdr,
+        out_col: out_col
+    }
+}
+
+// ===================== CoreML Neural Video Pipeline =====================
+
+pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum coreml: requires <input> and -o <output.mp4>")
+    }
+    if opts.model_path.len == 0 {
+        >> errors.new("xum coreml: requires --model <path.mlmodel|.mlpackage|.mlmodelc>")
+    }
+    if !hw.coreml_available() {
+        >> errors.new("xum coreml: Apple CoreML ANE bridge unavailable")
+    }
+
+    u_raw := strings.to_lower(&opts.units)
+    u_clean := strings.trim_space(&u_raw)
+    $units_id := hw.COREML_UNITS_ALL
+    $units_name := "all"
+    if u_clean == "ane" || u_clean == "neural" || u_clean == "npu" {
+        units_id = hw.COREML_UNITS_ANE
+        units_name = "ane"
+    } else if u_clean == "gpu" {
+        units_id = hw.COREML_UNITS_GPU
+        units_name = "gpu"
+    } else if u_clean == "cpu" {
+        units_id = hw.COREML_UNITS_CPU
+        units_name = "cpu"
+    }
+
+    $blend := opts.blend
+    if blend < 0.0 { blend = 0.0 }
+    if blend > 1.0 { blend = 1.0 }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_c($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_c(&info)
+    if vidx < 0 {
+        close_map_c($&m)
+        >> errors.new("xum coreml: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_c($&m)
+        >> errors.new("xum coreml: invalid video dimensions")
+    }
+
+    $dst_w := opts.dst_width
+    $dst_h := opts.dst_height
+    if dst_w <= 0 && dst_h <= 0 {
+        dst_w = w
+        dst_h = h
+    } else if dst_w > 0 && dst_h <= 0 {
+        dst_h = (dst_w * h) / w
+    } else if dst_w <= 0 && dst_h > 0 {
+        dst_w = (dst_h * w) / h
+    }
+    if (dst_w & 1) == 1 { dst_w += 1 }
+    if (dst_h & 1) == 1 { dst_h += 1 }
+    if dst_w < 16 { dst_w = 16 }
+    if dst_h < 16 { dst_h = 16 }
+
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    fps_i := int(fps_val + 0.5)
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    plan := resolve_codec_plan_c(vs, &opts.vcodec)
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_cmlv_" + strconv.itoa(os.getpid()) + ".tmp"
+
+    $cp := hw.open_coreml_pipe(opts.model_path + "", units_id,
+                               plan.src_codec_p, plan.dst_codec_p,
+                               w, h, dst_w, dst_h,
+                               &vs.extradata, vs.has_bframes,
+                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2,
+                               0.72, blend, vdat_path + "") >>> (err) {
+        close_map_c($&m)
+        >> errors.new(err.msg())
+    }
+
+    $pts := 0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        $fed := 0
+        $flushed := false
+        for p in 0:6 {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := cp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            }
+        }
+        while true {
+            if fed < vs.samples.len {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := cp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := cp.flush_dec()
+            }
+
+            rc := cp.step(pts, dur_tick)
+            if rc == 1 { <- }
+            if rc < 0 {
+                loop_err = "CoreMLPipe step error " + strconv.itoa(rc)
+                <-
+            }
+            pts += dur_tick
+        }
+    }
+
+    if loop_err.len > 0 {
+        cp.close()
+        rm_quiet_c(vdat_path + "")
+        close_map_c($&m)
+        >> errors.new("xum coreml: " + loop_err)
+    }
+
+    cp.finish() >>> (err) {
+        cp.close()
+        rm_quiet_c(vdat_path + "")
+        close_map_c($&m)
+        >> errors.new(err.msg())
+    }
+
+    ed := cp.extradata()
+    scnt := cp.sample_count()
+    fc := cp.stat(0)
+    zc := cp.stat(1)
+    cml_frames := cp.stat(2)
+    min_w := cp.stat(4)
+    min_h := cp.stat(5)
+    mout_w := cp.stat(6)
+    mout_h := cp.stat(7)
+
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        $sdur := cp.sample_field(i, 4)
+        if sdur <= 0 { sdur = dur_tick }
+        vsamps.push(media.SampleEntry{
+            offset: cp.sample_field(i, 0),
+            size: cp.sample_field(i, 1),
+            pts: cp.sample_field(i, 2),
+            dts: cp.sample_field(i, 3),
+            duration: sdur,
+            is_key: cp.sample_field(i, 5) != 0
+        })
+    }
+    cp.close()
+
+    if scnt == 0 {
+        rm_quiet_c(vdat_path + "")
+        close_map_c($&m)
+        >> errors.new("xum coreml: encoder emitted 0 video frames")
+    }
+
+    $zc_pct := 0.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = plan.dst_codec
+    vstream.codec_tag = plan.ctag + ""
+    vstream.extradata_box = plan.ebox + ""
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = dst_w
+    vstream.height = dst_h
+    vstream.color = color.clone(&plan.out_col)
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    // Mux processed video (src 1) + lossless zero-copy audio passthrough (src 0)
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(1)
+    $has_aud := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && !has_aud {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_aud = true
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_quiet_c(vdat_path + "")
+        close_map_c($&m)
+        >> errors.new(err.msg())
+    }
+    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_map_c($&vmap)
+        rm_quiet_c(vdat_path + "")
+        close_map_c($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_c($&vmap)
+    rm_quiet_c(vdat_path + "")
+    close_map_c($&m)
+
+    $enc_frames := scnt
+    if fc > 0 { enc_frames = fc }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(enc_frames) / (elapsed_ms / 1000.0) }
+
+    << CoreMLReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        model_path: opts.model_path + "",
+        units: units_name,
+        blend: blend,
+        model_in_w: min_w,
+        model_in_h: min_h,
+        model_out_w: mout_w,
+        model_out_h: mout_h,
+        dst_width: dst_w,
+        dst_height: dst_h,
+        frames_encoded: enc_frames,
+        coreml_frames: cml_frames,
+        zero_copy_pct: zc_pct,
+        audio_zero_copy: has_aud,
+        hdr10: plan.is_hdr,
+        fps: efps,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

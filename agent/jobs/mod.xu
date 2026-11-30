@@ -1,0 +1,618 @@
+@"github.com/xulang-org/xum/agent/jobs"
+
+#encoding/json
+#errors
+#os
+#os/exec
+#strconv
+#strings
+#time
+platform #"github.com/xulang-org/xum/core/platform"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Cross-Platform Persistent Async Job Queue (`xum job submit|status|list|logs|wait|cancel|_exec`).
+// Stores `<id>.json` metadata and `<id>.log` output under `jobs_dir`.
+
+pub struct JobRecord {
+    pub id string
+    pub status string
+    pub pid int
+    pub command string
+    pub created_ms int
+    pub started_ms int
+    pub finished_ms int
+    pub exit_code int
+    pub log_path string
+    pub result_path string
+}
+
+pub fn default_jobs_dir() string {
+    env := os.getenv("XUM_JOBS_DIR")
+    if env.len > 0 {
+        << env
+    }
+    << platform.join_path(platform.temp_dir(), "xum_agent_jobs")
+}
+
+fn resolve_jobs_dir(jobs_dir string) string {
+    if jobs_dir.len > 0 {
+        << jobs_dir + ""
+    }
+    << default_jobs_dir()
+}
+
+fn job_json_path(jobs_dir string, job_id string) string {
+    << platform.join_path(jobs_dir + "", job_id + ".json")
+}
+
+fn job_log_path(jobs_dir string, job_id string) string {
+    << platform.join_path(jobs_dir + "", job_id + ".log")
+}
+
+pub fn format_job_json(j &JobRecord) string {
+    << "{\"id\":" + cfmt.json_escape(&j.id) +
+        ",\"status\":" + cfmt.json_escape(&j.status) +
+        ",\"pid\":" + strconv.itoa(j.pid) +
+        ",\"command\":" + cfmt.json_escape(&j.command) +
+        ",\"created_ms\":" + strconv.itoa(j.created_ms) +
+        ",\"started_ms\":" + strconv.itoa(j.started_ms) +
+        ",\"finished_ms\":" + strconv.itoa(j.finished_ms) +
+        ",\"exit_code\":" + strconv.itoa(j.exit_code) +
+        ",\"log_path\":" + cfmt.json_escape(&j.log_path) +
+        ",\"result_path\":" + cfmt.json_escape(&j.result_path) + "}"
+}
+
+pub fn format_jobs_list_json(jobs &[]JobRecord) string {
+    $out := "{\"jobs\":["
+    for i in 0:jobs.len {
+        j := &jobs[i]
+        if i > 0 { out = out + "," }
+        out = out + format_job_json(j)
+    }
+    out = out + "],\"count\":" + strconv.itoa(jobs.len) + "}"
+    << out
+}
+
+fn j_str(doc &json.Doc, root int, key string) string {
+    n := doc.get(root, key + "")
+    if n < 0 { << "" }
+    << doc.as_string(n) >>> (err) {
+        _ := err.msg()
+        << doc.text(n)
+    }
+}
+
+fn j_int(doc &json.Doc, root int, key string, def int) int {
+    n := doc.get(root, key + "")
+    if n < 0 { << def }
+    << doc.as_int(n) >>> (err) {
+        _ := err.msg()
+        << doc.number_int(n)
+    }
+}
+
+fn parse_job_json(raw &string) JobRecord {
+    doc := json.parse(raw)
+    if !doc.ok() {
+        >> errors.new("agent/jobs: invalid job json: " + doc.error())
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        >> errors.new("agent/jobs: job json root must be object")
+    }
+    << JobRecord{
+        id: j_str(&doc, root, "id"),
+        status: j_str(&doc, root, "status"),
+        pid: j_int(&doc, root, "pid", 0),
+        command: j_str(&doc, root, "command"),
+        created_ms: j_int(&doc, root, "created_ms", 0),
+        started_ms: j_int(&doc, root, "started_ms", 0),
+        finished_ms: j_int(&doc, root, "finished_ms", 0),
+        exit_code: j_int(&doc, root, "exit_code", 0),
+        log_path: j_str(&doc, root, "log_path"),
+        result_path: j_str(&doc, root, "result_path")
+    }
+}
+
+fn rm_quiet_j(path string) int {
+    << os.remove(path + "") >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn write_quiet_j(path string, data string) int {
+    << os.write(path + "", data + "") >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn run_quiet_j(c &exec.Cmd) int {
+    << c.run() >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn rename_quiet_j(old_p string, new_p string) int {
+    << os.rename(old_p + "", new_p + "") >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn write_job_record(jobs_dir string, j &JobRecord) int {
+    jp := job_json_path(jobs_dir + "", j.id + "")
+    tmp := jp + ".tmp." + strconv.itoa(os.getpid()) + "." + strconv.itoa(now_ns() & 2147483647)
+    data := format_job_json(j) + "\n"
+    os.write(tmp + "", data + "") >>>
+    rn_rc := rename_quiet_j(tmp + "", jp + "")
+    if rn_rc < 0 {
+        _ := rm_quiet_j(tmp + "")
+        os.write(jp + "", data + "") >>>
+    }
+    << 0
+}
+
+fn file_exists_j(path string) bool {
+    _ := os.stat(path + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn format_cmd_line(xum_exe string, sub_args &[]string) string {
+    $cmd := xum_exe + ""
+    for i in 0:sub_args.len {
+        a := sub_args[i] + ""
+        cmd = cmd + " " + a
+    }
+    << cmd
+}
+
+fn parse_exit_status_code(msg &string) int {
+    prefix := "exit status "
+    if strings.has_prefix(msg, prefix + "") {
+        rest := msg[prefix.len:msg.len] + ""
+        $digits := ""
+        for i in 0:rest.len {
+            c := rest[i] & 255
+            if c >= 48 && c <= 57 {
+                digits = digits + string_from_byte(c)
+            } else {
+                <-
+            }
+        }
+        if digits.len > 0 {
+            << strconv.atoi(digits) >>> (err) {
+                _ := err.msg()
+                << 1
+            }
+        }
+    }
+    << 1
+}
+
+fn extract_result_path(sub_args &[]string, output &string) string {
+    // 1. Inspect output JSON for common artifact path fields
+    lines := strings.split(output, "\n")
+    $li := lines.len
+    while li > 0 {
+        li -= 1
+        raw_ln := lines[li] + ""
+        ln := strings.trim_space(&raw_ln)
+        if ln.len >= 2 && (ln[0] & 255) == 123 {
+            doc := json.parse(&ln)
+            if doc.ok() && doc.is_dict(doc.root()) {
+                root := doc.root()
+                rp := j_str(&doc, root, "result_path")
+                if rp.len > 0 { << rp }
+                op := j_str(&doc, root, "output_path")
+                if op.len > 0 { << op }
+                o := j_str(&doc, root, "output")
+                if o.len > 0 { << o }
+                edl := j_str(&doc, root, "edl_path")
+                if edl.len > 0 { << edl }
+                dn := doc.get(root, "data")
+                if dn >= 0 && doc.is_dict(dn) {
+                    drp := j_str(&doc, dn, "output_path")
+                    if drp.len > 0 { << drp }
+                    do2 := j_str(&doc, dn, "output")
+                    if do2.len > 0 { << do2 }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback: inspect CLI output flags in sub_args
+    for i in 0:sub_args.len {
+        a := sub_args[i] + ""
+        if (a == "-o" || a == "--output" || a == "--out" || a == "--sheet" || a == "--export-edl") && i + 1 < sub_args.len {
+            val := sub_args[i + 1] + ""
+            if val.len > 0 { << val }
+        }
+        if strings.has_prefix(&a, "--output=") {
+            << a[9:a.len] + ""
+        }
+        if strings.has_prefix(&a, "--sheet=") {
+            << a[8:a.len] + ""
+        }
+        if strings.has_prefix(&a, "--export-edl=") {
+            << a[13:a.len] + ""
+        }
+    }
+    << ""
+}
+
+pub fn get_job(jobs_dir string, job_id string) JobRecord {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    if job_id.len == 0 {
+        >> errors.new("agent/jobs: job id is required")
+    }
+    jp := job_json_path(eff_dir + "", job_id + "")
+    raw := os.read(jp + "") >>>
+    << parse_job_json(&raw) >>>
+}
+
+fn empty_job_record(id string) JobRecord {
+    << JobRecord{
+        id: id + "",
+        status: "",
+        pid: 0,
+        command: "",
+        created_ms: 0,
+        started_ms: 0,
+        finished_ms: 0,
+        exit_code: 0,
+        log_path: "",
+        result_path: ""
+    }
+}
+
+fn try_get_job(jobs_dir string, job_id string) JobRecord {
+    << get_job(jobs_dir + "", job_id + "") >>> (err) {
+        _ := err.msg()
+        << empty_job_record("")
+    }
+}
+
+fn try_cmd_output(c &exec.Cmd) string {
+    << c.output() >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn try_atoi_zero(s string) int {
+    val := s + ""
+    << strconv.atoi(val) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn try_read_file_j(path string) string {
+    << os.read(path + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn try_parse_job_j(raw &string) JobRecord {
+    << parse_job_json(raw) >>> (err) {
+        _ := err.msg()
+        << empty_job_record("")
+    }
+}
+
+pub fn submit_job(jobs_dir string, xum_exe string, sub_args &[]string) JobRecord {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    if xum_exe.len == 0 {
+        >> errors.new("agent/jobs: xum executable path is required")
+    }
+    os.mkdir_all(eff_dir + "") >>>
+
+    now_ms := now_ns() / 1000000
+    base_id := "job_" + strconv.itoa(now_ms) + "_" + strconv.itoa(os.getpid())
+    $id := base_id + ""
+    $suffix := 1
+    while file_exists_j(job_json_path(eff_dir + "", id + "")) {
+        id = base_id + "_" + strconv.itoa(suffix)
+        suffix += 1
+    }
+
+    lp := job_log_path(eff_dir + "", id + "")
+    cmd_str := format_cmd_line(xum_exe + "", sub_args)
+    $rec := JobRecord{
+        id: id + "",
+        status: "queued",
+        pid: 0,
+        command: cmd_str,
+        created_ms: now_ms,
+        started_ms: 0,
+        finished_ms: 0,
+        exit_code: 0,
+        log_path: lp + "",
+        result_path: ""
+    }
+    _ := write_job_record(eff_dir + "", &rec) >>>
+
+    // Spawn detached worker process: `xum job _exec <id> --jobs-dir <eff_dir> -- <sub_args...>`
+    $child_pid := 0
+    $spawned_detached := false
+    if !platform.is_windows() {
+        dlr := string_from_byte(36)
+        sh_script := "\"" + dlr + "@\" </dev/null >/dev/null 2>&1 & echo " + dlr + "!"
+        $sh_cmd := exec.command("/bin/sh", "-c", sh_script + "", "xum_bg",
+                                xum_exe + "", "job", "_exec", id + "", "--jobs-dir", eff_dir + "", "--")
+        for i in 0:sub_args.len {
+            sh_cmd.args.push(sub_args[i] + "")
+        }
+        out_pid := try_cmd_output(&sh_cmd)
+        trimmed_pid := strings.trim_space(&out_pid)
+        if trimmed_pid.len > 0 {
+            child_pid = try_atoi_zero(trimmed_pid + "")
+            if child_pid > 0 {
+                spawned_detached = true
+            }
+        }
+    }
+
+    if !spawned_detached {
+        $cmd := exec.command(xum_exe + "", "job", "_exec", id + "", "--jobs-dir", eff_dir + "", "--")
+        for i in 0:sub_args.len {
+            cmd.args.push(sub_args[i] + "")
+        }
+        cmd.start() >>>
+    }
+
+    // Re-read in case fast worker already progressed past "queued"
+    cur := try_get_job(eff_dir + "", id + "")
+    if cur.id.len == 0 {
+        << rec
+    }
+    if cur.status == "queued" {
+        rec.status = "running"
+        rec.pid = child_pid
+        rec.started_ms = now_ns() / 1000000
+        _ := write_job_record(eff_dir + "", &rec) >>>
+        << rec
+    }
+    << cur
+}
+
+struct CmdCapture {
+    exit_code int
+    output string
+}
+
+fn run_combined_capture(cmd &exec.Cmd) CmdCapture {
+    out_raw := cmd.combined_output() >>> (err) {
+        msg := err.msg()
+        << CmdCapture{
+            exit_code: parse_exit_status_code(&msg),
+            output: msg + ""
+        }
+    }
+    << CmdCapture{exit_code: 0, output: out_raw + ""}
+}
+
+pub fn exec_job_worker(jobs_dir string, job_id string, xum_exe string, sub_args &[]string) int {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    _ := os.mkdir_all(eff_dir + "") >>> (err) {
+        _ := err.msg()
+        << 1
+    }
+    lp := job_log_path(eff_dir + "", job_id + "")
+    now_ms := now_ns() / 1000000
+
+    $rec := try_get_job(eff_dir + "", job_id + "")
+    if rec.id.len == 0 {
+        rec = JobRecord{
+            id: job_id + "",
+            status: "running",
+            pid: os.getpid(),
+            command: format_cmd_line(xum_exe + "", sub_args),
+            created_ms: now_ms,
+            started_ms: now_ms,
+            finished_ms: 0,
+            exit_code: 0,
+            log_path: lp + "",
+            result_path: ""
+        }
+    }
+    if rec.status == "cancelled" {
+        << 1
+    }
+    rec.pid = os.getpid()
+    rec.status = "running"
+    if rec.started_ms <= 0 { rec.started_ms = now_ms }
+    rec.log_path = lp + ""
+    _ := write_job_record(eff_dir + "", &rec) >>> (err) {
+        _ := err.msg()
+        << 1
+    }
+
+    $cmd := exec.command(xum_exe + "")
+    for i in 0:sub_args.len {
+        cmd.args.push(sub_args[i] + "")
+    }
+
+    cap := run_combined_capture(&cmd)
+    exit_code := cap.exit_code
+    log_text := cap.output + ""
+
+    _ := write_quiet_j(lp + "", log_text + "")
+
+    res_path := extract_result_path(sub_args, &log_text)
+    fin_ms := now_ns() / 1000000
+
+    // Preserve cancelled status if cancel_job ran concurrently
+    latest := try_get_job(eff_dir + "", job_id + "")
+    if latest.id.len > 0 && latest.status == "cancelled" {
+        rec.status = "cancelled"
+    } else if exit_code == 0 {
+        rec.status = "done"
+    } else {
+        rec.status = "failed"
+    }
+    rec.finished_ms = fin_ms
+    rec.exit_code = exit_code
+    rec.log_path = lp + ""
+    if res_path.len > 0 { rec.result_path = res_path + "" }
+    _ := write_job_record(eff_dir + "", &rec) >>> (err) {
+        _ := err.msg()
+        << exit_code
+    }
+    << exit_code
+}
+
+fn sort_jobs_desc(jobs $&[]JobRecord) {
+    n := jobs.len
+    $i := 1
+    while i < n {
+        cur := &jobs[i]
+        c_id := cur.id + ""
+        c_status := cur.status + ""
+        c_pid := cur.pid
+        c_cmd := cur.command + ""
+        c_created := cur.created_ms
+        c_started := cur.started_ms
+        c_finished := cur.finished_ms
+        c_code := cur.exit_code
+        c_log := cur.log_path + ""
+        c_res := cur.result_path + ""
+        $j := i - 1
+        while j >= 0 && jobs[j].created_ms < c_created {
+            j1 := j + 1
+            p := &jobs[j]
+            jobs[j1] = JobRecord{
+                id: p.id + "",
+                status: p.status + "",
+                pid: p.pid,
+                command: p.command + "",
+                created_ms: p.created_ms,
+                started_ms: p.started_ms,
+                finished_ms: p.finished_ms,
+                exit_code: p.exit_code,
+                log_path: p.log_path + "",
+                result_path: p.result_path + ""
+            }
+            j -= 1
+        }
+        jp := j + 1
+        jobs[jp] = JobRecord{
+            id: c_id,
+            status: c_status,
+            pid: c_pid,
+            command: c_cmd,
+            created_ms: c_created,
+            started_ms: c_started,
+            finished_ms: c_finished,
+            exit_code: c_code,
+            log_path: c_log,
+            result_path: c_res
+        }
+        i += 1
+    }
+}
+
+pub fn list_jobs(jobs_dir string) []JobRecord {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    if !os.is_dir(eff_dir + "") {
+        << []JobRecord{}
+    }
+    ents := os.entries(eff_dir + "") >>> (err) {
+        _ := err.msg()
+        << []JobRecord{}
+    }
+    $out := []JobRecord{}
+    for i in 0:ents.len {
+        ent := &ents[i]
+        if ent.is_dir { -> }
+        if !strings.has_suffix(&ent.name, ".json") { -> }
+        if strings.has_suffix(&ent.name, ".tmp") { -> }
+        full := platform.join_path(eff_dir + "", ent.name + "")
+        raw := try_read_file_j(full + "")
+        if raw.len == 0 { -> }
+        rec := try_parse_job_j(&raw)
+        if rec.id.len == 0 { -> }
+        out.push(JobRecord{
+            id: rec.id + "",
+            status: rec.status + "",
+            pid: rec.pid,
+            command: rec.command + "",
+            created_ms: rec.created_ms,
+            started_ms: rec.started_ms,
+            finished_ms: rec.finished_ms,
+            exit_code: rec.exit_code,
+            log_path: rec.log_path + "",
+            result_path: rec.result_path + ""
+        })
+    }
+    sort_jobs_desc($&out)
+    << out
+}
+
+pub fn read_job_logs(jobs_dir string, job_id string, max_bytes int) string {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    if job_id.len == 0 {
+        >> errors.new("agent/jobs: job id is required")
+    }
+    $lp := job_log_path(eff_dir + "", job_id + "")
+    rec := try_get_job(eff_dir + "", job_id + "")
+    if rec.log_path.len > 0 { lp = rec.log_path + "" }
+    raw := try_read_file_j(lp + "")
+    if max_bytes > 0 && raw.len > max_bytes {
+        << raw[(raw.len - max_bytes):raw.len] + ""
+    }
+    << raw
+}
+
+fn is_terminal_status(status &string) bool {
+    << *status == "done" || *status == "failed" || *status == "cancelled"
+}
+
+pub fn wait_job(jobs_dir string, job_id string, timeout_sec int) JobRecord {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    t0 := now_ns()
+    $limit_ns := 0
+    if timeout_sec > 0 {
+        limit_ns = timeout_sec * time.second()
+    }
+    while true {
+        rec := get_job(eff_dir + "", job_id + "") >>>
+        if is_terminal_status(&rec.status) {
+            << rec
+        }
+        if limit_ns > 0 && (now_ns() - t0) >= limit_ns {
+            << rec
+        }
+        time.sleep(50 * time.millisecond())
+    }
+    << get_job(eff_dir + "", job_id + "") >>>
+}
+
+pub fn cancel_job(jobs_dir string, job_id string) JobRecord {
+    eff_dir := resolve_jobs_dir(jobs_dir + "")
+    $rec := get_job(eff_dir + "", job_id + "") >>>
+    if !is_terminal_status(&rec.status) {
+        rec.status = "cancelled"
+        if rec.finished_ms <= 0 {
+            rec.finished_ms = now_ns() / 1000000
+        }
+        _ := write_job_record(eff_dir + "", &rec) >>>
+    }
+    if rec.pid > 0 {
+        if platform.is_windows() {
+            kcmd := exec.command("taskkill", "/PID", strconv.itoa(rec.pid), "/F")
+            _ := run_quiet_j(&kcmd)
+        } else {
+            kcmd := exec.command("kill", "-TERM", strconv.itoa(rec.pid))
+            _ := run_quiet_j(&kcmd)
+        }
+    }
+    << rec
+}

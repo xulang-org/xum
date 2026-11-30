@@ -1,0 +1,346 @@
+@"github.com/xulang-org/xum/graph/compare"
+
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+codegen #"github.com/xulang-org/xum/gpu_filter/codegen"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Zero-Copy Dual-VideoToolbox Metal GPU Before/After Comparator (`xum compare` v2.8):
+//   Decodes both videos straight to IOSurfaces -> 6-in-flight zero-copy Metal compute shader
+//   (Mode 9 = animated wipe/split curtain + glowing drag handle + GPU A/B badges;
+//    Mode 10 = side-by-side A|B + divider + GPU A/B badges)
+//   -> VideoToolbox hardware HEVC/H.264/ProRes encode + 100% zero-copy audio passthrough!
+//   0 CPU video pixel copies at 720p, 1080p, AND 4K!
+
+pub struct CompareOptions {
+    pub input_a string
+    pub input_b string
+    pub output_path string
+    pub mode string           // "wipe" | "split" | "sbs"
+    pub split_pos f64         // 0.1..0.9 for split mode (default 0.5)
+    pub cycles f64            // wipe oscillation cycles across clip (default 1.0)
+    pub label_a string        // kept for API compat (default "BEFORE")
+    pub label_b string        // kept for API compat (default "AFTER")
+    pub width int             // <=0 match input A
+    pub height int            // <=0 match input A
+    pub vcodec string         // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int      // <=0 quality mode
+    pub copy_audio bool       // default true (zero-copy from input A)
+}
+
+pub struct CompareReport {
+    pub input_a string
+    pub input_b string
+    pub output_path string
+    pub mode string
+    pub width int
+    pub height int
+    pub frames_encoded int
+    pub zero_copy_pct f64
+    pub duration_sec f64
+    pub audio_zero_copy bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_compare_options() CompareOptions {
+    << CompareOptions{
+        input_a: "",
+        input_b: "",
+        output_path: "",
+        mode: "wipe",
+        split_pos: 0.5,
+        cycles: 1.0,
+        label_a: "BEFORE",
+        label_b: "AFTER",
+        width: 0,
+        height: 0,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        copy_audio: true
+    }
+}
+
+fn close_m_cp(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_cp(p string) { os.remove(p + "") >>> (err) { << } }
+
+pub fn run_compare(opts &CompareOptions) CompareReport {
+    t0 := now_ns()
+    if opts.input_a.len == 0 || opts.input_b.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum compare: requires <video_a> <video_b> -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum compare: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $mode := strings.to_lower(&opts.mode)
+    if mode != "split" && mode != "sbs" { mode = "wipe" }
+
+    $ma := mmap.open(opts.input_a + "") >>>
+    ia := detect.probe_mapping(&ma, opts.input_a + "") >>> (err) {
+        close_m_cp($&ma)
+        >> errors.new("xum compare (A): " + err.msg())
+    }
+    $mb := mmap.open(opts.input_b + "") >>> (err) {
+        close_m_cp($&ma)
+        >> errors.new("xum compare (B): " + err.msg())
+    }
+    ib := detect.probe_mapping(&mb, opts.input_b + "") >>> (err) {
+        close_m_cp($&mb)
+        close_m_cp($&ma)
+        >> errors.new("xum compare (B): " + err.msg())
+    }
+
+    $va_i := -1 $aa_i := -1
+    for i in 0:ia.streams.len {
+        if ia.streams[i].kind == media.TRACK_VIDEO && ia.streams[i].samples.len > 0 && va_i < 0 { va_i = i }
+        if ia.streams[i].kind == media.TRACK_AUDIO && ia.streams[i].samples.len > 0 && aa_i < 0 { aa_i = i }
+    }
+    $vb_i := -1
+    for i in 0:ib.streams.len {
+        if ib.streams[i].kind == media.TRACK_VIDEO && ib.streams[i].samples.len > 0 && vb_i < 0 { vb_i = i }
+    }
+    if va_i < 0 || vb_i < 0 {
+        close_m_cp($&mb)
+        close_m_cp($&ma)
+        >> errors.new("xum compare: both inputs must contain video streams")
+    }
+
+    vsa := &ia.streams[va_i]
+    vsb := &ib.streams[vb_i]
+    $out_w := opts.width
+    $out_h := opts.height
+    if out_w <= 0 { out_w = vsa.width }
+    if out_h <= 0 { out_h = vsa.height }
+    if out_w <= 0 { out_w = 1280 }
+    if out_h <= 0 { out_h = 720 }
+    if (out_w & 1) == 1 { out_w += 1 }
+    if (out_h & 1) == 1 { out_h += 1 }
+
+    $src_fps := vsa.fps.to_f64()
+    if src_fps <= 0.5 || src_fps > 240.0 { src_fps = 30.0 }
+    ts := 60000
+    frame_dur := int((f64(ts) / src_fps) + 0.5)
+    $tsa := 1000
+    if vsa.timebase.is_valid() && vsa.timebase.num == 1 && vsa.timebase.den > 0 { tsa = vsa.timebase.den }
+    $tsb := 1000
+    if vsb.timebase.is_valid() && vsb.timebase.num == 1 && vsb.timebase.den > 0 { tsb = vsb.timebase.den }
+
+    $total_frames := vsa.samples.len
+    if vsb.samples.len < total_frames { total_frames = vsb.samples.len }
+    if total_frames <= 0 {
+        close_m_cp($&mb)
+        close_m_cp($&ma)
+        >> errors.new("xum compare: zero overlapping frames")
+    }
+
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC $ctag := "hvc1" $ebox := "hvcC"
+    if vc_low == "h264" || vc_low == "avc" { dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" }
+    else if vc_low == "prores" { dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" }
+
+    $dual_mode := 9 // Mode 9 = Zero-Copy Compare Curtain Wipe / Fixed Split
+    if mode == "sbs" { dual_mode = 10 } // Mode 10 = Zero-Copy Compare Side-by-Side
+
+    $a_hdr := vsa.color.is_hdr() || vsa.color.bit_depth >= 10
+    $b_hdr := vsb.color.is_hdr() || vsb.color.bit_depth >= 10
+    $dst_hdr := 0
+    if dst_codec == media.CODEC_HEVC && (a_hdr || b_hdr) {
+        if (a_hdr && vsa.color.transfer == color.TRC_HLG) || (!a_hdr && vsb.color.transfer == color.TRC_HLG) { dst_hdr = 2 }
+        else { dst_hdr = 1 }
+    }
+    $ca_pack := vsa.codec
+    if a_hdr { ca_pack = (1 << 8) | vsa.codec }
+    $cb_pack := vsb.codec
+    if b_hdr { cb_pack = (1 << 8) | vsb.codec }
+
+    dcfg := hw.DualConfig{
+        codec_a: ca_pack, w_a: vsa.width, h_a: vsa.height, bf_a: vsa.has_bframes,
+        codec_b: cb_pack, w_b: vsb.width, h_b: vsb.height, bf_b: vsb.has_bframes,
+        dst_codec: (dst_hdr << 8) | dst_codec, dst_w: out_w, dst_h: out_h,
+        timescale: ts, bitrate_bps: opts.bitrate_kbps * 1000, gop: int(src_fps + 0.5),
+        quality: f32(0.70), mode: dual_mode,
+        pip_x: f32(0.0), pip_y: f32(0.0), pip_w: f32(0.0), pip_h: f32(0.0),
+        pip_radius: f32(0.0), pip_opacity: f32(1.0)
+    }
+
+    msl := codegen.emit_dual_compose_msl()
+    vdat_path := opts.output_path + ".xum_cmpv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $dp := hw.open_dual_pipe(&dcfg, &vsa.extradata, &vsb.extradata, &msl, vdat_path + "") >>> (err) {
+        close_m_cp($&mb)
+        close_m_cp($&ma)
+        >> errors.new(err.msg())
+    }
+    empty_t := ""
+    _ := dp.set_labels(&opts.label_a, &opts.label_b, &empty_t)
+
+    $cyc := opts.cycles
+    if cyc <= 0.05 { cyc = 1.0 }
+    $sp := opts.split_pos
+    if sp < 0.08 { sp = 0.08 }
+    if sp > 0.92 { sp = 0.92 }
+
+    na := vsa.samples.len
+    nb := vsb.samples.len
+    $fa := 0
+    $fb := 0
+    $flushed_a := false
+    $flushed_b := false
+    prefetch := 8
+    $out_pts := 0
+    denom_f := f64(total_frames)
+
+    unsafe {
+        base_a := ma.raw_ptr()
+        base_b := mb.raw_ptr()
+        for fi in 0:total_frames {
+            while fa < na && fa < fi + prefetch {
+                ea := vsa.samples[fa]
+                if ea.size > 0 {
+                    _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts, ea.duration, tsa) >>> (err) { <- }
+                }
+                fa += 1
+            }
+            if fa >= na && !flushed_a { _ := dp.flush_dec(0) flushed_a = true }
+
+            while fb < nb && fb < fi + prefetch {
+                eb := vsb.samples[fb]
+                if eb.size > 0 {
+                    _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, tsb) >>> (err) { <- }
+                }
+                fb += 1
+            }
+            if fb >= nb && !flushed_b { _ := dp.flush_dec(1) flushed_b = true }
+
+            $bt := f32(sp)
+            if mode == "wipe" {
+                prog := f64(fi) / denom_f
+                bt = f32(0.50 + 0.38 * math.sin(2.0 * 3.141592653589793 * cyc * prog))
+            }
+            rc := dp.step(true, true, bt, out_pts, frame_dur)
+            if rc != 0 { <- }
+            out_pts += frame_dur
+        }
+    }
+
+    dp.finish() >>> (err) {
+        dp.close()
+        rm_q_cp(vdat_path + "")
+        close_m_cp($&mb)
+        close_m_cp($&ma)
+        >> errors.new(err.msg())
+    }
+
+    enc_extra := dp.extradata()
+    n_smp := dp.sample_count()
+    $samples := []media.SampleEntry{}
+    samples.reserve(n_smp)
+    for i in 0:n_smp {
+        samples.push(media.SampleEntry{
+            offset: dp.sample_field(i, 0),
+            size: dp.sample_field(i, 1),
+            pts: dp.sample_field(i, 2),
+            dts: dp.sample_field(i, 3),
+            duration: frame_dur,
+            is_key: dp.sample_field(i, 5) != 0
+        })
+    }
+    frames_comp := dp.stat(0)
+    zc_frames := dp.stat(1)
+    dp.close()
+
+    if samples.len == 0 {
+        rm_q_cp(vdat_path + "")
+        close_m_cp($&mb)
+        close_m_cp($&ma)
+        >> errors.new("xum compare: hardware encoder produced 0 frames")
+    }
+
+    $out_v := media.empty_stream(1)
+    out_v.kind = media.TRACK_VIDEO
+    out_v.codec = dst_codec
+    out_v.codec_tag = ctag
+    out_v.extradata_box = ebox
+    out_v.timebase = rational.make(1, ts)
+    out_v.width = out_w
+    out_v.height = out_h
+    if dst_hdr > 0 {
+        if a_hdr { out_v.color = color.clone(&vsa.color) } else { out_v.color = color.clone(&vsb.color) }
+        out_v.color.primaries = color.PRI_BT2020
+        if dst_hdr == 2 { out_v.color.transfer = color.TRC_HLG } else { out_v.color.transfer = color.TRC_PQ }
+        out_v.color.matrix = color.MAT_BT2020_NCL
+        out_v.color.bit_depth = 10
+    } else {
+        out_v.color = color.bt709()
+    }
+    out_v.language = "und"
+    out_v.extradata = enc_extra
+    out_v.samples = samples
+    media.analyze_stream_stats($&out_v)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(out_v)
+    srcs.push(0)
+
+    $aud_copied := false
+    if opts.copy_audio && aa_i >= 0 {
+        out_streams.push(media.clone_stream(&ia.streams[aa_i]))
+        srcs.push(1)
+        aud_copied = true
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_cp(vdat_path + "") close_m_cp($&mb) close_m_cp($&ma)
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if aud_copied {
+        out_bytes = mp4.write_faststart_dual(&vmap, &ma, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_cp($&vmap) rm_q_cp(vdat_path + "") close_m_cp($&mb) close_m_cp($&ma)
+            >> errors.new(err.msg())
+        }
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_cp($&vmap) rm_q_cp(vdat_path + "") close_m_cp($&mb) close_m_cp($&ma)
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_cp($&vmap)
+    rm_q_cp(vdat_path + "")
+    close_m_cp($&mb)
+    close_m_cp($&ma)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.001 { efps = f64(frames_comp) / (elapsed_ms / 1000.0) }
+    $zc_pct := 100.0
+    if frames_comp > 0 { zc_pct = (f64(zc_frames) * 100.0) / f64(frames_comp) }
+
+    << CompareReport{
+        input_a: opts.input_a + "",
+        input_b: opts.input_b + "",
+        output_path: opts.output_path + "",
+        mode: mode,
+        width: out_w,
+        height: out_h,
+        frames_encoded: frames_comp,
+        zero_copy_pct: zc_pct,
+        duration_sec: f64(frames_comp) / src_fps,
+        audio_zero_copy: aud_copied,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

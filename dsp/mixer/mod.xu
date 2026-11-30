@@ -1,0 +1,355 @@
+@"github.com/xulang-org/xum/dsp/mixer"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// 100% Pure-Xu Broadcast Audio Mixer with Smooth Envelope-Follower Sidechain Auto-Ducking,
+// Automatic BGM Looping, Cosine Fade-In / Fade-Out, BS.1770-4 Loudness Normalization,
+// and Zero-Copy Video Passthrough (`xum mix`).
+
+pub struct MixOptions {
+    pub main_path string
+    pub bgm_path string
+    pub output_path string
+    pub acodec string          // "" (auto) | "aac" | "opus" | "wav"
+    pub abitrate_kbps int      // default 128
+    pub main_gain_db f64       // default 0.0
+    pub bgm_gain_db f64        // default -8.0
+    pub duck_db f64            // <0 enables sidechain ducking (e.g. -12.0 dB)
+    pub duck_threshold_db f64  // dialogue RMS trigger threshold (default -28.0 dBFS)
+    pub duck_attack_ms f64     // default 25.0 ms
+    pub duck_release_ms f64    // default 250.0 ms
+    pub fade_in_sec f64        // BGM fade-in duration
+    pub fade_out_sec f64       // BGM fade-out duration
+    pub loop_bgm bool          // loop BGM seamlessly to cover full main duration
+    pub loudnorm_lufs f64      // <0 enables EBU R128 loudness normalization (e.g. -14.0 LUFS)
+}
+
+pub struct MixReport {
+    pub main_path string
+    pub bgm_path string
+    pub output_path string
+    pub duration_sec f64
+    pub sample_rate int
+    pub channels int
+    pub video_copied bool
+    pub audio_codec string
+    pub duck_active_pct f64
+    pub min_bgm_duck_db f64
+    pub input_lufs f64
+    pub output_lufs f64
+    pub true_peak_dbtp f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_mix_options() MixOptions {
+    << MixOptions{
+        main_path: "",
+        bgm_path: "",
+        output_path: "",
+        acodec: "",
+        abitrate_kbps: 128,
+        main_gain_db: 0.0,
+        bgm_gain_db: -8.0,
+        duck_db: -12.0,
+        duck_threshold_db: -28.0,
+        duck_attack_ms: 25.0,
+        duck_release_ms: 250.0,
+        fade_in_sec: 0.5,
+        fade_out_sec: 1.0,
+        loop_bgm: true,
+        loudnorm_lufs: 0.0
+    }
+}
+
+fn to_stereo(pcm &[]f32, ch int) []f32 {
+    if ch <= 0 { << []f32{} }
+    if ch == 2 {
+        $out := []f32{}
+        out.reserve(pcm.len)
+        for i in 0:pcm.len { out.push(pcm[i]) }
+        << out
+    }
+    n_frames := pcm.len / ch
+    $out := []f32{}
+    out.reserve(n_frames * 2)
+    for fi in 0:n_frames {
+        if ch == 1 {
+            v := pcm[fi]
+            out.push(v)
+            out.push(v)
+        } else {
+            out.push(pcm[fi * ch])
+            out.push(pcm[fi * ch + 1])
+        }
+    }
+    << out
+}
+
+fn db_to_lin(db f64) f64 {
+    << math.pow_f64(10.0, db / 20.0)
+}
+
+fn abs_f(x f64) f64 {
+    if x < 0.0 { << 0.0 - x }
+    << x
+}
+
+fn close_m_quiet(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_quiet(p string) { os.remove(p + "") >>> (err) { << } }
+
+pub fn run_mix(opts &MixOptions) MixReport {
+    t0 := now_ns()
+    if opts.main_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum mix: requires input path and -o output path")
+    }
+
+    main_da := loudness.decode_file_audio_f32(opts.main_path + "") >>>
+    sr := main_da.sample_rate
+    main_st := to_stereo(&main_da.pcm, main_da.channels)
+    n_frames := main_st.len / 2
+    if n_frames == 0 { >> errors.new("xum mix: main track has 0 audio frames") }
+
+    $has_bgm := opts.bgm_path.len > 0
+    $bgm_st := []f32{}
+    $bgm_frames := 0
+    if has_bgm {
+        bgm_da := loudness.decode_file_audio_f32(opts.bgm_path + "") >>>
+        bgm_st = to_stereo(&bgm_da.pcm, bgm_da.channels)
+        bgm_frames = bgm_st.len / 2
+        if bgm_frames == 0 { has_bgm = false }
+    }
+
+    main_lin := db_to_lin(opts.main_gain_db)
+    bgm_lin := db_to_lin(opts.bgm_gain_db)
+    do_duck := has_bgm && opts.duck_db < -0.1
+    duck_floor := db_to_lin(opts.duck_db)
+    thresh_lin := db_to_lin(opts.duck_threshold_db)
+
+    // Smooth 1-pole exponential RMS envelope + gain attack/release coefficients
+    $att_ms := opts.duck_attack_ms
+    if att_ms < 2.0 { att_ms = 2.0 }
+    $rel_ms := opts.duck_release_ms
+    if rel_ms < 10.0 { rel_ms = 10.0 }
+    rms_alpha := 1.0 - math.exp(-1.0 / (f64(sr) * 0.015)) // 15ms RMS window
+    att_coeff := math.exp(-1.0 / (f64(sr) * (att_ms / 1000.0)))
+    rel_coeff := math.exp(-1.0 / (f64(sr) * (rel_ms / 1000.0)))
+
+    fi_samples := int(opts.fade_in_sec * f64(sr))
+    fo_samples := int(opts.fade_out_sec * f64(sr))
+    pi := 3.141592653589793
+
+    $mixed := []f32{}
+    mixed.reserve(n_frames * 2)
+    $rms_sq := 0.0
+    $duck_gain := 1.0
+    $duck_active_frames := 0
+    $min_duck_gain := 1.0
+
+    for fi in 0:n_frames {
+        ml := f64(main_st[fi * 2])
+        mr := f64(main_st[fi * 2 + 1])
+        e_in := 0.5 * (ml * ml + mr * mr)
+        rms_sq = rms_sq + rms_alpha * (e_in - rms_sq)
+        rms := math.sqrt(rms_sq)
+
+        // Sidechain auto-ducking target gain
+        $target_g := 1.0
+        if do_duck && rms > thresh_lin {
+            // Smooth proportional knee over 12 dB above threshold down to duck_floor
+            over_ratio := (rms - thresh_lin) / (thresh_lin * 2.5 + 1e-6)
+            $amt := over_ratio
+            if amt > 1.0 { amt = 1.0 }
+            target_g = 1.0 - amt * (1.0 - duck_floor)
+        }
+        if target_g < duck_gain {
+            duck_gain = att_coeff * duck_gain + (1.0 - att_coeff) * target_g
+        } else {
+            duck_gain = rel_coeff * duck_gain + (1.0 - rel_coeff) * target_g
+        }
+        if duck_gain < 0.90 { duck_active_frames += 1 }
+        if duck_gain < min_duck_gain { min_duck_gain = duck_gain }
+
+        $bl := 0.0
+        $br := 0.0
+        if has_bgm {
+            $bi := fi
+            if bgm_frames > 0 && bi >= bgm_frames {
+                if opts.loop_bgm { bi = bi % bgm_frames } else { bi = -1 }
+            }
+            if bi >= 0 {
+                // Smooth raised-cosine S-curve fade-in / fade-out
+                $fade := 1.0
+                if fi_samples > 0 && fi < fi_samples {
+                    t := f64(fi) / f64(fi_samples)
+                    fade = fade * (0.5 - 0.5 * math.cos(pi * t))
+                }
+                rem := n_frames - 1 - fi
+                if fo_samples > 0 && rem < fo_samples {
+                    t := f64(rem) / f64(fo_samples)
+                    fade = fade * (0.5 - 0.5 * math.cos(pi * t))
+                }
+                g := bgm_lin * duck_gain * fade
+                bl = f64(bgm_st[bi * 2]) * g
+                br = f64(bgm_st[bi * 2 + 1]) * g
+            }
+        }
+
+        // Sum + gentle soft-clip protection against digital >0 dBFS overs
+        $ol := ml * main_lin + bl
+        $or_v := mr * main_lin + br
+        if abs_f(ol) > 0.92 {
+            s := 0.92 + 0.07 * math.tanh((abs_f(ol) - 0.92) / 0.07)
+            if ol < 0.0 { ol = 0.0 - s } else { ol = s }
+        }
+        if abs_f(or_v) > 0.92 {
+            s := 0.92 + 0.07 * math.tanh((abs_f(or_v) - 0.92) / 0.07)
+            if or_v < 0.0 { or_v = 0.0 - s } else { or_v = s }
+        }
+        mixed.push(f32(ol))
+        mixed.push(f32(or_v))
+    }
+
+    // Measure pre-loudnorm loudness & optionally normalize to target LUFS
+    $m_pre := loudness.new_r128_meter(sr, 2)
+    m_pre.feed_f32_slice(&mixed, n_frames)
+    pre_rep := m_pre.finalize(opts.output_path + "", 0.0)
+    in_lufs := pre_rep.integrated_lufs
+
+    $out_lufs := in_lufs
+    $out_tp := pre_rep.true_peak_dbtp
+    if opts.loudnorm_lufs < 0.0 {
+        _ := loudness.apply_loudnorm_gain($&mixed, in_lufs, opts.loudnorm_lufs)
+        $m_post := loudness.new_r128_meter(sr, 2)
+        m_post.feed_f32_slice(&mixed, n_frames)
+        post_rep := m_post.finalize(opts.output_path + "", 0.0)
+        out_lufs = post_rep.integrated_lufs
+        out_tp = post_rep.true_peak_dbtp
+    }
+
+    // Determine output format (WAV vs MP4 with zero-copy video passthrough)
+    low_out := strings.to_lower(&opts.output_path)
+    $ac := strings.to_lower(&opts.acodec)
+    if ac.len == 0 {
+        if strings.has_suffix(&low_out, ".wav") { ac = "wav" }
+        else { ac = "aac" }
+    }
+
+    $out_bytes := 0
+    $video_copied := false
+    if ac == "wav" || strings.has_suffix(&low_out, ".wav") {
+        ac = "wav"
+        out_bytes = wav.write_wav_pcm16(opts.output_path + "", sr, 2, &mixed) >>>
+    } else {
+        adat_path := opts.output_path + ".xum_mix_" + strconv.itoa(os.getpid()) + ".adat"
+        aenc := audio_enc.encode_pcm_audio(&mixed, sr, 2, adat_path + "", ac + "", opts.abitrate_kbps, 0.0, 2) >>>
+        ac = aenc.codec_name + ""
+
+        // Check if main_path is a container with a video track -> zero-copy video passthrough!
+        low_in := strings.to_lower(&opts.main_path)
+        $has_vid := false
+        if !strings.has_suffix(&low_in, ".wav") {
+            $in_m := mmap.open(opts.main_path + "") >>> (err) {
+                rm_quiet(adat_path + "")
+                >> errors.new(err.msg())
+            }
+            info := detect.probe_mapping(&in_m, opts.main_path + "") >>> (err) {
+                close_m_quiet($&in_m)
+                rm_quiet(adat_path + "")
+                >> errors.new(err.msg())
+            }
+            $streams := []media.StreamInfo{}
+            $srcs := []int{}
+            for i in 0:info.streams.len {
+                if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+                    streams.push(media.clone_stream(&info.streams[i]))
+                    srcs.push(0)
+                    has_vid = true
+                    <-
+                }
+            }
+            $amap := mmap.open(adat_path + "") >>> (err) {
+                close_m_quiet($&in_m)
+                rm_quiet(adat_path + "")
+                >> errors.new(err.msg())
+            }
+            if has_vid {
+                streams.push(media.clone_stream(&aenc.stream))
+                srcs.push(1)
+                out_bytes = mp4.write_faststart_dual(&in_m, &amap, &streams, &srcs, opts.output_path + "") >>> (err) {
+                    close_m_quiet($&amap)
+                    close_m_quiet($&in_m)
+                    rm_quiet(adat_path + "")
+                    >> errors.new(err.msg())
+                }
+                video_copied = true
+            } else {
+                $ast := []media.StreamInfo{}
+                $a1 := media.clone_stream(&aenc.stream)
+                a1.id = 1
+                ast.push(a1)
+                out_bytes = mp4.write_faststart(&amap, &ast, opts.output_path + "") >>> (err) {
+                    close_m_quiet($&amap)
+                    close_m_quiet($&in_m)
+                    rm_quiet(adat_path + "")
+                    >> errors.new(err.msg())
+                }
+            }
+            close_m_quiet($&amap)
+            close_m_quiet($&in_m)
+            rm_quiet(adat_path + "")
+        } else {
+            $amap := mmap.open(adat_path + "") >>> (err) {
+                rm_quiet(adat_path + "")
+                >> errors.new(err.msg())
+            }
+            $ast := []media.StreamInfo{}
+            $a1 := media.clone_stream(&aenc.stream)
+            a1.id = 1
+            ast.push(a1)
+            out_bytes = mp4.write_faststart(&amap, &ast, opts.output_path + "") >>> (err) {
+                close_m_quiet($&amap)
+                rm_quiet(adat_path + "")
+                >> errors.new(err.msg())
+            }
+            close_m_quiet($&amap)
+            rm_quiet(adat_path + "")
+        }
+    }
+
+    duck_pct := (f64(duck_active_frames) * 100.0) / f64(n_frames)
+    $min_duck_db := 0.0
+    if min_duck_gain > 1e-6 && min_duck_gain < 0.9999 {
+        min_duck_db = 20.0 * math.log10(min_duck_gain)
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << MixReport{
+        main_path: opts.main_path + "",
+        bgm_path: opts.bgm_path + "",
+        output_path: opts.output_path + "",
+        duration_sec: f64(n_frames) / f64(sr),
+        sample_rate: sr,
+        channels: 2,
+        video_copied: video_copied,
+        audio_codec: ac,
+        duck_active_pct: duck_pct,
+        min_bgm_duck_db: min_duck_db,
+        input_lufs: in_lufs,
+        output_lufs: out_lufs,
+        true_peak_dbtp: out_tp,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

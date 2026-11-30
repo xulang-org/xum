@@ -1,0 +1,1782 @@
+@"github.com/xulang-org/xum/agent/workflow"
+
+#encoding/json
+#errors
+#os
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+trim #"github.com/xulang-org/xum/format/trim"
+concat #"github.com/xulang-org/xum/format/concat"
+fix #"github.com/xulang-org/xum/format/fix"
+tag #"github.com/xulang-org/xum/format/tag"
+ir #"github.com/xulang-org/xum/graph/ir"
+dsl #"github.com/xulang-org/xum/graph/dsl"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+compose #"github.com/xulang-org/xum/graph/compose"
+digest #"github.com/xulang-org/xum/graph/digest"
+verify #"github.com/xulang-org/xum/graph/verify"
+visual #"github.com/xulang-org/xum/preview/visual"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+master #"github.com/xulang-org/xum/dsp/master"
+enhance #"github.com/xulang-org/xum/dsp/enhance"
+contract #"github.com/xulang-org/xum/agent/contract"
+deliver #"github.com/xulang-org/xum/agent/deliver"
+watch #"github.com/xulang-org/xum/agent/watch"
+compat #"github.com/xulang-org/xum/cli/compat"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Declarative JSON Workflow DAG Engine (`xum workflow`).
+
+pub struct WorkflowOptions {
+    pub spec_json string
+    pub spec_path string
+    pub dry_run bool
+    pub checkpoint_path string
+    pub workdir string
+    pub keep_intermediates bool
+    pub progress_ndjson bool
+    pub guard contract.GuardPolicy
+}
+
+pub fn default_workflow_options() WorkflowOptions {
+    << WorkflowOptions{
+        spec_json: "",
+        spec_path: "",
+        dry_run: false,
+        checkpoint_path: "",
+        workdir: "",
+        keep_intermediates: false,
+        progress_ndjson: false,
+        guard: contract.default_guard_policy()
+    }
+}
+
+pub struct StepResult {
+    pub id string
+    pub op string
+    pub status string
+    pub output_path string
+    pub data_json string
+    pub error_msg string
+    pub elapsed_ms f64
+}
+
+pub struct WorkflowReport {
+    pub name string
+    pub ok bool
+    pub dry_run bool
+    pub workdir string
+    pub steps_total int
+    pub steps_completed int
+    pub steps_skipped int
+    pub final_output string
+    pub steps []StepResult
+    pub elapsed_ms f64
+}
+
+fn is_var_ident_byte(c int) bool {
+    b := c & 255
+    << (b >= 97 && b <= 122) ||
+       (b >= 65 && b <= 90) ||
+       (b >= 48 && b <= 57) ||
+       b == 95 || b == 46 || b == 45
+}
+
+fn lookup_kv(keys &[]string, vals &[]string, k &string) int {
+    for i in 0:keys.len {
+        if keys[i] == *k { << i }
+    }
+    << -1
+}
+
+pub fn substitute_vars(raw &string, vars_k &[]string, vars_v &[]string, step_ids &[]string, step_outs &[]string) string {
+    if raw.len == 0 { << "" }
+    $out := ""
+    $i := 0
+    n := raw.len
+    while i < n {
+        c := raw[i] & 255
+        if c == 36 && i + 1 < n {
+            next_c := raw[i + 1] & 255
+            if next_c == 123 {
+                // ${...}
+                $close_i := -1
+                $k := i + 2
+                while k < n {
+                    if (raw[k] & 255) == 125 {
+                        close_i = k
+                        <-
+                    }
+                    k += 1
+                }
+                if close_i > i + 2 {
+                    tok := raw[i + 2:close_i] + ""
+                    $resolved := ""
+                    $found := false
+                    if strings.has_prefix(&tok, "vars.") {
+                        vk := tok[5:tok.len] + ""
+                        idx := lookup_kv(vars_k, vars_v, &vk)
+                        if idx >= 0 {
+                            resolved = vars_v[idx] + ""
+                            found = true
+                        }
+                    } else if strings.has_suffix(&tok, ".output") && tok.len > 7 {
+                        sid := tok[0:tok.len - 7] + ""
+                        idx := lookup_kv(step_ids, step_outs, &sid)
+                        if idx >= 0 {
+                            resolved = step_outs[idx] + ""
+                            found = true
+                        }
+                    }
+                    if found {
+                        out = out + resolved
+                        i = close_i + 1
+                        ->
+                    }
+                }
+            } else if is_var_ident_byte(next_c) {
+                $end_i := i + 1
+                while end_i < n && is_var_ident_byte(raw[end_i]) {
+                    end_i += 1
+                }
+                tok := raw[i + 1:end_i] + ""
+                $resolved := ""
+                $found := false
+                if strings.has_prefix(&tok, "vars.") {
+                    vk := tok[5:tok.len] + ""
+                    idx := lookup_kv(vars_k, vars_v, &vk)
+                    if idx >= 0 {
+                        resolved = vars_v[idx] + ""
+                        found = true
+                    }
+                } else if strings.has_suffix(&tok, ".output") && tok.len > 7 {
+                    sid := tok[0:tok.len - 7] + ""
+                    idx := lookup_kv(step_ids, step_outs, &sid)
+                    if idx >= 0 {
+                        resolved = step_outs[idx] + ""
+                        found = true
+                    }
+                }
+                if found {
+                    out = out + resolved
+                    i = end_i
+                    ->
+                }
+            }
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    << out
+}
+
+fn j_raw_str(doc &json.Doc, n int, def string) string {
+    if doc.is_string(n) {
+        << doc.as_string(n) >>> (err) {
+            _ := err.msg()
+            << def
+        }
+    }
+    << def
+}
+
+fn j_str(doc &json.Doc, obj int, key string, def string) string {
+    if obj < 0 { << def }
+    n := doc.get(obj, key + "")
+    if n < 0 { << def }
+    if doc.is_string(n) {
+        << j_raw_str(doc, n, def + "")
+    }
+    if doc.is_null(n) { << def }
+    << doc.text(n)
+}
+
+fn j_bool(doc &json.Doc, obj int, key string, def bool) bool {
+    if obj < 0 { << def }
+    n := doc.get(obj, key + "")
+    if n < 0 { << def }
+    if doc.is_bool(n) {
+        << doc.as_bool(n) >>> (err) {
+            _ := err.msg()
+            << def
+        }
+    }
+    txt := strings.to_lower(&doc.text(n))
+    if txt == "true" || txt == "1" { << true }
+    if txt == "false" || txt == "0" { << false }
+    << def
+}
+
+fn j_int(doc &json.Doc, obj int, key string, def int) int {
+    if obj < 0 { << def }
+    n := doc.get(obj, key + "")
+    if n < 0 { << def }
+    if doc.is_number(n) {
+        << doc.as_int(n) >>> (err) {
+            _ := err.msg()
+            << doc.number_int(n)
+        }
+    }
+    if doc.is_string(n) {
+        s := j_raw_str(doc, n, "")
+        if s.len > 0 {
+            << strconv.atoi(s) >>> (err) {
+                _ := err.msg()
+                << def
+            }
+        }
+    }
+    << def
+}
+
+fn j_f64(doc &json.Doc, obj int, key string, def f64) f64 {
+    if obj < 0 { << def }
+    n := doc.get(obj, key + "")
+    if n < 0 { << def }
+    if doc.is_number(n) {
+        << doc.as_f64(n) >>> (err) {
+            _ := err.msg()
+            << doc.number_f64(n)
+        }
+    }
+    if doc.is_string(n) {
+        s := j_raw_str(doc, n, "")
+        if s.len > 0 { << cfmt.parse_f64(&s) }
+    }
+    << def
+}
+
+fn step_node_for(doc &json.Doc, snode int, pnode int, key string) int {
+    n := doc.get(snode, key + "")
+    if n >= 0 { << n }
+    if pnode >= 0 { << doc.get(pnode, key + "") }
+    << -1
+}
+
+fn s_str(doc &json.Doc, snode int, pnode int, key string, def string) string {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_string(n) {
+        << j_raw_str(doc, n, def + "")
+    }
+    if doc.is_null(n) { << def }
+    << doc.text(n)
+}
+
+fn s_bool(doc &json.Doc, snode int, pnode int, key string, def bool) bool {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_bool(n) {
+        << doc.as_bool(n) >>> (err) {
+            _ := err.msg()
+            << def
+        }
+    }
+    txt := strings.to_lower(&doc.text(n))
+    if txt == "true" || txt == "1" { << true }
+    if txt == "false" || txt == "0" { << false }
+    << def
+}
+
+fn s_int(doc &json.Doc, snode int, pnode int, key string, def int) int {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_number(n) {
+        << doc.as_int(n) >>> (err) {
+            _ := err.msg()
+            << doc.number_int(n)
+        }
+    }
+    if doc.is_string(n) {
+        s := j_raw_str(doc, n, "")
+        if s.len > 0 {
+            << strconv.atoi(s) >>> (err) {
+                _ := err.msg()
+                << def
+            }
+        }
+    }
+    << def
+}
+
+fn s_f64(doc &json.Doc, snode int, pnode int, key string, def f64) f64 {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_number(n) {
+        << doc.as_f64(n) >>> (err) {
+            _ := err.msg()
+            << doc.number_f64(n)
+        }
+    }
+    if doc.is_string(n) {
+        s := j_raw_str(doc, n, "")
+        if s.len > 0 { << cfmt.parse_f64(&s) }
+    }
+    << def
+}
+
+fn s_sub_str(doc &json.Doc, snode int, pnode int, key string, def string,
+             vk &[]string, vv &[]string, sids &[]string, souts &[]string) string {
+    raw := s_str(doc, snode, pnode, key + "", def + "")
+    if raw.len == 0 { << "" }
+    << substitute_vars(&raw, vk, vv, sids, souts)
+}
+
+fn s_str_list(doc &json.Doc, snode int, pnode int, key string,
+              vk &[]string, vv &[]string, sids &[]string, souts &[]string) []string {
+    $out := []string{}
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << out }
+    if doc.is_list(n) {
+        cnt := doc.count(n)
+        for i in 0:cnt {
+            el := doc.at(n, i)
+            $item := ""
+            if doc.is_string(el) {
+                item = j_raw_str(doc, el, doc.text(el))
+            } else {
+                item = doc.text(el)
+            }
+            out.push(substitute_vars(&item, vk, vv, sids, souts))
+        }
+        << out
+    }
+    if doc.is_string(n) {
+        raw := j_raw_str(doc, n, "")
+        sub := substitute_vars(&raw, vk, vv, sids, souts)
+        parts := strings.split(&sub, ",")
+        for i in 0:parts.len {
+            p := strings.trim_space(&parts[i])
+            if p.len > 0 { out.push(p) }
+        }
+    }
+    << out
+}
+
+fn split_cmd_tokens(raw &string) []string {
+    $tokens := []string{}
+    $cur := ""
+    $in_sq := false
+    $in_dq := false
+    $has_tok := false
+    $i := 0
+    while i < raw.len {
+        c := raw[i] & 255
+        if in_sq {
+            if c == 39 {
+                in_sq = false
+            } else {
+                cur.push_byte(c)
+            }
+            has_tok = true
+        } else if in_dq {
+            if c == 92 && i + 1 < raw.len {
+                i += 1
+                cur.push_byte(raw[i] & 255)
+            } else if c == 34 {
+                in_dq = false
+            } else {
+                cur.push_byte(c)
+            }
+            has_tok = true
+        } else {
+            if c == 32 || c == 9 || c == 10 || c == 13 {
+                if has_tok {
+                    tokens.push(cur + "")
+                    cur = ""
+                    has_tok = false
+                }
+            } else if c == 39 {
+                in_sq = true
+                has_tok = true
+            } else if c == 34 {
+                in_dq = true
+                has_tok = true
+            } else if c == 92 && i + 1 < raw.len {
+                i += 1
+                cur.push_byte(raw[i] & 255)
+                has_tok = true
+            } else {
+                cur.push_byte(c)
+                has_tok = true
+            }
+        }
+        i += 1
+    }
+    if has_tok {
+        tokens.push(cur + "")
+    }
+    << tokens
+}
+
+fn op_writes_media(op &string) bool {
+    << *op == "run" || *op == "trim" || *op == "remux" || *op == "concat" ||
+       *op == "compose" || *op == "deliver" || *op == "thumb" || *op == "master" ||
+       *op == "enhance" || *op == "fix" || *op == "tag"
+}
+
+fn default_ext_for_op(op &string, target &string, fmt_str &string) string {
+    if *op == "thumb" { << ".png" }
+    if *op == "deliver" {
+        low_t := strings.to_lower(target)
+        if low_t == "podcast" || low_t == "pod" || low_t == "audio" { << ".m4a" }
+    }
+    if *op == "remux" && fmt_str.len > 0 {
+        low_f := strings.to_lower(fmt_str)
+        if low_f == "mkv" || low_f == "matroska" { << ".mkv" }
+        if low_f == "webm" { << ".webm" }
+        if low_f == "ts" || low_f == "mpegts" { << ".ts" }
+    }
+    << ".mp4"
+}
+
+fn file_exists_wf(path &string) bool {
+    if path.len == 0 { << false }
+    st := os.stat(path + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << !st.is_dir
+}
+
+fn file_size_wf(path &string) int {
+    if path.len == 0 { << 0 }
+    st := os.stat(path + "") >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << st.size
+}
+
+fn rm_quiet_wf(path string) {
+    if path.len > 0 {
+        os.remove(path + "") >>> (err) {
+            _ := err.msg()
+            <<
+        }
+    }
+}
+
+fn is_pipe_or_capture(p &string) bool {
+    low := strings.to_lower(p)
+    << low == "-" || low == "pipe:" || low == "pipe:0" || low == "pipe:1"
+}
+
+fn merge_guard_policy(doc &json.Doc, root int, cli_pol &contract.GuardPolicy) contract.GuardPolicy {
+    $pol := contract.default_guard_policy()
+    gn := doc.get(root, "guard")
+    if gn >= 0 && doc.is_dict(gn) {
+        pol.sandbox_dir = j_str(doc, gn, "sandbox_dir", "")
+        pol.no_clobber = j_bool(doc, gn, "no_clobber", false)
+        pol.no_network = j_bool(doc, gn, "no_network", false)
+        pol.max_duration_sec = j_f64(doc, gn, "max_duration_sec", 0.0)
+        pol.max_output_bytes = j_int(doc, gn, "max_output_bytes", 0)
+        pol.timeout_sec = j_int(doc, gn, "timeout_sec", 0)
+    }
+    if cli_pol.sandbox_dir.len > 0 {
+        pol.sandbox_dir = cli_pol.sandbox_dir + ""
+    }
+    if cli_pol.no_clobber { pol.no_clobber = true }
+    if cli_pol.no_network { pol.no_network = true }
+    if cli_pol.max_duration_sec > 0.0 {
+        if pol.max_duration_sec <= 0.0 || cli_pol.max_duration_sec < pol.max_duration_sec {
+            pol.max_duration_sec = cli_pol.max_duration_sec
+        }
+    }
+    if cli_pol.max_output_bytes > 0 {
+        if pol.max_output_bytes <= 0 || cli_pol.max_output_bytes < pol.max_output_bytes {
+            pol.max_output_bytes = cli_pol.max_output_bytes
+        }
+    }
+    if cli_pol.timeout_sec > 0 {
+        if pol.timeout_sec <= 0 || cli_pol.timeout_sec < pol.timeout_sec {
+            pol.timeout_sec = cli_pol.timeout_sec
+        }
+    }
+    << pol
+}
+
+struct CheckpointEntry {
+    id string
+    op string
+    status string
+    output_path string
+    data_json string
+}
+
+fn try_encode_json(doc &json.Doc, n int) string {
+    << doc.encode(n) >>> (err) {
+        _ := err.msg()
+        << "{}"
+    }
+}
+
+fn load_checkpoint(path &string) []CheckpointEntry {
+    $out := []CheckpointEntry{}
+    if path.len == 0 { << out }
+    raw := os.read(path + "") >>> (err) {
+        _ := err.msg()
+        << out
+    }
+    if raw.len == 0 { << out }
+    doc := json.parse(&raw)
+    if !doc.ok() { << out }
+    root := doc.root()
+    if !doc.is_dict(root) { << out }
+    sarr := doc.get(root, "steps")
+    if sarr < 0 || !doc.is_list(sarr) { << out }
+    cnt := doc.count(sarr)
+    for i in 0:cnt {
+        el := doc.at(sarr, i)
+        if !doc.is_dict(el) { -> }
+        sid := j_str(&doc, el, "id", "")
+        if sid.len == 0 { -> }
+        sop := j_str(&doc, el, "op", "")
+        sst := j_str(&doc, el, "status", "")
+        sout := j_str(&doc, el, "output_path", "")
+        sdn := doc.get(el, "data")
+        $djson := "{}"
+        if sdn >= 0 {
+            djson = try_encode_json(&doc, sdn)
+        } else {
+            djson = j_str(&doc, el, "data_json", "{}")
+        }
+        out.push(CheckpointEntry{
+            id: sid,
+            op: sop,
+            status: sst,
+            output_path: sout,
+            data_json: djson
+        })
+    }
+    << out
+}
+
+fn find_checkpoint_entry(cps &[]CheckpointEntry, sid &string) int {
+    for i in 0:cps.len {
+        if cps[i].id == *sid { << i }
+    }
+    << -1
+}
+
+fn upsert_checkpoint_entry(cps $&[]CheckpointEntry, id string, op string, status string, output_path string, data_json string) {
+    idx := find_checkpoint_entry(cps, &id)
+    if idx >= 0 {
+        cps[idx] = CheckpointEntry{
+            id: id + "",
+            op: op + "",
+            status: status + "",
+            output_path: output_path + "",
+            data_json: data_json + ""
+        }
+        <<
+    }
+    cps.push(CheckpointEntry{
+        id: id + "",
+        op: op + "",
+        status: status + "",
+        output_path: output_path + "",
+        data_json: data_json + ""
+    })
+}
+
+fn mkdir_quiet_wf(dir string) {
+    _ := os.mkdir_all(dir + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn write_quiet_wf(path string, data string) {
+    _ := os.write(path + "", data + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn close_file_quiet_wf(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn save_checkpoint(path &string, wf_name &string, cps &[]CheckpointEntry) {
+    if path.len == 0 { << }
+    dir := platform.dir_of(path)
+    if dir.len > 0 && dir != "." {
+        mkdir_quiet_wf(dir + "")
+    }
+    $j := "{\"name\":" + cfmt.json_escape(wf_name) + ",\"steps\":["
+    for i in 0:cps.len {
+        c := &cps[i]
+        if i > 0 { j = j + "," }
+        $dj := strings.trim_space(&c.data_json)
+        if dj.len == 0 { dj = "{}" }
+        j = j + "{\"id\":" + cfmt.json_escape(&c.id) +
+            ",\"op\":" + cfmt.json_escape(&c.op) +
+            ",\"status\":" + cfmt.json_escape(&c.status) +
+            ",\"output_path\":" + cfmt.json_escape(&c.output_path) +
+            ",\"data_json\":" + cfmt.json_escape(&dj) + "}"
+    }
+    j = j + "]}\n"
+    write_quiet_wf(path + "", j + "")
+}
+
+fn format_probe_json(info &media.ContainerInfo) string {
+    $w := 0
+    $h := 0
+    $vcodec := "none"
+    $acodec := "none"
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.kind == media.TRACK_VIDEO && w == 0 {
+            w = s.width
+            h = s.height
+            vcodec = media.codec_name(s.codec)
+        } else if s.kind == media.TRACK_AUDIO && acodec == "none" {
+            acodec = media.codec_name(s.codec)
+        }
+    }
+    << "{\"path\":" + cfmt.json_escape(&info.path) +
+        ",\"format\":" + cfmt.json_escape(&info.format_name) +
+        ",\"file_size\":" + strconv.itoa(info.file_size) +
+        ",\"duration_ms\":" + strconv.itoa(info.duration_ms) +
+        ",\"faststart\":" + cfmt.bool_str(info.is_faststart) +
+        ",\"width\":" + strconv.itoa(w) +
+        ",\"height\":" + strconv.itoa(h) +
+        ",\"vcodec\":" + cfmt.json_escape(&vcodec) +
+        ",\"acodec\":" + cfmt.json_escape(&acodec) +
+        ",\"streams\":" + strconv.itoa(info.streams.len) + "}"
+}
+
+fn format_verify_step_json(rep &verify.VerifyEditReport, repaired_path &string, rounds int) string {
+    $j := "{\"before\":" + cfmt.json_escape(&rep.before_path) +
+        ",\"after\":" + cfmt.json_escape(&rep.after_path) +
+        ",\"verdict\":" + cfmt.json_escape(&rep.verdict) +
+        ",\"score\":" + strconv.itoa(rep.score) +
+        ",\"passed_checks\":" + strconv.itoa(rep.passed_checks) +
+        ",\"warnings\":" + strconv.itoa(rep.warnings) +
+        ",\"failed_checks\":" + strconv.itoa(rep.failed_checks) +
+        ",\"after_width\":" + strconv.itoa(rep.after_width) +
+        ",\"after_height\":" + strconv.itoa(rep.after_height) +
+        ",\"after_duration_sec\":" + cfmt.format_f2(rep.after_duration_sec) +
+        ",\"after_lufs\":" + cfmt.format_f2(rep.after_lufs) +
+        ",\"after_true_peak\":" + cfmt.format_f2(rep.after_true_peak) +
+        ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+        ",\"faststart\":" + cfmt.bool_str(rep.faststart)
+    if repaired_path.len > 0 {
+        j = j + ",\"repaired_path\":" + cfmt.json_escape(repaired_path) +
+            ",\"rounds_executed\":" + strconv.itoa(rounds)
+    }
+    j = j + ",\"repair_hints\":["
+    for k in 0:rep.repair_hints.len {
+        if k > 0 { j = j + "," }
+        j = j + cfmt.json_escape(&rep.repair_hints[k])
+    }
+    << j + "],\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+}
+
+fn format_digest_step_json(rep &digest.DigestReport) string {
+    << "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"duration_sec\":" + cfmt.format_f2(rep.duration_sec) +
+        ",\"width\":" + strconv.itoa(rep.width) +
+        ",\"height\":" + strconv.itoa(rep.height) +
+        ",\"fps\":" + cfmt.format_f2(rep.fps) +
+        ",\"vcodec\":" + cfmt.json_escape(&rep.vcodec) +
+        ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+        ",\"lufs\":" + cfmt.format_f2(rep.lufs) +
+        ",\"true_peak_dbtp\":" + cfmt.format_f2(rep.true_peak_dbtp) +
+        ",\"scenes_count\":" + strconv.itoa(rep.scenes.len) +
+        ",\"ocr_count\":" + strconv.itoa(rep.ocr_entries.len) +
+        ",\"audio_events_count\":" + strconv.itoa(rep.audio_events.len) +
+        ",\"faces_detected_pct\":" + cfmt.format_f2(rep.faces_detected_pct) +
+        ",\"hero_time_sec\":" + cfmt.format_f2(rep.hero_time_sec) +
+        ",\"hero_score\":" + cfmt.format_f2(rep.hero_score) +
+        ",\"contact_sheet\":" + cfmt.json_escape(&rep.contact_sheet) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+}
+
+struct StepExecOutcome {
+    output_path string
+    data_json string
+    duration_sec f64
+    output_bytes int
+}
+
+struct StepTryResult {
+    ok bool
+    err_msg string
+    outcome StepExecOutcome
+}
+
+fn try_execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &string,
+                            out_path_in &string, workdir &string, pol &contract.GuardPolicy,
+                            dry_run bool, continue_on_error bool,
+                            vk &[]string, vv &[]string, sids &[]string, souts &[]string,
+                            auto_temps $&[]string) StepTryResult {
+    res := execute_or_plan_step(doc, snode, pnode, sid, sop, out_path_in, workdir, pol,
+                                dry_run, continue_on_error, vk, vv, sids, souts, auto_temps) >>> (err) {
+        << StepTryResult{
+            ok: false,
+            err_msg: err.msg(),
+            outcome: StepExecOutcome{output_path: out_path_in + "", data_json: "{}", duration_sec: 0.0, output_bytes: 0}
+        }
+    }
+    << StepTryResult{ok: true, err_msg: "", outcome: res}
+}
+
+fn try_check_budget_wf(pol &contract.GuardPolicy, duration_sec f64, output_bytes int) string {
+    _ := contract.check_budget(pol, duration_sec, output_bytes) >>> (err) {
+        << err.msg()
+    }
+    << ""
+}
+
+fn check_step_io_guards(pol &contract.GuardPolicy, in_paths &[]string, out_paths &[]string) int {
+    for i in 0:in_paths.len {
+        p := &in_paths[i]
+        if p.len == 0 || is_pipe_or_capture(p) { -> }
+        _ := contract.check_input_path(pol, p) >>>
+    }
+    for i in 0:out_paths.len {
+        p := &out_paths[i]
+        if p.len == 0 || is_pipe_or_capture(p) { -> }
+        _ := contract.check_output_path(pol, p) >>>
+    }
+    << 0
+}
+
+fn build_ffmpeg_step_args(doc &json.Doc, snode int, pnode int,
+                          vk &[]string, vv &[]string, sids &[]string, souts &[]string) []string {
+    $raw_args := s_str_list(doc, snode, pnode, "args", vk, vv, sids, souts)
+    if raw_args.len == 0 {
+        cmd_s := s_sub_str(doc, snode, pnode, "cmd", "", vk, vv, sids, souts)
+        if cmd_s.len > 0 {
+            raw_args = split_cmd_tokens(&cmd_s)
+        }
+    }
+    $ff_args := ["xum", "--ffmpeg"]
+    $start_idx := 0
+    if raw_args.len > 0 {
+        a0 := raw_args[0] + ""
+        if a0 == "xum" || strings.has_suffix(&a0, "/xum") {
+            start_idx = 1
+        }
+    }
+    if start_idx < raw_args.len && raw_args[start_idx] == "--ffmpeg" {
+        start_idx += 1
+    }
+    for i in start_idx:raw_args.len {
+        ff_args.push(raw_args[i] + "")
+    }
+    << ff_args
+}
+
+fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &string,
+                        out_path_in &string, workdir &string, pol &contract.GuardPolicy,
+                        dry_run bool, continue_on_error bool,
+                        vk &[]string, vv &[]string, sids &[]string, souts &[]string,
+                        auto_temps $&[]string) StepExecOutcome {
+    $out_path := out_path_in + ""
+
+    if *sop == "ffmpeg" {
+        ff_args := build_ffmpeg_step_args(doc, snode, pnode, vk, vv, sids, souts)
+        if ff_args.len <= 2 {
+            >> errors.new("E_INVALID_ARGS: ffmpeg step '" + *sid + "' requires 'args' or 'cmd'")
+        }
+        $plan := compat.parse_ffmpeg_args(&ff_args)
+        if plan.parse_error.len > 0 {
+            >> errors.new("E_INVALID_ARGS: " + plan.parse_error)
+        }
+        if plan.output_path.len > 0 && out_path.len == 0 {
+            out_path = plan.output_path + ""
+        }
+        $in_chk := []string{}
+        for k in 0:plan.inputs.len {
+            inp := &plan.inputs[k]
+            if !plan.is_capture && inp.fmt != "lavfi" {
+                in_chk.push(inp.path + "")
+            }
+        }
+        $out_chk := []string{}
+        if plan.outputs.len > 0 {
+            for k in 0:plan.outputs.len {
+                op := &plan.outputs[k]
+                if !op.is_null_out && op.output_path.len > 0 {
+                    out_chk.push(op.output_path + "")
+                }
+            }
+        } else if !plan.is_null_out && plan.output_path.len > 0 {
+            out_chk.push(plan.output_path + "")
+        }
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := compat.format_explain_json(&plan)
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        plan.stdout_pipe = true
+        _ := compat.execute_compat($&plan) >>>
+        ob := file_size_wf(&out_path)
+        dj := "{\"mode\":" + cfmt.json_escape(&plan.mode) +
+            ",\"output_path\":" + cfmt.json_escape(&out_path) +
+            ",\"output_bytes\":" + strconv.itoa(ob) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: ob}
+    }
+
+    if *sop == "concat" {
+        $inputs := s_str_list(doc, snode, pnode, "inputs", vk, vv, sids, souts)
+        if inputs.len == 0 {
+            ia := s_sub_str(doc, snode, pnode, "input_a", "", vk, vv, sids, souts)
+            ib := s_sub_str(doc, snode, pnode, "input_b", "", vk, vv, sids, souts)
+            if ia.len > 0 { inputs.push(ia) }
+            if ib.len > 0 { inputs.push(ib) }
+        }
+        if inputs.len < 2 {
+            >> errors.new("E_INVALID_ARGS: concat step '" + *sid + "' requires at least 2 inputs")
+        }
+        if out_path.len == 0 {
+            out_path = platform.join_path(workdir + "", *sid + ".mp4")
+            auto_temps.push(out_path + "")
+        }
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &inputs, &out_chk) >>>
+        if dry_run {
+            dj := "{\"inputs\":" + strconv.itoa(inputs.len) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        crep := concat.concat_files(&inputs, out_path + "") >>>
+        dur_s := f64(crep.total_duration_ms) / 1000.0
+        dj := "{\"inputs\":" + strconv.itoa(crep.inputs) +
+            ",\"output_path\":" + cfmt.json_escape(&crep.output_path) +
+            ",\"total_duration_ms\":" + strconv.itoa(crep.total_duration_ms) +
+            ",\"output_bytes\":" + strconv.itoa(crep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: dur_s, output_bytes: crep.output_bytes}
+    }
+
+    if *sop == "compose" {
+        $in_a := s_sub_str(doc, snode, pnode, "input_a", "", vk, vv, sids, souts)
+        if in_a.len == 0 {
+            in_a = s_sub_str(doc, snode, pnode, "input", "", vk, vv, sids, souts)
+        }
+        in_b := s_sub_str(doc, snode, pnode, "input_b", "", vk, vv, sids, souts)
+        if in_a.len == 0 || in_b.len == 0 {
+            >> errors.new("E_INVALID_ARGS: compose step '" + *sid + "' requires input_a and input_b")
+        }
+        if out_path.len == 0 {
+            out_path = platform.join_path(workdir + "", *sid + ".mp4")
+            auto_temps.push(out_path + "")
+        }
+        $in_chk := [in_a + "", in_b + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        $copts := compose.default_compose_options()
+        copts.input_a = in_a + ""
+        copts.input_b = in_b + ""
+        copts.output_path = out_path + ""
+        copts.mode = s_sub_str(doc, snode, pnode, "mode", copts.mode, vk, vv, sids, souts)
+        copts.vcodec = s_sub_str(doc, snode, pnode, "vcodec", copts.vcodec, vk, vv, sids, souts)
+        copts.acodec = s_sub_str(doc, snode, pnode, "acodec", copts.acodec, vk, vv, sids, souts)
+        copts.trans_sec = s_f64(doc, snode, pnode, "trans_sec", copts.trans_sec)
+        copts.bitrate_kbps = s_int(doc, snode, pnode, "bitrate_kbps", copts.bitrate_kbps)
+        copts.quality = s_f64(doc, snode, pnode, "quality", copts.quality)
+        copts.pip_scale = s_f64(doc, snode, pnode, "pip_scale", copts.pip_scale)
+        copts.pip_margin = s_int(doc, snode, pnode, "pip_margin", copts.pip_margin)
+        copts.pip_pos = s_sub_str(doc, snode, pnode, "pip_pos", copts.pip_pos, vk, vv, sids, souts)
+        copts.pip_radius = s_f64(doc, snode, pnode, "pip_radius", copts.pip_radius)
+        copts.pip_opacity = s_f64(doc, snode, pnode, "pip_opacity", copts.pip_opacity)
+        copts.key_color = s_sub_str(doc, snode, pnode, "key_color", copts.key_color, vk, vv, sids, souts)
+        copts.key_similarity = s_f64(doc, snode, pnode, "key_similarity", copts.key_similarity)
+        copts.key_smoothness = s_f64(doc, snode, pnode, "key_smoothness", copts.key_smoothness)
+        copts.key_spill = s_f64(doc, snode, pnode, "key_spill", copts.key_spill)
+        if dry_run {
+            dj := "{\"mode\":" + cfmt.json_escape(&copts.mode) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        crep := compose.run_compose(&copts) >>>
+        dj := "{\"mode\":" + cfmt.json_escape(&crep.mode) +
+            ",\"dst_width\":" + strconv.itoa(crep.dst_width) +
+            ",\"dst_height\":" + strconv.itoa(crep.dst_height) +
+            ",\"frames_composed\":" + strconv.itoa(crep.frames_composed) +
+            ",\"output_bytes\":" + strconv.itoa(crep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: crep.output_bytes}
+    }
+
+    if *sop == "verify_edit" {
+        $after_p := s_sub_str(doc, snode, pnode, "after", "", vk, vv, sids, souts)
+        if after_p.len == 0 {
+            after_p = s_sub_str(doc, snode, pnode, "input", "", vk, vv, sids, souts)
+        }
+        before_p := s_sub_str(doc, snode, pnode, "before", "", vk, vv, sids, souts)
+        if after_p.len == 0 {
+            >> errors.new("E_INVALID_ARGS: verify_edit step '" + *sid + "' requires 'after' or 'input'")
+        }
+        auto_fix := s_bool(doc, snode, pnode, "auto_fix", false)
+        max_rounds := s_int(doc, snode, pnode, "max_rounds", 2)
+        if auto_fix && out_path.len == 0 {
+            out_path = platform.join_path(workdir + "", *sid + "_repaired.mp4")
+            auto_temps.push(out_path + "")
+        }
+        $in_chk := [after_p + ""]
+        if before_p.len > 0 { in_chk.push(before_p + "") }
+        $out_chk := []string{}
+        if auto_fix && out_path.len > 0 { out_chk.push(out_path + "") }
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+
+        $vopts := verify.default_verify_edit_options()
+        vopts.after_path = after_p + ""
+        vopts.before_path = before_p + ""
+        vopts.expect_aspect = s_sub_str(doc, snode, pnode, "expect_aspect", "", vk, vv, sids, souts)
+        vopts.expect_min_dur = s_f64(doc, snode, pnode, "expect_min_dur", 0.0)
+        vopts.expect_max_dur = s_f64(doc, snode, pnode, "expect_max_dur", 0.0)
+        vopts.expect_lufs = s_f64(doc, snode, pnode, "expect_lufs", 0.0)
+        vopts.lufs_tol = s_f64(doc, snode, pnode, "lufs_tol", 2.5)
+        vopts.expect_hdr10 = s_bool(doc, snode, pnode, "expect_hdr10", false)
+        vopts.expect_no_black = s_bool(doc, snode, pnode, "expect_no_black", false)
+        vopts.expect_no_freeze = s_bool(doc, snode, pnode, "expect_no_freeze", false)
+        vopts.expect_no_silence = s_bool(doc, snode, pnode, "expect_no_silence", false)
+        vopts.expect_ocr = s_sub_str(doc, snode, pnode, "expect_ocr", "", vk, vv, sids, souts)
+
+        if dry_run {
+            $rp := ""
+            if auto_fix { rp = out_path + "" }
+            dj := "{\"after\":" + cfmt.json_escape(&after_p) + ",\"auto_fix\":" + cfmt.bool_str(auto_fix) + ",\"output_path\":" + cfmt.json_escape(&rp) + "}"
+            << StepExecOutcome{output_path: rp, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        if auto_fix {
+            arep := verify.auto_repair_edit(&vopts, out_path + "", max_rounds) >>>
+            $final_out := arep.repaired_path + ""
+            dj := format_verify_step_json(&arep.final_report, &final_out, arep.rounds_executed)
+            if arep.final_report.verdict == "RETRY" && !continue_on_error {
+                >> errors.new("E_VERIFY_RETRY: verify_edit verdict is RETRY (score=" + strconv.itoa(arep.final_report.score) + ")")
+            }
+            ob := file_size_wf(&final_out)
+            << StepExecOutcome{output_path: final_out, data_json: dj, duration_sec: arep.final_report.after_duration_sec, output_bytes: ob}
+        }
+        vrep := verify.run_verify_edit(&vopts) >>>
+        $empty_r := ""
+        dj := format_verify_step_json(&vrep, &empty_r, 0)
+        if vrep.verdict == "RETRY" && !continue_on_error {
+            >> errors.new("E_VERIFY_RETRY: verify_edit verdict is RETRY (score=" + strconv.itoa(vrep.score) + ")")
+        }
+        << StepExecOutcome{output_path: "", data_json: dj, duration_sec: vrep.after_duration_sec, output_bytes: 0}
+    }
+
+    // All remaining ops use primary `input`
+    in_path := s_sub_str(doc, snode, pnode, "input", "", vk, vv, sids, souts)
+    if in_path.len == 0 {
+        >> errors.new("E_INVALID_ARGS: step '" + *sid + "' (op=" + *sop + ") requires 'input'")
+    }
+
+    if *sop == "probe" {
+        $in_chk := [in_path + ""]
+        $out_chk := []string{}
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            << StepExecOutcome{output_path: "", data_json: "{\"path\":" + cfmt.json_escape(&in_path) + "}", duration_sec: 0.0, output_bytes: 0}
+        }
+        info := detect.probe_file(in_path + "") >>>
+        dur_s := f64(info.duration_ms) / 1000.0
+        << StepExecOutcome{output_path: "", data_json: format_probe_json(&info), duration_sec: dur_s, output_bytes: 0}
+    }
+
+    if *sop == "loudness" {
+        $in_chk := [in_path + ""]
+        $out_chk := []string{}
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            << StepExecOutcome{output_path: "", data_json: "{\"path\":" + cfmt.json_escape(&in_path) + "}", duration_sec: 0.0, output_bytes: 0}
+        }
+        lrep := loudness.analyze_file_loudness(in_path + "") >>>
+        dj := "{\"path\":" + cfmt.json_escape(&lrep.path) +
+            ",\"sample_rate\":" + strconv.itoa(lrep.sample_rate) +
+            ",\"channels\":" + strconv.itoa(lrep.channels) +
+            ",\"duration_sec\":" + cfmt.format_f4(lrep.duration_sec) +
+            ",\"integrated_lufs\":" + cfmt.format_f2(lrep.integrated_lufs) +
+            ",\"lra_lu\":" + cfmt.format_f2(lrep.lra_lu) +
+            ",\"sample_peak_dbfs\":" + cfmt.format_f2(lrep.sample_peak_dbfs) +
+            ",\"true_peak_dbtp\":" + cfmt.format_f2(lrep.true_peak_dbtp) + "}"
+        << StepExecOutcome{output_path: "", data_json: dj, duration_sec: lrep.duration_sec, output_bytes: 0}
+    }
+
+    if *sop == "watch" {
+        $wopts := watch.default_watch_options()
+        wopts.input_path = in_path + ""
+        $sheet_p := s_sub_str(doc, snode, pnode, "sheet_path", "", vk, vv, sids, souts)
+        if sheet_p.len == 0 {
+            sheet_p = s_sub_str(doc, snode, pnode, "sheet", "", vk, vv, sids, souts)
+        }
+        if sheet_p.len == 0 && out_path.len > 0 { sheet_p = out_path + "" }
+        wopts.sheet_path = sheet_p + ""
+        wopts.start_sec = s_f64(doc, snode, pnode, "start_sec", 0.0)
+        wopts.end_sec = s_f64(doc, snode, pnode, "end_sec", 0.0)
+        wopts.cols = s_int(doc, snode, pnode, "cols", 4)
+        wopts.rows = s_int(doc, snode, pnode, "rows", 3)
+        wopts.tile_w = s_int(doc, snode, pnode, "tile_w", 320)
+        $sub_p := s_sub_str(doc, snode, pnode, "sub_path", "", vk, vv, sids, souts)
+        if sub_p.len == 0 { sub_p = s_sub_str(doc, snode, pnode, "sub", "", vk, vv, sids, souts) }
+        wopts.sub_path = sub_p + ""
+        wopts.include_base64 = s_bool(doc, snode, pnode, "include_base64", false)
+
+        $in_chk := [in_path + ""]
+        if sub_p.len > 0 { in_chk.push(sub_p + "") }
+        $out_chk := []string{}
+        if sheet_p.len > 0 { out_chk.push(sheet_p + "") }
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"input_path\":" + cfmt.json_escape(&in_path) + ",\"sheet_path\":" + cfmt.json_escape(&sheet_p) + "}"
+            << StepExecOutcome{output_path: sheet_p, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        wrep := watch.run_watch(&wopts) >>>
+        << StepExecOutcome{output_path: wrep.sheet.output_path + "", data_json: watch.format_watch_json(&wrep), duration_sec: wrep.duration_sec, output_bytes: wrep.sheet.output_bytes}
+    }
+
+    if *sop == "find" {
+        $fopts := watch.default_find_options()
+        fopts.input_path = in_path + ""
+        fopts.query = s_sub_str(doc, snode, pnode, "query", "", vk, vv, sids, souts)
+        fopts.event_kind = s_sub_str(doc, snode, pnode, "event_kind", "", vk, vv, sids, souts)
+        $sub_p := s_sub_str(doc, snode, pnode, "sub_path", "", vk, vv, sids, souts)
+        if sub_p.len == 0 { sub_p = s_sub_str(doc, snode, pnode, "sub", "", vk, vv, sids, souts) }
+        fopts.sub_path = sub_p + ""
+        $ref_p := s_sub_str(doc, snode, pnode, "ref_image_path", "", vk, vv, sids, souts)
+        if ref_p.len == 0 { ref_p = s_sub_str(doc, snode, pnode, "ref_image", "", vk, vv, sids, souts) }
+        fopts.ref_image_path = ref_p + ""
+        fopts.threshold = s_f64(doc, snode, pnode, "threshold", 0.75)
+        $edl_p := s_sub_str(doc, snode, pnode, "export_edl", "", vk, vv, sids, souts)
+        if edl_p.len == 0 && out_path.len > 0 { edl_p = out_path + "" }
+        fopts.export_edl = edl_p + ""
+        fopts.max_hits = s_int(doc, snode, pnode, "max_hits", 50)
+
+        $in_chk := [in_path + ""]
+        if sub_p.len > 0 { in_chk.push(sub_p + "") }
+        if ref_p.len > 0 { in_chk.push(ref_p + "") }
+        $out_chk := []string{}
+        if edl_p.len > 0 { out_chk.push(edl_p + "") }
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"input_path\":" + cfmt.json_escape(&in_path) + ",\"export_edl\":" + cfmt.json_escape(&edl_p) + "}"
+            << StepExecOutcome{output_path: edl_p, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        frep := watch.run_find(&fopts) >>>
+        ob := file_size_wf(&frep.edl_path)
+        << StepExecOutcome{output_path: frep.edl_path + "", data_json: watch.format_find_json(&frep), duration_sec: 0.0, output_bytes: ob}
+    }
+
+    if *sop == "digest" {
+        $dopts := digest.default_digest_options()
+        dopts.input_path = in_path + ""
+        $cs_p := s_sub_str(doc, snode, pnode, "contact_sheet", "", vk, vv, sids, souts)
+        if cs_p.len == 0 && out_path.len > 0 { cs_p = out_path + "" }
+        dopts.contact_sheet = cs_p + ""
+        dopts.ocr_fps = s_f64(doc, snode, pnode, "ocr_fps", dopts.ocr_fps)
+        dopts.max_ocr = s_int(doc, snode, pnode, "max_ocr", dopts.max_ocr)
+        dopts.min_sound_conf = s_f64(doc, snode, pnode, "min_sound_conf", dopts.min_sound_conf)
+
+        $in_chk := [in_path + ""]
+        $out_chk := []string{}
+        if cs_p.len > 0 { out_chk.push(cs_p + "") }
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"input_path\":" + cfmt.json_escape(&in_path) + ",\"contact_sheet\":" + cfmt.json_escape(&cs_p) + "}"
+            << StepExecOutcome{output_path: cs_p, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        drep := digest.run_digest(&dopts) >>>
+        ob := file_size_wf(&drep.contact_sheet)
+        << StepExecOutcome{output_path: drep.contact_sheet + "", data_json: format_digest_step_json(&drep), duration_sec: drep.duration_sec, output_bytes: ob}
+    }
+
+    // Media-writing ops below: auto-expand output path if omitted
+    $tgt_hint := s_sub_str(doc, snode, pnode, "target", "", vk, vv, sids, souts)
+    $fmt_hint := s_sub_str(doc, snode, pnode, "format", "", vk, vv, sids, souts)
+    if fmt_hint.len == 0 {
+        fmt_hint = s_sub_str(doc, snode, pnode, "output_format", "", vk, vv, sids, souts)
+    }
+    if op_writes_media(sop) && out_path.len == 0 {
+        out_path = platform.join_path(workdir + "", *sid + default_ext_for_op(sop, &tgt_hint, &fmt_hint))
+        auto_temps.push(out_path + "")
+    }
+
+    if *sop == "run" {
+        $spec := ir.default_spec()
+        spec.input_path = in_path + ""
+        spec.output_path = out_path + ""
+        spec.output_format = fmt_hint + ""
+        spec.backend = s_sub_str(doc, snode, pnode, "backend", spec.backend, vk, vv, sids, souts)
+        spec.hw_enc = s_sub_str(doc, snode, pnode, "hw_enc", spec.hw_enc, vk, vv, sids, souts)
+        spec.vcodec = strings.to_lower(&s_sub_str(doc, snode, pnode, "vcodec", spec.vcodec, vk, vv, sids, souts))
+        ac := strings.to_lower(&s_sub_str(doc, snode, pnode, "acodec", spec.acodec, vk, vv, sids, souts))
+        spec.acodec = ac + ""
+        if ac == "none" { spec.copy_audio = false }
+        if step_node_for(doc, snode, pnode, "copy_audio") >= 0 {
+            spec.copy_audio = s_bool(doc, snode, pnode, "copy_audio", spec.copy_audio)
+        }
+        br_s := s_sub_str(doc, snode, pnode, "bitrate", "", vk, vv, sids, souts)
+        if br_s.len > 0 { spec.bitrate_kbps = dsl.parse_bitrate_kbps(&br_s) }
+        spec.bitrate_kbps = s_int(doc, snode, pnode, "bitrate_kbps", spec.bitrate_kbps)
+        abr_s := s_sub_str(doc, snode, pnode, "abitrate", "", vk, vv, sids, souts)
+        if abr_s.len > 0 { spec.abitrate_kbps = dsl.parse_bitrate_kbps(&abr_s) }
+        spec.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", spec.abitrate_kbps)
+        spec.quality = s_f64(doc, snode, pnode, "quality", spec.quality)
+        spec.crf = s_int(doc, snode, pnode, "crf", spec.crf)
+        spec.av1_preset = s_int(doc, snode, pnode, "preset", spec.av1_preset)
+        spec.av1_preset = s_int(doc, snode, pnode, "av1_preset", spec.av1_preset)
+        spec.bit_depth = s_int(doc, snode, pnode, "bit_depth", spec.bit_depth)
+        spec.gop_size = s_int(doc, snode, pnode, "gop", spec.gop_size)
+        spec.gop_size = s_int(doc, snode, pnode, "gop_size", spec.gop_size)
+        spec.allow_bframes = s_bool(doc, snode, pnode, "allow_bframes", spec.allow_bframes)
+
+        rsz := s_sub_str(doc, snode, pnode, "resize", "", vk, vv, sids, souts)
+        if rsz.len > 0 {
+            _ := dsl.parse_resize_into(&rsz, $&spec) >>>
+        }
+        spec.dst_width = s_int(doc, snode, pnode, "width", spec.dst_width)
+        spec.dst_width = s_int(doc, snode, pnode, "dst_width", spec.dst_width)
+        spec.dst_height = s_int(doc, snode, pnode, "height", spec.dst_height)
+        spec.dst_height = s_int(doc, snode, pnode, "dst_height", spec.dst_height)
+
+        crp := s_sub_str(doc, snode, pnode, "crop", "", vk, vv, sids, souts)
+        if crp.len > 0 {
+            _ := dsl.parse_crop_into(&crp, $&spec) >>>
+        }
+        hdr_s := strings.to_lower(&s_sub_str(doc, snode, pnode, "hdr", "", vk, vv, sids, souts))
+        if hdr_s == "sdr" { spec.hdr_mode = ir.HDR_SDR }
+        else if hdr_s == "preserve" || hdr_s == "hdr10" { spec.hdr_mode = ir.HDR_PRESERVE }
+        else if hdr_s == "auto" { spec.hdr_mode = ir.HDR_AUTO }
+
+        tm_s := strings.to_lower(&s_sub_str(doc, snode, pnode, "tonemap", "", vk, vv, sids, souts))
+        if tm_s == "aces" { spec.tonemap_method = ir.TONEMAP_ACES }
+        else if tm_s == "hable" { spec.tonemap_method = ir.TONEMAP_HABLE }
+        else if tm_s == "reinhard" { spec.tonemap_method = ir.TONEMAP_REINHARD }
+        else if tm_s == "bt2390" { spec.tonemap_method = ir.TONEMAP_BT2390 }
+
+        spec.loudnorm_lufs = s_f64(doc, snode, pnode, "loudnorm", spec.loudnorm_lufs)
+        spec.loudnorm_lufs = s_f64(doc, snode, pnode, "loudnorm_lufs", spec.loudnorm_lufs)
+        spec.exposure = s_f64(doc, snode, pnode, "exposure", spec.exposure)
+        spec.contrast = s_f64(doc, snode, pnode, "contrast", spec.contrast)
+        spec.saturation = s_f64(doc, snode, pnode, "saturation", spec.saturation)
+        spec.gamma = s_f64(doc, snode, pnode, "gamma", spec.gamma)
+        spec.sharpen = s_f64(doc, snode, pnode, "sharpen", spec.sharpen)
+        spec.blur = s_f64(doc, snode, pnode, "blur", spec.blur)
+        spec.denoise = s_f64(doc, snode, pnode, "denoise", spec.denoise)
+        spec.grain = s_f64(doc, snode, pnode, "grain", spec.grain)
+        spec.wb_temp = s_f64(doc, snode, pnode, "wb_temp", spec.wb_temp)
+        spec.wb_tint = s_f64(doc, snode, pnode, "wb_tint", spec.wb_tint)
+        spec.vignette = s_f64(doc, snode, pnode, "vignette", spec.vignette)
+        spec.rotate_deg = s_int(doc, snode, pnode, "rotate", spec.rotate_deg)
+        spec.rotate_deg = s_int(doc, snode, pnode, "rotate_deg", spec.rotate_deg)
+        spec.flip_h = s_bool(doc, snode, pnode, "flip_h", spec.flip_h)
+        spec.flip_v = s_bool(doc, snode, pnode, "flip_v", spec.flip_v)
+        spec.burn_timecode = s_bool(doc, snode, pnode, "burn_timecode", spec.burn_timecode)
+        spec.lut_path = s_sub_str(doc, snode, pnode, "lut", spec.lut_path, vk, vv, sids, souts)
+        spec.lut_path = s_sub_str(doc, snode, pnode, "lut_path", spec.lut_path, vk, vv, sids, souts)
+        spec.subtitle_path = s_sub_str(doc, snode, pnode, "subtitle", spec.subtitle_path, vk, vv, sids, souts)
+        spec.subtitle_path = s_sub_str(doc, snode, pnode, "subtitle_path", spec.subtitle_path, vk, vv, sids, souts)
+        spec.subtitle_path = s_sub_str(doc, snode, pnode, "burn_sub", spec.subtitle_path, vk, vv, sids, souts)
+        spec.overlay_path = s_sub_str(doc, snode, pnode, "overlay", spec.overlay_path, vk, vv, sids, souts)
+        spec.overlay_path = s_sub_str(doc, snode, pnode, "overlay_path", spec.overlay_path, vk, vv, sids, souts)
+        spec.fx_spec = s_sub_str(doc, snode, pnode, "fx", spec.fx_spec, vk, vv, sids, souts)
+        spec.fx_spec = s_sub_str(doc, snode, pnode, "fx_spec", spec.fx_spec, vk, vv, sids, souts)
+        spec.redact_spec = s_sub_str(doc, snode, pnode, "redact", spec.redact_spec, vk, vv, sids, souts)
+        spec.redact_spec = s_sub_str(doc, snode, pnode, "redact_spec", spec.redact_spec, vk, vv, sids, souts)
+        spec.jobs = s_int(doc, snode, pnode, "jobs", spec.jobs)
+        if spec.jobs > 0 { spec.jobs_explicit = true }
+
+        st_s := s_f64(doc, snode, pnode, "start_sec", 0.0)
+        if st_s > 0.0 { spec.trim_start_ms = int(st_s * 1000.0) }
+        dur_s := s_f64(doc, snode, pnode, "duration_sec", 0.0)
+        if dur_s > 0.0 { spec.trim_duration_ms = int(dur_s * 1000.0) }
+        spec.trim_start_ms = s_int(doc, snode, pnode, "trim_start_ms", spec.trim_start_ms)
+        spec.trim_duration_ms = s_int(doc, snode, pnode, "trim_duration_ms", spec.trim_duration_ms)
+
+        $in_chk := [in_path + ""]
+        if spec.lut_path.len > 0 { in_chk.push(spec.lut_path + "") }
+        if spec.subtitle_path.len > 0 { in_chk.push(spec.subtitle_path + "") }
+        if spec.overlay_path.len > 0 { in_chk.push(spec.overlay_path + "") }
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"vcodec\":" + cfmt.json_escape(&spec.vcodec) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        rep := scheduler.run_transcode_parallel(&spec) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&out_path) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.base.frames_encoded) +
+            ",\"workers\":" + strconv.itoa(rep.workers) +
+            ",\"zero_copy_pct\":" + cfmt.format_f2(rep.base.zero_copy_pct) +
+            ",\"fps\":" + cfmt.format_f2(rep.base.fps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.base.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: rep.base.output_bytes}
+    }
+
+    if *sop == "trim" {
+        $topts := trim.default_trim_options()
+        topts.input_path = in_path + ""
+        topts.output_path = out_path + ""
+        topts.start_sec = s_f64(doc, snode, pnode, "start_sec", s_f64(doc, snode, pnode, "start", 0.0))
+        topts.end_sec = s_f64(doc, snode, pnode, "end_sec", s_f64(doc, snode, pnode, "end", 0.0))
+        topts.remove_silence = s_bool(doc, snode, pnode, "remove_silence", false)
+        topts.threshold_db = s_f64(doc, snode, pnode, "threshold_db", topts.threshold_db)
+        topts.min_silence_sec = s_f64(doc, snode, pnode, "min_silence_sec", s_f64(doc, snode, pnode, "min_sec", topts.min_silence_sec))
+        topts.pad_sec = s_f64(doc, snode, pnode, "pad_sec", topts.pad_sec)
+        topts.accurate = s_bool(doc, snode, pnode, "accurate", false)
+        topts.acodec = s_sub_str(doc, snode, pnode, "acodec", topts.acodec, vk, vv, sids, souts)
+        topts.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", topts.abitrate_kbps)
+        topts.vcodec = s_sub_str(doc, snode, pnode, "vcodec", topts.vcodec, vk, vv, sids, souts)
+
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"start_sec\":" + cfmt.format_f2(topts.start_sec) +
+                ",\"end_sec\":" + cfmt.format_f2(topts.end_sec) +
+                ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        trep := trim.run_trim(&topts) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&trep.output_path) +
+            ",\"mode\":" + cfmt.json_escape(&trep.mode) +
+            ",\"kept_duration_sec\":" + cfmt.format_f4(trep.kept_duration_sec) +
+            ",\"removed_duration_sec\":" + cfmt.format_f4(trep.removed_duration_sec) +
+            ",\"kept_segments\":" + strconv.itoa(trep.kept_segments) +
+            ",\"output_bytes\":" + strconv.itoa(trep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: trep.kept_duration_sec, output_bytes: trep.output_bytes}
+    }
+
+    if *sop == "remux" {
+        $start_ms := s_int(doc, snode, pnode, "start_ms", 0)
+        start_s := s_f64(doc, snode, pnode, "start_sec", 0.0)
+        if start_ms <= 0 && start_s > 0.0 { start_ms = int(start_s * 1000.0) }
+        $dur_ms := s_int(doc, snode, pnode, "duration_ms", 0)
+        dur_s := s_f64(doc, snode, pnode, "duration_sec", 0.0)
+        if dur_ms <= 0 && dur_s > 0.0 { dur_ms = int(dur_s * 1000.0) }
+        ropts := detect.RemuxOptions{
+            input_path: in_path + "",
+            output_path: out_path + "",
+            output_format: fmt_hint + "",
+            no_video: s_bool(doc, snode, pnode, "no_video", false),
+            no_audio: s_bool(doc, snode, pnode, "no_audio", false),
+            no_sub: s_bool(doc, snode, pnode, "no_sub", false),
+            track_id: s_int(doc, snode, pnode, "track_id", 0),
+            start_ms: start_ms,
+            duration_ms: dur_ms
+        }
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"output_path\":" + cfmt.json_escape(&out_path) + ",\"output_format\":" + cfmt.json_escape(&fmt_hint) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        rrep := detect.remux_file(&ropts) >>>
+        dj := "{\"input_format\":" + cfmt.json_escape(&rrep.input_format) +
+            ",\"output_format\":" + cfmt.json_escape(&rrep.output_format) +
+            ",\"streams_copied\":" + strconv.itoa(rrep.streams_copied) +
+            ",\"samples_copied\":" + strconv.itoa(rrep.samples_copied) +
+            ",\"faststart\":" + cfmt.bool_str(rrep.faststart) +
+            ",\"output_bytes\":" + strconv.itoa(rrep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: rrep.output_bytes}
+    }
+
+    if *sop == "deliver" {
+        $dopts := deliver.default_deliver_options()
+        dopts.input_path = in_path + ""
+        dopts.output_path = out_path + ""
+        if tgt_hint.len > 0 { dopts.target = tgt_hint + "" }
+        dopts.max_bytes = s_int(doc, snode, pnode, "max_bytes", 0)
+        if dopts.max_bytes <= 0 {
+            ms_str := s_sub_str(doc, snode, pnode, "max_size", "", vk, vv, sids, souts)
+            if ms_str.len > 0 { dopts.max_bytes = deliver.parse_size_bytes(&ms_str) }
+        }
+        dopts.max_duration_sec = s_f64(doc, snode, pnode, "max_duration_sec", s_f64(doc, snode, pnode, "max_duration", 0.0))
+        dopts.vcodec = s_sub_str(doc, snode, pnode, "vcodec", "", vk, vv, sids, souts)
+        dopts.dry_run = dry_run
+
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"target\":" + cfmt.json_escape(&dopts.target) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        drep := deliver.run_deliver(&dopts) >>>
+        << StepExecOutcome{output_path: out_path, data_json: deliver.format_deliver_json(&drep), duration_sec: 0.0, output_bytes: drep.output_bytes}
+    }
+
+    if *sop == "thumb" {
+        cols := s_int(doc, snode, pnode, "cols", 4)
+        rows := s_int(doc, snode, pnode, "rows", 3)
+        tile_w := s_int(doc, snode, pnode, "tile_w", 320)
+        start_sec := s_f64(doc, snode, pnode, "start_sec", 0.0)
+        end_sec := s_f64(doc, snode, pnode, "end_sec", 0.0)
+        ts_mode := s_bool(doc, snode, pnode, "timestamped", false)
+
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"output_path\":" + cfmt.json_escape(&out_path) +
+                ",\"cols\":" + strconv.itoa(cols) + ",\"rows\":" + strconv.itoa(rows) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        if start_sec > 0.0 || end_sec > 0.0 || ts_mode {
+            srep := visual.generate_timestamped_sheet(in_path + "", out_path + "", start_sec, end_sec, cols, rows, tile_w) >>>
+            dj := "{\"output_path\":" + cfmt.json_escape(&srep.output_path) +
+                ",\"width\":" + strconv.itoa(srep.width) +
+                ",\"height\":" + strconv.itoa(srep.height) +
+                ",\"tiles\":" + strconv.itoa(srep.tiles.len) +
+                ",\"output_bytes\":" + strconv.itoa(srep.output_bytes) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: srep.output_bytes}
+        }
+        trep := visual.generate_contact_sheet(in_path + "", out_path + "", cols, rows, tile_w) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&trep.output_path) +
+            ",\"width\":" + strconv.itoa(trep.width) +
+            ",\"height\":" + strconv.itoa(trep.height) +
+            ",\"tiles_decoded\":" + strconv.itoa(trep.tiles_decoded) +
+            ",\"output_bytes\":" + strconv.itoa(trep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: trep.output_bytes}
+    }
+
+    if *sop == "master" {
+        $mopts := master.default_master_options()
+        mopts.input_path = in_path + ""
+        mopts.output_path = out_path + ""
+        mopts.preset = s_sub_str(doc, snode, pnode, "preset", mopts.preset, vk, vv, sids, souts)
+        mopts.eq_spec = s_sub_str(doc, snode, pnode, "eq_spec", s_sub_str(doc, snode, pnode, "eq", "", vk, vv, sids, souts), vk, vv, sids, souts)
+        mopts.target_lufs = s_f64(doc, snode, pnode, "target_lufs", s_f64(doc, snode, pnode, "lufs", mopts.target_lufs))
+        mopts.ceiling_dbtp = s_f64(doc, snode, pnode, "ceiling_dbtp", s_f64(doc, snode, pnode, "ceiling", mopts.ceiling_dbtp))
+        mopts.acodec = s_sub_str(doc, snode, pnode, "acodec", mopts.acodec, vk, vv, sids, souts)
+        mopts.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", s_int(doc, snode, pnode, "abitrate", mopts.abitrate_kbps))
+
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"preset\":" + cfmt.json_escape(&mopts.preset) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        mrep := master.run_master(&mopts) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&mrep.output_path) +
+            ",\"preset\":" + cfmt.json_escape(&mrep.preset) +
+            ",\"input_lufs\":" + cfmt.format_f2(mrep.input_lufs) +
+            ",\"output_lufs\":" + cfmt.format_f2(mrep.output_lufs) +
+            ",\"output_true_peak_dbtp\":" + cfmt.format_f2(mrep.output_true_peak_dbtp) +
+            ",\"output_bytes\":" + strconv.itoa(mrep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: mrep.duration_sec, output_bytes: mrep.output_bytes}
+    }
+
+    if *sop == "enhance" {
+        $eopts := enhance.default_enhance_options()
+        eopts.input_path = in_path + ""
+        eopts.output_path = out_path + ""
+        eopts.preset = s_sub_str(doc, snode, pnode, "preset", eopts.preset, vk, vv, sids, souts)
+        eopts.denoise = s_f64(doc, snode, pnode, "denoise", eopts.denoise)
+        eopts.hpf_hz = s_f64(doc, snode, pnode, "hpf_hz", eopts.hpf_hz)
+        eopts.presence_db = s_f64(doc, snode, pnode, "presence_db", eopts.presence_db)
+        eopts.air_db = s_f64(doc, snode, pnode, "air_db", eopts.air_db)
+        eopts.gate_db = s_f64(doc, snode, pnode, "gate_db", eopts.gate_db)
+        eopts.comp_thresh_db = s_f64(doc, snode, pnode, "comp_thresh_db", eopts.comp_thresh_db)
+        eopts.comp_ratio = s_f64(doc, snode, pnode, "comp_ratio", eopts.comp_ratio)
+        eopts.loudnorm_lufs = s_f64(doc, snode, pnode, "loudnorm_lufs", s_f64(doc, snode, pnode, "loudnorm", eopts.loudnorm_lufs))
+        eopts.acodec = s_sub_str(doc, snode, pnode, "acodec", eopts.acodec, vk, vv, sids, souts)
+        eopts.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", s_int(doc, snode, pnode, "abitrate", eopts.abitrate_kbps))
+
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"preset\":" + cfmt.json_escape(&eopts.preset) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        erep := enhance.run_enhance(&eopts) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&erep.output_path) +
+            ",\"preset\":" + cfmt.json_escape(&erep.preset) +
+            ",\"input_lufs\":" + cfmt.format_f2(erep.input_lufs) +
+            ",\"output_lufs\":" + cfmt.format_f2(erep.output_lufs) +
+            ",\"output_bytes\":" + strconv.itoa(erep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: erep.duration_sec, output_bytes: erep.output_bytes}
+    }
+
+    if *sop == "fix" {
+        $fopts := fix.default_fix_options()
+        fopts.input_path = in_path + ""
+        fopts.output_path = out_path + ""
+        fopts.tag_bt709 = s_bool(doc, snode, pnode, "tag_bt709", fopts.tag_bt709)
+        fopts.strip_sub = s_bool(doc, snode, pnode, "strip_sub", fopts.strip_sub)
+
+        $in_chk := [in_path + ""]
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"output_path\":" + cfmt.json_escape(&out_path) + ",\"tag_bt709\":" + cfmt.bool_str(fopts.tag_bt709) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        frep := fix.run_fix(&fopts) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&frep.output_path) +
+            ",\"was_faststart\":" + cfmt.bool_str(frep.was_faststart) +
+            ",\"streams_kept\":" + strconv.itoa(frep.streams_kept) +
+            ",\"samples_repaired\":" + strconv.itoa(frep.samples_repaired) +
+            ",\"samples_dropped\":" + strconv.itoa(frep.samples_dropped) +
+            ",\"output_bytes\":" + strconv.itoa(frep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: frep.output_bytes}
+    }
+
+    if *sop == "tag" {
+        $topts := tag.default_tag_options()
+        topts.input_path = in_path + ""
+        topts.output_path = out_path + ""
+        topts.clear_tags = s_bool(doc, snode, pnode, "clear_tags", false)
+        topts.cover_path = s_sub_str(doc, snode, pnode, "cover_path", s_sub_str(doc, snode, pnode, "cover", "", vk, vv, sids, souts), vk, vv, sids, souts)
+        topts.auto_chapters = s_bool(doc, snode, pnode, "auto_chapters", false)
+        topts.scene_threshold = s_f64(doc, snode, pnode, "scene_threshold", topts.scene_threshold)
+        topts.scene_min_sec = s_f64(doc, snode, pnode, "scene_min_sec", topts.scene_min_sec)
+        topts.sub_path = s_sub_str(doc, snode, pnode, "sub_path", s_sub_str(doc, snode, pnode, "sub", "", vk, vv, sids, souts), vk, vv, sids, souts)
+        topts.sub_lang = s_sub_str(doc, snode, pnode, "sub_lang", topts.sub_lang, vk, vv, sids, souts)
+
+        tnode := step_node_for(doc, snode, pnode, "tags")
+        if tnode >= 0 && doc.is_dict(tnode) {
+            tkeys := doc.dict_keys(tnode)
+            for ti in 0:tkeys.len {
+                tk := tkeys[ti] + ""
+                tv_raw := j_str(doc, tnode, tk + "", "")
+                tv := substitute_vars(&tv_raw, vk, vv, sids, souts)
+                topts.tags.push(media.TagEntry{key: tk, value: tv})
+            }
+        } else if tnode >= 0 && doc.is_list(tnode) {
+            tlist := s_str_list(doc, snode, pnode, "tags", vk, vv, sids, souts)
+            for ti in 0:tlist.len {
+                item := &tlist[ti]
+                $eq := -1
+                for ci in 0:item.len {
+                    if (item[ci] & 255) == 61 { eq = ci <- }
+                }
+                if eq > 0 {
+                    tk := item[0:eq] + ""
+                    tv := item[eq + 1:item.len] + ""
+                    topts.tags.push(media.TagEntry{key: tk, value: tv})
+                }
+            }
+        }
+
+        $in_chk := [in_path + ""]
+        if topts.cover_path.len > 0 { in_chk.push(topts.cover_path + "") }
+        if topts.sub_path.len > 0 { in_chk.push(topts.sub_path + "") }
+        $out_chk := [out_path + ""]
+        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        if dry_run {
+            dj := "{\"output_path\":" + cfmt.json_escape(&out_path) + ",\"tag_count\":" + strconv.itoa(topts.tags.len) + "}"
+            << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
+        }
+        trep := tag.run_tag(&topts) >>>
+        dj := "{\"output_path\":" + cfmt.json_escape(&trep.output_path) +
+            ",\"tag_count\":" + strconv.itoa(trep.tag_count) +
+            ",\"chapter_count\":" + strconv.itoa(trep.chapter_count) +
+            ",\"has_cover\":" + cfmt.bool_str(trep.has_cover) +
+            ",\"has_soft_sub\":" + cfmt.bool_str(trep.has_soft_sub) +
+            ",\"output_bytes\":" + strconv.itoa(trep.output_bytes) + "}"
+        << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: trep.output_bytes}
+    }
+
+    >> errors.new("E_INVALID_ARGS: unsupported workflow step op '" + *sop + "'")
+}
+
+fn read_workflow_spec(opts &WorkflowOptions) string {
+    if opts.spec_json.len > 0 { << opts.spec_json + "" }
+    if opts.spec_path == "-" {
+        $f := os.open("/dev/stdin") >>> (err) {
+            >> errors.new("E_IO: failed to read workflow from stdin: " + err.msg())
+        }
+        $buf := ""
+        while true {
+            chunk := f.read(65536) >>> (err) {
+                close_file_quiet_wf($&f)
+                >> errors.new("E_IO: failed reading stdin: " + err.msg())
+            }
+            if chunk.len == 0 { <- }
+            buf = buf + chunk
+        }
+        close_file_quiet_wf($&f)
+        << buf
+    }
+    if opts.spec_path.len > 0 {
+        << os.read(opts.spec_path + "") >>>
+    }
+    >> errors.new("E_INVALID_ARGS: run_workflow requires spec_json or spec_path")
+}
+
+pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
+    t0 := now_ns()
+    raw_spec := read_workflow_spec(opts) >>>
+    doc := json.parse(&raw_spec)
+    if !doc.ok() {
+        >> errors.new("E_INVALID_ARGS: invalid workflow JSON: " + doc.error())
+    }
+    root := doc.root()
+    if !doc.is_dict(root) {
+        >> errors.new("E_INVALID_ARGS: workflow JSON root must be an object")
+    }
+
+    $wf_name := j_str(&doc, root, "name", "workflow")
+    if wf_name.len == 0 { wf_name = "workflow" }
+
+    pol := merge_guard_policy(&doc, root, &opts.guard)
+
+    $workdir := opts.workdir + ""
+    if workdir.len == 0 {
+        if pol.sandbox_dir.len > 0 {
+            workdir = platform.join_path(pol.sandbox_dir + "", ".xum_wf_" + strconv.itoa(os.getpid()))
+        } else {
+            workdir = platform.join_path(platform.temp_dir(), "xum_wf_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(now_ns() & 2147483647))
+        }
+    }
+    if !opts.dry_run {
+        os.mkdir_all(workdir + "") >>>
+    }
+
+    // Extract vars map
+    $vars_k := []string{}
+    $vars_v := []string{}
+    vn := doc.get(root, "vars")
+    if vn >= 0 && doc.is_dict(vn) {
+        vkeys := doc.dict_keys(vn)
+        for i in 0:vkeys.len {
+            k := vkeys[i] + ""
+            v := j_str(&doc, vn, k + "", "")
+            vars_k.push(k)
+            vars_v.push(v)
+        }
+    }
+
+    sn := doc.get(root, "steps")
+    if sn < 0 || !doc.is_list(sn) {
+        >> errors.new("E_INVALID_ARGS: workflow JSON requires a 'steps' array")
+    }
+    n_steps := doc.count(sn)
+
+    $cps := []CheckpointEntry{}
+    if opts.checkpoint_path.len > 0 {
+        cps = load_checkpoint(&opts.checkpoint_path)
+    }
+
+    prog := contract.new_progress("workflow", opts.progress_ndjson)
+    prog.emit("workflow_start", 0.0, wf_name + "")
+
+    $step_ids := []string{}
+    $step_outs := []string{}
+    $results := []StepResult{}
+    $auto_temps := []string{}
+    $completed := 0
+    $skipped := 0
+    $all_ok := true
+    $final_out := ""
+
+    for si in 0:n_steps {
+        snode := doc.at(sn, si)
+        if !doc.is_dict(snode) {
+            all_ok = false
+            results.push(StepResult{
+                id: "step_" + strconv.itoa(si + 1),
+                op: "",
+                status: "failed",
+                output_path: "",
+                data_json: "{}",
+                error_msg: "E_INVALID_ARGS: step entry must be a JSON object",
+                elapsed_ms: 0.0
+            })
+            <-
+        }
+
+        $pnode := doc.get(snode, "params")
+        if pnode >= 0 && !doc.is_dict(pnode) { pnode = -1 }
+
+        $sid := s_str(&doc, snode, pnode, "id", "")
+        if sid.len == 0 { sid = "step_" + strconv.itoa(si + 1) }
+        sop := strings.to_lower(&s_str(&doc, snode, pnode, "op", ""))
+        if sop.len == 0 {
+            >> errors.new("E_INVALID_ARGS: step '" + sid + "' is missing 'op'")
+        }
+        cont_err := s_bool(&doc, snode, pnode, "continue_on_error", false)
+        raw_out := s_sub_str(&doc, snode, pnode, "output", "", &vars_k, &vars_v, &step_ids, &step_outs)
+
+        $pct_start := 0.0
+        $pct_end := 100.0
+        if n_steps > 0 {
+            pct_start = f64(si * 100) / f64(n_steps)
+            pct_end = f64((si + 1) * 100) / f64(n_steps)
+        }
+        prog.emit("step_start", pct_start, sid + ":" + sop)
+
+        st0 := now_ns()
+
+        // Checkpoint resume check (not applied in dry_run)
+        if !opts.dry_run && opts.checkpoint_path.len > 0 {
+            cp_idx := find_checkpoint_entry(&cps, &sid)
+            if cp_idx >= 0 {
+                cpe := &cps[cp_idx]
+                cp_has_artifact := (cpe.output_path.len == 0) || file_exists_wf(&cpe.output_path)
+                if (cpe.status == "done" || cpe.status == "skipped_checkpoint") && cp_has_artifact {
+                    dt_ms := f64(now_ns() - st0) / 1000000.0
+                    cp_out := cpe.output_path + ""
+                    cp_data := cpe.data_json + ""
+                    step_ids.push(sid + "")
+                    step_outs.push(cp_out + "")
+                    if cp_out.len > 0 { final_out = cp_out + "" }
+                    skipped += 1
+                    results.push(StepResult{
+                        id: sid + "",
+                        op: sop + "",
+                        status: "skipped_checkpoint",
+                        output_path: cp_out,
+                        data_json: cp_data,
+                        error_msg: "",
+                        elapsed_ms: dt_ms
+                    })
+                    prog.emit("step_done", pct_end, sid + ":skipped_checkpoint")
+                    ->
+                }
+            }
+        }
+
+        $step_failed := false
+        $step_err := ""
+        $outcome := StepExecOutcome{output_path: raw_out + "", data_json: "{}", duration_sec: 0.0, output_bytes: 0}
+        exec_try := try_execute_or_plan_step(&doc, snode, pnode, &sid, &sop, &raw_out, &workdir, &pol,
+                                             opts.dry_run, cont_err, &vars_k, &vars_v, &step_ids, &step_outs, $&auto_temps)
+        if !exec_try.ok {
+            step_failed = true
+            step_err = exec_try.err_msg + ""
+        } else {
+            outcome = StepExecOutcome{
+                output_path: exec_try.outcome.output_path + "",
+                data_json: exec_try.outcome.data_json + "",
+                duration_sec: exec_try.outcome.duration_sec,
+                output_bytes: exec_try.outcome.output_bytes
+            }
+            // Enforce budget guardrails after execution
+            if !opts.dry_run && (pol.max_duration_sec > 0.0 || pol.max_output_bytes > 0) {
+                $chk_bytes := outcome.output_bytes
+                if chk_bytes <= 0 && outcome.output_path.len > 0 {
+                    chk_bytes = file_size_wf(&outcome.output_path)
+                }
+                berr := try_check_budget_wf(&pol, outcome.duration_sec, chk_bytes)
+                if berr.len > 0 {
+                    step_failed = true
+                    step_err = berr + ""
+                }
+            }
+        }
+
+        dt_ms := f64(now_ns() - st0) / 1000000.0
+        if step_failed {
+            step_ids.push(sid + "")
+            step_outs.push(raw_out + "")
+            results.push(StepResult{
+                id: sid + "",
+                op: sop + "",
+                status: "failed",
+                output_path: raw_out + "",
+                data_json: "{}",
+                error_msg: step_err + "",
+                elapsed_ms: dt_ms
+            })
+            prog.emit("step_done", pct_end, sid + ":failed")
+            if !cont_err {
+                all_ok = false
+                <-
+            }
+            ->
+        }
+
+        step_ids.push(sid + "")
+        step_outs.push(outcome.output_path + "")
+        if outcome.output_path.len > 0 {
+            final_out = outcome.output_path + ""
+        }
+
+        if opts.dry_run {
+            results.push(StepResult{
+                id: sid + "",
+                op: sop + "",
+                status: "planned",
+                output_path: outcome.output_path + "",
+                data_json: outcome.data_json + "",
+                error_msg: "",
+                elapsed_ms: dt_ms
+            })
+            prog.emit("step_done", pct_end, sid + ":planned")
+        } else {
+            completed += 1
+            results.push(StepResult{
+                id: sid + "",
+                op: sop + "",
+                status: "done",
+                output_path: outcome.output_path + "",
+                data_json: outcome.data_json + "",
+                error_msg: "",
+                elapsed_ms: dt_ms
+            })
+            if opts.checkpoint_path.len > 0 {
+                upsert_checkpoint_entry($&cps, sid + "", sop + "", "done", outcome.output_path + "", outcome.data_json + "")
+                save_checkpoint(&opts.checkpoint_path, &wf_name, &cps)
+            }
+            prog.emit("step_done", pct_end, sid + ":done")
+        }
+    }
+
+    if !opts.dry_run && !opts.keep_intermediates && opts.checkpoint_path.len == 0 {
+        for ti in 0:auto_temps.len {
+            tp := auto_temps[ti] + ""
+            if tp != final_out {
+                rm_quiet_wf(tp)
+            }
+        }
+    }
+
+    $wf_status := "ok"
+    if !all_ok { wf_status = "failed" }
+    prog.emit("workflow_done", 100.0, wf_status)
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << WorkflowReport{
+        name: wf_name,
+        ok: all_ok,
+        dry_run: opts.dry_run,
+        workdir: workdir,
+        steps_total: n_steps,
+        steps_completed: completed,
+        steps_skipped: skipped,
+        final_output: final_out,
+        steps: results,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn format_workflow_json(rep &WorkflowReport) string {
+    $j := "{\"name\":" + cfmt.json_escape(&rep.name) +
+        ",\"ok\":" + cfmt.bool_str(rep.ok) +
+        ",\"dry_run\":" + cfmt.bool_str(rep.dry_run) +
+        ",\"workdir\":" + cfmt.json_escape(&rep.workdir) +
+        ",\"steps_total\":" + strconv.itoa(rep.steps_total) +
+        ",\"steps_completed\":" + strconv.itoa(rep.steps_completed) +
+        ",\"steps_skipped\":" + strconv.itoa(rep.steps_skipped) +
+        ",\"final_output\":" + cfmt.json_escape(&rep.final_output) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+        ",\"steps\":["
+    for i in 0:rep.steps.len {
+        s := &rep.steps[i]
+        if i > 0 { j = j + "," }
+        $dj := strings.trim_space(&s.data_json)
+        if dj.len == 0 { dj = "{}" }
+        j = j + "{\"id\":" + cfmt.json_escape(&s.id) +
+            ",\"op\":" + cfmt.json_escape(&s.op) +
+            ",\"status\":" + cfmt.json_escape(&s.status) +
+            ",\"output_path\":" + cfmt.json_escape(&s.output_path) +
+            ",\"data\":" + dj +
+            ",\"error_msg\":" + cfmt.json_escape(&s.error_msg) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(s.elapsed_ms) + "}"
+    }
+    << j + "]}"
+}

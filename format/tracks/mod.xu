@@ -1,0 +1,360 @@
+@"github.com/xulang-org/xum/format/tracks"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Zero-Copy Multi-Language Multi-Track Audio & Subtitle Packager (`xum tracks`):
+//   Builds streaming-ready Faststart MP4s with multiple ISO-639-2 language audio tracks
+//   (e.g. `eng`, `zho`, `jpn`) and multiple `tx3g` soft subtitle tracks in ONE zero-copy pass!
+//   Also supports inspecting tracks (`--list`), dropping/replacing original audio,
+//   filtering by track IDs (`--keep`), and overriding track language tags (`--set-lang ID:lang`).
+
+pub struct TrackAddSpec {
+    pub lang string          // 3-char ISO-639-2 language code, e.g. "eng", "zho", "jpn"
+    pub path string          // external MP4/M4A (0-copy), WAV (auto AAC), or SRT/VTT (tx3g)
+}
+
+pub struct LangOverride {
+    pub track_id int
+    pub lang string
+}
+
+pub struct TracksOptions {
+    pub input_path string
+    pub output_path string
+    pub list_only bool
+    pub replace_audio bool
+    pub drop_sub bool
+    pub keep_ids []int
+    pub add_audios []TrackAddSpec
+    pub add_subs []TrackAddSpec
+    pub lang_overrides []LangOverride
+    pub acodec string        // for WAV external audio (default "aac")
+    pub abitrate_kbps int    // default 160
+}
+
+pub struct TrackSummary {
+    pub id int
+    pub kind string
+    pub codec string
+    pub language string
+    pub samples int
+    pub duration_sec f64
+}
+
+pub struct TracksReport {
+    pub input_path string
+    pub output_path string
+    pub tracks []TrackSummary
+    pub video_tracks int
+    pub audio_tracks int
+    pub subtitle_tracks int
+    pub zero_copy_tracks int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_tracks_options() TracksOptions {
+    << TracksOptions{
+        input_path: "",
+        output_path: "",
+        list_only: false,
+        replace_audio: false,
+        drop_sub: false,
+        keep_ids: []int{},
+        add_audios: []TrackAddSpec{},
+        add_subs: []TrackAddSpec{},
+        lang_overrides: []LangOverride{},
+        acodec: "aac",
+        abitrate_kbps: 160
+    }
+}
+
+fn close_m_tr(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_tr(p string) { os.remove(p + "") >>> (err) { << } }
+
+pub fn parse_track_add_spec(raw &string) TrackAddSpec {
+    // Supports "zho:audio_zh.mp4" or plain "audio.mp4" (defaults to "eng")
+    colon := strings.index_of(raw, ":")
+    if colon == 3 && colon + 1 < raw.len {
+        l := raw[0:3] + ""
+        p := raw[4:raw.len] + ""
+        << TrackAddSpec{lang: strings.to_lower(&l), path: p}
+    }
+    << TrackAddSpec{lang: "eng", path: raw + ""}
+}
+
+fn build_tx3g_track(cues &[]subtitle.SubtitleCue, lang string, track_id int, sdat_path string) media.StreamInfo {
+    $buf := []u8{}
+    $samples := []media.SampleEntry{}
+    $cur_ms := 0
+    for i in 0:cues.len {
+        c := &cues[i]
+        $st := c.start_ms
+        $et := c.end_ms
+        if st < cur_ms { st = cur_ms }
+        if et <= st { et = st + 100 }
+        if st > cur_ms {
+            off := buf.len
+            buf.push(u8(0))
+            buf.push(u8(0))
+            samples.push(media.SampleEntry{offset: off, size: 2, pts: cur_ms, dts: cur_ms, duration: st - cur_ms, is_key: true})
+            cur_ms = st
+        }
+        $tlen := c.text.len
+        if tlen > 65535 { tlen = 65535 }
+        off := buf.len
+        buf.push(u8((tlen >> 8) & 255))
+        buf.push(u8(tlen & 255))
+        for k in 0:tlen { buf.push(u8(c.text[k] & 255)) }
+        samples.push(media.SampleEntry{offset: off, size: 2 + tlen, pts: st, dts: st, duration: et - st, is_key: true})
+        cur_ms = et
+    }
+    if cues.len > 0 {
+        off := buf.len
+        buf.push(u8(0))
+        buf.push(u8(0))
+        samples.push(media.SampleEntry{offset: off, size: 2, pts: cur_ms, dts: cur_ms, duration: 100, is_key: true})
+    }
+    $out_s := make_string(buf.len)
+    for i in 0:buf.len { out_s[i] = int(buf[i]) }
+    os.write(sdat_path + "", out_s + "") >>>
+
+    $st := media.empty_stream(track_id)
+    st.kind = media.TRACK_SUBTITLE
+    st.codec = media.CODEC_TX3G
+    st.codec_tag = "tx3g"
+    st.timebase = rational.make(1, 1000)
+    $l := lang + ""
+    if l.len != 3 { l = "eng" }
+    st.language = l
+    st.samples = samples
+    media.analyze_stream_stats($&st)
+    << st
+}
+
+fn contains_id(ids &[]int, id int) bool {
+    for i in 0:ids.len {
+        if ids[i] == id { << true }
+    }
+    << false
+}
+
+fn find_lang_ov(ovs &[]LangOverride, id int) string {
+    for i in 0:ovs.len {
+        if ovs[i].track_id == id { << ovs[i].lang + "" }
+    }
+    << ""
+}
+
+fn summarize_streams(streams &[]media.StreamInfo) []TrackSummary {
+    $out := []TrackSummary{}
+    for i in 0:streams.len {
+        s := &streams[i]
+        $l := s.language + ""
+        if l.len == 0 { l = "und" }
+        out.push(TrackSummary{
+            id: s.id,
+            kind: media.track_kind_name(s.kind),
+            codec: media.codec_name(s.codec),
+            language: l,
+            samples: s.samples.len,
+            duration_sec: f64(s.duration_ms) / 1000.0
+        })
+    }
+    << out
+}
+
+pub fn run_tracks(opts &TracksOptions) TracksReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum tracks: requires <input>")
+    }
+
+    $m0 := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m0, opts.input_path + "") >>> (err) {
+        close_m_tr($&m0)
+        >> errors.new("xum tracks: " + err.msg())
+    }
+    close_m_tr($&m0)
+
+    if opts.list_only {
+        $vc := 0 $ac := 0 $sc := 0
+        for i in 0:info.streams.len {
+            if info.streams[i].kind == media.TRACK_VIDEO { vc += 1 }
+            else if info.streams[i].kind == media.TRACK_AUDIO { ac += 1 }
+            else if info.streams[i].kind == media.TRACK_SUBTITLE { sc += 1 }
+        }
+        << TracksReport{
+            input_path: opts.input_path + "",
+            output_path: "",
+            tracks: summarize_streams(&info.streams),
+            video_tracks: vc,
+            audio_tracks: ac,
+            subtitle_tracks: sc,
+            zero_copy_tracks: info.streams.len,
+            output_bytes: info.file_size,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    if opts.output_path.len == 0 {
+        >> errors.new("xum tracks: requires -o <output.mp4> (or --list)")
+    }
+
+    $file_paths := []string{}
+    $out_streams := []media.StreamInfo{}
+    $stream_fids := []int{}
+    $tmps := []string{}
+    $zc_cnt := 0
+
+    file_paths.push(opts.input_path + "")
+
+    // 1. Collect kept original tracks from primary file (zero-copy)
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.samples.len == 0 { -> }
+        if s.kind != media.TRACK_VIDEO && s.kind != media.TRACK_AUDIO && s.kind != media.TRACK_SUBTITLE { -> }
+        if opts.keep_ids.len > 0 && !contains_id(&opts.keep_ids, s.id) { -> }
+        if opts.replace_audio && s.kind == media.TRACK_AUDIO { -> }
+        if opts.drop_sub && s.kind == media.TRACK_SUBTITLE { -> }
+
+        $cl := media.clone_stream(s)
+        ov := find_lang_ov(&opts.lang_overrides, s.id)
+        if ov.len == 3 { cl.language = ov }
+        cl.id = out_streams.len + 1
+        out_streams.push(cl)
+        stream_fids.push(0)
+        zc_cnt += 1
+    }
+
+    // 2. Append external multi-language audio tracks (MP4/M4A 0-copy OR WAV -> AAC)
+    for ai in 0:opts.add_audios.len {
+        spec := &opts.add_audios[ai]
+        low := strings.to_lower(&spec.path)
+        $lang := spec.lang + ""
+        if lang.len != 3 { lang = "eng" }
+
+        if strings.has_suffix(&low, ".wav") {
+            da := loudness.decode_file_audio_f32(spec.path + "") >>> (err) {
+                for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+                >> errors.new("xum tracks --add-audio (" + spec.path + "): " + err.msg())
+            }
+            tp := opts.output_path + ".xum_tra_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(ai) + ".tmp"
+            $ac := strings.to_lower(&opts.acodec)
+            if ac.len == 0 { ac = "aac" }
+            $abr := opts.abitrate_kbps
+            if abr <= 0 { abr = 160 }
+            tid := out_streams.len + 1
+            aenc := audio_enc.encode_pcm_audio(&da.pcm, da.sample_rate, da.channels, tp + "", ac, abr, 0.0, tid) >>> (err) {
+                for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+                >> errors.new(err.msg())
+            }
+            tmps.push(tp + "")
+            $ast := media.clone_stream(&aenc.stream)
+            ast.id = tid
+            ast.language = lang
+            fid := file_paths.len
+            file_paths.push(tp + "")
+            out_streams.push(ast)
+            stream_fids.push(fid)
+        } else {
+            $am := mmap.open(spec.path + "") >>> (err) {
+                for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+                >> errors.new("xum tracks --add-audio: " + err.msg())
+            }
+            ainfo := detect.probe_mapping(&am, spec.path + "") >>> (err) {
+                close_m_tr($&am)
+                for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+                >> errors.new(err.msg())
+            }
+            close_m_tr($&am)
+            $ea := -1
+            for j in 0:ainfo.streams.len {
+                if ainfo.streams[j].kind == media.TRACK_AUDIO && ainfo.streams[j].samples.len > 0 { ea = j <- }
+            }
+            if ea < 0 {
+                for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+                >> errors.new("xum tracks --add-audio: no audio track in " + spec.path)
+            }
+            $ast := media.clone_stream(&ainfo.streams[ea])
+            ast.id = out_streams.len + 1
+            ast.language = lang
+            fid := file_paths.len
+            file_paths.push(spec.path + "")
+            out_streams.push(ast)
+            stream_fids.push(fid)
+            zc_cnt += 1
+        }
+    }
+
+    // 3. Append external multi-language soft subtitle tracks (SRT/WebVTT -> ISOBMFF tx3g)
+    for si in 0:opts.add_subs.len {
+        spec := &opts.add_subs[si]
+        cues := subtitle.load_subtitle_file(spec.path + "") >>> (err) {
+            for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+            >> errors.new("xum tracks --add-sub (" + spec.path + "): " + err.msg())
+        }
+        tp := opts.output_path + ".xum_trs_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(si) + ".tmp"
+        tid := out_streams.len + 1
+        st := build_tx3g_track(&cues, spec.lang + "", tid, tp + "") >>> (err) {
+            for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+            >> errors.new(err.msg())
+        }
+        tmps.push(tp + "")
+        fid := file_paths.len
+        file_paths.push(tp + "")
+        out_streams.push(st)
+        stream_fids.push(fid)
+    }
+
+    if out_streams.len == 0 {
+        for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+        >> errors.new("xum tracks: resulting file would have 0 streams")
+    }
+
+    // Build per-sample file_id table & write single-pass Faststart MP4!
+    $sample_fids := [][]int{}
+    sample_fids.reserve(out_streams.len)
+    $vc := 0 $ac := 0 $sc := 0
+    for si in 0:out_streams.len {
+        if out_streams[si].kind == media.TRACK_VIDEO { vc += 1 }
+        else if out_streams[si].kind == media.TRACK_AUDIO { ac += 1 }
+        else if out_streams[si].kind == media.TRACK_SUBTITLE { sc += 1 }
+        fid := stream_fids[si]
+        n := out_streams[si].samples.len
+        $arr := []int{}
+        arr.reserve(n)
+        for j in 0:n { arr.push(fid) }
+        sample_fids.push(arr)
+    }
+
+    out_bytes := mp4.write_faststart_multi(&file_paths, &sample_fids, &out_streams, opts.output_path + "") >>> (err) {
+        for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+        >> errors.new(err.msg())
+    }
+    for k in 0:tmps.len { rm_q_tr(tmps[k] + "") }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << TracksReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        tracks: summarize_streams(&out_streams),
+        video_tracks: vc,
+        audio_tracks: ac,
+        subtitle_tracks: sc,
+        zero_copy_tracks: zc_cnt,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

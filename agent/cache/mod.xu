@@ -1,0 +1,288 @@
+@"github.com/xulang-org/xum/agent/cache"
+
+#crypto/sha256
+#os
+#os/mmap
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+hash #"github.com/xulang-org/xum/format/hash"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Content-Addressed Media Analysis Cache for Agent Workflows (`watch`, `digest`, `transcribe`, `find`).
+// Keys combine container-invariant media_sha256 (or raw SHA-256 + size for non-container files)
+// with the cache `kind` and `params_sig`.
+
+pub struct CacheLookup {
+    pub hit bool
+    pub key string
+    pub payload string
+    pub cache_path string
+}
+
+pub fn default_cache_dir() string {
+    env := os.getenv("XUM_CACHE_DIR")
+    trimmed := strings.trim_space(&env)
+    if trimmed.len > 0 { << trimmed }
+    << platform.join_path(platform.temp_dir(), "xum_agent_cache")
+}
+
+fn resolve_cache_dir(cache_dir string) string {
+    trimmed := strings.trim_space(&cache_dir)
+    if trimmed.len > 0 { << trimmed }
+    << default_cache_dir()
+}
+
+fn close_file_quiet(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn hash_raw_file_sha256(path &string) string {
+    st := os.stat(path + "") >>> (err) {
+        _ := err.msg()
+        << "missing:" + path
+    }
+    if st.is_dir {
+        << "dir:" + path
+    }
+    $f := os.open(path + "") >>> (err) {
+        _ := err.msg()
+        << "unreadable:" + path + ":" + strconv.itoa(st.size)
+    }
+    $dig := sha256.new()
+    while true {
+        chunk := f.read(65536) >>> (err) {
+            _ := err.msg()
+            close_file_quiet($&f)
+            << "ioerr:" + path + ":" + strconv.itoa(st.size)
+        }
+        if chunk.len == 0 { <- }
+        _ := dig.write(&chunk)
+    }
+    close_file_quiet($&f)
+    << "raw:" + dig.sum() + ":" + strconv.itoa(st.size)
+}
+
+fn try_media_fingerprint(p string) string {
+    hr := hash.hash_media_file(p + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    if hr.streams.len > 0 && hr.media_sha256.len > 0 {
+        << "media:" + hr.media_sha256 + ":" + strconv.itoa(hr.file_bytes)
+    }
+    if hr.file_sha256.len > 0 {
+        << "file:" + hr.file_sha256 + ":" + strconv.itoa(hr.file_bytes)
+    }
+    << ""
+}
+
+fn media_fingerprint(media_path &string) string {
+    p := strings.trim_space(media_path)
+    if p.len == 0 { << "empty" }
+    sig := try_media_fingerprint(p + "")
+    if sig.len > 0 { << sig }
+    << hash_raw_file_sha256(&p)
+}
+
+fn close_map_cache(m $&mmap.Mapping) {
+    m.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn read_map_chunk_q(m &mmap.Mapping, off int, n int) string {
+    << m.string_at(off, n) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn mkdir_quiet_c(dir string) {
+    _ := os.mkdir_all(dir + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn write_quiet_c(path string, data string) {
+    _ := os.write(path + "", data + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn quick_sample_sig(p &string) string {
+    st := os.stat(p + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    if st.is_dir || st.size < 0 { << "" }
+    $dig := sha256.new()
+    hdr := strconv.itoa(st.size) + "|"
+    _ := dig.write(&hdr)
+    if !platform.is_windows() {
+        $m := mmap.open(p + "") >>> (err) {
+            _ := err.msg()
+            << ""
+        }
+        sz := m.len()
+        if sz > 0 {
+            $n0 := 4096
+            if sz < n0 { n0 = sz }
+            c0 := read_map_chunk_q(&m, 0, n0)
+            if c0.len == 0 {
+                close_map_cache($&m)
+                << ""
+            }
+            _ := dig.write(&c0)
+            if sz > 8192 {
+                mid := (sz / 2) - 2048
+                cm := read_map_chunk_q(&m, mid, 4096)
+                if cm.len > 0 { _ := dig.write(&cm) }
+            }
+            if sz > 4096 {
+                t_off := sz - 4096
+                ct := read_map_chunk_q(&m, t_off, 4096)
+                if ct.len > 0 { _ := dig.write(&ct) }
+            }
+        }
+        close_map_cache($&m)
+        << strconv.itoa(st.size) + ":" + dig.sum()
+    }
+    $f := os.open(p + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    c0 := f.read(4096) >>> (err) {
+        _ := err.msg()
+        close_file_quiet($&f)
+        << ""
+    }
+    close_file_quiet($&f)
+    _ := dig.write(&c0)
+    << strconv.itoa(st.size) + ":" + dig.sum()
+}
+
+fn try_read_fp_sidecar(sidecar &string, qsig &string) string {
+    raw := os.read(sidecar + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    nl := strings.index_byte(&raw, 10)
+    if nl <= 0 { << "" }
+    tag := raw[0:nl]
+    if tag != *qsig { << "" }
+    << strings.trim_space(&raw[nl + 1 : raw.len])
+}
+
+fn cached_media_fingerprint(dir &string, media_path &string) string {
+    p := strings.trim_space(media_path)
+    if p.len == 0 { << "empty" }
+    qsig := quick_sample_sig(&p)
+    sidecar := platform.join_path(dir + "", ".fp_" + sha256.sum256(p + "") + ".meta")
+    if qsig.len > 0 {
+        hit_fp := try_read_fp_sidecar(&sidecar, &qsig)
+        if hit_fp.len > 0 { << hit_fp }
+    }
+    fp := media_fingerprint(&p)
+    if qsig.len > 0 && fp.len > 0 {
+        mkdir_quiet_c(dir + "")
+        write_quiet_c(sidecar + "", qsig + "\n" + fp)
+    }
+    << fp
+}
+
+pub fn cache_key(media_path string, kind string, params_sig string) string {
+    fp := media_fingerprint(&media_path)
+    raw := fp + "|" + kind + "|" + params_sig
+    << sha256.sum256(raw)
+}
+
+fn cache_key_in_dir(dir &string, media_path string, kind string, params_sig string) string {
+    fp := cached_media_fingerprint(dir, &media_path)
+    raw := fp + "|" + kind + "|" + params_sig
+    << sha256.sum256(raw)
+}
+
+pub fn cache_get(cache_dir string, media_path string, kind string, params_sig string) CacheLookup {
+    dir := resolve_cache_dir(cache_dir + "")
+    key := cache_key_in_dir(&dir, media_path + "", kind + "", params_sig + "")
+    cpath := platform.join_path(dir + "", key + ".json")
+    raw := os.read(cpath + "") >>> (err) {
+        _ := err.msg()
+        << CacheLookup{
+            hit: false,
+            key: key + "",
+            payload: "",
+            cache_path: cpath + ""
+        }
+    }
+    << CacheLookup{
+        hit: true,
+        key: key,
+        payload: raw,
+        cache_path: cpath
+    }
+}
+
+pub fn cache_put(cache_dir string, media_path string, kind string, params_sig string, payload &string) string {
+    dir := resolve_cache_dir(cache_dir + "")
+    _ := os.mkdir_all(dir + "") >>>
+    key := cache_key_in_dir(&dir, media_path + "", kind + "", params_sig + "")
+    cpath := platform.join_path(dir + "", key + ".json")
+    _ := os.write(cpath + "", payload + "") >>>
+    << cpath
+}
+
+pub fn cache_stats_json(cache_dir string) string {
+    dir := resolve_cache_dir(cache_dir + "")
+    ents := os.entries(dir + "") >>> (err) {
+        _ := err.msg()
+        << "{\"cache_dir\":" + cfmt.json_escape(&dir) + ",\"entries\":0,\"total_bytes\":0}"
+    }
+    $count := 0
+    $total_bytes := 0
+    for i in 0:ents.len {
+        ent := &ents[i]
+        if ent.is_dir { -> }
+        if !strings.has_suffix(&ent.name, ".json") { -> }
+        full := platform.join_path(dir + "", ent.name + "")
+        st := os.stat(full + "") >>> (err) {
+            _ := err.msg()
+            ->
+        }
+        count += 1
+        total_bytes += st.size
+    }
+    << "{\"cache_dir\":" + cfmt.json_escape(&dir) +
+        ",\"entries\":" + strconv.itoa(count) +
+        ",\"total_bytes\":" + strconv.itoa(total_bytes) + "}"
+}
+
+pub fn cache_clear(cache_dir string) int {
+    dir := resolve_cache_dir(cache_dir + "")
+    ents := os.entries(dir + "") >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    $removed := 0
+    for i in 0:ents.len {
+        ent := &ents[i]
+        if ent.is_dir { -> }
+        is_json := strings.has_suffix(&ent.name, ".json")
+        is_sidecar := strings.has_suffix(&ent.name, ".meta") || strings.has_suffix(&ent.name, ".png") || strings.has_suffix(&ent.name, ".b64")
+        if !is_json && !is_sidecar { -> }
+        full := platform.join_path(dir + "", ent.name + "")
+        _ := os.remove(full + "") >>> (err) {
+            _ := err.msg()
+            ->
+        }
+        if is_json { removed += 1 }
+    }
+    << removed
+}

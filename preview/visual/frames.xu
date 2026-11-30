@@ -1,0 +1,772 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+imgcol #image/color
+#image/png
+#os
+#os/mmap
+#strconv
+#strings
+#sync/pool
+media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Hardware VideoToolbox RGB24 Frame Sequence Exporter (`xum frames`):
+//   Mode 1 (`--keyframes`): Direct IDR keyframe extraction (never decodes P/B frames!)
+//   Mode 2 (`--fps N`): Pipelined VideoToolbox RGB24 decode overlapped with M:N multi-core PNG/JPEG encoding.
+
+pub struct FramesOptions {
+    pub input_path string
+    pub out_dir string
+    pub width int          // <=0 = keep source width
+    pub height int         // <=0 = preserve aspect from width or keep source height
+    pub fps f64            // >0 = sample at N fps; <=0 = export all frames
+    pub keyframes_only bool
+    pub max_frames int     // <=0 = unlimited (up to 5000 safety cap)
+    pub out_pattern_prefix string
+    pub out_pattern_suffix string
+    pub out_pattern_pad int
+    pub start_number int
+    pub start_sec f64
+    pub duration_sec f64
+    pub force_jpeg bool
+    pub jpeg_quality int
+}
+
+pub struct FramesReport {
+    pub input_path string
+    pub out_dir string
+    pub mode string
+    pub width int
+    pub height int
+    pub frames_exported int
+    pub total_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_frames_options() FramesOptions {
+    << FramesOptions{
+        input_path: "",
+        out_dir: "",
+        width: 0,
+        height: 0,
+        fps: 2.0,
+        keyframes_only: false,
+        max_frames: 120,
+        out_pattern_prefix: "",
+        out_pattern_suffix: "",
+        out_pattern_pad: 4,
+        start_number: 1,
+        start_sec: 0.0,
+        duration_sec: 0.0,
+        force_jpeg: false,
+        jpeg_quality: 90
+    }
+}
+
+struct FramePngJob {
+    w int
+    h int
+    rgb_ptr c_ptr
+    out_path string
+    force_jpeg bool
+    jpeg_quality int
+}
+
+struct FramePngOut {
+    ok bool
+    bytes int
+    err_msg string
+}
+
+fn pad_n_seq(n int, width int) string {
+    $s := strconv.itoa(n)
+    while s.len < width { s = "0" + s }
+    << s
+}
+
+fn pad4(n int) string {
+    << pad_n_seq(n, 4)
+}
+
+fn format_frame_out_path(opts &FramesOptions, seq_idx int) string {
+    if opts.out_pattern_prefix.len > 0 || opts.out_pattern_suffix.len > 0 {
+        num := opts.start_number + (seq_idx - 1)
+        $pad := opts.out_pattern_pad
+        if pad < 0 { pad = 0 }
+        $num_s := strconv.itoa(num)
+        if pad > 1 { num_s = pad_n_seq(num, pad) }
+        << opts.out_pattern_prefix + num_s + opts.out_pattern_suffix
+    }
+    << opts.out_dir + "/frame_" + pad4(seq_idx) + ".png"
+}
+
+fn is_jpeg_ext(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_suffix(&low, ".jpg") || strings.has_suffix(&low, ".jpeg")
+}
+
+unsafe fn write_rgb24_jpeg(rgb_ptr c_ptr, w int, h int, out_path string, quality int) int {
+    wb := hw.portable_img_save_jpeg_rgb24_ptr(out_path + "", rgb_ptr, w, h, quality)
+    if wb > 0 { << wb }
+    wb_apple := hw.apple_save_rgb24_image_ptr(out_path + "", rgb_ptr, w, h, true, quality)
+    if wb_apple > 0 { << wb_apple }
+    >> errors.new("xum frames: JPEG encoding failed (libturbojpeg unavailable or write error)")
+}
+
+unsafe fn write_rgb24_image(rgb_ptr c_ptr, w int, h int, out_path string, force_jpeg bool, quality int) int {
+    if force_jpeg || is_jpeg_ext(&out_path) {
+        << write_rgb24_jpeg(rgb_ptr, w, h, out_path + "", quality) >>>
+    }
+    << write_rgb24_png(rgb_ptr, w, h, out_path + "") >>>
+}
+
+unsafe fn write_rgb24_png(rgb_ptr c_ptr, w int, h int, out_path string) int {
+    wb := hw.portable_img_save_png_rgb24_ptr(out_path + "", rgb_ptr, w, h)
+    if wb > 0 { << wb }
+    wb_apple := hw.apple_save_rgb24_image_ptr(out_path + "", rgb_ptr, w, h, false, 90)
+    if wb_apple > 0 { << wb_apple }
+    $img := image.new_rgba(image.rect(0, 0, w, h))
+    for y in 0:h {
+        row_o := y * w * 3
+        for x in 0:w {
+            o := row_o + x * 3
+            r := int(ffi.read_u8(rgb_ptr, o))
+            g := int(ffi.read_u8(rgb_ptr, o + 1))
+            b := int(ffi.read_u8(rgb_ptr, o + 2))
+            img.set_rgba(x, y, imgcol.rgba8(r, g, b, 255))
+        }
+    }
+    enc := png.encode_rgba(&img) >>>
+    os.write(out_path + "", enc + "") >>>
+    << enc.len
+}
+
+fn encode_frame_png_safe(job FramePngJob, done chan FramePngOut) {
+    $wb := 0
+    $ok := true
+    $emsg := ""
+    unsafe {
+        w_res := write_rgb24_image(job.rgb_ptr, job.w, job.h, job.out_path + "", job.force_jpeg, job.jpeg_quality) >>> (err) {
+            ffi.free(job.rgb_ptr)
+            done <- FramePngOut{ok: false, bytes: 0, err_msg: err.msg()}
+            <<
+        }
+        ffi.free(job.rgb_ptr)
+        wb = w_res
+    }
+    done <- FramePngOut{ok: ok, bytes: wb, err_msg: emsg}
+}
+
+pub fn export_frames(opts &FramesOptions) FramesReport {
+    t0 := now_ns()
+    has_pat := opts.out_pattern_prefix.len > 0 || opts.out_pattern_suffix.len > 0
+    if opts.input_path.len == 0 || (opts.out_dir.len == 0 && !has_pat) {
+        >> errors.new("xum frames: requires <input> and -o <out_dir>")
+    }
+    $eff_dir := opts.out_dir + ""
+    if eff_dir.len == 0 && opts.out_pattern_prefix.len > 0 {
+        eff_dir = platform.dir_of(&opts.out_pattern_prefix)
+    }
+    if eff_dir.len > 0 {
+        os.mkdir_all(eff_dir + "") >>>
+    }
+
+    // Pre-warm Apple & portable hardware FFI on main thread and enable M:N multi-core PNG encoding
+    _ := hw.apple_available()
+    _ := hw.portable_available()
+    $req_procs := pool.cpu_count()
+    if req_procs < 2 { req_procs = 2 }
+    procs := pool.set_max_procs(req_procs)
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_stream(&info)
+    if vidx < 0 {
+        close_map($&m)
+        >> errors.new("xum frames: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    use_apple := hw.apple_available() && (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC)
+    if !use_apple && !hw.portable_video_available() {
+        close_map($&m)
+        >> errors.new("xum frames: hardware/portable video decoder unavailable for input codec")
+    }
+    if vs.width <= 0 || vs.height <= 0 {
+        close_map($&m)
+        >> errors.new("xum frames: invalid source video dimensions")
+    }
+
+    $dw := opts.width
+    $dh := opts.height
+    if dw <= 0 && dh <= 0 {
+        dw = vs.width
+        dh = vs.height
+    } else if dw > 0 && dh <= 0 {
+        dh = (dw * vs.height) / vs.width
+    } else if dw <= 0 && dh > 0 {
+        dw = (dh * vs.width) / vs.height
+    }
+    if (dw & 1) == 1 { dw += 1 }
+    if (dh & 1) == 1 { dh += 1 }
+    if dw < 16 { dw = 16 }
+    if dh < 16 { dh = 16 }
+
+    $limit := opts.max_frames
+    if limit <= 0 { limit = 5000 }
+
+    max_inflight := procs * 2
+    done := chan FramePngOut{cap: max_inflight + 8}
+    $spawned := 0
+    $inflight := 0
+    $exported := 0
+    $tot_bytes := 0
+    frame_bytes := dw * dh * 3
+
+    if opts.keyframes_only {
+        unsafe {
+            base_ptr := m.raw_ptr()
+            for i in 0:vs.samples.len {
+                if spawned >= limit { <- }
+                if !vs.samples[i].is_key { -> }
+                while inflight >= max_inflight {
+                    r := <-done
+                    inflight -= 1
+                    if r.ok { exported += 1 tot_bytes += r.bytes }
+                }
+                ent := vs.samples[i]
+                rgb_buf := ffi.malloc(frame_bytes)
+                rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                   ffi.offset(base_ptr, ent.offset), ent.size,
+                                                   dw, dh, rgb_buf)
+                if rc == 0 {
+                    spawned += 1
+                    p := format_frame_out_path(opts, spawned)
+                    job := FramePngJob{w: dw, h: dh, rgb_ptr: rgb_buf, out_path: p, force_jpeg: opts.force_jpeg, jpeg_quality: opts.jpeg_quality}
+                    xu encode_frame_png_safe(job, done)
+                    inflight += 1
+                } else {
+                    ffi.free(rgb_buf)
+                }
+            }
+        }
+        while inflight > 0 {
+            r := <-done
+            inflight -= 1
+            if r.ok { exported += 1 tot_bytes += r.bytes }
+        }
+        if procs > 1 { pool.stop_scheduler() }
+        close_map($&m)
+        << FramesReport{
+            input_path: opts.input_path + "",
+            out_dir: opts.out_dir + "",
+            mode: "keyframes-idr",
+            width: dw,
+            height: dh,
+            frames_exported: exported,
+            total_bytes: tot_bytes,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Stream decode (Apple VideoToolbox or Portable libavcodec) overlapped with M:N parallel PNG/JPEG encoding
+    $src_fps := vs.fps.to_f64()
+    if src_fps <= 0.1 { src_fps = 30.0 }
+    export_all := opts.fps <= 0.0
+    $dt := 0.0
+    if !export_all { dt = 1.0 / opts.fps }
+    $ts := 1000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+    $ts_f := f64(ts)
+    if vs.timebase.is_valid() && vs.timebase.num > 0 && vs.timebase.den > 0 {
+        ts_f = f64(vs.timebase.den) / f64(vs.timebase.num)
+    }
+
+    $next_t := opts.start_sec
+    if next_t < 0.0 { next_t = 0.0 }
+    has_end := opts.duration_sec > 0.0
+    end_t := opts.start_sec + opts.duration_sec
+
+    $mode_lbl := "hw-rgb24-fps"
+    if use_apple {
+        $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
+            close_map($&m)
+            >> errors.new(err.msg())
+        }
+        $dec_idx := 0
+
+        unsafe {
+            base_ptr := m.raw_ptr()
+            tmp_rgb := ffi.malloc(frame_bytes)
+            $fed := 0
+            $flushed := false
+
+            for k in 0:8 {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                    }
+                }
+            }
+
+            while spawned < limit {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := dec.flush() >>> (err) { <- }
+                }
+
+                t_cur := f64(dec_idx) / src_fps
+                if has_end && t_cur >= end_t - 0.0005 { <- }
+                need_frame := (t_cur + 0.0005 >= next_t && spawned < limit)
+                if need_frame {
+                    while inflight >= max_inflight {
+                        r := <-done
+                        inflight -= 1
+                        if r.ok { exported += 1 tot_bytes += r.bytes }
+                    }
+                    out_rgb := ffi.malloc(frame_bytes)
+                    got := dec.pop_y_into(out_rgb, frame_bytes)
+                    if got < frame_bytes {
+                        ffi.free(out_rgb)
+                        <-
+                    }
+                    spawned += 1
+                    p := format_frame_out_path(opts, spawned)
+                    job := FramePngJob{w: dw, h: dh, rgb_ptr: out_rgb, out_path: p, force_jpeg: opts.force_jpeg, jpeg_quality: opts.jpeg_quality}
+                    xu encode_frame_png_safe(job, done)
+                    inflight += 1
+                    if export_all { next_t = -1.0 } else { next_t = next_t + dt }
+                    dec_idx += 1
+                } else {
+                    got := dec.pop_y_into(tmp_rgb, frame_bytes)
+                    if got < frame_bytes { <- }
+                    dec_idx += 1
+                }
+            }
+            ffi.free(tmp_rgb)
+        }
+        dec.close()
+    } else {
+        mode_lbl = "sw-rgb24-fps"
+        $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
+            close_map($&m)
+            >> errors.new(err.msg())
+        }
+        $dec_idx := 0
+        $base_pts := 0
+        if vs.samples.len > 0 {
+            $scan_n := vs.samples.len
+            if scan_n > 16 { scan_n = 16 }
+            base_pts = vs.samples[0].pts
+            for k in 1:scan_n {
+                if vs.samples[k].pts < base_pts { base_pts = vs.samples[k].pts }
+            }
+        }
+        unsafe {
+            base_ptr := m.raw_ptr()
+            tmp_rgb := ffi.malloc(frame_bytes)
+            $got_pts := 0
+            $si := 0
+            $flushed := false
+            while spawned < limit {
+                while pdec.ready() == 0 && si < vs.samples.len {
+                    ent := vs.samples[si]
+                    si += 1
+                    if ent.size > 0 {
+                        _ := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                    }
+                }
+                if pdec.ready() == 0 && !flushed {
+                    flushed = true
+                    _ := pdec.flush()
+                }
+                if pdec.ready() == 0 { <- }
+                $out_rgb := ffi.malloc(frame_bytes)
+                got := pdec.pop_rgb24_ptr(out_rgb, frame_bytes, $&got_pts)
+                if got < frame_bytes {
+                    ffi.free(out_rgb)
+                    <-
+                }
+                $t_cur := f64(dec_idx) / src_fps
+                if ts_f > 0.0 {
+                    dt_pts := f64(got_pts - base_pts) / ts_f
+                    if dt_pts >= 0.0 { t_cur = dt_pts }
+                }
+                dec_idx += 1
+                if has_end && t_cur >= end_t - 0.0005 {
+                    ffi.free(out_rgb)
+                    <-
+                }
+                if t_cur + 0.0005 >= next_t && spawned < limit {
+                    while inflight >= max_inflight {
+                        r := <-done
+                        inflight -= 1
+                        if r.ok { exported += 1 tot_bytes += r.bytes }
+                    }
+                    spawned += 1
+                    p := format_frame_out_path(opts, spawned)
+                    job := FramePngJob{w: dw, h: dh, rgb_ptr: out_rgb, out_path: p, force_jpeg: opts.force_jpeg, jpeg_quality: opts.jpeg_quality}
+                    xu encode_frame_png_safe(job, done)
+                    inflight += 1
+                    if export_all { next_t = -1.0 } else { next_t = next_t + dt }
+                } else {
+                    ffi.free(out_rgb)
+                }
+            }
+            ffi.free(tmp_rgb)
+        }
+        pdec.close()
+    }
+
+    while inflight > 0 {
+        r := <-done
+        inflight -= 1
+        if r.ok { exported += 1 tot_bytes += r.bytes }
+    }
+    if procs > 1 { pool.stop_scheduler() }
+    close_map($&m)
+
+    << FramesReport{
+        input_path: opts.input_path + "",
+        out_dir: opts.out_dir + "",
+        mode: mode_lbl,
+        width: dw,
+        height: dh,
+        frames_exported: exported,
+        total_bytes: tot_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}
+
+fn be_u32_fr(b &[]u8, p int) int {
+    << (int(b[p]) << 24) | (int(b[p + 1]) << 16) | (int(b[p + 2]) << 8) | int(b[p + 3])
+}
+
+fn parse_elst_media_offset(edts_raw &[]u8) int {
+    $off := 0
+    while off + 8 <= edts_raw.len {
+        $bsz := be_u32_fr(edts_raw, off)
+        if bsz < 8 || off + bsz > edts_raw.len { <- }
+        is_elst := edts_raw[off + 4] == u8(101) && edts_raw[off + 5] == u8(108) &&
+                   edts_raw[off + 6] == u8(115) && edts_raw[off + 7] == u8(116)
+        if is_elst && off + 16 <= edts_raw.len {
+            ver := int(edts_raw[off + 8])
+            cnt := be_u32_fr(edts_raw, off + 12)
+            $p := off + 16
+            bend := off + bsz
+            for _ in 0:cnt {
+                if ver == 0 {
+                    if p + 12 > bend { <- }
+                    mt := be_u32_fr(edts_raw, p + 4)
+                    if mt >= 0 && mt < 2147483648 { << mt }
+                    p += 12
+                } else if ver == 1 {
+                    if p + 20 > bend { <- }
+                    hi := be_u32_fr(edts_raw, p + 8)
+                    lo := be_u32_fr(edts_raw, p + 12)
+                    if (hi & 2147483648) == 0 {
+                        << (hi << 32) | lo
+                    }
+                    p += 20
+                } else {
+                    <-
+                }
+            }
+        }
+        off += bsz
+    }
+    << -1
+}
+
+fn try_sw_single_frame(vs &media.StreamInfo, m &mmap.Mapping, out_path string, dw int, dh int,
+                       k_idx int, t_idx int, skip_cnt int, target_pts int,
+                       force_jpeg bool, quality int, out_bytes $&int) bool {
+    *out_bytes = 0
+    $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    _ := pdec.set_min_pts(target_pts)
+    $sw_max_feed := k_idx + 1
+    if !(t_idx == k_idx && skip_cnt == 0) {
+        sw_max_feed = t_idx + 10
+        if sw_max_feed > vs.samples.len { sw_max_feed = vs.samples.len }
+    }
+    frame_bytes := dw * dh * 3
+    $ok := false
+    unsafe {
+        base_ptr := m.raw_ptr()
+        sw_rgb := ffi.malloc(frame_bytes)
+        $fed := k_idx
+        while fed < sw_max_feed {
+            ent := vs.samples[fed]
+            fed += 1
+            if ent.size > 0 {
+                rc := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                if rc < 0 { <- }
+                if pdec.ready() > 0 { <- }
+            }
+        }
+        if pdec.ready() == 0 {
+            _ := pdec.flush()
+        }
+        if pdec.ready() > 0 {
+            $got_pts := 0
+            got := pdec.pop_rgb24_ptr(sw_rgb, frame_bytes, $&got_pts)
+            if got >= frame_bytes {
+                wb := write_rgb24_image(sw_rgb, dw, dh, out_path + "", force_jpeg, quality) >>> (err) {
+                    _ := err.msg()
+                    ffi.free(sw_rgb)
+                    pdec.close()
+                    << false
+                }
+                if wb > 0 {
+                    *out_bytes = wb
+                    ok = true
+                }
+            }
+        }
+        ffi.free(sw_rgb)
+    }
+    pdec.close()
+    << ok
+}
+
+pub fn extract_single_frame_png(input_path string, out_png string, seek_sec f64, dst_w int, dst_h int) FramesReport {
+    << extract_single_frame_image(input_path + "", out_png + "", seek_sec, dst_w, dst_h, false, 90) >>>
+}
+
+pub fn extract_single_frame_image(input_path string, out_path string, seek_sec f64, dst_w int, dst_h int, force_jpeg bool, quality int) FramesReport {
+    t0 := now_ns()
+    if input_path.len == 0 || out_path.len == 0 {
+        >> errors.new("xum frames: requires input_path and out_path")
+    }
+    $m := mmap.open(input_path + "") >>>
+    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    vidx := find_video_stream(&info)
+    if vidx < 0 {
+        close_map($&m)
+        >> errors.new("xum frames: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 {
+        close_map($&m)
+        >> errors.new("xum frames: invalid source video dimensions or samples")
+    }
+
+    $dw := dst_w
+    $dh := dst_h
+    if dw <= 0 && dh <= 0 {
+        dw = vs.width
+        dh = vs.height
+    } else if dw > 0 && dh <= 0 {
+        dh = (dw * vs.height) / vs.width
+    } else if dw <= 0 && dh > 0 {
+        dw = (dh * vs.width) / vs.height
+    }
+    if (dw & 1) == 1 { dw += 1 }
+    if (dh & 1) == 1 { dh += 1 }
+    if dw < 2 { dw = 2 }
+    if dh < 2 { dh = 2 }
+
+    $ts := 1000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+    $ts_f := f64(ts)
+    if vs.timebase.is_valid() && vs.timebase.num > 0 && vs.timebase.den > 0 {
+        ts_f = f64(vs.timebase.den) / f64(vs.timebase.num)
+    }
+
+    // Locate target display timestamp and nearest preceding IDR keyframe
+    $base_pts := vs.samples[0].pts
+    $scan_n := vs.samples.len
+    if scan_n > 16 { scan_n = 16 }
+    for i in 1:scan_n {
+        if vs.samples[i].pts < base_pts { base_pts = vs.samples[i].pts }
+    }
+    elst_mt := parse_elst_media_offset(&vs.edts_raw)
+    if elst_mt > base_pts { base_pts = elst_mt }
+
+    $target_pts := base_pts
+    if seek_sec > 0.0 {
+        target_pts = base_pts + int(seek_sec * ts_f + 0.5)
+    }
+    $t_idx := 0
+    $has_best := false
+    $best_pts := 0
+    for i in 0:vs.samples.len {
+        sp := vs.samples[i].pts
+        if sp <= target_pts && (!has_best || sp > best_pts) {
+            best_pts = sp
+            t_idx = i
+            has_best = true
+        }
+    }
+    if !has_best {
+        $min_pts := vs.samples[0].pts
+        for i in 1:vs.samples.len {
+            if vs.samples[i].pts < min_pts {
+                min_pts = vs.samples[i].pts
+                t_idx = i
+            }
+        }
+    }
+    $k_idx := t_idx
+    while k_idx > 0 && !vs.samples[k_idx].is_key { k_idx -= 1 }
+    target_pts = vs.samples[t_idx].pts
+
+    // Count display-order frames in [k_idx .. vs.samples.len) that precede target_pts
+    $skip_cnt := 0
+    for i in k_idx:vs.samples.len {
+        if vs.samples[i].pts >= vs.samples[k_idx].pts && vs.samples[i].pts < target_pts {
+            skip_cnt += 1
+        }
+    }
+
+    frame_bytes := dw * dh * 3
+    $written := 0
+
+    // Zero-XPC in-process decode fast path for <= 1080p 8-bit SDR single-frame grabs
+    is_10bit_or_hdr := vs.color.bit_depth > 8 || vs.color.transfer == 16 || vs.color.transfer == 18 || vs.color.primaries == 9
+    try_sw_fast := !is_10bit_or_hdr && vs.width <= 1920 && vs.height <= 1080 &&
+        (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC ||
+         vs.codec == media.CODEC_VP9 || vs.codec == media.CODEC_AV1 ||
+         vs.codec == media.CODEC_VP8 || vs.codec == media.CODEC_MPEG2 || vs.codec == media.CODEC_MPEG4)
+    if try_sw_fast {
+        $sw_written := 0
+        if try_sw_single_frame(vs, &m, out_path + "", dw, dh, k_idx, t_idx, skip_cnt, target_pts, force_jpeg, quality, $&sw_written) {
+            close_map($&m)
+            << FramesReport{
+                input_path: input_path + "",
+                out_dir: out_path + "",
+                mode: "sw-single-fast",
+                width: dw,
+                height: dh,
+                frames_exported: 1,
+                total_bytes: sw_written,
+                elapsed_ms: f64(now_ns() - t0) / 1000000.0
+            }
+        }
+    }
+
+    if !hw.apple_available() || (vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC) {
+        close_map($&m)
+        >> errors.new("xum frames: single-frame grab requires portable libavcodec or Apple H.264/HEVC")
+    }
+    if t_idx == k_idx && skip_cnt == 0 {
+        ent := vs.samples[k_idx]
+        unsafe {
+            base_ptr := m.raw_ptr()
+            rgb_buf := ffi.malloc(frame_bytes)
+            rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                               ffi.offset(base_ptr, ent.offset), ent.size,
+                                               dw, dh, rgb_buf)
+            if rc != 0 {
+                ffi.free(rgb_buf)
+                close_map($&m)
+                >> errors.new("xum frames: hardware keyframe decode failed")
+            }
+            wb := write_rgb24_image(rgb_buf, dw, dh, out_path + "", force_jpeg, quality) >>> (err) {
+                ffi.free(rgb_buf)
+                close_map($&m)
+                >> errors.new(err.msg())
+            }
+            ffi.free(rgb_buf)
+            written = wb
+        }
+        close_map($&m)
+        << FramesReport{
+            input_path: input_path + "",
+            out_dir: out_path + "",
+            mode: "hw-single-idr",
+            width: dw,
+            height: dh,
+            frames_exported: 1,
+            total_bytes: written,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Exact single-GOP hardware decode up to target frame only
+    $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
+        close_map($&m)
+        >> errors.new(err.msg())
+    }
+    $eff_skip := skip_cnt
+    if dec.set_min_pts(target_pts) {
+        eff_skip = 0
+    }
+    $fed := k_idx
+    $flushed := false
+    $popped := 0
+    $got_target := false
+    unsafe {
+        base_ptr := m.raw_ptr()
+        tmp_rgb := ffi.malloc(frame_bytes)
+        $max_feed := t_idx + 8
+        if max_feed > vs.samples.len { max_feed = vs.samples.len }
+        while fed < max_feed || !flushed || dec.ready() {
+            if fed < max_feed {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 {
+                    _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                }
+            } else if !flushed {
+                flushed = true
+                _ := dec.flush() >>> (err) { <- }
+            }
+            while dec.ready() {
+                got := dec.pop_y_into(tmp_rgb, frame_bytes)
+                if got < frame_bytes { <- }
+                if popped >= eff_skip {
+                    wb := write_rgb24_image(tmp_rgb, dw, dh, out_path + "", force_jpeg, quality) >>> (err) {
+                        ffi.free(tmp_rgb)
+                        dec.close()
+                        close_map($&m)
+                        >> errors.new(err.msg())
+                    }
+                    written = wb
+                    got_target = true
+                    <-
+                }
+                popped += 1
+            }
+            if got_target { <- }
+            if flushed && !dec.ready() { <- }
+        }
+        ffi.free(tmp_rgb)
+    }
+    dec.close()
+    close_map($&m)
+    if !got_target {
+        >> errors.new("xum frames: failed to decode target frame at seek offset")
+    }
+    << FramesReport{
+        input_path: input_path + "",
+        out_dir: out_path + "",
+        mode: "hw-single-gop",
+        width: dw,
+        height: dh,
+        frames_exported: 1,
+        total_bytes: written,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

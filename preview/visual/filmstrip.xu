@@ -1,0 +1,371 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+#image/png
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Hardware Video Timeline Filmstrip & Movie Color Barcode Generator (`xum filmstrip`):
+//   Mode 1 (`--mode strip`, default): Classic 35mm cinema filmstrip PNG with top/bottom
+//     sprocket holes + N evenly sampled VideoToolbox hardware-decoded frames side-by-side.
+//   Mode 2 (`--mode barcode`): Iconic Movie Color Barcode PNG (1440x360) sampling up to 240
+//     frames across the timeline at 64x36 hardware RGBA + extracting dominant hex color palette!
+
+pub struct FilmstripOptions {
+    pub input_path string
+    pub output_path string
+    pub mode string         // "strip" | "barcode"
+    pub frames int          // strip: default 8; barcode: default 180
+    pub tile_w int          // strip tile width (default 240)
+    pub barcode_w int       // barcode PNG width (default 1440)
+    pub barcode_h int       // barcode PNG height (default 360)
+}
+
+pub struct FilmstripReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub frames_sampled int
+    pub width int
+    pub height int
+    pub dominant_hex []string
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_filmstrip_options() FilmstripOptions {
+    << FilmstripOptions{
+        input_path: "",
+        output_path: "",
+        mode: "strip",
+        frames: 0,
+        tile_w: 240,
+        barcode_w: 1440,
+        barcode_h: 360
+    }
+}
+
+fn close_m_fs(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn flush_dec_fs(d $&hw.AppleDecoder) { _ := d.flush() >>> (err) { << } }
+
+fn hex2(v int) string {
+    digits := "0123456789ABCDEF"
+    $c := v
+    if c < 0 { c = 0 }
+    if c > 255 { c = 255 }
+    hi := (c >> 4) & 15
+    lo := c & 15
+    << string_from_byte(digits[hi] & 255) + string_from_byte(digits[lo] & 255)
+}
+
+fn rgb_hex(r int, g int, b int) string {
+    << "#" + hex2(r) + hex2(g) + hex2(b)
+}
+
+pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum filmstrip: requires <input> and -o <out.png>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum filmstrip: Apple VideoToolbox unavailable")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_fs($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_m_fs($&m)
+        >> errors.new("xum filmstrip: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        close_m_fs($&m)
+        >> errors.new("xum filmstrip: invalid video dimensions")
+    }
+    n_samps := vs.samples.len
+    $ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+
+    $mode := strings.to_lower(&opts.mode)
+    if mode != "barcode" { mode = "strip" }
+
+    // Determine decode resolution & target frame indices
+    $n_target := opts.frames
+    if n_target <= 0 {
+        if mode == "barcode" { n_target = 180 } else { n_target = 8 }
+    }
+    if n_target > n_samps { n_target = n_samps }
+    if n_target < 1 { n_target = 1 }
+    if mode == "strip" && n_target > 32 { n_target = 32 }
+    if mode == "barcode" && n_target > 360 { n_target = 360 }
+
+    $dw := 64
+    $dh := 36
+    if mode == "strip" {
+        dw = opts.tile_w
+        if dw <= 32 { dw = 240 }
+        if (dw & 1) == 1 { dw += 1 }
+        dh = (dw * vs.height) / vs.width
+        if (dh & 1) == 1 { dh += 1 }
+        if dh < 32 { dh = 32 }
+    }
+
+    if dw <= 0 { dw = 64 }
+    if dh <= 0 { dh = 36 }
+    $targets := []int{}
+    nt1 := n_target - 1
+    for k in 0:n_target {
+        $idx := 0
+        if nt1 > 0 {
+            idx = (k * (n_samps - 1)) / nt1
+        }
+        targets.push(idx)
+    }
+
+    $dec := hw.open_apple_decoder_rgba(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
+        close_m_fs($&m)
+        >> errors.new(err.msg())
+    }
+
+    // Collect sampled frames: for strip store full tile RGB, for barcode store average vertical RGB profile!
+    $strip_tiles := []u8{}
+    $bar_r := []int{}
+    $bar_g := []int{}
+    $bar_b := []int{}
+    // Dominant 4x4x4 RGB color cube histogram (64 buckets) for palette extraction
+    $pal_cnt := []int{}
+    $pal_r := []int{}
+    $pal_g := []int{}
+    $pal_b := []int{}
+    for b in 0:64 { pal_cnt.push(0) pal_r.push(0) pal_g.push(0) pal_b.push(0) }
+
+    if mode == "strip" {
+        strip_tiles.reserve(n_target * dw * dh * 3)
+    } else {
+        bar_r.reserve(n_target * dh)
+        bar_g.reserve(n_target * dh)
+        bar_b.reserve(n_target * dh)
+    }
+
+    frame_bytes := dw * dh * 4
+    $sampled := 0
+    $next_t := 0
+    $dec_idx := 0
+
+    unsafe {
+        fbuf := ffi.malloc(frame_bytes)
+        base := m.raw_ptr()
+        for i in 0:n_samps {
+            ent := vs.samples[i]
+            if ent.size > 0 {
+                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            }
+            while dec.ready() {
+                got := dec.pop_y_into(fbuf, frame_bytes)
+                if got != frame_bytes { <- }
+                while next_t < targets.len && dec_idx == targets[next_t] {
+                    if mode == "strip" {
+                        for p in 0:(dw * dh) {
+                            o := p * 4
+                            r := int(ffi.read_u8(fbuf, o))
+                            g := int(ffi.read_u8(fbuf, o + 1))
+                            b := int(ffi.read_u8(fbuf, o + 2))
+                            strip_tiles.push(u8(r))
+                            strip_tiles.push(u8(g))
+                            strip_tiles.push(u8(b))
+                            if (p & 15) == 0 {
+                                bi := ((r >> 6) << 4) | ((g >> 6) << 2) | (b >> 6)
+                                pal_cnt[bi] = pal_cnt[bi] + 1
+                                pal_r[bi] = pal_r[bi] + r
+                                pal_g[bi] = pal_g[bi] + g
+                                pal_b[bi] = pal_b[bi] + b
+                            }
+                        }
+                    } else {
+                        for y in 0:dh {
+                            $sr := 0 $sg := 0 $sb := 0
+                            row_o := y * dw * 4
+                            for x in 0:dw {
+                                o := row_o + x * 4
+                                r := int(ffi.read_u8(fbuf, o))
+                                g := int(ffi.read_u8(fbuf, o + 1))
+                                b := int(ffi.read_u8(fbuf, o + 2))
+                                sr += r sg += g sb += b
+                            }
+                            ar := sr / dw
+                            ag := sg / dw
+                            ab := sb / dw
+                            bar_r.push(ar)
+                            bar_g.push(ag)
+                            bar_b.push(ab)
+                            bi := ((ar >> 6) << 4) | ((ag >> 6) << 2) | (ab >> 6)
+                            pal_cnt[bi] = pal_cnt[bi] + 1
+                            pal_r[bi] = pal_r[bi] + ar
+                            pal_g[bi] = pal_g[bi] + ag
+                            pal_b[bi] = pal_b[bi] + ab
+                        }
+                    }
+                    sampled += 1
+                    next_t += 1
+                }
+                dec_idx += 1
+                if next_t >= targets.len { <- }
+            }
+            if next_t >= targets.len { <- }
+        }
+        if next_t < targets.len {
+            flush_dec_fs($&dec)
+            while dec.ready() && next_t < targets.len {
+                got := dec.pop_y_into(fbuf, frame_bytes)
+                if got != frame_bytes { <- }
+                while next_t < targets.len && dec_idx >= targets[next_t] {
+                    if mode == "strip" {
+                        for p in 0:(dw * dh) {
+                            o := p * 4
+                            strip_tiles.push(ffi.read_u8(fbuf, o))
+                            strip_tiles.push(ffi.read_u8(fbuf, o + 1))
+                            strip_tiles.push(ffi.read_u8(fbuf, o + 2))
+                        }
+                    } else {
+                        for y in 0:dh {
+                            $sr := 0 $sg := 0 $sb := 0
+                            row_o := y * dw * 4
+                            for x in 0:dw {
+                                o := row_o + x * 4
+                                sr += int(ffi.read_u8(fbuf, o))
+                                sg += int(ffi.read_u8(fbuf, o + 1))
+                                sb += int(ffi.read_u8(fbuf, o + 2))
+                            }
+                            bar_r.push(sr / dw)
+                            bar_g.push(sg / dw)
+                            bar_b.push(sb / dw)
+                        }
+                    }
+                    sampled += 1
+                    next_t += 1
+                }
+                dec_idx += 1
+            }
+        }
+        ffi.free(fbuf)
+    }
+    dec.close()
+    close_m_fs($&m)
+
+    if sampled <= 0 {
+        >> errors.new("xum filmstrip: decoded 0 video frames")
+    }
+
+    // Extract top-5 dominant hex colors from 64-bin RGB histogram
+    $dom_hex := []string{}
+    $used := []bool{}
+    for b in 0:64 { used.push(false) }
+    for pick in 0:5 {
+        $best_b := -1
+        $best_c := 0
+        for b in 0:64 {
+            if !used[b] && pal_cnt[b] > best_c {
+                best_c = pal_cnt[b]
+                best_b = b
+            }
+        }
+        if best_b < 0 || best_c <= 0 { <- }
+        used[best_b] = true
+        dom_hex.push(rgb_hex(pal_r[best_b] / best_c, pal_g[best_b] / best_c, pal_b[best_b] / best_c))
+    }
+
+    $out_w := 0
+    $out_h := 0
+    $wb := 0
+
+    if mode == "strip" {
+        gap := 8
+        sprocket_h := 26
+        out_w = sampled * dw + (sampled + 1) * gap
+        out_h = dh + sprocket_h * 2
+        $img := image.new_rgba8(image.rect(0, 0, out_w, out_h))
+        img.fill_rgba(u8(14), u8(17), u8(23), u8(255))
+        // Classic 35mm cinema sprocket perforations along top & bottom rails
+        $sx := 10
+        while sx + 14 < out_w {
+            for y in 6:20 {
+                for x in sx:(sx + 14) {
+                    img.set_rgba_u8(x, y, u8(42), u8(49), u8(62), u8(255))
+                    img.set_rgba_u8(x, out_h - 1 - y, u8(42), u8(49), u8(62), u8(255))
+                }
+            }
+            sx += 28
+        }
+        // Blit sampled hardware frames into strip slots
+        for k in 0:sampled {
+            ox := gap + k * (dw + gap)
+            base_t := k * dw * dh * 3
+            for y in 0:dh {
+                for x in 0:dw {
+                    o := base_t + (y * dw + x) * 3
+                    img.set_rgba_u8(ox + x, sprocket_h + y, strip_tiles[o], strip_tiles[o + 1], strip_tiles[o + 2], u8(255))
+                }
+            }
+        }
+        wb = hw.portable_img_save_rgba8(opts.output_path + "", &img.pix, img.rect.dx(), img.rect.dy())
+        if wb <= 0 {
+            enc := png.encode_rgba8_string(&img) >>>
+            os.write(opts.output_path + "", enc + "") >>>
+            wb = enc.len
+        }
+    } else {
+        out_w = opts.barcode_w
+        out_h = opts.barcode_h
+        if out_w < 120 { out_w = 1440 }
+        if out_h < 60 { out_h = 360 }
+        $img := image.new_rgba8(image.rect(0, 0, out_w, out_h))
+        for x in 0:out_w {
+            si := (x * sampled) / out_w
+            $sc_idx := si
+            if sc_idx >= sampled { sc_idx = sampled - 1 }
+            base_s := sc_idx * dh
+            for y in 0:out_h {
+                ry := (y * dh) / out_h
+                $ry_c := ry
+                if ry_c >= dh { ry_c = dh - 1 }
+                idx := base_s + ry_c
+                img.set_rgba_u8(x, y, u8(bar_r[idx]), u8(bar_g[idx]), u8(bar_b[idx]), u8(255))
+            }
+        }
+        wb = hw.portable_img_save_rgba8(opts.output_path + "", &img.pix, img.rect.dx(), img.rect.dy())
+        if wb <= 0 {
+            enc := png.encode_rgba8_string(&img) >>>
+            os.write(opts.output_path + "", enc + "") >>>
+            wb = enc.len
+        }
+    }
+
+    << FilmstripReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: mode,
+        frames_sampled: sampled,
+        width: out_w,
+        height: out_h,
+        dominant_hex: dom_hex,
+        output_bytes: wb,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

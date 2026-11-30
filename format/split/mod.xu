@@ -1,0 +1,295 @@
+@"github.com/xulang-org/xum/format/split"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+metrics #"github.com/xulang-org/xum/metrics"
+
+// Zero-Copy Smart Auto-Splitter (`xum split`):
+//   Splits any MP4/MOV/MKV/TS video into standalone playable Faststart MP4 clips with ZERO
+//   video/audio re-encoding over `#os/mmap`:
+//     - `--every 10`     : equal N-second IDR-aligned chunks
+//     - `--by-scenes`    : hardware M:N scene-cut detection -> one clip per scene!
+//     - `--by-chapters`  : MP4 `chpl` embedded chapters -> one clip per chapter!
+
+pub struct SplitOptions {
+    pub input_path string
+    pub out_dir string
+    pub prefix string          // default "part" -> part_001.mp4, part_002.mp4, ...
+    pub mode string            // "every" | "scenes" | "chapters"
+    pub every_sec f64          // default 10.0
+    pub scene_threshold f64    // default 0.28
+    pub scene_min_sec f64      // default 0.5
+}
+
+pub struct SplitClipInfo {
+    pub index int
+    pub path string
+    pub label string
+    pub start_sec f64
+    pub end_sec f64
+    pub duration_sec f64
+    pub bytes int
+}
+
+pub struct SplitReport {
+    pub input_path string
+    pub out_dir string
+    pub mode string
+    pub clips_created int
+    pub total_bytes int
+    pub clips []SplitClipInfo
+    pub elapsed_ms f64
+}
+
+pub fn default_split_options() SplitOptions {
+    << SplitOptions{
+        input_path: "",
+        out_dir: "",
+        prefix: "part",
+        mode: "every",
+        every_sec: 10.0,
+        scene_threshold: 0.28,
+        scene_min_sec: 0.5
+    }
+}
+
+fn close_m_sp2(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+
+fn pad3_sp(n int) string {
+    if n < 10 { << "00" + strconv.itoa(n) }
+    if n < 100 { << "0" + strconv.itoa(n) }
+    << strconv.itoa(n)
+}
+
+fn find_keyframe_ge(vs &media.StreamInfo, start_idx int) int {
+    $i := start_idx
+    if i < 0 { i = 0 }
+    while i < vs.samples.len && !vs.samples[i].is_key { i += 1 }
+    << i
+}
+
+fn find_keyframe_le(vs &media.StreamInfo, idx int) int {
+    $i := idx
+    if i >= vs.samples.len { i = vs.samples.len - 1 }
+    while i > 0 && !vs.samples[i].is_key { i -= 1 }
+    << i
+}
+
+fn time_to_sample_idx(s &media.StreamInfo, target_sec f64) int {
+    if s.samples.len == 0 { << 0 }
+    tb := s.timebase.to_f64()
+    if tb <= 0.0 { << 0 }
+    t0 := s.samples[0].dts
+    for i in 0:s.samples.len {
+        rel := f64(s.samples[i].dts - t0) * tb
+        if rel >= target_sec - 0.001 { << i }
+    }
+    << s.samples.len
+}
+
+fn slice_stream_zero_copy(src &media.StreamInfo, i0 int, i1 int, out_id int) media.StreamInfo {
+    $st := media.clone_stream(src)
+    st.id = out_id
+    $samps := []media.SampleEntry{}
+    if i0 < i1 && i0 >= 0 && i1 <= src.samples.len {
+        samps.reserve(i1 - i0)
+        base_dts := src.samples[i0].dts
+        for k in i0:i1 {
+            sm := src.samples[k]
+            samps.push(media.SampleEntry{
+                offset: sm.offset,
+                size: sm.size,
+                pts: sm.pts - base_dts,
+                dts: sm.dts - base_dts,
+                duration: sm.duration,
+                is_key: sm.is_key
+            })
+        }
+    }
+    st.samples = samps
+    st.duration_ticks = 0
+    st.duration_ms = 0
+    media.analyze_stream_stats($&st)
+    << st
+}
+
+struct SplitSpan {
+    start_sec f64
+    end_sec f64
+    label string
+}
+
+pub fn run_split(opts &SplitOptions) SplitReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.out_dir.len == 0 {
+        >> errors.new("xum split: requires <input> and -o <out_dir>")
+    }
+    os.mkdir_all(opts.out_dir + "") >>>
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_sp2($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_m_sp2($&m)
+        >> errors.new("xum split: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    tb_v := vs.timebase.to_f64()
+    if tb_v <= 0.0 {
+        close_m_sp2($&m)
+        >> errors.new("xum split: invalid video timebase")
+    }
+    total_dur := f64(info.duration_ms) / 1000.0
+    if total_dur <= 0.05 {
+        close_m_sp2($&m)
+        >> errors.new("xum split: input duration too short")
+    }
+
+    mode := strings.to_lower(&opts.mode)
+    $spans := []SplitSpan{}
+
+    if mode == "scenes" {
+        close_m_sp2($&m)
+        srep := metrics.detect_scenes(opts.input_path + "", opts.scene_threshold, opts.scene_min_sec, 0, "") >>>
+        for i in 0:srep.scenes.len {
+            sc := &srep.scenes[i]
+            spans.push(SplitSpan{
+                start_sec: sc.start_sec,
+                end_sec: sc.end_sec,
+                label: "scene_" + pad3_sp(i + 1)
+            })
+        }
+        // Reopen mmap for zero-copy slicing
+        m = mmap.open(opts.input_path + "") >>>
+    } else if mode == "chapters" {
+        if info.chapters.len == 0 {
+            close_m_sp2($&m)
+            >> errors.new("xum split --by-chapters: no embedded chapters found in " + opts.input_path)
+        }
+        for i in 0:info.chapters.len {
+            st_s := f64(info.chapters[i].start_ms) / 1000.0
+            $en_s := total_dur
+            if i + 1 < info.chapters.len {
+                ni := i + 1
+                en_s = f64(info.chapters[ni].start_ms) / 1000.0
+            }
+            if en_s > st_s + 0.05 {
+                spans.push(SplitSpan{start_sec: st_s, end_sec: en_s, label: info.chapters[i].title + ""})
+            }
+        }
+    } else {
+        $step := opts.every_sec
+        if step < 0.5 { step = 10.0 }
+        $cur := 0.0
+        $idx := 1
+        while cur < total_dur - 0.05 {
+            $nxt := cur + step
+            if nxt > total_dur { nxt = total_dur }
+            spans.push(SplitSpan{start_sec: cur, end_sec: nxt, label: "chunk_" + pad3_sp(idx)})
+            cur = nxt
+            idx += 1
+        }
+    }
+
+    if spans.len == 0 {
+        close_m_sp2($&m)
+        >> errors.new("xum split: computed 0 output clips")
+    }
+
+    // Re-probe if needed? `info` is pure owned structs so `info.streams` is still 100% valid!
+    $pref := opts.prefix + ""
+    if pref.len == 0 { pref = "part" }
+
+    $clips := []SplitClipInfo{}
+    $tot_bytes := 0
+    v_t0 := vs.samples[0].dts
+
+    // Pre-compute non-overlapping IDR-aligned video sample intervals so total duration stays contiguous
+    $v_starts := []int{}
+    for i in 0:spans.len {
+        raw_i := time_to_sample_idx(vs, spans[i].start_sec)
+        $ki := find_keyframe_le(vs, raw_i)
+        if i > 0 {
+            prev := v_starts[i - 1]
+            if ki <= prev {
+                ki = find_keyframe_ge(vs, raw_i)
+            }
+        }
+        v_starts.push(ki)
+    }
+
+    for i in 0:spans.len {
+        v0 := v_starts[i]
+        $v1 := vs.samples.len
+        if i + 1 < spans.len {
+            ni := i + 1
+            v1 = v_starts[ni]
+        }
+        if v0 >= vs.samples.len || v1 <= v0 { -> }
+
+        act_start := f64(vs.samples[v0].dts - v_t0) * tb_v
+        v1m := v1 - 1
+        act_end := f64(vs.samples[v1m].dts + vs.samples[v1m].duration - v_t0) * tb_v
+
+        $out_streams := []media.StreamInfo{}
+        $next_id := 1
+        out_streams.push(slice_stream_zero_copy(vs, v0, v1, next_id))
+        next_id += 1
+
+        // Slice matching audio stream zero-copy to exact [act_start, act_end]
+        for si in 0:info.streams.len {
+            if info.streams[si].kind == media.TRACK_AUDIO && info.streams[si].samples.len > 0 {
+                as_in := &info.streams[si]
+                a0 := time_to_sample_idx(as_in, act_start)
+                a1 := time_to_sample_idx(as_in, act_end)
+                if a1 > a0 {
+                    out_streams.push(slice_stream_zero_copy(as_in, a0, a1, next_id))
+                    next_id += 1
+                }
+            }
+        }
+
+        clip_num := clips.len + 1
+        out_p := opts.out_dir + "/" + pref + "_" + pad3_sp(clip_num) + ".mp4"
+        wb := mp4.write_faststart(&m, &out_streams, out_p + "") >>> (err) {
+            close_m_sp2($&m)
+            >> errors.new("xum split: write " + out_p + ": " + err.msg())
+        }
+        tot_bytes += wb
+        clips.push(SplitClipInfo{
+            index: clip_num,
+            path: out_p,
+            label: spans[i].label + "",
+            start_sec: act_start,
+            end_sec: act_end,
+            duration_sec: act_end - act_start,
+            bytes: wb
+        })
+    }
+
+    close_m_sp2($&m)
+    << SplitReport{
+        input_path: opts.input_path + "",
+        out_dir: opts.out_dir + "",
+        mode: mode,
+        clips_created: clips.len,
+        total_bytes: tot_bytes,
+        clips: clips,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

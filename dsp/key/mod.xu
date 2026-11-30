@@ -1,0 +1,409 @@
+@"github.com/xulang-org/xum/dsp/key"
+
+#errors
+#math
+#strings
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+
+// 100% Pure-Xu Musical Key, Scale & Chroma Analyzer (`xum key`):
+//   - N=4096 Hann-windowed Radix-2 FFT (~11.7 Hz resolution @ 48kHz)
+//   - Log-frequency pitch-class chroma folding (65..2200 Hz, configurable A4 tuning)
+//   - Krumhansl-Schmuckler 24-key (12 Major + 12 Minor) Pearson correlation
+//   - Outputs musical key ("A minor"), Camelot Wheel ("8A"), Open Key ("1m"),
+//     relative key, confidence (0..1), top-3 candidates, and 12-bin chroma vector!
+
+pub struct KeyOptions {
+    pub input_path string
+    pub tuning_hz f64     // default 440.0 Hz (A4 reference)
+    pub max_sec f64       // default 90.0 (cap analysis window for long DJ mixes)
+}
+
+pub struct KeyCandidate {
+    pub key string
+    pub camelot string
+    pub open_key string
+    pub correlation f64
+}
+
+pub struct KeyReport {
+    pub input_path string
+    pub duration_sec f64
+    pub sample_rate int
+    pub tuning_hz f64
+    pub key string
+    pub tonic string
+    pub mode string       // "major" | "minor"
+    pub camelot string    // e.g. "8A", "8B"
+    pub open_key string   // e.g. "1m", "1d"
+    pub relative_key string
+    pub correlation f64
+    pub confidence f64    // 0.0..1.0
+    pub chroma []f64      // 12 normalized bins [C, C#, D, ..., B]
+    pub top_candidates []KeyCandidate
+    pub elapsed_ms f64
+}
+
+pub fn default_key_options() KeyOptions {
+    << KeyOptions{
+        input_path: "",
+        tuning_hz: 440.0,
+        max_sec: 90.0
+    }
+}
+
+fn note_name(pc int) string {
+    p := ((pc % 12) + 12) % 12
+    if p == 0 { << "C" }
+    if p == 1 { << "C#" }
+    if p == 2 { << "D" }
+    if p == 3 { << "Eb" }
+    if p == 4 { << "E" }
+    if p == 5 { << "F" }
+    if p == 6 { << "F#" }
+    if p == 7 { << "G" }
+    if p == 8 { << "Ab" }
+    if p == 9 { << "A" }
+    if p == 10 { << "Bb" }
+    << "B"
+}
+
+fn camelot_code(pc int, is_minor bool) string {
+    p := ((pc % 12) + 12) % 12
+    if is_minor {
+        // Minor (A ring): Ab=1A, Eb=2A, Bb=3A, F=4A, C=5A, G=6A, D=7A, A=8A, E=9A, B=10A, F#=11A, C#=12A
+        if p == 8 { << "1A" }
+        if p == 3 { << "2A" }
+        if p == 10 { << "3A" }
+        if p == 5 { << "4A" }
+        if p == 0 { << "5A" }
+        if p == 7 { << "6A" }
+        if p == 2 { << "7A" }
+        if p == 9 { << "8A" }
+        if p == 4 { << "9A" }
+        if p == 11 { << "10A" }
+        if p == 6 { << "11A" }
+        << "12A"
+    }
+    // Major (B ring): B=1B, F#=2B, C#=3B, Ab=4B, Eb=5B, Bb=6B, F=7B, C=8B, G=9B, D=10B, A=11B, E=12B
+    if p == 11 { << "1B" }
+    if p == 6 { << "2B" }
+    if p == 1 { << "3B" }
+    if p == 8 { << "4B" }
+    if p == 3 { << "5B" }
+    if p == 10 { << "6B" }
+    if p == 5 { << "7B" }
+    if p == 0 { << "8B" }
+    if p == 7 { << "9B" }
+    if p == 2 { << "10B" }
+    if p == 9 { << "11B" }
+    << "12B"
+}
+
+fn open_key_code(pc int, is_minor bool) string {
+    p := ((pc % 12) + 12) % 12
+    // Open Key: C major = 1d, A minor = 1m, G major = 2d, E minor = 2m, ...
+    if is_minor {
+        if p == 9 { << "1m" }
+        if p == 4 { << "2m" }
+        if p == 11 { << "3m" }
+        if p == 6 { << "4m" }
+        if p == 1 { << "5m" }
+        if p == 8 { << "6m" }
+        if p == 3 { << "7m" }
+        if p == 10 { << "8m" }
+        if p == 5 { << "9m" }
+        if p == 0 { << "10m" }
+        if p == 7 { << "11m" }
+        << "12m"
+    }
+    if p == 0 { << "1d" }
+    if p == 7 { << "2d" }
+    if p == 2 { << "3d" }
+    if p == 9 { << "4d" }
+    if p == 4 { << "5d" }
+    if p == 11 { << "6d" }
+    if p == 6 { << "7d" }
+    if p == 1 { << "8d" }
+    if p == 8 { << "9d" }
+    if p == 3 { << "10d" }
+    if p == 10 { << "11d" }
+    << "12d"
+}
+
+// In-place Radix-2 Cooley-Tukey forward FFT
+fn fft_fwd_k(re $&[]f64, im $&[]f64) {
+    n := re.len
+    if n <= 1 { << }
+    $j := 0
+    for i in 1:n {
+        $bit := n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            tr := re[i] re[i] = re[j] re[j] = tr
+            ti := im[i] im[i] = im[j] im[j] = ti
+        }
+    }
+    $len := 2
+    while len <= n {
+        half := len >> 1
+        ang := -2.0 * 3.141592653589793 / f64(len)
+        wlr := math.cos(ang)
+        wli := math.sin(ang)
+        $i := 0
+        while i < n {
+            $wr := 1.0
+            $wi := 0.0
+            for k in 0:half {
+                u := i + k
+                v := i + k + half
+                ur := re[u]
+                ui := im[u]
+                vr := re[v] * wr - im[v] * wi
+                vi := re[v] * wi + im[v] * wr
+                re[u] = ur + vr
+                im[u] = ui + vi
+                re[v] = ur - vr
+                im[v] = ui - vi
+                nwr := wr * wlr - wi * wli
+                wi = wr * wli + wi * wlr
+                wr = nwr
+            }
+            i += len
+        }
+        len = len << 1
+    }
+}
+
+fn pearson_rot(chroma &[]f64, profile &[]f64, shift int) f64 {
+    $mc := 0.0
+    $mp := 0.0
+    for i in 0:12 {
+        mc = mc + chroma[i]
+        mp = mp + profile[i]
+    }
+    mc = mc / 12.0
+    mp = mp / 12.0
+    $num := 0.0
+    $dc := 0.0
+    $dp := 0.0
+    for i in 0:12 {
+        c := chroma[(i + shift) % 12] - mc
+        p := profile[i] - mp
+        num = num + c * p
+        dc = dc + c * c
+        dp = dp + p * p
+    }
+    den := math.sqrt(dc * dp)
+    if den < 1e-12 { << 0.0 }
+    << num / den
+}
+
+pub fn analyze_key_pcm(pcm &[]f32, sr int, ch int, tuning_hz f64, max_sec f64, input_path string) KeyReport {
+    t0 := now_ns()
+    if sr <= 0 || ch <= 0 || pcm.len == 0 {
+        >> errors.new("xum key: invalid audio PCM")
+    }
+    total_frames := pcm.len / ch
+    if total_frames < 1024 {
+        >> errors.new("xum key: audio too short (< 1024 samples)")
+    }
+    dur_sec := f64(total_frames) / f64(sr)
+    $a4 := tuning_hz
+    if a4 < 400.0 || a4 > 480.0 { a4 = 440.0 }
+
+    $use_frames := total_frames
+    if max_sec > 1.0 {
+        cap_f := int(max_sec * f64(sr))
+        if use_frames > cap_f { use_frames = cap_f }
+    }
+
+    // Build mono buffer for fast FFT windowing
+    $mono := []f64{}
+    mono.reserve(use_frames)
+    for i in 0:use_frames {
+        $v := f64(pcm[i * ch])
+        if ch >= 2 { v = (v + f64(pcm[i * ch + 1])) * 0.5 }
+        mono.push(v)
+    }
+
+    nfft := 4096
+    hop := 2048
+    $win := []f64{}
+    win.reserve(nfft)
+    twopi := 2.0 * 3.141592653589793
+    for i in 0:nfft {
+        win.push(0.5 * (1.0 - math.cos(twopi * f64(i) / f64(nfft))))
+    }
+
+    // Precompute bin -> pitch class & gaussian weight across 65 Hz .. 2400 Hz
+    half := nfft / 2
+    $bin_pc := []int{}
+    $bin_w := []f64{}
+    bin_pc.reserve(half)
+    bin_w.reserve(half)
+    ln2 := math.log(2.0)
+    for k in 0:half {
+        freq := (f64(k) * f64(sr)) / f64(nfft)
+        if freq >= 62.0 && freq <= 2400.0 {
+            midi := 69.0 + 12.0 * (math.log(freq / a4) / ln2)
+            nearest := int(math.floor(midi + 0.5))
+            diff := midi - f64(nearest)
+            // Tight Gaussian around semitone center suppresses off-pitch noise/overtones
+            w := math.exp(-4.5 * diff * diff) / (1.0 + 0.0004 * freq)
+            pc := ((nearest % 12) + 12) % 12
+            bin_pc.push(pc)
+            bin_w.push(w)
+        } else {
+            bin_pc.push(-1)
+            bin_w.push(0.0)
+        }
+    }
+
+    $chroma := []f64{}
+    for i in 0:12 { chroma.push(0.0) }
+
+    $re := []f64{}
+    $im := []f64{}
+    re.reserve(nfft)
+    im.reserve(nfft)
+    for i in 0:nfft { re.push(0.0) im.push(0.0) }
+
+    $pos := 0
+    $n_win := 0
+    while pos < use_frames {
+        for i in 0:nfft {
+            idx := pos + i
+            if idx < use_frames {
+                re[i] = mono[idx] * win[i]
+            } else {
+                re[i] = 0.0
+            }
+            im[i] = 0.0
+        }
+        fft_fwd_k($&re, $&im)
+        for k in 1:half {
+            pc := bin_pc[k]
+            if pc >= 0 {
+                mag := math.sqrt(re[k] * re[k] + im[k] * im[k])
+                // Log-compressed magnitude prevents a single loud transient from dominating harmony
+                chroma[pc] = chroma[pc] + math.log(1.0 + 12.0 * mag) * bin_w[k]
+            }
+        }
+        n_win += 1
+        pos += hop
+        if use_frames <= nfft { <- }
+    }
+
+    $max_c := 1e-12
+    for i in 0:12 {
+        if chroma[i] > max_c { max_c = chroma[i] }
+    }
+    for i in 0:12 {
+        chroma[i] = chroma[i] / max_c
+    }
+
+    // Krumhansl-Schmuckler tonal hierarchy profiles (Major & Minor)
+    maj_prof := [6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88]
+    min_prof := [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17]
+
+    $cands := []KeyCandidate{}
+    $cand_pc := []int{}
+    $cand_min := []bool{}
+    cands.reserve(24)
+    cand_pc.reserve(24)
+    cand_min.reserve(24)
+
+    for pc in 0:12 {
+        rmaj := pearson_rot(&chroma, &maj_prof, pc)
+        cands.push(KeyCandidate{
+            key: note_name(pc) + " major",
+            camelot: camelot_code(pc, false),
+            open_key: open_key_code(pc, false),
+            correlation: rmaj
+        })
+        cand_pc.push(pc)
+        cand_min.push(false)
+
+        rmin := pearson_rot(&chroma, &min_prof, pc)
+        cands.push(KeyCandidate{
+            key: note_name(pc) + " minor",
+            camelot: camelot_code(pc, true),
+            open_key: open_key_code(pc, true),
+            correlation: rmin
+        })
+        cand_pc.push(pc)
+        cand_min.push(true)
+    }
+
+    // Selection sort top 3 candidates descending by correlation
+    $order := []int{}
+    for i in 0:24 { order.push(i) }
+    for i in 0:3 {
+        $best := i
+        for j in (i + 1):24 {
+            if cands[order[j]].correlation > cands[order[best]].correlation {
+                best = j
+            }
+        }
+        tmp := order[i] order[i] = order[best] order[best] = tmp
+    }
+
+    b0 := order[0]
+    b1 := order[1]
+    best_pc := cand_pc[b0]
+    best_is_min := cand_min[b0]
+    best_r := cands[b0].correlation
+    margin := best_r - cands[b1].correlation
+    $conf := best_r * 0.65 + margin * 1.4
+    if conf < 0.0 { conf = 0.0 }
+    if conf > 1.0 { conf = 1.0 }
+
+    $mode_s := "major"
+    $rel_s := note_name((best_pc + 9) % 12) + " minor"
+    if best_is_min {
+        mode_s = "minor"
+        rel_s = note_name((best_pc + 3) % 12) + " major"
+    }
+
+    $top3 := []KeyCandidate{}
+    for i in 0:3 {
+        idx := order[i]
+        top3.push(KeyCandidate{
+            key: cands[idx].key + "",
+            camelot: cands[idx].camelot + "",
+            open_key: cands[idx].open_key + "",
+            correlation: cands[idx].correlation
+        })
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << KeyReport{
+        input_path: input_path + "",
+        duration_sec: dur_sec,
+        sample_rate: sr,
+        tuning_hz: a4,
+        key: cands[b0].key + "",
+        tonic: note_name(best_pc),
+        mode: mode_s,
+        camelot: cands[b0].camelot + "",
+        open_key: cands[b0].open_key + "",
+        relative_key: rel_s,
+        correlation: best_r,
+        confidence: conf,
+        chroma: chroma,
+        top_candidates: top3,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn run_key(opts &KeyOptions) KeyReport {
+    if opts.input_path.len == 0 {
+        >> errors.new("xum key: requires <input audio/video>")
+    }
+    dec := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    << analyze_key_pcm(&dec.pcm, dec.sample_rate, dec.channels, opts.tuning_hz, opts.max_sec, opts.input_path + "")
+}

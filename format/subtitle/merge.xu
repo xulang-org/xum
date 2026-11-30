@@ -1,0 +1,349 @@
+@"github.com/xulang-org/xum/format/subtitle"
+
+#errors
+#os
+#strconv
+#strings
+
+// 100% Pure-Xu Bilingual Subtitle Merger & Broadcast Typography Formatter (`xum sub-merge`):
+//   - Aligns primary + secondary SRT/WebVTT/ASS tracks by maximum temporal overlap
+//   - Smart UTF-8 & CJK-aware line wrapping (`--max-chars 42`)
+//   - Emits cinema dual-style ASS v4+ (`Primary` bold white + `Secondary` amber/cyan sub-track)
+//     OR dual-line SRT / WebVTT, plus broadcast CPS (> 22 chars/sec) readability warnings!
+
+pub struct SubMergeOptions {
+    pub primary_path string
+    pub secondary_path string
+    pub output_path string
+    pub format string         // "" (infer from output ext) | "ass" | "srt" | "vtt"
+    pub max_chars int         // 0 = no wrap; default 42
+    pub tolerance_ms int      // temporal match window (default 400 ms)
+    pub primary_size int      // ASS Primary font size (default 54)
+    pub secondary_size int    // ASS Secondary font size (default 38)
+}
+
+pub struct BilingualCue {
+    pub start_ms int
+    pub end_ms int
+    pub primary string
+    pub secondary string
+}
+
+pub struct SubMergeReport {
+    pub primary_path string
+    pub secondary_path string
+    pub output_path string
+    pub format string
+    pub total_cues int
+    pub matched_pairs int
+    pub unmatched_primary int
+    pub unmatched_secondary int
+    pub wrapped_cues int
+    pub high_cps_cues int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_sub_merge_options() SubMergeOptions {
+    << SubMergeOptions{
+        primary_path: "",
+        secondary_path: "",
+        output_path: "",
+        format: "",
+        max_chars: 42,
+        tolerance_ms: 400,
+        primary_size: 54,
+        secondary_size: 38
+    }
+}
+
+// Count UTF-8 visual character width (CJK 3-byte codepoints count as 2 display columns!)
+fn utf8_display_cols(s &string) int {
+    $cols := 0
+    $i := 0
+    while i < s.len {
+        b := s[i] & 255
+        if b < 0x80 { cols += 1 i += 1 }
+        else if (b & 0xE0) == 0xC0 { cols += 1 i += 2 }
+        else if (b & 0xF0) == 0xE0 { cols += 2 i += 3 }
+        else { cols += 2 i += 4 }
+    }
+    << cols
+}
+
+// Smart UTF-8 & ASCII word-aware line wrapper (returns wrapped text with "\n" breaks)
+pub fn wrap_subtitle_line(text &string, max_cols int) string {
+    if max_cols <= 4 { << text + "" }
+    if utf8_display_cols(text) <= max_cols { << text + "" }
+    // Walk UTF-8 codepoints tracking last safe break (ASCII space or CJK boundary)
+    $out := ""
+    $line := ""
+    $cols := 0
+    $i := 0
+    while i < text.len {
+        b := text[i] & 255
+        $step := 1
+        $cw := 1
+        if b < 0x80 { step = 1 cw = 1 }
+        else if (b & 0xE0) == 0xC0 { step = 2 cw = 1 }
+        else if (b & 0xF0) == 0xE0 { step = 3 cw = 2 }
+        else { step = 4 cw = 2 }
+        if i + step > text.len { step = text.len - i }
+        ch := text[i:(i + step)] + ""
+
+        if b == 10 {
+            if out.len > 0 { out = out + "\n" }
+            out = out + strings.trim_space(&line)
+            line = ""
+            cols = 0
+            i += step
+            ->
+        }
+        if cols + cw > max_cols && line.len > 0 {
+            // Try breaking at last space in `line` for English/Latin words
+            $sp := -1
+            for k in 0:line.len {
+                if (line[k] & 255) == 32 { sp = k }
+            }
+            if sp > 0 && cw == 1 {
+                head := line[0:sp] + ""
+                tail := line[(sp + 1):line.len] + ""
+                if out.len > 0 { out = out + "\n" }
+                out = out + strings.trim_space(&head)
+                line = tail + ch
+                cols = utf8_display_cols(&line)
+            } else {
+                if out.len > 0 { out = out + "\n" }
+                out = out + strings.trim_space(&line)
+                if b == 32 { line = "" cols = 0 }
+                else { line = ch cols = cw }
+            }
+        } else {
+            line = line + ch
+            cols += cw
+        }
+        i += step
+    }
+    if line.len > 0 {
+        if out.len > 0 { out = out + "\n" }
+        out = out + strings.trim_space(&line)
+    }
+    << out
+}
+
+pub struct BilingualMergeRes {
+    pub cues []BilingualCue
+    pub matched_pairs int
+    pub unmatched_primary int
+    pub unmatched_secondary int
+    pub wrapped_cues int
+    pub high_cps_cues int
+}
+
+// Pure-Xu bilingual cue alignment & broadcast typography merger (unit-testable!)
+pub fn merge_bilingual_cues(prim &[]SubtitleCue, sec &[]SubtitleCue, tolerance_ms int, max_chars int) BilingualMergeRes {
+    $tol := tolerance_ms
+    if tol < 0 { tol = 400 }
+
+    $sec_used := []bool{}
+    for j in 0:sec.len { sec_used.push(false) }
+
+    $out := []BilingualCue{}
+    $matched := 0
+    $un_p := 0
+    $wrapped := 0
+
+    for i in 0:prim.len {
+        pc := &prim[i]
+        $best_j := -1
+        $best_ov := -1
+        for j in 0:sec.len {
+            if sec_used[j] { -> }
+            sc := &sec[j]
+            $lo := pc.start_ms
+            if sc.start_ms > lo { lo = sc.start_ms }
+            $hi := pc.end_ms
+            if sc.end_ms < hi { hi = sc.end_ms }
+            ov := hi - lo
+            // Accept either real overlap or close proximity within `tol` ms
+            $score := ov
+            if ov <= 0 {
+                $gap := lo - hi
+                if gap <= tol { score = tol - gap } else { score = -1 }
+            } else {
+                score = ov + tol
+            }
+            if score > best_ov {
+                best_ov = score
+                best_j = j
+            }
+        }
+        $pt := pc.text + ""
+        if max_chars > 4 {
+            wt := wrap_subtitle_line(&pt, max_chars)
+            if wt != pt { wrapped += 1 pt = wt }
+        }
+        if best_j >= 0 {
+            sec_used[best_j] = true
+            $st := sec[best_j].text + ""
+            if max_chars > 4 {
+                ws := wrap_subtitle_line(&st, max_chars)
+                if ws != st { wrapped += 1 st = ws }
+            }
+            out.push(BilingualCue{start_ms: pc.start_ms, end_ms: pc.end_ms, primary: pt, secondary: st})
+            matched += 1
+        } else {
+            out.push(BilingualCue{start_ms: pc.start_ms, end_ms: pc.end_ms, primary: pt, secondary: ""})
+            un_p += 1
+        }
+    }
+
+    // Append any unmatched secondary cues cleanly
+    $un_s := 0
+    for j in 0:sec.len {
+        if !sec_used[j] {
+            $st := sec[j].text + ""
+            if max_chars > 4 {
+                ws := wrap_subtitle_line(&st, max_chars)
+                if ws != st { wrapped += 1 st = ws }
+            }
+            out.push(BilingualCue{start_ms: sec[j].start_ms, end_ms: sec[j].end_ms, primary: "", secondary: st})
+            un_s += 1
+        }
+    }
+
+    // Insertion-sort merged cues chronologically by start_ms
+    for i in 1:out.len {
+        key_c := out[i]
+        $j := i - 1
+        while j >= 0 && out[j].start_ms > key_c.start_ms {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key_c
+    }
+
+    // Broadcast CPS readability audit (> 22 visual chars/sec)
+    $high_cps := 0
+    for i in 0:out.len {
+        dur_ms := out[i].end_ms - out[i].start_ms
+        if dur_ms > 0 {
+            cols := utf8_display_cols(&out[i].primary)
+            cps := (f64(cols) * 1000.0) / f64(dur_ms)
+            if cps > 22.0 { high_cps += 1 }
+        }
+    }
+
+    << BilingualMergeRes{
+        cues: out,
+        matched_pairs: matched,
+        unmatched_primary: un_p,
+        unmatched_secondary: un_s,
+        wrapped_cues: wrapped,
+        high_cps_cues: high_cps
+    }
+}
+
+fn ass_escape_nl(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 10 { out = out + "\\N" }
+        else if c != 13 { out.push_byte(c) }
+    }
+    << out
+}
+
+pub fn format_bilingual_ass(cues &[]BilingualCue, p_size int, s_size int) string {
+    $ps := p_size
+    if ps <= 0 { ps = 54 }
+    $ss := s_size
+    if ss <= 0 { ss = 38 }
+    $out := "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\nScaledBorderAndShadow: yes\n\n"
+    out = out + "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n"
+    out = out + "Style: Primary,Arial," + strconv.itoa(ps) + ",&H00FFFFFF,&H000000FF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,2.5,1.2,2,60,60,68,1\n"
+    out = out + "Style: Secondary,Arial," + strconv.itoa(ss) + ",&H0080E5FF,&H000000FF,&H00101010,&H80000000,0,0,0,0,100,100,0,0,1,2.0,1.0,2,60,60,22,1\n\n"
+    out = out + "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    for i in 0:cues.len {
+        c := &cues[i]
+        ts0 := fmt_ass_ts(c.start_ms)
+        ts1 := fmt_ass_ts(c.end_ms)
+        if c.primary.len > 0 {
+            out = out + "Dialogue: 0," + ts0 + "," + ts1 + ",Primary,,0,0,0,," + ass_escape_nl(&c.primary) + "\n"
+        }
+        if c.secondary.len > 0 {
+            out = out + "Dialogue: 0," + ts0 + "," + ts1 + ",Secondary,,0,0,0,," + ass_escape_nl(&c.secondary) + "\n"
+        }
+    }
+    << out
+}
+
+pub fn format_bilingual_srt(cues &[]BilingualCue) string {
+    $out := ""
+    for i in 0:cues.len {
+        c := &cues[i]
+        $txt := c.primary + ""
+        if c.secondary.len > 0 {
+            if txt.len > 0 { txt = txt + "\n" + c.secondary } else { txt = c.secondary + "" }
+        }
+        out = out + strconv.itoa(i + 1) + "\n" + fmt_srt_ts(c.start_ms) + " --> " + fmt_srt_ts(c.end_ms) + "\n" + txt + "\n\n"
+    }
+    << out
+}
+
+pub fn format_bilingual_vtt(cues &[]BilingualCue) string {
+    $out := "WEBVTT\n\n"
+    for i in 0:cues.len {
+        c := &cues[i]
+        $txt := c.primary + ""
+        if c.secondary.len > 0 {
+            if txt.len > 0 { txt = txt + "\n" + c.secondary } else { txt = c.secondary + "" }
+        }
+        out = out + fmt_vtt_ts(c.start_ms) + " --> " + fmt_vtt_ts(c.end_ms) + "\n" + txt + "\n\n"
+    }
+    << out
+}
+
+pub fn run_sub_merge(opts &SubMergeOptions) SubMergeReport {
+    t0 := now_ns()
+    if opts.primary_path.len == 0 || opts.secondary_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum sub-merge: requires <primary.srt|vtt|ass> <secondary.srt|vtt|ass> -o <out.ass|srt|vtt>")
+    }
+    c_prim := load_subtitle_file(opts.primary_path + "") >>> (err) {
+        >> errors.new("xum sub-merge (primary): " + err.msg())
+    }
+    c_sec := load_subtitle_file(opts.secondary_path + "") >>> (err) {
+        >> errors.new("xum sub-merge (secondary): " + err.msg())
+    }
+
+    mres := merge_bilingual_cues(&c_prim, &c_sec, opts.tolerance_ms, opts.max_chars)
+    $fmt := strings.to_lower(&opts.format)
+    if fmt.len == 0 {
+        olow := strings.to_lower(&opts.output_path)
+        if strings.has_suffix(&olow, ".srt") { fmt = "srt" }
+        else if strings.has_suffix(&olow, ".vtt") { fmt = "vtt" }
+        else { fmt = "ass" }
+    }
+
+    $rendered := ""
+    if fmt == "srt" { rendered = format_bilingual_srt(&mres.cues) }
+    else if fmt == "vtt" { rendered = format_bilingual_vtt(&mres.cues) }
+    else { rendered = format_bilingual_ass(&mres.cues, opts.primary_size, opts.secondary_size) }
+
+    os.write(opts.output_path + "", rendered + "") >>>
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << SubMergeReport{
+        primary_path: opts.primary_path + "",
+        secondary_path: opts.secondary_path + "",
+        output_path: opts.output_path + "",
+        format: fmt,
+        total_cues: mres.cues.len,
+        matched_pairs: mres.matched_pairs,
+        unmatched_primary: mres.unmatched_primary,
+        unmatched_secondary: mres.unmatched_secondary,
+        wrapped_cues: mres.wrapped_cues,
+        high_cps_cues: mres.high_cps_cues,
+        output_bytes: rendered.len,
+        elapsed_ms: elapsed_ms
+    }
+}

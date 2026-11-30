@@ -1,0 +1,214 @@
+@"github.com/xulang-org/xum/metrics"
+
+#errors
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+
+// Automated Broadcast Quality Control Engine (`xum qc`).
+// Aggregates container compliance, faststart layout, HDR/CICP color metadata,
+// BS.1770-4 EBU R128 loudness & True Peak limits, dead-air silence detection,
+// and optional reference PSNR/SSIM comparison into a structured PASS/WARN/FAIL report.
+
+pub struct QcCheck {
+    pub name string
+    pub status string  // "PASS" | "WARN" | "FAIL"
+    pub detail string
+}
+
+pub struct QcReport {
+    pub path string
+    pub ref_path string
+    pub overall string // "PASS" | "WARN" | "FAIL"
+    pub format_name string
+    pub width int
+    pub height int
+    pub duration_ms int
+    pub has_audio bool
+    pub integrated_lufs f64
+    pub true_peak_dbtp f64
+    pub silence_count int
+    pub has_ref bool
+    pub psnr_avg f64
+    pub ssim_avg f64
+    pub checks []QcCheck
+    pub elapsed_ms f64
+}
+
+fn abs_qc(x f64) f64 {
+    if x < 0.0 { << 0.0 - x }
+    << x
+}
+
+fn fmt2_qc(v f64) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 { neg = "-" av = 0.0 - av }
+    sc := int(av * 100.0 + 0.5)
+    rem := sc % 100
+    $fr := strconv.itoa(rem)
+    if rem < 10 { fr = "0" + fr }
+    << neg + strconv.itoa(sc / 100) + "." + fr
+}
+
+fn escalate(cur string, next string) string {
+    if cur == "FAIL" || next == "FAIL" { << "FAIL" }
+    if cur == "WARN" || next == "WARN" { << "WARN" }
+    << "PASS"
+}
+
+fn try_loudness_qc(path string) loudness.LoudnessReport {
+    << loudness.analyze_file_loudness(path + "") >>> (err) {
+        << loudness.LoudnessReport{path: err.msg(), sample_rate: 0, channels: 0, duration_sec: 0.0,
+            integrated_lufs: -70.0, lra_lu: 0.0, sample_peak_dbfs: -120.0, true_peak_dbtp: -120.0, elapsed_ms: 0.0}
+    }
+}
+
+fn try_silence_qc(path string) loudness.SilenceReport {
+    << loudness.detect_silence_file(path + "", -45.0, 2.0) >>> (err) {
+        << loudness.SilenceReport{path: "", duration_sec: 0.0, threshold_db: -45.0, min_sec: 2.0, spans: []loudness.SilenceSpan{}, elapsed_ms: 0.0}
+    }
+}
+
+pub fn run_qc(input_path string, ref_path string, target_lufs f64, max_tp_dbtp f64, min_psnr f64) QcReport {
+    t0 := now_ns()
+    info := detect.probe_file(input_path + "") >>>
+    $checks := []QcCheck{}
+    $overall := "PASS"
+
+    // 1. Container & faststart check
+    if info.format_name == "mp4" || info.format_name == "mov" {
+        if info.is_faststart {
+            checks.push(QcCheck{name: "container_faststart", status: "PASS", detail: "moov precedes mdat (streaming-ready)"})
+        } else {
+            checks.push(QcCheck{name: "container_faststart", status: "WARN", detail: "moov is after mdat; run `xum remux` for faststart"})
+            overall = escalate(overall, "WARN")
+        }
+    } else {
+        checks.push(QcCheck{name: "container_format", status: "PASS", detail: "container=" + info.format_name})
+    }
+
+    // 2. Video stream & color metadata check
+    $w := 0
+    $h := 0
+    $has_video := false
+    $has_audio := false
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.kind == media.TRACK_VIDEO && !has_video {
+            has_video = true
+            w = s.width
+            h = s.height
+            if s.width > 0 && s.height > 0 && s.sample_count > 0 {
+                checks.push(QcCheck{name: "video_stream", status: "PASS",
+                    detail: media.codec_name(s.codec) + " " + strconv.itoa(s.width) + "x" + strconv.itoa(s.height) +
+                            " (" + strconv.itoa(s.sample_count) + " frames, " + s.color.hdr_label() + ")"})
+            } else {
+                checks.push(QcCheck{name: "video_stream", status: "FAIL", detail: "invalid video stream dimensions or 0 frames"})
+                overall = escalate(overall, "FAIL")
+            }
+            if s.color.explicit {
+                checks.push(QcCheck{name: "color_metadata", status: "PASS", detail: s.color.summary()})
+            } else {
+                checks.push(QcCheck{name: "color_metadata", status: "WARN", detail: "CICP color metadata not explicitly signaled"})
+                overall = escalate(overall, "WARN")
+            }
+        } else if s.kind == media.TRACK_AUDIO && s.samples.len > 0 {
+            has_audio = true
+        }
+    }
+
+    // 3. Audio BS.1770-4 Loudness, True Peak & Dead-Air Silence checks
+    $lufs := -70.0
+    $tp := -120.0
+    $sil_cnt := 0
+    if has_audio {
+        lrep := try_loudness_qc(input_path + "")
+        if lrep.sample_rate <= 0 {
+            checks.push(QcCheck{name: "audio_loudness", status: "WARN", detail: "could not decode audio: " + lrep.path})
+            overall = escalate(overall, "WARN")
+        } else {
+            lufs = lrep.integrated_lufs
+            tp = lrep.true_peak_dbtp
+            if target_lufs < 0.0 {
+                diff := abs_qc(lufs - target_lufs)
+                if diff <= 1.5 {
+                    checks.push(QcCheck{name: "loudness_target", status: "PASS",
+                        detail: "I=" + fmt2_qc(lufs) + " LUFS (target " + fmt2_qc(target_lufs) + " +/-1.5 LU)"})
+                } else if diff <= 3.0 {
+                    checks.push(QcCheck{name: "loudness_target", status: "WARN",
+                        detail: "I=" + fmt2_qc(lufs) + " LUFS deviates " + fmt2_qc(diff) + " LU from " + fmt2_qc(target_lufs)})
+                    overall = escalate(overall, "WARN")
+                } else {
+                    checks.push(QcCheck{name: "loudness_target", status: "FAIL",
+                        detail: "I=" + fmt2_qc(lufs) + " LUFS exceeds tolerance vs " + fmt2_qc(target_lufs) + " LUFS"})
+                    overall = escalate(overall, "FAIL")
+                }
+            } else {
+                checks.push(QcCheck{name: "audio_loudness", status: "PASS",
+                    detail: "I=" + fmt2_qc(lufs) + " LUFS, LRA=" + fmt2_qc(lrep.lra_lu) + " LU"})
+            }
+
+            if tp <= max_tp_dbtp + 0.1 {
+                checks.push(QcCheck{name: "true_peak_ceiling", status: "PASS",
+                    detail: "True Peak=" + fmt2_qc(tp) + " dBTP (limit " + fmt2_qc(max_tp_dbtp) + " dBTP)"})
+            } else {
+                checks.push(QcCheck{name: "true_peak_ceiling", status: "FAIL",
+                    detail: "True Peak=" + fmt2_qc(tp) + " dBTP exceeds " + fmt2_qc(max_tp_dbtp) + " dBTP ceiling"})
+                overall = escalate(overall, "FAIL")
+            }
+
+            srep := try_silence_qc(input_path + "")
+            sil_cnt = srep.spans.len
+            if sil_cnt == 0 {
+                checks.push(QcCheck{name: "dead_air_silence", status: "PASS", detail: "no dead-air silence >= 2.0s detected"})
+            } else {
+                checks.push(QcCheck{name: "dead_air_silence", status: "WARN",
+                    detail: strconv.itoa(sil_cnt) + " prolonged silence span(s) >= 2.0s detected"})
+                overall = escalate(overall, "WARN")
+            }
+        }
+    }
+
+    // 4. Optional full-reference PSNR / SSIM video fidelity check
+    $has_ref := false
+    $psnr_avg := 0.0
+    $ssim_avg := 0.0
+    if ref_path.len > 0 && has_video {
+        q := compare_videos(ref_path + "", input_path + "", 0, 0) >>>
+        has_ref = true
+        psnr_avg = q.psnr_avg
+        ssim_avg = q.ssim_avg
+        $thr := min_psnr
+        if thr <= 0.0 { thr = 32.0 }
+        if q.psnr_avg >= thr && q.ssim_avg >= 0.92 {
+            checks.push(QcCheck{name: "video_fidelity", status: "PASS",
+                detail: "PSNR=" + fmt2_qc(q.psnr_avg) + " dB, SSIM=" + fmt2_qc(q.ssim_avg)})
+        } else {
+            checks.push(QcCheck{name: "video_fidelity", status: "FAIL",
+                detail: "PSNR=" + fmt2_qc(q.psnr_avg) + " dB / SSIM=" + fmt2_qc(q.ssim_avg) + " below threshold"})
+            overall = escalate(overall, "FAIL")
+        }
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << QcReport{
+        path: input_path + "",
+        ref_path: ref_path + "",
+        overall: overall,
+        format_name: info.format_name + "",
+        width: w,
+        height: h,
+        duration_ms: info.duration_ms,
+        has_audio: has_audio,
+        integrated_lufs: lufs,
+        true_peak_dbtp: tp,
+        silence_count: sil_cnt,
+        has_ref: has_ref,
+        psnr_avg: psnr_avg,
+        ssim_avg: ssim_avg,
+        checks: checks,
+        elapsed_ms: elapsed_ms
+    }
+}

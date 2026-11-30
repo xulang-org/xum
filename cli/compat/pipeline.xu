@@ -1,0 +1,1021 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#errors
+#os
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+concat #"github.com/xulang-org/xum/format/concat"
+mux #"github.com/xulang-org/xum/format/mux"
+ir #"github.com/xulang-org/xum/graph/ir"
+compose #"github.com/xulang-org/xum/graph/compose"
+grid #"github.com/xulang-org/xum/graph/grid"
+mixer #"github.com/xulang-org/xum/dsp/mixer"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Generalized `-filter_complex` DAG executor + multi-stage A/V pipeline orchestrator.
+// Call hierarchy is strictly acyclic:
+//   execute_single_plan -> execute_general_fc_dag / execute_multi_stage_pipeline -> execute_leaf_plan
+
+fn is_flv_path_or_fmt(path &string, fmt &string) bool {
+    if strings.to_lower(fmt) == "flv" { << true }
+    low := strings.to_lower(path)
+    << strings.has_suffix(&low, ".flv")
+}
+
+fn remux_to_final_container(tmp_mp4 &string, out_path &string, out_fmt &string, no_video bool, no_audio bool,
+                            is_fmp4 bool, c_pri int, c_trc int, c_mat int, c_rng int) int {
+    $fmt := strings.to_lower(out_fmt)
+    if fmt.len == 0 {
+        lo := strings.to_lower(out_path)
+        if strings.has_suffix(&lo, ".flv") { fmt = "flv" }
+        else if strings.has_suffix(&lo, ".avi") { fmt = "avi" }
+        else if strings.has_suffix(&lo, ".mkv") { fmt = "mkv" }
+        else if strings.has_suffix(&lo, ".webm") { fmt = "webm" }
+        else if strings.has_suffix(&lo, ".ts") { fmt = "ts" }
+        else if strings.has_suffix(&lo, ".ogg") { fmt = "ogg" }
+    }
+    if is_fmp4 && (fmt.len == 0 || fmt == "mp4") {
+        fmt = "fmp4"
+    }
+    opts := detect.RemuxOptions{
+        input_path: tmp_mp4 + "",
+        output_path: out_path + "",
+        output_format: fmt + "",
+        no_video: no_video,
+        no_audio: no_audio,
+        no_sub: true,
+        track_id: 0,
+        start_ms: 0,
+        duration_ms: 0
+    }
+    _ := detect.remux_file_with_color(&opts, c_pri, c_trc, c_mat, c_rng) >>>
+    << 0
+}
+
+fn is_audio_filter_tok(item &string) bool {
+    $fname := ""
+    $body := ""
+    split_filter_name_body(item, $&fname, $&body)
+    << fname == "atempo" || fname == "loudnorm" || fname == "ebur128" ||
+       fname == "silencedetect" || fname == "silenceremove" || fname == "volume" ||
+       fname == "afade" || fname == "adelay" || fname == "atrim" || fname == "pan" ||
+       fname == "dynaudnorm" || fname == "afftdn" || fname == "acompressor" ||
+       fname == "highpass" || fname == "asetrate" || fname == "stereotools" ||
+       fname == "extrastereo" || fname == "aecho" || fname == "alimiter" ||
+       fname == "equalizer" || fname == "bass" || fname == "treble" ||
+       fname == "lowpass" || fname == "bandpass" || fname == "aresample" ||
+       fname == "anull" || fname == "aformat" || fname == "asetpts" ||
+       fname == "apad" || fname == "asplit" || fname == "channelmap" ||
+       fname == "amix" || fname == "amerge" || fname == "sidechaincompress" || fname == "acrossfade"
+}
+
+fn apply_filter_list_to_plan(filters &[]string, sub $&FfPlan) {
+    for i in 0:filters.len {
+        f := &filters[i]
+        if is_audio_filter_tok(f) {
+            parse_af_chain(f, sub)
+        } else {
+            parse_vf_chain(f, sub)
+        }
+    }
+}
+
+fn copy_final_encode_settings(src &FfPlan, dst $&FfPlan) {
+    dst.output_format = src.output_format + ""
+    dst.spec.output_format = src.spec.output_format + ""
+    dst.has_vcodec = src.has_vcodec
+    dst.has_acodec = src.has_acodec
+    dst.vcodec_raw = src.vcodec_raw + ""
+    dst.acodec_raw = src.acodec_raw + ""
+    dst.spec.vcodec = src.spec.vcodec + ""
+    dst.spec.acodec = src.spec.acodec + ""
+    dst.spec.copy_audio = src.spec.copy_audio
+    dst.no_video = src.no_video
+    dst.no_audio = src.no_audio
+    dst.no_sub = src.no_sub
+    dst.spec.bitrate_kbps = src.spec.bitrate_kbps
+    dst.spec.abitrate_kbps = src.spec.abitrate_kbps
+    dst.spec.quality = src.spec.quality
+    dst.spec.crf = src.spec.crf
+    dst.spec.av1_preset = src.spec.av1_preset
+    dst.spec.gop_size = src.spec.gop_size
+    dst.spec.allow_bframes = src.spec.allow_bframes
+    dst.spec.bit_depth = src.spec.bit_depth
+    dst.spec.encoder_opts = src.spec.encoder_opts + ""
+    dst.spec.backend = src.spec.backend + ""
+    dst.spec.hw_enc = src.spec.hw_enc + ""
+    dst.spec.jobs = src.spec.jobs
+    dst.spec.jobs_explicit = src.spec.jobs_explicit
+    dst.ar = src.ar
+    dst.ac = src.ac
+    dst.out_fps = src.out_fps
+    dst.is_fmp4 = src.is_fmp4
+    dst.color_primaries = src.color_primaries
+    dst.color_trc = src.color_trc
+    dst.color_matrix = src.color_matrix
+    dst.color_full_range = src.color_full_range
+    dst.max_file_size_bytes = src.max_file_size_bytes
+    dst.no_autorotate = src.no_autorotate
+    dst.eq_bands = []AudioEqBand{}
+    for i in 0:src.eq_bands.len {
+        dst.eq_bands.push(AudioEqBand{
+            kind: src.eq_bands[i].kind,
+            freq_hz: src.eq_bands[i].freq_hz,
+            gain_db: src.eq_bands[i].gain_db,
+            q: src.eq_bands[i].q
+        })
+    }
+}
+
+fn init_stage_plan(in_path &string, out_path &string, src &FfPlan, is_last bool) FfPlan {
+    $sub := default_ff_plan()
+    sub.inputs.push(FfInput{
+        path: in_path + "",
+        fmt: "",
+        ss_ms: 0,
+        t_ms: 0,
+        to_ms: 0,
+        stream_loop: 0,
+        has_stream_loop: false,
+        itsoffset_ms: 0,
+        fps: 0.0,
+        width: 0,
+        height: 0,
+        start_number: 1,
+        has_start_number: false,
+        img_loop: 0,
+        pix_fmt: "",
+        pattern_type: ""
+    })
+    sub.spec.input_path = in_path + ""
+    sub.output_path = out_path + ""
+    sub.spec.output_path = out_path + ""
+    sub.stdout_pipe = src.stdout_pipe
+    if is_last {
+        copy_final_encode_settings(src, $&sub)
+    } else {
+        sub.spec.vcodec = "h264"
+        sub.spec.quality = 0.94
+        sub.spec.allow_bframes = false
+        sub.spec.gop_size = 15
+        sub.spec.jobs = src.spec.jobs
+        sub.spec.jobs_explicit = src.spec.jobs_explicit
+        if src.no_audio || src.spec.acodec == "none" {
+            sub.no_audio = true
+            sub.spec.copy_audio = false
+            sub.spec.acodec = "none"
+        } else {
+            sub.spec.copy_audio = true
+            sub.spec.acodec = "copy"
+        }
+    }
+    << sub
+}
+
+fn has_stage_a(plan &FfPlan) bool {
+    sp := &plan.spec
+    if sp.dst_width != 0 || sp.dst_height != 0 || plan.scale_deferred ||
+       plan.scale_aspect_mode.len > 0 || plan.scale_div_by > 0 { << true }
+    if sp.has_crop || plan.crop_deferred { << true }
+    if plan.has_overlay_img || sp.overlay_path.len > 0 { << true }
+    if plan.drawtext_str.len > 0 || sp.burn_timecode { << true }
+    if sp.lut_path.len > 0 || sp.subtitle_path.len > 0 { << true }
+    if sp.flip_h || sp.flip_v || sp.rotate_deg != 0 || sp.rotate_rad > 0.0001 || sp.rotate_rad < -0.0001 { << true }
+    if sp.contrast != 1.0 || sp.saturation != 1.0 || sp.gamma != 1.0 ||
+       sp.exposure != 0.0 || sp.wb_temp != 0.0 || sp.wb_tint != 0.0 { << true }
+    if sp.blur > 0.01 || sp.sharpen > 0.001 || sp.denoise > 0.005 ||
+       sp.grain > 0.005 || sp.vignette > 0.001 { << true }
+    if sp.redact_spec.len > 0 || sp.fx_spec.len > 0 { << true }
+    if sp.reframe_mode != ir.REFRAME_NONE { << true }
+    << false
+}
+
+fn has_stage_c(plan &FfPlan) bool {
+    if plan.no_audio || plan.spec.acodec == "none" { << false }
+    << plan.is_master || plan.spec.loudnorm_lufs < 0.0 ||
+       plan.is_enhance || plan.is_spatial || plan.is_pitch ||
+       plan.has_volume || plan.afade_in_sec > 0.0 ||
+       plan.afade_out_sec > 0.0 || plan.adelay_ms > 0 ||
+       plan.highpass_hz > 0.0 || plan.lowpass_hz > 0.0 || plan.has_acompressor ||
+       plan.eq_bands.len > 0 ||
+       plan.apad_dur_sec != 0.0 || plan.apad_whole_sec > 0.0 ||
+       plan.ac == 1 || plan.ac == 2
+}
+
+pub fn needs_multi_stage(plan &FfPlan) bool {
+    m := plan.mode + ""
+    if m == "compose" || m == "grid" || m == "concat" || m == "remux" || m == "tracks" ||
+       m == "mux" || m == "tag" || m == "hls" || m == "dash" || m == "cropdetect" ||
+       m == "anomalies" || m == "loudness" || m == "silence" || m == "quality" ||
+       m == "scenes" || m == "null" || m == "sub_convert" || m == "capture" ||
+       m == "pass1" || m == "imgfx" || m == "frames" || m == "split" ||
+       m == "generate" || m == "push" || m == "spectrogram" || m == "waveform" ||
+       m == "scopes" || m == "filmstrip" || m == "visualizer" || m == "trim_silence" ||
+       m == "img_seq_in" || m == "still_loop" || m == "rawvideo_in" ||
+       m == "rawvideo_out" || m == "image2pipe_in" || m == "image2pipe_out" ||
+       m == "raw_es" || m == "acrossfade" ||
+       m == "webp" || m == "apng" || m == "dyn_expr" ||
+       plan.is_null_out {
+        << false
+    }
+    if plan.inputs.len == 0 { << false }
+
+    $cnt := 0
+    if has_stage_a(plan) { cnt += 1 }
+    if plan.is_stabilize { cnt += 1 }
+    if plan.is_reverse { cnt += 1 }
+    if plan.speed_rate > 0.0 { cnt += 1 }
+    if plan.is_fps { cnt += 1 }
+    if plan.is_animate || plan.fade_in_sec > 0.0 || plan.fade_out_sec > 0.0 { cnt += 1 }
+    if plan.is_gif { cnt += 1 }
+    if has_stage_c(plan) { cnt += 1 }
+    << cnt >= 2
+}
+
+fn copy_stage_a_fields(src &FfPlan, dst $&FfPlan) {
+    dst.scale_expr_w = src.scale_expr_w + ""
+    dst.scale_expr_h = src.scale_expr_h + ""
+    dst.scale_aspect_mode = src.scale_aspect_mode + ""
+    dst.scale_div_by = src.scale_div_by
+    dst.scale_deferred = src.scale_deferred
+    dst.crop_expr_w = src.crop_expr_w + ""
+    dst.crop_expr_h = src.crop_expr_h + ""
+    dst.crop_expr_x = src.crop_expr_x + ""
+    dst.crop_expr_y = src.crop_expr_y + ""
+    dst.crop_deferred = src.crop_deferred
+    dst.has_overlay_img = src.has_overlay_img
+    dst.overlay_expr_x = src.overlay_expr_x + ""
+    dst.overlay_expr_y = src.overlay_expr_y + ""
+    dst.drawtext_str = src.drawtext_str + ""
+    dst.drawtext_start_ms = src.drawtext_start_ms
+    dst.drawtext_end_ms = src.drawtext_end_ms
+
+    sp := &src.spec
+    dst.spec.has_crop = sp.has_crop
+    dst.spec.crop_x = sp.crop_x
+    dst.spec.crop_y = sp.crop_y
+    dst.spec.crop_w = sp.crop_w
+    dst.spec.crop_h = sp.crop_h
+    dst.spec.dst_width = sp.dst_width
+    dst.spec.dst_height = sp.dst_height
+    dst.spec.scale_filter = sp.scale_filter
+    dst.spec.reframe_mode = sp.reframe_mode
+    dst.spec.bg_blur_sigma = sp.bg_blur_sigma
+    dst.spec.hdr_mode = sp.hdr_mode
+    dst.spec.tonemap_method = sp.tonemap_method
+    dst.spec.peak_nits = sp.peak_nits
+    dst.spec.exposure = sp.exposure
+    dst.spec.contrast = sp.contrast
+    dst.spec.saturation = sp.saturation
+    dst.spec.gamma = sp.gamma
+    dst.spec.sharpen = sp.sharpen
+    dst.spec.blur = sp.blur
+    dst.spec.denoise = sp.denoise
+    dst.spec.grain = sp.grain
+    dst.spec.wb_temp = sp.wb_temp
+    dst.spec.wb_tint = sp.wb_tint
+    dst.spec.vignette = sp.vignette
+    dst.spec.lut_path = sp.lut_path + ""
+    dst.spec.rotate_deg = sp.rotate_deg
+    dst.spec.rotate_rad = sp.rotate_rad
+    dst.spec.burn_timecode = sp.burn_timecode
+    dst.spec.redact_spec = sp.redact_spec + ""
+    dst.spec.fx_spec = sp.fx_spec + ""
+    dst.spec.fx_start = sp.fx_start
+    dst.spec.fx_end = sp.fx_end
+    dst.spec.fx_fade = sp.fx_fade
+    dst.spec.flip_h = sp.flip_h
+    dst.spec.flip_v = sp.flip_v
+    dst.spec.overlay_path = sp.overlay_path + ""
+    dst.spec.overlay_x = sp.overlay_x
+    dst.spec.overlay_y = sp.overlay_y
+    dst.spec.overlay_w = sp.overlay_w
+    dst.spec.overlay_h = sp.overlay_h
+    dst.spec.overlay_opacity = sp.overlay_opacity
+    dst.spec.subtitle_path = sp.subtitle_path + ""
+    for i in 0:sp.sub_cues_start.len { dst.spec.sub_cues_start.push(sp.sub_cues_start[i]) }
+    for i in 0:sp.sub_cues_end.len { dst.spec.sub_cues_end.push(sp.sub_cues_end[i]) }
+    for i in 0:sp.sub_cues_text.len { dst.spec.sub_cues_text.push(sp.sub_cues_text[i] + "") }
+}
+
+fn needs_container_remux_for_leaf(st_name &string, out_path &string, out_fmt &string, is_fmp4 bool, has_color bool) bool {
+    if *st_name == "stage_a" || *st_name == "run" || *st_name == "gif" || *st_name == "audio_dsp" {
+        << false
+    }
+    if is_flv_path_or_fmt(out_path, out_fmt) { << true }
+    if is_fmp4 || has_color { << true }
+    f := strings.to_lower(out_fmt)
+    lo := strings.to_lower(out_path)
+    << f == "mkv" || f == "webm" || f == "ts" || f == "mpegts" || f == "avi" ||
+       strings.has_suffix(&lo, ".mkv") || strings.has_suffix(&lo, ".webm") ||
+       strings.has_suffix(&lo, ".ts") || strings.has_suffix(&lo, ".avi")
+}
+
+pub fn execute_multi_stage_pipeline(plan $&FfPlan) int {
+    $stages := []string{}
+    has_trim := plan.inputs.len > 0 && (plan.inputs[0].ss_ms > 0 || plan.inputs[0].t_ms > 0 ||
+                plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0)
+    if has_stage_a(plan) {
+        stages.push("stage_a")
+    } else if has_trim && !plan.is_gif {
+        stages.push("trim")
+    }
+    if plan.is_stabilize { stages.push("stabilize") }
+    if plan.is_reverse { stages.push("reverse") }
+    if plan.speed_rate > 0.0 { stages.push("speed") }
+    if plan.is_fps { stages.push("fps") }
+    if plan.is_animate || plan.fade_in_sec > 0.0 || plan.fade_out_sec > 0.0 { stages.push("animate") }
+    if !plan.no_audio && plan.spec.acodec != "none" {
+        if plan.is_enhance { stages.push("enhance") }
+        if plan.is_spatial { stages.push("spatial") }
+        if plan.is_pitch { stages.push("pitch") }
+        if plan.is_master || plan.spec.loudnorm_lufs < 0.0 { stages.push("master") }
+        if plan.has_volume || plan.afade_in_sec > 0.0 || plan.afade_out_sec > 0.0 || plan.adelay_ms > 0 ||
+           plan.highpass_hz > 0.0 || plan.lowpass_hz > 0.0 || plan.has_acompressor ||
+           plan.apad_dur_sec != 0.0 || plan.apad_whole_sec > 0.0 ||
+           plan.ac == 1 || plan.ac == 2 {
+            stages.push("audio_dsp")
+        }
+    }
+    if plan.is_gif { stages.push("gif") }
+
+    if stages.len == 0 {
+        << execute_leaf_plan(plan) >>>
+    }
+    if stages.len == 1 {
+        << execute_leaf_plan(plan) >>>
+    }
+
+    tmp_dir := os.mkdir_temp(platform.temp_dir(), "xum_ff_pipe_") >>>
+    $cur_in := plan.inputs[0].path + ""
+    if plan.map_video_input > 0 && plan.map_video_input < plan.inputs.len {
+        cur_in = plan.inputs[plan.map_video_input].path + ""
+    }
+
+    for si in 0:stages.len {
+        st_name := stages[si] + ""
+        is_first := (si == 0)
+        is_last := (si == stages.len - 1)
+        $st_out := ""
+        if is_last {
+            st_out = plan.output_path + ""
+        } else {
+            st_out = platform.join_path(tmp_dir + "", "pipe_stage_" + strconv.itoa(si) + ".mp4")
+        }
+
+        $remux_dst := ""
+        has_color_p := plan.color_primaries > 0 || plan.color_trc > 0 || plan.color_matrix > 0 || plan.color_full_range >= 0
+        if is_last && needs_container_remux_for_leaf(&st_name, &st_out, &plan.output_format, plan.is_fmp4, has_color_p) {
+            remux_dst = st_out + ""
+            st_out = platform.join_path(tmp_dir + "", "pipe_final_tmp.mp4")
+        }
+
+        $sub := init_stage_plan(&cur_in, &st_out, plan, is_last)
+        if is_first && plan.inputs.len > 0 {
+            sub.inputs[0].ss_ms = plan.inputs[0].ss_ms
+            sub.inputs[0].t_ms = plan.inputs[0].t_ms
+            sub.spec.trim_start_ms = plan.spec.trim_start_ms
+            sub.spec.trim_duration_ms = plan.spec.trim_duration_ms
+        }
+
+        if st_name == "stage_a" {
+            copy_stage_a_fields(plan, $&sub)
+            sub.mode = "run"
+        } else if st_name == "trim" {
+            sub.mode = "trim"
+        } else if st_name == "stabilize" {
+            sub.is_stabilize = true
+            sub.stab_smooth = plan.stab_smooth
+            sub.stab_zoom = plan.stab_zoom
+            sub.mode = "stabilize"
+        } else if st_name == "reverse" {
+            sub.is_reverse = true
+            sub.mode = "reverse"
+        } else if st_name == "speed" {
+            sub.speed_rate = plan.speed_rate
+            sub.video_speed_rate = plan.video_speed_rate
+            sub.audio_speed_rate = plan.audio_speed_rate
+            if sub.spec.acodec == "copy" { sub.spec.acodec = "aac" }
+            sub.mode = "speed"
+        } else if st_name == "fps" {
+            sub.is_fps = true
+            sub.fps_target = plan.fps_target
+            sub.fps_mode = plan.fps_mode + ""
+            sub.mode = "fps"
+        } else if st_name == "animate" {
+            sub.is_animate = true
+            sub.anim_preset = plan.anim_preset + ""
+            sub.anim_zoom = plan.anim_zoom
+            sub.fade_in_sec = plan.fade_in_sec
+            sub.fade_out_sec = plan.fade_out_sec
+            sub.mode = "animate"
+        } else if st_name == "enhance" {
+            sub.is_enhance = true
+            if sub.spec.acodec == "copy" { sub.spec.acodec = "aac" }
+            sub.mode = "enhance"
+        } else if st_name == "spatial" {
+            sub.is_spatial = true
+            if sub.spec.acodec == "copy" { sub.spec.acodec = "aac" }
+            sub.mode = "spatial"
+        } else if st_name == "pitch" {
+            sub.is_pitch = true
+            sub.pitch_semitones = plan.pitch_semitones
+            if sub.spec.acodec == "copy" { sub.spec.acodec = "aac" }
+            sub.mode = "pitch"
+        } else if st_name == "master" {
+            sub.is_master = true
+            sub.spec.loudnorm_lufs = plan.spec.loudnorm_lufs
+            if sub.spec.acodec == "copy" { sub.spec.acodec = "aac" }
+            sub.mode = "master"
+        } else if st_name == "audio_dsp" {
+            sub.is_audio_only = true
+            sub.has_volume = plan.has_volume
+            sub.volume_db = plan.volume_db
+            sub.afade_in_sec = plan.afade_in_sec
+            sub.afade_out_sec = plan.afade_out_sec
+            sub.adelay_ms = plan.adelay_ms
+            sub.highpass_hz = plan.highpass_hz
+            sub.lowpass_hz = plan.lowpass_hz
+            sub.has_acompressor = plan.has_acompressor
+            sub.apad_dur_sec = plan.apad_dur_sec
+            sub.apad_whole_sec = plan.apad_whole_sec
+            sub.ac = plan.ac
+            sub.ar = plan.ar
+            if sub.spec.acodec == "copy" { sub.spec.acodec = "aac" }
+            sub.mode = "audio_dsp"
+        } else if st_name == "gif" {
+            sub.is_gif = true
+            sub.gif_width = plan.gif_width
+            sub.gif_fps = plan.gif_fps
+            sub.mode = "gif"
+        }
+
+        if remux_dst.len > 0 {
+            if sub.spec.vcodec != "h264" && sub.spec.vcodec != "hevc" { sub.spec.vcodec = "h264" }
+            if !sub.no_audio && sub.spec.acodec != "aac" && sub.spec.acodec != "mp3" && sub.spec.acodec != "none" {
+                sub.spec.acodec = "aac"
+            }
+        }
+
+        _ := execute_leaf_plan($&sub) >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+
+        if remux_dst.len > 0 {
+            _ := remux_to_final_container(&st_out, &remux_dst, &plan.output_format, plan.no_video, plan.no_audio || plan.spec.acodec == "none",
+                                          plan.is_fmp4, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range) >>> (err) {
+                rm_all_q(tmp_dir + "")
+                >> err
+            }
+        }
+        cur_in = st_out + ""
+    }
+
+    rm_all_q(tmp_dir + "")
+    compat_log(plan, "xum --ffmpeg [pipeline]: " + strconv.itoa(stages.len) + " stages -> " + plan.output_path)
+    << 0
+}
+
+fn resolve_dag_pad_path(pad &string, plan &FfPlan, pad_names &[]string, pad_paths &[]string) string {
+    $k := pad_names.len
+    while k > 0 {
+        k -= 1
+        if pad_names[k] == *pad {
+            << pad_paths[k] + ""
+        }
+    }
+    $in_idx := 0
+    if is_input_pad_ref(pad, $&in_idx) {
+        if in_idx >= 0 && in_idx < plan.inputs.len {
+            << plan.inputs[in_idx].path + ""
+        }
+    }
+    if plan.inputs.len > 0 {
+        << plan.inputs[0].path + ""
+    }
+    << ""
+}
+
+fn is_avi_path_or_fmt(path &string, fmt &string) bool {
+    if strings.to_lower(fmt) == "avi" { << true }
+    low := strings.to_lower(path)
+    << strings.has_suffix(&low, ".avi")
+}
+
+fn needs_final_container_remux(out_path &string, out_fmt &string, is_fmp4 bool, has_color bool) bool {
+    if is_flv_path_or_fmt(out_path, out_fmt) || is_avi_path_or_fmt(out_path, out_fmt) { << true }
+    if is_fmp4 || has_color { << true }
+    f := strings.to_lower(out_fmt)
+    lo := strings.to_lower(out_path)
+    << f == "mkv" || f == "webm" || f == "ts" || f == "mpegts" || f == "ogg" ||
+       strings.has_suffix(&lo, ".mkv") || strings.has_suffix(&lo, ".webm") ||
+       strings.has_suffix(&lo, ".ts") || strings.has_suffix(&lo, ".ogg")
+}
+
+fn step_is_audio_only(st &DagExecStep, pad_audio_names &[]string) bool {
+    if st.is_merge {
+        if st.merge_op == "amix" || st.merge_op == "amerge" || st.merge_op == "sidechaincompress" {
+            << true
+        }
+        if st.merge_op == "concat" {
+            mb_low := strings.to_lower(&st.merge_body)
+            if strings.contains(&mb_low, "v=0") { << true }
+            if st.in_pads.len > 0 {
+                $all_a := true
+                for pi in 0:st.in_pads.len {
+                    p := &st.in_pads[pi]
+                    if !is_audio_pad_spec(p) && !str_in_slice(pad_audio_names, p) {
+                        all_a = false
+                        <-
+                    }
+                }
+                if all_a { << true }
+            }
+        }
+        << false
+    }
+    if st.in_pads.len > 0 {
+        p0 := &st.in_pads[0]
+        if is_audio_pad_spec(p0) || str_in_slice(pad_audio_names, p0) {
+            << true
+        }
+    }
+    << false
+}
+
+fn parse_concat_va_counts(body &string, n_out $&int, v_out $&int, a_out $&int) {
+    *n_out = 0
+    *v_out = 1
+    *a_out = 0
+    segs := split_top_level(body, 58)
+    for i in 0:segs.len {
+        kp := split_top_level(&segs[i], 61)
+        if kp.len == 2 {
+            k := strings.to_lower(&kp[0])
+            if k == "n" { *n_out = atoi_or(&kp[1], 0) }
+            else if k == "v" { *v_out = atoi_or(&kp[1], 1) }
+            else if k == "a" { *a_out = atoi_or(&kp[1], 0) }
+        }
+    }
+}
+
+fn prepare_concat_inputs(in_paths &[]string, merge_body &string, plan &FfPlan, tmp_dir &string, tag string) []string {
+    $n_seg := 0
+    $v_cnt := 1
+    $a_cnt := 0
+    parse_concat_va_counts(merge_body, $&n_seg, $&v_cnt, $&a_cnt)
+
+    $seg_paths := []string{}
+    if v_cnt >= 1 && a_cnt >= 1 && n_seg > 0 && in_paths.len == 2 * n_seg {
+        for s in 0:n_seg {
+            vp := in_paths[2 * s] + ""
+            ap := in_paths[2 * s + 1] + ""
+            if vp == ap {
+                seg_paths.push(vp)
+            } else {
+                seg_out := platform.join_path(tmp_dir + "", "cat_seg_" + tag + "_" + strconv.itoa(s) + ".mp4")
+                $mo := mux.default_mux_options()
+                mo.video_path = vp
+                mo.audio_path = ap
+                mo.output_path = seg_out + ""
+                mo.shortest = true
+                _ := mux.run_mux(&mo) >>>
+                seg_paths.push(seg_out)
+            }
+        }
+    } else {
+        for i in 0:in_paths.len { seg_paths.push(in_paths[i] + "") }
+    }
+
+    if v_cnt > 0 && a_cnt == 0 {
+        for k in 0:seg_paths.len {
+            info := detect.probe_file(seg_paths[k] + "") >>>
+            $has_a := false
+            for si in 0:info.streams.len {
+                if info.streams[si].kind == media.TRACK_AUDIO && info.streams[si].samples.len > 0 {
+                    has_a = true
+                    <-
+                }
+            }
+            if has_a {
+                vo := platform.join_path(tmp_dir + "", "cat_vo_" + tag + "_" + strconv.itoa(k) + ".mp4")
+                ro := detect.RemuxOptions{
+                    input_path: seg_paths[k] + "",
+                    output_path: vo + "",
+                    output_format: "mp4",
+                    no_video: false,
+                    no_audio: true,
+                    no_sub: true,
+                    track_id: 0,
+                    start_ms: 0,
+                    duration_ms: 0
+                }
+                _ := detect.remux_file(&ro) >>>
+                seg_paths[k] = vo + ""
+            }
+        }
+    } else if v_cnt == 0 && a_cnt > 0 {
+        for k in 0:seg_paths.len {
+            info := detect.probe_file(seg_paths[k] + "") >>>
+            $has_v := false
+            $has_a := false
+            $is_aac := false
+            for si in 0:info.streams.len {
+                st := &info.streams[si]
+                if st.kind == media.TRACK_VIDEO && st.samples.len > 0 { has_v = true }
+                if st.kind == media.TRACK_AUDIO && st.samples.len > 0 {
+                    has_a = true
+                    if st.codec == media.CODEC_AAC { is_aac = true }
+                }
+            }
+            is_mp4 := (info.format_name == "mp4" || info.format_name == "mov")
+            if !has_v && has_a && is_aac && is_mp4 {
+                // Already pure audio-only AAC MP4/M4A
+            } else if has_v && has_a && is_aac && is_mp4 {
+                ao := platform.join_path(tmp_dir + "", "cat_ao_" + tag + "_" + strconv.itoa(k) + ".m4a")
+                ro := detect.RemuxOptions{
+                    input_path: seg_paths[k] + "",
+                    output_path: ao + "",
+                    output_format: "mp4",
+                    no_video: true,
+                    no_audio: false,
+                    no_sub: true,
+                    track_id: 0,
+                    start_ms: 0,
+                    duration_ms: 0
+                }
+                _ := detect.remux_file(&ro) >>>
+                seg_paths[k] = ao + ""
+            } else {
+                ao := platform.join_path(tmp_dir + "", "cat_ao_" + tag + "_" + strconv.itoa(k) + ".m4a")
+                $asub := init_stage_plan(&seg_paths[k], &ao, plan, false)
+                asub.no_video = true
+                asub.is_audio_only = true
+                asub.has_vcodec = false
+                asub.spec.vcodec = ""
+                asub.spec.acodec = "aac"
+                asub.spec.copy_audio = true
+                asub.mode = "audio_dsp"
+                _ := execute_leaf_plan($&asub) >>>
+                seg_paths[k] = ao + ""
+            }
+        }
+    }
+    << seg_paths
+}
+
+fn run_dag_merge_step(step &DagExecStep, in_paths &[]string, out_path &string, plan &FfPlan, is_last bool, tmp_dir &string, tag string) int {
+    op := step.merge_op + ""
+    $merge_spec := op + ""
+    if step.merge_body.len > 0 { merge_spec = op + "=" + step.merge_body }
+    $mp := default_ff_plan()
+    parse_filter_complex(&merge_spec, $&mp)
+
+    $eff_out := out_path + ""
+    $post_dst := ""
+    has_color_p := plan.color_primaries > 0 || plan.color_trc > 0 || plan.color_matrix > 0 || plan.color_full_range >= 0
+    if is_last && needs_final_container_remux(out_path, &plan.output_format, plan.is_fmp4, has_color_p) {
+        post_dst = out_path + ""
+        eff_out = platform.join_path(tmp_dir + "", "dag_merge_" + tag + ".mp4")
+    }
+
+    if op == "overlay" && in_paths.len >= 2 && has_image_ext(&in_paths[1]) {
+        $sub := init_stage_plan(&in_paths[0], &eff_out, plan, is_last)
+        sub.inputs.push(FfInput{
+            path: in_paths[1] + "",
+            fmt: "",
+            ss_ms: 0,
+            t_ms: 0,
+            to_ms: 0,
+            stream_loop: 0,
+            has_stream_loop: false,
+            itsoffset_ms: 0,
+            fps: 0.0,
+            width: 0,
+            height: 0,
+            start_number: 1,
+            has_start_number: false,
+            img_loop: 0,
+            pix_fmt: "",
+            pattern_type: ""
+        })
+        parse_filter_complex(&merge_spec, $&sub)
+        sub.mode = "run"
+        _ := execute_leaf_plan($&sub) >>>
+    } else if op == "xstack" || ((op == "hstack" || op == "vstack") && in_paths.len > 2) {
+        $go := grid.default_grid_options()
+        for i in 0:in_paths.len { go.inputs.push(in_paths[i] + "") }
+        go.output_path = eff_out + ""
+        if op == "hstack" { go.cols = in_paths.len }
+        else if op == "vstack" { go.cols = 1 }
+        if is_last {
+            if plan.spec.dst_width > 0 { go.width = plan.spec.dst_width }
+            if plan.spec.dst_height > 0 { go.height = plan.spec.dst_height }
+            if plan.spec.vcodec == "hevc" || plan.spec.vcodec == "h264" || plan.spec.vcodec == "prores" {
+                go.vcodec = plan.spec.vcodec + ""
+            }
+            go.copy_audio = plan.spec.copy_audio && !plan.no_audio
+        } else {
+            go.vcodec = "h264"
+            go.copy_audio = !plan.no_audio
+        }
+        if post_dst.len > 0 && go.vcodec != "h264" && go.vcodec != "hevc" { go.vcodec = "h264" }
+        _ := grid.run_grid(&go) >>>
+    } else if op == "concat" {
+        cat_paths := prepare_concat_inputs(in_paths, &step.merge_body, plan, tmp_dir, tag + "") >>>
+        _ := concat.concat_files(&cat_paths, eff_out + "") >>>
+    } else if op == "amix" || op == "amerge" || op == "sidechaincompress" {
+        if in_paths.len < 2 {
+            >> errors.new("xum --ffmpeg [dag]: audio merge requires >= 2 inputs")
+        }
+        $cur_mix := in_paths[0] + ""
+        for mi in 1:in_paths.len {
+            mix_last := (mi == in_paths.len - 1)
+            $mix_out := eff_out + ""
+            if !mix_last {
+                mix_out = platform.join_path(tmp_dir + "", "dag_amix_" + tag + "_" + strconv.itoa(mi) + ".mp4")
+            }
+            $mo := mixer.default_mix_options()
+            mo.main_path = cur_mix + ""
+            mo.bgm_path = in_paths[mi] + ""
+            mo.output_path = mix_out + ""
+            if op == "sidechaincompress" { mo.duck_db = -12.0 } else { mo.duck_db = 0.0 }
+            mo.bgm_gain_db = 0.0
+            mo.fade_in_sec = 0.0
+            mo.fade_out_sec = 0.0
+            mo.loop_bgm = false
+            if mix_last && is_last {
+                if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" {
+                    mo.acodec = plan.spec.acodec + ""
+                }
+                if plan.spec.abitrate_kbps > 0 { mo.abitrate_kbps = plan.spec.abitrate_kbps }
+                if plan.spec.loudnorm_lufs < 0.0 { mo.loudnorm_lufs = plan.spec.loudnorm_lufs }
+            }
+            _ := mixer.run_mix(&mo) >>>
+            cur_mix = mix_out + ""
+        }
+    } else {
+        if in_paths.len < 2 {
+            >> errors.new("xum --ffmpeg [dag]: merge '" + op + "' requires >= 2 inputs")
+        }
+        $co := compose.default_compose_options()
+        co.input_a = in_paths[0] + ""
+        co.input_b = in_paths[1] + ""
+        co.output_path = eff_out + ""
+        $cmode := op + ""
+        if op == "overlay" || op == "pip" { cmode = "pip" }
+        else if op == "xfade" && mp.compose_mode == "wipe" { cmode = "wipe" }
+        else if op == "chromakey" || op == "colorkey" { cmode = "chromakey" }
+        co.mode = cmode + ""
+        co.trans_sec = mp.trans_sec
+        co.key_color = mp.key_color + ""
+        co.key_similarity = mp.key_sim
+        co.key_smoothness = mp.key_smooth
+        if is_last {
+            if plan.spec.vcodec == "hevc" || plan.spec.vcodec == "h264" || plan.spec.vcodec == "prores" {
+                co.vcodec = plan.spec.vcodec + ""
+            }
+            if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "none" {
+                co.acodec = plan.spec.acodec + ""
+            }
+            if plan.no_audio { co.acodec = "none" }
+            if plan.spec.bitrate_kbps > 0 { co.bitrate_kbps = plan.spec.bitrate_kbps }
+        } else {
+            co.vcodec = "h264"
+            if plan.no_audio || plan.spec.acodec == "none" { co.acodec = "none" } else { co.acodec = "aac" }
+        }
+        if post_dst.len > 0 {
+            if co.vcodec != "h264" && co.vcodec != "hevc" { co.vcodec = "h264" }
+            if co.acodec != "aac" && co.acodec != "none" { co.acodec = "aac" }
+        }
+        _ := compose.run_compose(&co) >>>
+    }
+
+    if post_dst.len > 0 {
+        _ := remux_to_final_container(&eff_out, &post_dst, &plan.output_format, plan.no_video, plan.no_audio || plan.spec.acodec == "none",
+                                      plan.is_fmp4, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range) >>>
+    }
+    << 0
+}
+
+fn execute_fc_steps_to_file(steps &[]DagExecStep, plan &FfPlan, final_out &string, allow_final_post bool, tmp_dir &string, tag string) int {
+    $pad_names := []string{}
+    $pad_paths := []string{}
+    $pad_audio_names := []string{}
+
+    for si in 0:steps.len {
+        st := &steps[si]
+        is_last := (si == steps.len - 1)
+        step_audio := step_is_audio_only(st, &pad_audio_names)
+        $step_ext := ".mp4"
+        if step_audio { step_ext = ".m4a" }
+
+        $step_out := ""
+        if is_last {
+            step_out = *final_out + ""
+        } else {
+            step_out = platform.join_path(tmp_dir + "", "dag_step_" + tag + "_" + strconv.itoa(si) + step_ext)
+        }
+
+        $in_paths := []string{}
+        for pi in 0:st.in_pads.len {
+            in_paths.push(resolve_dag_pad_path(&st.in_pads[pi], plan, &pad_names, &pad_paths))
+        }
+        if in_paths.len == 0 && plan.inputs.len > 0 {
+            in_paths.push(plan.inputs[0].path + "")
+        }
+
+        if st.is_merge {
+            if st.filters.len > 0 && in_paths.len >= 1 {
+                pre_out := platform.join_path(tmp_dir + "", "dag_pre_" + tag + "_" + strconv.itoa(si) + step_ext)
+                $pre_sub := init_stage_plan(&in_paths[0], &pre_out, plan, false)
+                if step_audio {
+                    pre_sub.no_video = true
+                    pre_sub.is_audio_only = true
+                    pre_sub.has_vcodec = false
+                    pre_sub.spec.vcodec = ""
+                    pre_sub.spec.acodec = "aac"
+                }
+                apply_filter_list_to_plan(&st.filters, $&pre_sub)
+                pre_sub.mode = resolve_compat_mode(&pre_sub)
+                if needs_multi_stage(&pre_sub) {
+                    _ := execute_multi_stage_pipeline($&pre_sub) >>>
+                } else {
+                    _ := execute_leaf_plan($&pre_sub) >>>
+                }
+                in_paths[0] = pre_out + ""
+            }
+            _ := run_dag_merge_step(st, &in_paths, &step_out, plan, is_last && allow_final_post, tmp_dir, tag + "_" + strconv.itoa(si)) >>>
+        } else {
+            $sub := init_stage_plan(&in_paths[0], &step_out, plan, is_last && allow_final_post)
+            if st.in_pads.len > 0 {
+                $in_idx := 0
+                if is_input_pad_ref(&st.in_pads[0], $&in_idx) {
+                    if in_idx >= 0 && in_idx < plan.inputs.len {
+                        sub.inputs[0].ss_ms = plan.inputs[in_idx].ss_ms
+                        sub.inputs[0].t_ms = plan.inputs[in_idx].t_ms
+                        sub.spec.trim_start_ms = plan.inputs[in_idx].ss_ms
+                        sub.spec.trim_duration_ms = plan.inputs[in_idx].t_ms
+                    }
+                    if sub.spec.trim_start_ms == 0 && plan.spec.trim_start_ms > 0 {
+                        sub.spec.trim_start_ms = plan.spec.trim_start_ms
+                        sub.inputs[0].ss_ms = plan.spec.trim_start_ms
+                    }
+                    if sub.spec.trim_duration_ms == 0 && plan.spec.trim_duration_ms > 0 {
+                        sub.spec.trim_duration_ms = plan.spec.trim_duration_ms
+                        sub.inputs[0].t_ms = plan.spec.trim_duration_ms
+                    }
+                }
+            }
+            if step_audio {
+                sub.no_video = true
+                sub.is_audio_only = true
+                sub.has_vcodec = false
+                sub.spec.vcodec = ""
+                if sub.spec.acodec == "copy" || sub.spec.acodec == "none" || sub.spec.acodec.len == 0 {
+                    sub.spec.acodec = "aac"
+                }
+                if !allow_final_post {
+                    sub.output_format = ""
+                    sub.spec.output_format = ""
+                }
+            } else if !allow_final_post {
+                sub.no_audio = true
+                sub.spec.copy_audio = false
+                sub.spec.acodec = "none"
+                sub.output_format = ""
+                sub.spec.output_format = ""
+            }
+            if is_last && allow_final_post {
+                for k in 0:plan.vf_raw.len { parse_vf_chain(&plan.vf_raw[k], $&sub) }
+                for k in 0:plan.af_raw.len { parse_af_chain(&plan.af_raw[k], $&sub) }
+            }
+            apply_filter_list_to_plan(&st.filters, $&sub)
+            sub.mode = resolve_compat_mode(&sub)
+            if needs_multi_stage(&sub) {
+                _ := execute_multi_stage_pipeline($&sub) >>>
+            } else {
+                _ := execute_leaf_plan($&sub) >>>
+            }
+        }
+
+        pad_names.push(st.out_pad + "")
+        pad_paths.push(step_out + "")
+        if step_audio { pad_audio_names.push(st.out_pad + "") }
+    }
+    << 0
+}
+
+pub fn execute_general_fc_dag(plan $&FfPlan) int {
+    mapped_pads := collect_mapped_fc_pads(&plan.fc_raw, &plan.maps)
+    tmp_dir := os.mkdir_temp(platform.temp_dir(), "xum_ff_dag_") >>>
+
+    if mapped_pads.len <= 1 {
+        $target := ""
+        if mapped_pads.len == 1 { target = mapped_pads[0] + "" }
+        steps := build_fc_exec_plan(&plan.fc_raw, &target)
+        if steps.len == 0 {
+            rm_all_q(tmp_dir + "")
+            >> errors.new("xum --ffmpeg [dag]: empty or unresolvable filter_complex DAG")
+        }
+        _ := execute_fc_steps_to_file(&steps, plan, &plan.output_path, true, &tmp_dir, "s") >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+        rm_all_q(tmp_dir + "")
+        compat_log(plan, "xum --ffmpeg [dag]: " + strconv.itoa(steps.len) + " steps -> " + plan.output_path)
+        << 0
+    }
+
+    // Dual/multi-pad `-map [v] -map [a]` execution: evaluate each mapped pad independently, then mux!
+    $branch_outs := []string{}
+    $total_steps := 0
+    for mi in 0:mapped_pads.len {
+        target := mapped_pads[mi] + ""
+        steps := build_fc_exec_plan(&plan.fc_raw, &target)
+        if steps.len == 0 {
+            rm_all_q(tmp_dir + "")
+            >> errors.new("xum --ffmpeg [dag]: unresolvable mapped pad [" + target + "]")
+        }
+        total_steps += steps.len
+        last_idx := steps.len - 1
+        last_step := &steps[last_idx]
+        $dummy_a := []string{}
+        is_a := step_is_audio_only(last_step, &dummy_a)
+        $ext := ".mp4"
+        if is_a { ext = ".m4a" }
+        branch_out := platform.join_path(tmp_dir + "", "dag_branch_" + strconv.itoa(mi) + ext)
+        _ := execute_fc_steps_to_file(&steps, plan, &branch_out, false, &tmp_dir, "b" + strconv.itoa(mi)) >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+        branch_outs.push(branch_out)
+    }
+
+    $v_tmp := ""
+    $a_tmp := ""
+    for bi in 0:branch_outs.len {
+        binfo := detect.probe_file(branch_outs[bi] + "") >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+        $has_v := false
+        $has_a := false
+        for si in 0:binfo.streams.len {
+            if binfo.streams[si].kind == media.TRACK_VIDEO && binfo.streams[si].samples.len > 0 { has_v = true }
+            if binfo.streams[si].kind == media.TRACK_AUDIO && binfo.streams[si].samples.len > 0 { has_a = true }
+        }
+        if has_v && v_tmp.len == 0 { v_tmp = branch_outs[bi] + "" }
+        else if has_a && a_tmp.len == 0 { a_tmp = branch_outs[bi] + "" }
+    }
+
+    has_color_p := plan.color_primaries > 0 || plan.color_trc > 0 || plan.color_matrix > 0 || plan.color_full_range >= 0
+    need_post := needs_final_container_remux(&plan.output_path, &plan.output_format, plan.is_fmp4, has_color_p)
+
+    if v_tmp.len > 0 && a_tmp.len > 0 {
+        $mux_dst := plan.output_path + ""
+        if need_post {
+            mux_dst = platform.join_path(tmp_dir + "", "dag_mux_final.mp4")
+        }
+        $mo := mux.default_mux_options()
+        mo.video_path = v_tmp + ""
+        mo.audio_path = a_tmp + ""
+        mo.output_path = mux_dst + ""
+        mo.shortest = plan.shortest
+        if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" { mo.acodec = plan.spec.acodec + "" }
+        _ := mux.run_mux(&mo) >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+        if need_post {
+            _ := remux_to_final_container(&mux_dst, &plan.output_path, &plan.output_format, plan.no_video, plan.no_audio || plan.spec.acodec == "none",
+                                          plan.is_fmp4, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range) >>> (err) {
+                rm_all_q(tmp_dir + "")
+                >> err
+            }
+        }
+    } else if v_tmp.len > 0 {
+        _ := remux_to_final_container(&v_tmp, &plan.output_path, &plan.output_format, false, true,
+                                      plan.is_fmp4, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range) >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+    } else if a_tmp.len > 0 {
+        _ := remux_to_final_container(&a_tmp, &plan.output_path, &plan.output_format, true, false,
+                                      plan.is_fmp4, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range) >>> (err) {
+            rm_all_q(tmp_dir + "")
+            >> err
+        }
+    } else {
+        rm_all_q(tmp_dir + "")
+        >> errors.new("xum --ffmpeg [dag]: multi-pad DAG produced no usable streams")
+    }
+
+    rm_all_q(tmp_dir + "")
+    compat_log(plan, "xum --ffmpeg [dag:" + strconv.itoa(mapped_pads.len) + "-pad]: " + strconv.itoa(total_steps) + " steps -> " + plan.output_path)
+    << 0
+}

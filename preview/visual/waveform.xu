@@ -1,0 +1,203 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#image
+imgcol #image/color
+#image/png
+#math
+#os
+#strconv
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Pure-Xu Broadcast Audio Stereo Waveform + BS.1770-4 Loudness Visualizer (`xum waveform`).
+// Replaces FFmpeg's slow & stark `showwavespic` with a high-DPI dark-slate broadcast studio
+// dual-channel Peak + RMS envelope PNG with dB gridlines and time ticks.
+
+pub struct WaveformReport {
+    pub input_path string
+    pub output_path string
+    pub width int
+    pub height int
+    pub duration_sec f64
+    pub integrated_lufs f64
+    pub true_peak_dbtp f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+fn clamp_i(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn abs_wf(x f64) f64 {
+    if x < 0.0 { << 0.0 - x }
+    << x
+}
+
+pub fn generate_waveform_png(input_path string, out_png string, width int, height int) WaveformReport {
+    t0 := now_ns()
+    $w := width
+    $h := height
+    if w <= 0 { w = 1280 }
+    if h <= 0 { h = 360 }
+    if w < 120 { w = 120 }
+    if h < 80 { h = 80 }
+
+    da := loudness.decode_file_audio_f32(input_path + "") >>>
+    ch := da.channels
+    sr := da.sample_rate
+    if ch <= 0 || sr <= 0 { >> errors.new("xum waveform: invalid audio stream") }
+    n_frames := da.pcm.len / ch
+    if n_frames == 0 { >> errors.new("xum waveform: decoded 0 audio frames") }
+
+    // Measure exact BS.1770-4 loudness simultaneously
+    $meter := loudness.new_r128_meter(sr, ch)
+    meter.feed_f32_slice(&da.pcm, n_frames)
+    lrep := meter.finalize(input_path + "", 0.0)
+
+    $img := image.new_rgba8(image.rect(0, 0, w, h))
+    // Deep studio slate gradient background (#090E1A -> #0F172A)
+    for y in 0:h {
+        t := (y * 12) / h
+        bg := imgcol.rgba8(9 + t / 2, 14 + t, 26 + t * 2, 255)
+        for x in 0:w { img.set_rgba(x, y, bg) }
+    }
+
+    pad_x := 20
+    pad_y := 18
+    $plot_w := w - pad_x * 2
+    if plot_w < 16 { plot_w = 16 }
+    plot_h := h - pad_y * 2
+    mid_l := pad_y + plot_h / 4
+    mid_r := pad_y + (plot_h * 3) / 4
+    half_amp := (plot_h / 4) - 8
+    sep_y := pad_y + plot_h / 2
+
+    // Subtle horizontal gridlines (centerlines, -6dB, separator)
+    grid_c := imgcol.rgba8(30, 41, 59, 255)
+    axis_c := imgcol.rgba8(51, 65, 85, 255)
+    for x in pad_x:(w - pad_x) {
+        img.set_rgba(x, sep_y, axis_c)
+        img.set_rgba(x, mid_l, grid_c)
+        img.set_rgba(x, mid_r, grid_c)
+        q := half_amp / 2
+        if mid_l - q >= pad_y { img.set_rgba(x, mid_l - q, grid_c) }
+        if mid_l + q < sep_y { img.set_rgba(x, mid_l + q, grid_c) }
+        if mid_r - q > sep_y { img.set_rgba(x, mid_r - q, grid_c) }
+        if mid_r + q < h - pad_y { img.set_rgba(x, mid_r + q, grid_c) }
+    }
+
+    // Vertical 1-second time grid ticks
+    dur_sec := f64(n_frames) / f64(sr)
+    if dur_sec > 0.5 {
+        $sec_step := 1
+        if dur_sec > 30.0 { sec_step = 5 }
+        if dur_sec > 120.0 { sec_step = 15 }
+        $s_cur := sec_step
+        while f64(s_cur) < dur_sec {
+            tx := pad_x + int((f64(s_cur) / dur_sec) * f64(plot_w))
+            if tx > pad_x && tx < w - pad_x {
+                for y in pad_y:(h - pad_y) {
+                    if (y & 3) == 0 { img.set_rgba(tx, y, grid_c) }
+                }
+            }
+            s_cur += sec_step
+        }
+    }
+
+    // Compute per-column Peak & RMS for Left (ch 0) and Right (ch 1 or ch 0 if mono)
+    for col in 0:plot_w {
+        f0 := (col * n_frames) / plot_w
+        $f1 := ((col + 1) * n_frames) / plot_w
+        if f1 <= f0 { f1 = f0 + 1 }
+        if f1 > n_frames { f1 = n_frames }
+        cnt := f1 - f0
+
+        $pk_l := 0.0
+        $pk_r := 0.0
+        $sq_l := 0.0
+        $sq_r := 0.0
+        for fi in f0:f1 {
+            lv := abs_wf(f64(da.pcm[fi * ch]))
+            $rv := lv
+            if ch >= 2 { rv = abs_wf(f64(da.pcm[fi * ch + 1])) }
+            if lv > pk_l { pk_l = lv }
+            if rv > pk_r { pk_r = rv }
+            sq_l = sq_l + lv * lv
+            sq_r = sq_r + rv * rv
+        }
+        $rms_l := math.sqrt(sq_l / f64(cnt))
+        $rms_r := math.sqrt(sq_r / f64(cnt))
+        if pk_l > 1.0 { pk_l = 1.0 }
+        if pk_r > 1.0 { pk_r = 1.0 }
+        if rms_l > 1.0 { rms_l = 1.0 }
+        if rms_r > 1.0 { rms_r = 1.0 }
+
+        x := pad_x + col
+        // Left channel (Cyan #06B6D4 outer peak + Bright Sky #38BDF8 RMS core)
+        h_pk_l := int(pk_l * f64(half_amp) + 0.5)
+        h_rm_l := int(rms_l * f64(half_amp) + 0.5)
+        y_l0 := clamp_i(mid_l - h_pk_l, pad_y, sep_y - 1)
+        y_l1 := clamp_i(mid_l + h_pk_l, pad_y, sep_y - 1)
+        for y in y_l0:(y_l1 + 1) {
+            dist := y - mid_l
+            $ad := dist
+            if ad < 0 { ad = 0 - ad }
+            if ad <= h_rm_l {
+                img.set_rgba_u8(x, y, u8(56), u8(189), u8(248), u8(255))
+            } else {
+                img.set_rgba_u8(x, y, u8(14), u8(116), u8(144), u8(255))
+            }
+        }
+
+        // Right channel (Emerald #10B981 outer peak + Mint #34D399 RMS core)
+        h_pk_r := int(pk_r * f64(half_amp) + 0.5)
+        h_rm_r := int(rms_r * f64(half_amp) + 0.5)
+        y_r0 := clamp_i(mid_r - h_pk_r, sep_y + 1, h - pad_y - 1)
+        y_r1 := clamp_i(mid_r + h_pk_r, sep_y + 1, h - pad_y - 1)
+        for y in y_r0:(y_r1 + 1) {
+            dist := y - mid_r
+            $ad := dist
+            if ad < 0 { ad = 0 - ad }
+            if ad <= h_rm_r {
+                img.set_rgba_u8(x, y, u8(52), u8(211), u8(153), u8(255))
+            } else {
+                img.set_rgba_u8(x, y, u8(4), u8(120), u8(87), u8(255))
+            }
+        }
+    }
+
+    // Crisp outer studio border
+    bdr := imgcol.rgba8(51, 65, 85, 255)
+    for x in pad_x:(w - pad_x) {
+        img.set_rgba(x, pad_y, bdr)
+        img.set_rgba(x, h - pad_y - 1, bdr)
+    }
+    for y in pad_y:(h - pad_y) {
+        img.set_rgba(pad_x, y, bdr)
+        img.set_rgba(w - pad_x - 1, y, bdr)
+    }
+
+    $out_bytes := hw.portable_img_save_rgba8(out_png + "", &img.pix, img.rect.dx(), img.rect.dy())
+    if out_bytes <= 0 {
+        encoded := png.encode_rgba8_string(&img) >>>
+        os.write(out_png + "", encoded + "") >>>
+        out_bytes = encoded.len
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << WaveformReport{
+        input_path: input_path + "",
+        output_path: out_png + "",
+        width: w,
+        height: h,
+        duration_sec: dur_sec,
+        integrated_lufs: lrep.integrated_lufs,
+        true_peak_dbtp: lrep.true_peak_dbtp,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

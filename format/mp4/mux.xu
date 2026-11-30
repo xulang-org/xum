@@ -1,0 +1,1586 @@
+@"github.com/xulang-org/xum/format/mp4"
+
+#errors
+#os
+#os/mmap
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+
+// 100% Pure Xu Zero-Copy Faststart MP4 Muxer.
+// Always writes `ftyp -> moov -> mdat` (faststart) with 64-bit co64 chunk
+// offsets so files >4 GiB work cleanly without circular header sizing.
+// Media payload bytes are streamed directly from the input #os/mmap via
+// write_to_file with adjacent-span coalescing (zero heap payload copies!).
+
+struct ByteWriter {
+    buf []u8
+}
+
+fn new_writer(cap int) ByteWriter {
+    $b := []u8{}
+    b.reserve(cap)
+    << ByteWriter{buf: b}
+}
+
+fn (w $&ByteWriter) put_u8(v int) {
+    w.buf.push(u8(v & 255))
+}
+
+fn (w $&ByteWriter) put_u16(v int) {
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+
+fn (w $&ByteWriter) put_u24(v int) {
+    w.buf.push(u8((v >> 16) & 255))
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+
+fn (w $&ByteWriter) put_u32(v int) {
+    w.buf.push(u8((v >> 24) & 255))
+    w.buf.push(u8((v >> 16) & 255))
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+
+fn (w $&ByteWriter) put_u64(v int) {
+    w.put_u32((v >> 32) & 0xffffffff)
+    w.put_u32(v & 0xffffffff)
+}
+
+fn (w $&ByteWriter) put_fourcc(s string) {
+    for i in 0:4 {
+        if i < s.len { w.buf.push(u8(s[i] & 255)) } else { w.buf.push(u8(32)) }
+    }
+}
+
+fn (w $&ByteWriter) put_bytes(src &[]u8) {
+    for i in 0:src.len { w.buf.push(src[i]) }
+}
+
+fn (w $&ByteWriter) put_zeros(n int) {
+    for i in 0:n { w.buf.push(u8(0)) }
+}
+
+fn wrap_box(kind string, body &[]u8) []u8 {
+    total := body.len + 8
+    $out := []u8{}
+    out.reserve(total)
+    out.push(u8((total >> 24) & 255))
+    out.push(u8((total >> 16) & 255))
+    out.push(u8((total >> 8) & 255))
+    out.push(u8(total & 255))
+    for i in 0:4 {
+        if i < kind.len { out.push(u8(kind[i] & 255)) } else { out.push(u8(32)) }
+    }
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn wrap_fullbox(kind string, ver int, flags int, body &[]u8) []u8 {
+    total := body.len + 12
+    $out := []u8{}
+    out.reserve(total)
+    out.push(u8((total >> 24) & 255))
+    out.push(u8((total >> 16) & 255))
+    out.push(u8((total >> 8) & 255))
+    out.push(u8(total & 255))
+    for i in 0:4 {
+        if i < kind.len { out.push(u8(kind[i] & 255)) } else { out.push(u8(32)) }
+    }
+    out.push(u8(ver & 255))
+    out.push(u8((flags >> 16) & 255))
+    out.push(u8((flags >> 8) & 255))
+    out.push(u8(flags & 255))
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn encode_iso639(lang &string) int {
+    if lang.len != 3 { << 0x55c4 } // "und"
+    c0 := (lang[0] & 255) - 0x60
+    c1 := (lang[1] & 255) - 0x60
+    c2 := (lang[2] & 255) - 0x60
+    if c0 < 1 || c0 > 26 || c1 < 1 || c1 > 26 || c2 < 1 || c2 > 26 { << 0x55c4 }
+    << (c0 << 10) | (c1 << 5) | c2
+}
+
+fn build_esds_box_full(asc &[]u8, oti int, stream_type int) []u8 {
+    $d5 := []u8{}
+    if asc.len > 0 {
+        d5.reserve(2 + asc.len)
+        d5.push(u8(5))
+        d5.push(u8(asc.len))
+        for i in 0:asc.len { d5.push(asc[i]) }
+    }
+
+    $d4 := new_writer(2 + 13 + d5.len)
+    d4.put_u8(4)
+    d4.put_u8(13 + d5.len)
+    d4.put_u8(oti) // 0x40=MPEG-4 audio, 0x6B=MPEG-1 MP3, 0x61=MPEG-2 Main video
+    d4.put_u8(stream_type) // 0x15=AudioStream, 0x11=VisualStream
+    d4.put_u24(0)   // bufferSizeDB
+    d4.put_u32(192000)
+    d4.put_u32(128000)
+    if d5.len > 0 { d4.put_bytes(&d5) }
+
+    $d6 := new_writer(3)
+    d6.put_u8(6)
+    d6.put_u8(1)
+    d6.put_u8(2)
+
+    $d3 := new_writer(5 + d4.buf.len + d6.buf.len)
+    d3.put_u8(3)
+    d3.put_u8(3 + d4.buf.len + d6.buf.len)
+    d3.put_u16(1) // ES_ID
+    d3.put_u8(0)  // flags
+    d3.put_bytes(&d4.buf)
+    d3.put_bytes(&d6.buf)
+
+    << wrap_fullbox("esds", 0, 0, &d3.buf)
+}
+
+fn build_esds_box_oti(asc &[]u8, oti int) []u8 {
+    << build_esds_box_full(asc, oti, 0x15)
+}
+
+fn build_esds_box(asc &[]u8) []u8 {
+    << build_esds_box_full(asc, 0x40, 0x15)
+}
+
+fn mp4_tag_for_stream(s &media.StreamInfo) string {
+    if s.codec_tag.len == 4 { << s.codec_tag + "" }
+    if s.codec == media.CODEC_H264 { << "avc1" }
+    if s.codec == media.CODEC_HEVC { << "hvc1" }
+    if s.codec == media.CODEC_AV1 { << "av01" }
+    if s.codec == media.CODEC_VP9 { << "vp09" }
+    if s.codec == media.CODEC_VP8 { << "vp08" }
+    if s.codec == media.CODEC_MPEG2 { << "mp4v" }
+    if s.codec == media.CODEC_PRORES { << "apcn" }
+    if s.codec == media.CODEC_AAC || s.codec == media.CODEC_MP3 || s.codec == media.CODEC_VORBIS { << "mp4a" }
+    if s.codec == media.CODEC_OPUS { << "Opus" }
+    if s.codec == media.CODEC_FLAC { << "fLaC" }
+    if s.codec == media.CODEC_ALAC { << "alac" }
+    if s.codec == media.CODEC_AC3 { << "ac-3" }
+    if s.codec == media.CODEC_TX3G { << "tx3g" }
+    << "data"
+}
+
+fn build_stsd_box(s &media.StreamInfo) []u8 {
+    tag := mp4_tag_for_stream(s)
+    $entry := new_writer(128)
+    if s.kind == media.TRACK_VIDEO {
+        entry.put_zeros(6)
+        entry.put_u16(1) // data_reference_index
+        entry.put_zeros(16)
+        entry.put_u16(s.width)
+        entry.put_u16(s.height)
+        entry.put_u32(0x00480000) // horiz 72 dpi
+        entry.put_u32(0x00480000) // vert 72 dpi
+        entry.put_u32(0)
+        entry.put_u16(1) // frame_count
+        entry.put_zeros(32) // compressorname
+        if tag == "ap4h" || tag == "ap4x" { entry.put_u16(0x0020) } else { entry.put_u16(0x0018) } // depth (32=alpha)
+        entry.put_u16(0xffff) // pre_defined = -1
+        if s.extradata.len > 0 {
+            $box_name := s.extradata_box + ""
+            if box_name.len != 4 {
+                if s.codec == media.CODEC_H264 { box_name = "avcC" }
+                else if s.codec == media.CODEC_HEVC { box_name = "hvcC" }
+                else if s.codec == media.CODEC_AV1 { box_name = "av1C" }
+                else if s.codec == media.CODEC_VP9 { box_name = "vpcC" }
+            }
+            if box_name.len == 4 {
+                if s.codec == media.CODEC_VP9 && s.extradata.len < 8 {
+                    // Ensure vpcC is FullBox (12B: ver=1, flags=0 + 8B VPCodecConfigurationRecord)
+                    $vpcc := new_writer(8)
+                    vpcc.put_u8(0) vpcc.put_u8(31) vpcc.put_u8(0x80)
+                    vpcc.put_u8(1) vpcc.put_u8(1) vpcc.put_u8(1) vpcc.put_u16(0)
+                    cfg := wrap_fullbox("vpcC", 1, 0, &vpcc.buf)
+                    entry.put_bytes(&cfg)
+                } else {
+                    cfg := wrap_box(box_name, &s.extradata)
+                    entry.put_bytes(&cfg)
+                }
+            }
+        } else if s.codec == media.CODEC_MPEG2 {
+            eb := build_esds_box_full(&s.extradata, 0x61, 0x11)
+            entry.put_bytes(&eb)
+        } else if s.codec == media.CODEC_VP9 {
+            $vpcc := new_writer(8)
+            vpcc.put_u8(0) vpcc.put_u8(31) vpcc.put_u8(0x80)
+            vpcc.put_u8(1) vpcc.put_u8(1) vpcc.put_u8(1) vpcc.put_u16(0)
+            cfg := wrap_fullbox("vpcC", 1, 0, &vpcc.buf)
+            entry.put_bytes(&cfg)
+        }
+        if s.color.explicit || (s.color.primaries > 0 && s.color.primaries != 2) ||
+           (s.color.transfer > 0 && s.color.transfer != 2) ||
+           (s.color.matrix > 0 && s.color.matrix != 2) || s.color.full_range {
+            $colr := new_writer(11)
+            colr.put_fourcc("nclx")
+            colr.put_u16(s.color.primaries)
+            colr.put_u16(s.color.transfer)
+            colr.put_u16(s.color.matrix)
+            $fr := 0
+            if s.color.full_range { fr = 0x80 }
+            colr.put_u8(fr)
+            cb := wrap_box("colr", &colr.buf)
+            entry.put_bytes(&cb)
+        }
+        if s.color.has_cll {
+            $clli := new_writer(4)
+            clli.put_u16(s.color.max_cll)
+            clli.put_u16(s.color.max_fall)
+            clb := wrap_box("clli", &clli.buf)
+            entry.put_bytes(&clb)
+        }
+    } else if s.kind == media.TRACK_AUDIO {
+        entry.put_zeros(6)
+        entry.put_u16(1)
+        entry.put_zeros(8)
+        $ch := s.channels
+        if ch <= 0 { ch = 2 }
+        $bps := s.bits_per_sample
+        if bps <= 0 { bps = 16 }
+        $sr := s.sample_rate
+        if sr <= 0 { sr = 48000 }
+        entry.put_u16(ch)
+        entry.put_u16(bps)
+        entry.put_u32(0)
+        entry.put_u32((sr & 0xffff) << 16)
+        if s.codec == media.CODEC_MP3 {
+            empty_asc := []u8{}
+            eb := build_esds_box_oti(&empty_asc, 0x6B)
+            entry.put_bytes(&eb)
+        } else if s.extradata.len > 0 {
+            if s.codec == media.CODEC_AAC {
+                eb := build_esds_box(&s.extradata)
+                entry.put_bytes(&eb)
+            } else if s.codec == media.CODEC_FLAC {
+                if s.extradata.len == 34 {
+                    $dfla_body := new_writer(38)
+                    dfla_body.put_u8(0x80) dfla_body.put_u8(0) dfla_body.put_u8(0) dfla_body.put_u8(0x22)
+                    dfla_body.put_bytes(&s.extradata)
+                    db := wrap_fullbox("dfLa", 0, 0, &dfla_body.buf)
+                    entry.put_bytes(&db)
+                } else if s.extradata.len == 38 {
+                    db := wrap_fullbox("dfLa", 0, 0, &s.extradata)
+                    entry.put_bytes(&db)
+                } else {
+                    db := wrap_box("dfLa", &s.extradata)
+                    entry.put_bytes(&db)
+                }
+            } else if s.codec == media.CODEC_ALAC {
+                if s.extradata.len == 36 && s.extradata[4] == u8(97) && s.extradata[5] == u8(108) {
+                    entry.put_bytes(&s.extradata)
+                } else if s.extradata.len == 24 {
+                    ab := wrap_fullbox("alac", 0, 0, &s.extradata)
+                    entry.put_bytes(&ab)
+                } else {
+                    ab := wrap_box("alac", &s.extradata)
+                    entry.put_bytes(&ab)
+                }
+            } else if s.codec == media.CODEC_OPUS {
+                if s.extradata.len >= 19 && s.extradata[0] == u8(79) && s.extradata[1] == u8(112) {
+                    $dops := new_writer(11)
+                    dops.put_u8(0) // version
+                    dops.put_u8(int(s.extradata[9])) // channels
+                    pre := int(s.extradata[10]) | (int(s.extradata[11]) << 8)
+                    dops.put_u16(pre)
+                    isr := int(s.extradata[12]) | (int(s.extradata[13]) << 8) | (int(s.extradata[14]) << 16) | (int(s.extradata[15]) << 24)
+                    dops.put_u32(isr)
+                    gain := int(s.extradata[16]) | (int(s.extradata[17]) << 8)
+                    dops.put_u16(gain)
+                    dops.put_u8(int(s.extradata[18]))
+                    db := wrap_box("dOps", &dops.buf)
+                    entry.put_bytes(&db)
+                } else {
+                    db := wrap_box("dOps", &s.extradata)
+                    entry.put_bytes(&db)
+                }
+            } else if s.extradata_box.len == 4 {
+                eb := wrap_box(s.extradata_box + "", &s.extradata)
+                entry.put_bytes(&eb)
+            }
+        }
+    } else if s.kind == media.TRACK_SUBTITLE && s.codec == media.CODEC_TX3G {
+        // 3GPP Timed Text (`tx3g`) sample entry per ISO/IEC 14496-12 / QuickTime spec
+        entry.put_zeros(6)
+        entry.put_u16(1)          // data_reference_index
+        entry.put_u32(0)          // displayFlags
+        entry.put_u8(1)           // horizontal justification (1 = center)
+        entry.put_u8(255)         // vertical justification (-1 = bottom)
+        entry.put_u32(0)          // background RGBA (transparent)
+        entry.put_u16(0) entry.put_u16(0) entry.put_u16(0) entry.put_u16(0) // defaultTextBox
+        entry.put_u16(0) entry.put_u16(0) // startChar, endChar
+        entry.put_u16(1)          // fontID
+        entry.put_u8(0)           // faceStyleFlags
+        entry.put_u8(18)          // fontSize
+        entry.put_u32(0xFFFFFFFF) // textColorRGBA (opaque white)
+        // FontTableBox (`ftab`)
+        $ftab := new_writer(16)
+        ftab.put_u16(1)           // entry count
+        ftab.put_u16(1)           // fontID = 1
+        fname := "Sans-Serif"
+        ftab.put_u8(fname.len)
+        for k in 0:fname.len { ftab.put_u8(fname[k] & 255) }
+        ftab_box := wrap_box("ftab", &ftab.buf)
+        entry.put_bytes(&ftab_box)
+    }
+    entry_box := wrap_box(tag, &entry.buf)
+    $stsd := new_writer(4 + entry_box.len)
+    stsd.put_u32(1)
+    stsd.put_bytes(&entry_box)
+    << wrap_fullbox("stsd", 0, 0, &stsd.buf)
+}
+
+fn put_tkhd_matrix(tkhd $&ByteWriter, rot_deg int) {
+    if rot_deg == 90 {
+        tkhd.put_u32(0)          tkhd.put_u32(0x00010000) tkhd.put_u32(0)
+        tkhd.put_u32(0xFFFF0000) tkhd.put_u32(0)          tkhd.put_u32(0)
+        tkhd.put_u32(0)          tkhd.put_u32(0)          tkhd.put_u32(0x40000000)
+    } else if rot_deg == 180 {
+        tkhd.put_u32(0xFFFF0000) tkhd.put_u32(0)          tkhd.put_u32(0)
+        tkhd.put_u32(0)          tkhd.put_u32(0xFFFF0000) tkhd.put_u32(0)
+        tkhd.put_u32(0)          tkhd.put_u32(0)          tkhd.put_u32(0x40000000)
+    } else if rot_deg == 270 {
+        tkhd.put_u32(0)          tkhd.put_u32(0xFFFF0000) tkhd.put_u32(0)
+        tkhd.put_u32(0x00010000) tkhd.put_u32(0)          tkhd.put_u32(0)
+        tkhd.put_u32(0)          tkhd.put_u32(0)          tkhd.put_u32(0x40000000)
+    } else {
+        tkhd.put_u32(0x00010000) tkhd.put_u32(0)          tkhd.put_u32(0)
+        tkhd.put_u32(0)          tkhd.put_u32(0x00010000) tkhd.put_u32(0)
+        tkhd.put_u32(0)          tkhd.put_u32(0)          tkhd.put_u32(0x40000000)
+    }
+}
+
+fn build_trak_box(s &media.StreamInfo, track_id int, movie_timescale int, chunk_offsets &[]int) []u8 {
+    $ts := 1000
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den > 0 {
+        ts = s.timebase.den
+    }
+    $track_dur := 0
+    for i in 0:s.samples.len {
+        $d := s.samples[i].duration
+        if d <= 0 { d = 1 }
+        track_dur += d
+    }
+    movie_dur := rational.mul_div_round(track_dur, movie_timescale, ts) >>> (err) { << []u8{} }
+    $tkhd_dur := movie_dur
+    if s.edts_raw.len == 0 && s.start_offset_ms > 0 {
+        tkhd_dur = movie_dur + s.start_offset_ms
+    }
+
+    // tkhd (v0, flags=3: enabled | in_movie)
+    $tkhd := new_writer(80)
+    tkhd.put_u32(0) // ctime
+    tkhd.put_u32(0) // mtime
+    tkhd.put_u32(track_id)
+    tkhd.put_u32(0)
+    tkhd.put_u32(tkhd_dur)
+    tkhd.put_zeros(8)
+    tkhd.put_u16(0) // layer
+    tkhd.put_u16(0) // alt_group
+    if s.kind == media.TRACK_AUDIO { tkhd.put_u16(0x0100) } else { tkhd.put_u16(0) }
+    tkhd.put_u16(0)
+    put_tkhd_matrix($&tkhd, s.rotation_deg)
+    tkhd.put_u32(s.width << 16)
+    tkhd.put_u32(s.height << 16)
+    tkhd_box := wrap_fullbox("tkhd", 0, 3, &tkhd.buf)
+
+    // mdhd (v0)
+    $mdhd := new_writer(20)
+    mdhd.put_u32(0)
+    mdhd.put_u32(0)
+    mdhd.put_u32(ts)
+    mdhd.put_u32(track_dur)
+    mdhd.put_u16(encode_iso639(&s.language))
+    mdhd.put_u16(0)
+    mdhd_box := wrap_fullbox("mdhd", 0, 0, &mdhd.buf)
+
+    // hdlr
+    $hdlr := new_writer(24)
+    hdlr.put_u32(0)
+    if s.kind == media.TRACK_VIDEO { hdlr.put_fourcc("vide") }
+    else if s.kind == media.TRACK_AUDIO { hdlr.put_fourcc("soun") }
+    else if s.kind == media.TRACK_SUBTITLE { hdlr.put_fourcc("sbtl") }
+    else { hdlr.put_fourcc("meta") }
+    hdlr.put_zeros(12)
+    hdlr.put_u8(0)
+    hdlr_box := wrap_fullbox("hdlr", 0, 0, &hdlr.buf)
+
+    // vmhd / smhd / nmhd
+    $xmhd_box := []u8{}
+    if s.kind == media.TRACK_VIDEO {
+        $vm := new_writer(8)
+        vm.put_zeros(8)
+        xmhd_box = wrap_fullbox("vmhd", 0, 1, &vm.buf)
+    } else if s.kind == media.TRACK_AUDIO {
+        $sm := new_writer(4)
+        sm.put_zeros(4)
+        xmhd_box = wrap_fullbox("smhd", 0, 0, &sm.buf)
+    } else {
+        $nm := new_writer(0)
+        xmhd_box = wrap_fullbox("nmhd", 0, 0, &nm.buf)
+    }
+
+    // dinf -> dref -> url (self-contained flag=1)
+    $url_empty := []u8{}
+    url_box := wrap_fullbox("url ", 0, 1, &url_empty)
+    $dref := new_writer(4 + url_box.len)
+    dref.put_u32(1)
+    dref.put_bytes(&url_box)
+    dref_box := wrap_fullbox("dref", 0, 0, &dref.buf)
+    dinf_box := wrap_box("dinf", &dref_box)
+
+    stsd_box := build_stsd_box(s)
+
+    // stts (RLE-compressed durations)
+    $stts_runs_cnt := []int{}
+    $stts_runs_del := []int{}
+    for i in 0:s.samples.len {
+        $d := s.samples[i].duration
+        if d <= 0 { d = 1 }
+        if stts_runs_del.len > 0 && stts_runs_del[stts_runs_del.len - 1] == d {
+            stts_runs_cnt[stts_runs_cnt.len - 1] += 1
+        } else {
+            stts_runs_cnt.push(1)
+            stts_runs_del.push(d)
+        }
+    }
+    $stts := new_writer(4 + stts_runs_cnt.len * 8)
+    stts.put_u32(stts_runs_cnt.len)
+    for i in 0:stts_runs_cnt.len {
+        stts.put_u32(stts_runs_cnt[i])
+        stts.put_u32(stts_runs_del[i])
+    }
+    stts_box := wrap_fullbox("stts", 0, 0, &stts.buf)
+
+    // ctts (only when any sample has pts != dts)
+    $has_ctts := false
+    $has_neg_cts := false
+    for i in 0:s.samples.len {
+        diff := s.samples[i].pts - s.samples[i].dts
+        if diff != 0 { has_ctts = true }
+        if diff < 0 { has_neg_cts = true }
+    }
+    $ctts_box := []u8{}
+    if has_ctts {
+        $c_cnt := []int{}
+        $c_off := []int{}
+        for i in 0:s.samples.len {
+            diff := s.samples[i].pts - s.samples[i].dts
+            if c_off.len > 0 && c_off[c_off.len - 1] == diff {
+                c_cnt[c_cnt.len - 1] += 1
+            } else {
+                c_cnt.push(1)
+                c_off.push(diff)
+            }
+        }
+        $ctts := new_writer(4 + c_cnt.len * 8)
+        ctts.put_u32(c_cnt.len)
+        for i in 0:c_cnt.len {
+            ctts.put_u32(c_cnt[i])
+            ctts.put_u32(c_off[i] & 0xffffffff)
+        }
+        $cver := 0
+        if has_neg_cts { cver = 1 }
+        ctts_box = wrap_fullbox("ctts", cver, 0, &ctts.buf)
+    }
+
+    // stss (for video tracks when not all samples are keyframes)
+    $stss_box := []u8{}
+    if s.kind == media.TRACK_VIDEO {
+        $keys := []int{}
+        for i in 0:s.samples.len {
+            if s.samples[i].is_key { keys.push(i + 1) }
+        }
+        if keys.len > 0 && keys.len < s.samples.len {
+            $stss := new_writer(4 + keys.len * 4)
+            stss.put_u32(keys.len)
+            for i in 0:keys.len { stss.put_u32(keys[i]) }
+            stss_box = wrap_fullbox("stss", 0, 0, &stss.buf)
+        }
+    }
+
+    // stsc: 1 sample per chunk
+    $stsc := new_writer(16)
+    stsc.put_u32(1)
+    stsc.put_u32(1)
+    stsc.put_u32(1)
+    stsc.put_u32(1)
+    stsc_box := wrap_fullbox("stsc", 0, 0, &stsc.buf)
+
+    // stsz
+    $stsz := new_writer(8 + s.samples.len * 4)
+    stsz.put_u32(0)
+    stsz.put_u32(s.samples.len)
+    for i in 0:s.samples.len { stsz.put_u32(s.samples[i].size) }
+    stsz_box := wrap_fullbox("stsz", 0, 0, &stsz.buf)
+
+    // co64
+    $co64 := new_writer(4 + chunk_offsets.len * 8)
+    co64.put_u32(chunk_offsets.len)
+    for i in 0:chunk_offsets.len { co64.put_u64(chunk_offsets[i]) }
+    co64_box := wrap_fullbox("co64", 0, 0, &co64.buf)
+
+    $stbl := new_writer(stsd_box.len + stts_box.len + ctts_box.len + stss_box.len + stsc_box.len + stsz_box.len + co64_box.len)
+    stbl.put_bytes(&stsd_box)
+    stbl.put_bytes(&stts_box)
+    if ctts_box.len > 0 { stbl.put_bytes(&ctts_box) }
+    if stss_box.len > 0 { stbl.put_bytes(&stss_box) }
+    stbl.put_bytes(&stsc_box)
+    stbl.put_bytes(&stsz_box)
+    stbl.put_bytes(&co64_box)
+    stbl_box := wrap_box("stbl", &stbl.buf)
+
+    $minf := new_writer(xmhd_box.len + dinf_box.len + stbl_box.len)
+    minf.put_bytes(&xmhd_box)
+    minf.put_bytes(&dinf_box)
+    minf.put_bytes(&stbl_box)
+    minf_box := wrap_box("minf", &minf.buf)
+
+    $mdia := new_writer(mdhd_box.len + hdlr_box.len + minf_box.len)
+    mdia.put_bytes(&mdhd_box)
+    mdia.put_bytes(&hdlr_box)
+    mdia.put_bytes(&minf_box)
+    mdia_box := wrap_box("mdia", &mdia.buf)
+
+    $edts_box := []u8{}
+    if s.edts_raw.len > 0 {
+        edts_box = wrap_box("edts", &s.edts_raw)
+    } else if s.start_offset_ms > 0 {
+        $elst := new_writer(32)
+        elst.put_u32(2)
+        elst.put_u32(s.start_offset_ms)
+        elst.put_u32(0xFFFFFFFF)
+        elst.put_u32(0x00010000)
+        elst.put_u32(movie_dur)
+        elst.put_u32(0)
+        elst.put_u32(0x00010000)
+        elst_box := wrap_fullbox("elst", 0, 0, &elst.buf)
+        edts_box = wrap_box("edts", &elst_box)
+    }
+
+    $trak_udta := []u8{}
+    if s.title.len > 0 {
+        $nm := new_writer(s.title.len)
+        for k in 0:s.title.len { nm.put_u8(s.title[k] & 255) }
+        nm_box := wrap_box("name", &nm.buf)
+        trak_udta = wrap_box("udta", &nm_box)
+    }
+
+    $trak := new_writer(tkhd_box.len + edts_box.len + mdia_box.len + trak_udta.len)
+    trak.put_bytes(&tkhd_box)
+    if edts_box.len > 0 { trak.put_bytes(&edts_box) }
+    trak.put_bytes(&mdia_box)
+    if trak_udta.len > 0 { trak.put_bytes(&trak_udta) }
+    << wrap_box("trak", &trak.buf)
+}
+
+pub struct Mp4ExtraMeta {
+    pub tags []media.TagEntry
+    pub chapters []media.ChapterEntry
+    pub cover_bytes []u8
+    pub cover_type int // 13 = JPEG, 14 = PNG
+}
+
+fn tag_key_to_fourcc(key &string) []u8 {
+    // Standard Apple iTunes / ISO-BMFF ilst 4CC tags
+    $out := []u8{}
+    if *key == "title" {
+        out.push(u8(0xA9)) out.push(u8(110)) out.push(u8(97)) out.push(u8(109))
+        << out
+    }
+    if *key == "artist" {
+        out.push(u8(0xA9)) out.push(u8(65)) out.push(u8(82)) out.push(u8(84))
+        << out
+    }
+    if *key == "album" {
+        out.push(u8(0xA9)) out.push(u8(97)) out.push(u8(108)) out.push(u8(98))
+        << out
+    }
+    if *key == "date" || *key == "year" {
+        out.push(u8(0xA9)) out.push(u8(100)) out.push(u8(97)) out.push(u8(121))
+        << out
+    }
+    if *key == "comment" {
+        out.push(u8(0xA9)) out.push(u8(99)) out.push(u8(109)) out.push(u8(116))
+        << out
+    }
+    if *key == "encoder" || *key == "tool" {
+        out.push(u8(0xA9)) out.push(u8(116)) out.push(u8(111)) out.push(u8(111))
+        << out
+    }
+    if *key == "genre" {
+        out.push(u8(0xA9)) out.push(u8(103)) out.push(u8(101)) out.push(u8(110))
+        << out
+    }
+    << out
+}
+
+fn wrap_box_raw4(fourcc &[]u8, body &[]u8) []u8 {
+    total := body.len + 8
+    $out := []u8{}
+    out.reserve(total)
+    out.push(u8((total >> 24) & 255))
+    out.push(u8((total >> 16) & 255))
+    out.push(u8((total >> 8) & 255))
+    out.push(u8(total & 255))
+    for i in 0:4 { out.push(fourcc[i]) }
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+pub fn build_udta_box(extra &Mp4ExtraMeta) []u8 {
+    has_meta := extra.tags.len > 0 || extra.cover_bytes.len > 0
+    has_chpl := extra.chapters.len > 0
+    if !has_meta && !has_chpl { << []u8{} }
+
+    $udta := new_writer(256)
+
+    // 1. Nero Chapter List (`chpl` v1) — universally supported by FFmpeg, VLC, QuickTime, MP4Box
+    if has_chpl {
+        $cnt := extra.chapters.len
+        if cnt > 255 { cnt = 255 }
+        $chpl := new_writer(8 + cnt * 32)
+        chpl.put_u32(0) // reserved (v1)
+        chpl.put_u8(cnt)
+        for i in 0:cnt {
+            ch := &extra.chapters[i]
+            chpl.put_u64(ch.start_ms * 10000) // 100ns units
+            $tlen := ch.title.len
+            if tlen > 255 { tlen = 255 }
+            chpl.put_u8(tlen)
+            for k in 0:tlen { chpl.put_u8(ch.title[k] & 255) }
+        }
+        chpl_box := wrap_fullbox("chpl", 1, 0, &chpl.buf)
+        udta.put_bytes(&chpl_box)
+    }
+
+    // 2. ISO-BMFF `meta` -> `hdlr(mdir/appl)` + `ilst` (UTF-8 tags + `covr` cover art)
+    if has_meta {
+        $mh := new_writer(24)
+        mh.put_u32(0)
+        mh.put_fourcc("mdir")
+        mh.put_fourcc("appl")
+        mh.put_zeros(8)
+        mh.put_u8(0)
+        mh_box := wrap_fullbox("hdlr", 0, 0, &mh.buf)
+
+        $ilst := new_writer(128 + extra.cover_bytes.len)
+        for i in 0:extra.tags.len {
+            t := &extra.tags[i]
+            fc := tag_key_to_fourcc(&t.key)
+            if fc.len == 4 {
+                $db := new_writer(8 + t.value.len)
+                db.put_u32(1) // UTF-8 string indicator
+                db.put_u32(0) // locale
+                for k in 0:t.value.len { db.put_u8(t.value[k] & 255) }
+                data_box := wrap_box("data", &db.buf)
+                item_box := wrap_box_raw4(&fc, &data_box)
+                ilst.put_bytes(&item_box)
+            }
+        }
+        if extra.cover_bytes.len > 0 {
+            $ctype := extra.cover_type
+            if ctype != 13 && ctype != 14 { ctype = 14 }
+            $db := new_writer(8 + extra.cover_bytes.len)
+            db.put_u32(ctype) // 13 = JPEG, 14 = PNG
+            db.put_u32(0)
+            db.put_bytes(&extra.cover_bytes)
+            data_box := wrap_box("data", &db.buf)
+            covr_box := wrap_box("covr", &data_box)
+            ilst.put_bytes(&covr_box)
+        }
+        ilst_box := wrap_box("ilst", &ilst.buf)
+
+        $meta := new_writer(mh_box.len + ilst_box.len)
+        meta.put_bytes(&mh_box)
+        meta.put_bytes(&ilst_box)
+        meta_box := wrap_fullbox("meta", 0, 0, &meta.buf)
+        udta.put_bytes(&meta_box)
+    }
+
+    << wrap_box("udta", &udta.buf)
+}
+
+fn build_moov_box_with_udta(streams &[]media.StreamInfo, offsets_per_stream &[][]int, udta_box &[]u8) []u8 {
+    movie_ts := 1000
+    $max_dur := 0
+    for i in 0:streams.len {
+        end_ms := streams[i].duration_ms + streams[i].start_offset_ms
+        if end_ms > max_dur { max_dur = end_ms }
+    }
+    $mvhd := new_writer(96)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(movie_ts)
+    mvhd.put_u32(max_dur)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u16(0x0100)
+    mvhd.put_zeros(10)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x40000000)
+    mvhd.put_zeros(24)
+    mvhd.put_u32(streams.len + 1)
+    mvhd_box := wrap_fullbox("mvhd", 0, 0, &mvhd.buf)
+
+    $moov := new_writer(mvhd_box.len + udta_box.len + 1024)
+    moov.put_bytes(&mvhd_box)
+    for i in 0:streams.len {
+        tb := build_trak_box(&streams[i], i + 1, movie_ts, &offsets_per_stream[i])
+        moov.put_bytes(&tb)
+    }
+    if udta_box.len > 0 { moov.put_bytes(udta_box) }
+    << wrap_box("moov", &moov.buf)
+}
+
+fn build_moov_box(streams &[]media.StreamInfo, offsets_per_stream &[][]int) []u8 {
+    empty_u := []u8{}
+    << build_moov_box_with_udta(streams, offsets_per_stream, &empty_u)
+}
+
+pub fn write_faststart_tagged(src_a &mmap.Mapping, src_b &mmap.Mapping, has_b bool,
+                              streams &[]media.StreamInfo, stream_srcs &[]int,
+                              extra &Mp4ExtraMeta, out_path string) int {
+    if streams.len == 0 { >> errors.new("mp4 mux: no streams selected") }
+
+    $ftyp_body := new_writer(20)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_u32(0x00000200)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_fourcc("iso2")
+    ftyp_body.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp_body.buf)
+
+    $cursors := []int{}
+    $rel_offsets := [][]int{}
+    for i in 0:streams.len {
+        cursors.push(0)
+        $ro := []int{}
+        ro.reserve(streams[i].samples.len)
+        for j in 0:streams[i].samples.len { ro.push(0) }
+        rel_offsets.push(ro)
+    }
+
+    $plan_src := []int{}
+    $plan_off := []int{}
+    $plan_sz := []int{}
+    $mdat_payload := 0
+    while true {
+        $best_s := -1
+        $best_ms := 0
+        for si in 0:streams.len {
+            idx := cursors[si]
+            if idx < streams[si].samples.len {
+                dts_ms := rational.to_ms(streams[si].samples[idx].dts, streams[si].timebase)
+                if best_s < 0 || dts_ms < best_ms { best_s = si best_ms = dts_ms }
+            }
+        }
+        if best_s < 0 { <- }
+        idx := cursors[best_s]
+        ent := streams[best_s].samples[idx]
+        rel_offsets[best_s][idx] = mdat_payload
+        $sid := 0
+        if best_s < stream_srcs.len { sid = stream_srcs[best_s] }
+        plan_src.push(sid)
+        plan_off.push(ent.offset)
+        plan_sz.push(ent.size)
+        mdat_payload += ent.size
+        cursors[best_s] = idx + 1
+    }
+
+    udta_box := build_udta_box(extra)
+    moov_probe := build_moov_box_with_udta(streams, &rel_offsets, &udta_box)
+    mdat_data_start := ftyp_box.len + moov_probe.len + 16
+
+    $abs_offsets := [][]int{}
+    for si in 0:streams.len {
+        $ao := []int{}
+        ao.reserve(rel_offsets[si].len)
+        for j in 0:rel_offsets[si].len { ao.push(rel_offsets[si][j] + mdat_data_start) }
+        abs_offsets.push(ao)
+    }
+    moov_final := build_moov_box_with_udta(streams, &abs_offsets, &udta_box)
+
+    $mdat_hdr := new_writer(16)
+    mdat_hdr.put_u32(1)
+    mdat_hdr.put_fourcc("mdat")
+    mdat_hdr.put_u64(16 + mdat_payload)
+
+    $fout := os.create(out_path + "") >>>
+    write_bytes_to_file(&fout, &ftyp_box) >>>
+    write_bytes_to_file(&fout, &moov_final) >>>
+    write_bytes_to_file(&fout, &mdat_hdr.buf) >>>
+
+    $i := 0
+    while i < plan_off.len {
+        rs := plan_src[i]
+        $ro := plan_off[i]
+        $rl := plan_sz[i]
+        i += 1
+        while i < plan_off.len && plan_src[i] == rs && plan_off[i] == ro + rl {
+            rl += plan_sz[i]
+            i += 1
+        }
+        if rl > 0 {
+            if rs == 1 && has_b {
+                src_b.write_to_file(&fout, ro, rl) >>>
+            } else {
+                src_a.write_to_file(&fout, ro, rl) >>>
+            }
+        }
+    }
+    fout.close() >>>
+    << ftyp_box.len + moov_final.len + 16 + mdat_payload
+}
+
+fn write_bytes_to_file(f &os.File, data &[]u8) int {
+    if data.len == 0 { << 0 }
+    $s := make_string(data.len)
+    for i in 0:data.len {
+        s[i] = int(data[i])
+    }
+    << f.write(s) >>>
+}
+
+// Multi-chunk zero-copy faststart MP4 stitcher:
+// Streams video stream 0 samples sequentially across `chunk_paths[chunk_id]`
+// (keeping at most 1 video chunk mmap open at a time -> O(1) FDs even for 1000 chunks!)
+// while interleaving lossless audio streams (stream index >= 1) from `audio_src`.
+pub fn write_faststart_stitched(chunk_paths &[]string, video_sample_chunk &[]int, audio_src &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    if streams.len == 0 {
+        >> errors.new("mp4 mux: no streams selected")
+    }
+    if chunk_paths.len == 0 {
+        >> errors.new("mp4 mux: no video chunks provided")
+    }
+
+    $ftyp_body := new_writer(20)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_u32(0x00000200)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_fourcc("iso2")
+    ftyp_body.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp_body.buf)
+
+    $cursors := []int{}
+    $rel_offsets := [][]int{}
+    for i in 0:streams.len {
+        cursors.push(0)
+        $ro := []int{}
+        ro.reserve(streams[i].samples.len)
+        for j in 0:streams[i].samples.len { ro.push(0) }
+        rel_offsets.push(ro)
+    }
+
+    // plan_src_id: -1 = audio_src, >= 0 = chunk_paths[id]
+    $plan_src_id := []int{}
+    $plan_src_off := []int{}
+    $plan_size := []int{}
+    $mdat_payload := 0
+
+    while true {
+        $best_s := -1
+        $best_ms := 0
+        for si in 0:streams.len {
+            idx := cursors[si]
+            if idx < streams[si].samples.len {
+                dts_ms := rational.to_ms(streams[si].samples[idx].dts, streams[si].timebase)
+                if best_s < 0 || dts_ms < best_ms {
+                    best_s = si
+                    best_ms = dts_ms
+                }
+            }
+        }
+        if best_s < 0 { <- }
+        idx := cursors[best_s]
+        ent := streams[best_s].samples[idx]
+        rel_offsets[best_s][idx] = mdat_payload
+        $sid := -1
+        if best_s == 0 {
+            if idx < video_sample_chunk.len { sid = video_sample_chunk[idx] } else { sid = 0 }
+        }
+        plan_src_id.push(sid)
+        plan_src_off.push(ent.offset)
+        plan_size.push(ent.size)
+        mdat_payload += ent.size
+        cursors[best_s] = idx + 1
+    }
+
+    moov_probe := build_moov_box(streams, &rel_offsets)
+    mdat_data_start := ftyp_box.len + moov_probe.len + 16
+
+    $abs_offsets := [][]int{}
+    for si in 0:streams.len {
+        $ao := []int{}
+        ao.reserve(rel_offsets[si].len)
+        for j in 0:rel_offsets[si].len {
+            ao.push(rel_offsets[si][j] + mdat_data_start)
+        }
+        abs_offsets.push(ao)
+    }
+    moov_final := build_moov_box(streams, &abs_offsets)
+
+    $mdat_hdr := new_writer(16)
+    mdat_hdr.put_u32(1)
+    mdat_hdr.put_fourcc("mdat")
+    mdat_hdr.put_u64(16 + mdat_payload)
+
+    $fout := os.create(out_path + "") >>>
+    write_bytes_to_file(&fout, &ftyp_box) >>>
+    write_bytes_to_file(&fout, &moov_final) >>>
+    write_bytes_to_file(&fout, &mdat_hdr.buf) >>>
+
+    // Keep at most ONE active video chunk mmap open at a time (chunks advance monotonically).
+    $open_cid := 0
+    $cur_chunk := mmap.open(chunk_paths[0] + "") >>>
+    $i := 0
+    while i < plan_src_off.len {
+        run_sid := plan_src_id[i]
+        $run_off := plan_src_off[i]
+        $run_len := plan_size[i]
+        i += 1
+        while i < plan_src_off.len && plan_src_id[i] == run_sid && plan_src_off[i] == run_off + run_len {
+            run_len += plan_size[i]
+            i += 1
+        }
+        if run_len > 0 {
+            if run_sid < 0 {
+                audio_src.write_to_file(&fout, run_off, run_len) >>>
+            } else {
+                if run_sid != open_cid {
+                    cur_chunk.close() >>>
+                    cur_chunk = mmap.open(chunk_paths[run_sid] + "") >>>
+                    open_cid = run_sid
+                }
+                cur_chunk.write_to_file(&fout, run_off, run_len) >>>
+            }
+        }
+    }
+    cur_chunk.close() >>>
+    fout.close() >>>
+    << ftyp_box.len + moov_final.len + 16 + mdat_payload
+}
+
+// Plan interleaved sample order (sorted by normalized DTS) and write faststart MP4
+// using zero-copy mmap.write_to_file with contiguous-span coalescing.
+pub fn write_faststart(src &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    $src_idx := []int{}
+    for i in 0:streams.len { src_idx.push(0) }
+    << write_faststart_dual(src, src, streams, &src_idx, out_path) >>>
+}
+
+// Dual-source zero-copy faststart MP4 writer: stream_src[i] == 0 streams from src0,
+// stream_src[i] == 1 streams from src1 (e.g., GPU-encoded video + lossless audio passthrough).
+pub fn write_faststart_dual(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]media.StreamInfo, stream_src &[]int, out_path string) int {
+    if streams.len == 0 {
+        >> errors.new("mp4 mux: no streams selected")
+    }
+
+    $ftyp_body := new_writer(20)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_u32(0x00000200)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_fourcc("iso2")
+    ftyp_body.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp_body.buf)
+
+    $cursors := []int{}
+    $rel_offsets := [][]int{}
+    for i in 0:streams.len {
+        cursors.push(0)
+        $ro := []int{}
+        ro.reserve(streams[i].samples.len)
+        for j in 0:streams[i].samples.len { ro.push(0) }
+        rel_offsets.push(ro)
+    }
+
+    $plan_src_id := []int{}
+    $plan_src_off := []int{}
+    $plan_size := []int{}
+    $mdat_payload := 0
+
+    while true {
+        $best_s := -1
+        $best_ms := 0
+        for si in 0:streams.len {
+            idx := cursors[si]
+            if idx < streams[si].samples.len {
+                dts_ms := rational.to_ms(streams[si].samples[idx].dts, streams[si].timebase)
+                if best_s < 0 || dts_ms < best_ms {
+                    best_s = si
+                    best_ms = dts_ms
+                }
+            }
+        }
+        if best_s < 0 { <- }
+        idx := cursors[best_s]
+        ent := streams[best_s].samples[idx]
+        rel_offsets[best_s][idx] = mdat_payload
+        $sid := 0
+        if best_s < stream_src.len { sid = stream_src[best_s] }
+        plan_src_id.push(sid)
+        plan_src_off.push(ent.offset)
+        plan_size.push(ent.size)
+        mdat_payload += ent.size
+        cursors[best_s] = idx + 1
+    }
+
+    moov_probe := build_moov_box(streams, &rel_offsets)
+    mdat_data_start := ftyp_box.len + moov_probe.len + 16
+
+    $abs_offsets := [][]int{}
+    for si in 0:streams.len {
+        $ao := []int{}
+        ao.reserve(rel_offsets[si].len)
+        for j in 0:rel_offsets[si].len {
+            ao.push(rel_offsets[si][j] + mdat_data_start)
+        }
+        abs_offsets.push(ao)
+    }
+    moov_final := build_moov_box(streams, &abs_offsets)
+
+    $mdat_hdr := new_writer(16)
+    mdat_hdr.put_u32(1)
+    mdat_hdr.put_fourcc("mdat")
+    mdat_hdr.put_u64(16 + mdat_payload)
+
+    $fout := os.create(out_path + "") >>>
+    write_bytes_to_file(&fout, &ftyp_box) >>>
+    write_bytes_to_file(&fout, &moov_final) >>>
+    write_bytes_to_file(&fout, &mdat_hdr.buf) >>>
+
+    $i := 0
+    while i < plan_src_off.len {
+        run_sid := plan_src_id[i]
+        $run_off := plan_src_off[i]
+        $run_len := plan_size[i]
+        i += 1
+        while i < plan_src_off.len && plan_src_id[i] == run_sid && plan_src_off[i] == run_off + run_len {
+            run_len += plan_size[i]
+            i += 1
+        }
+        if run_len > 0 {
+            if run_sid == 1 {
+                src1.write_to_file(&fout, run_off, run_len) >>>
+            } else {
+                src0.write_to_file(&fout, run_off, run_len) >>>
+            }
+        }
+    }
+    fout.close() >>>
+    << ftyp_box.len + moov_final.len + 16 + mdat_payload
+}
+
+// Multi-file zero-copy faststart MP4 writer for `xum concat`:
+// Every stream's sample `j` may originate from any input file `sample_file_id[stream][j]`.
+// Keeps at most one input mmap open per currently streamed file with contiguous-span coalescing.
+pub fn write_faststart_multi(file_paths &[]string, sample_file_id &[][]int, streams &[]media.StreamInfo, out_path string) int {
+    if streams.len == 0 || file_paths.len == 0 {
+        >> errors.new("mp4 concat: no streams or input files provided")
+    }
+
+    $ftyp_body := new_writer(24)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_u32(0x00000200)
+    ftyp_body.put_fourcc("isom")
+    ftyp_body.put_fourcc("iso2")
+    ftyp_body.put_fourcc("mp41")
+    ftyp_body.put_fourcc("qt  ")
+    ftyp_box := wrap_box("ftyp", &ftyp_body.buf)
+
+    $cursors := []int{}
+    $rel_offsets := [][]int{}
+    for i in 0:streams.len {
+        cursors.push(0)
+        $ro := []int{}
+        ro.reserve(streams[i].samples.len)
+        for j in 0:streams[i].samples.len { ro.push(0) }
+        rel_offsets.push(ro)
+    }
+
+    $plan_fid := []int{}
+    $plan_off := []int{}
+    $plan_len := []int{}
+    $mdat_payload := 0
+
+    while true {
+        $best_s := -1
+        $best_ms := 0
+        for si in 0:streams.len {
+            idx := cursors[si]
+            if idx < streams[si].samples.len {
+                dts_ms := rational.to_ms(streams[si].samples[idx].dts, streams[si].timebase)
+                if best_s < 0 || dts_ms < best_ms {
+                    best_s = si
+                    best_ms = dts_ms
+                }
+            }
+        }
+        if best_s < 0 { <- }
+        idx := cursors[best_s]
+        ent := streams[best_s].samples[idx]
+        rel_offsets[best_s][idx] = mdat_payload
+        $fid := 0
+        if best_s < sample_file_id.len && idx < sample_file_id[best_s].len {
+            fid = sample_file_id[best_s][idx]
+        }
+        plan_fid.push(fid)
+        plan_off.push(ent.offset)
+        plan_len.push(ent.size)
+        mdat_payload += ent.size
+        cursors[best_s] = idx + 1
+    }
+
+    moov_probe := build_moov_box(streams, &rel_offsets)
+    mdat_data_start := ftyp_box.len + moov_probe.len + 16
+
+    $abs_offsets := [][]int{}
+    for si in 0:streams.len {
+        $ao := []int{}
+        ao.reserve(rel_offsets[si].len)
+        for j in 0:rel_offsets[si].len {
+            ao.push(rel_offsets[si][j] + mdat_data_start)
+        }
+        abs_offsets.push(ao)
+    }
+    moov_final := build_moov_box(streams, &abs_offsets)
+
+    $mdat_hdr := new_writer(16)
+    mdat_hdr.put_u32(1)
+    mdat_hdr.put_fourcc("mdat")
+    mdat_hdr.put_u64(16 + mdat_payload)
+
+    $fout := os.create(out_path + "") >>>
+    write_bytes_to_file(&fout, &ftyp_box) >>>
+    write_bytes_to_file(&fout, &moov_final) >>>
+    write_bytes_to_file(&fout, &mdat_hdr.buf) >>>
+
+    $open_fid := 0
+    $cur_map := mmap.open(file_paths[0] + "") >>>
+    $i := 0
+    while i < plan_off.len {
+        run_fid := plan_fid[i]
+        $run_off := plan_off[i]
+        $run_sz := plan_len[i]
+        i += 1
+        while i < plan_off.len && plan_fid[i] == run_fid && plan_off[i] == run_off + run_sz {
+            run_sz += plan_len[i]
+            i += 1
+        }
+        if run_sz > 0 {
+            if run_fid != open_fid {
+                cur_map.close() >>>
+                cur_map = mmap.open(file_paths[run_fid] + "") >>>
+                open_fid = run_fid
+            }
+            cur_map.write_to_file(&fout, run_off, run_sz) >>>
+        }
+    }
+    cur_map.close() >>>
+    fout.close() >>>
+    << ftyp_box.len + moov_final.len + 16 + mdat_payload
+}
+
+// ==================== Fragmented MP4 (Single-File fMP4) Muxer ====================
+
+fn empty_fullbox_u32_zero(typ string) []u8 {
+    $b := new_writer(4)
+    b.put_u32(0)
+    << wrap_fullbox(typ, 0, 0, &b.buf)
+}
+
+fn frag_track_timescale(s &media.StreamInfo) int {
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den > 0 {
+        << s.timebase.den
+    }
+    << 1000
+}
+
+fn frag_rescale_val(val int, s &media.StreamInfo, ts int) int {
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den == ts {
+        << val
+    }
+    if !s.timebase.is_valid() { << val }
+    << rational.rescale(val, s.timebase, rational.make(1, ts)) >>> (err) { << val }
+}
+
+fn build_frag_trak_box(s &media.StreamInfo, track_id int) []u8 {
+    ts := frag_track_timescale(s)
+
+    $tkhd := new_writer(80)
+    tkhd.put_u32(0) tkhd.put_u32(0)
+    tkhd.put_u32(track_id)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0) // duration=0 for fragmented MP4
+    tkhd.put_zeros(8)
+    tkhd.put_u16(0) tkhd.put_u16(0)
+    if s.kind == media.TRACK_AUDIO { tkhd.put_u16(0x0100) } else { tkhd.put_u16(0) }
+    tkhd.put_u16(0)
+    put_tkhd_matrix($&tkhd, s.rotation_deg)
+    if s.kind == media.TRACK_VIDEO {
+        tkhd.put_u32(s.width << 16)
+        tkhd.put_u32(s.height << 16)
+    } else {
+        tkhd.put_u32(0) tkhd.put_u32(0)
+    }
+    tkhd_box := wrap_fullbox("tkhd", 0, 3, &tkhd.buf)
+
+    $mdhd := new_writer(20)
+    mdhd.put_u32(0) mdhd.put_u32(0)
+    mdhd.put_u32(ts)
+    mdhd.put_u32(0)
+    mdhd.put_u16(encode_iso639(&s.language))
+    mdhd.put_u16(0)
+    mdhd_box := wrap_fullbox("mdhd", 0, 0, &mdhd.buf)
+
+    $hdlr := new_writer(24)
+    hdlr.put_u32(0)
+    if s.kind == media.TRACK_VIDEO { hdlr.put_fourcc("vide") }
+    else if s.kind == media.TRACK_AUDIO { hdlr.put_fourcc("soun") }
+    else if s.kind == media.TRACK_SUBTITLE { hdlr.put_fourcc("sbtl") }
+    else { hdlr.put_fourcc("meta") }
+    hdlr.put_zeros(12)
+    hdlr.put_u8(0)
+    hdlr_box := wrap_fullbox("hdlr", 0, 0, &hdlr.buf)
+
+    $xmhd_box := []u8{}
+    if s.kind == media.TRACK_VIDEO {
+        $vm := new_writer(8)
+        vm.put_zeros(8)
+        xmhd_box = wrap_fullbox("vmhd", 0, 1, &vm.buf)
+    } else if s.kind == media.TRACK_AUDIO {
+        $sm := new_writer(4)
+        sm.put_zeros(4)
+        xmhd_box = wrap_fullbox("smhd", 0, 0, &sm.buf)
+    } else {
+        $nm := new_writer(0)
+        xmhd_box = wrap_fullbox("nmhd", 0, 0, &nm.buf)
+    }
+
+    $url_empty := []u8{}
+    url_box := wrap_fullbox("url ", 0, 1, &url_empty)
+    $dref := new_writer(4 + url_box.len)
+    dref.put_u32(1)
+    dref.put_bytes(&url_box)
+    dref_box := wrap_fullbox("dref", 0, 0, &dref.buf)
+    dinf_box := wrap_box("dinf", &dref_box)
+
+    stsd_box := build_stsd_box(s)
+    stts_box := empty_fullbox_u32_zero("stts")
+    stsc_box := empty_fullbox_u32_zero("stsc")
+    $stsz_b := new_writer(8)
+    stsz_b.put_u32(0)
+    stsz_b.put_u32(0)
+    stsz_box := wrap_fullbox("stsz", 0, 0, &stsz_b.buf)
+    stco_box := empty_fullbox_u32_zero("stco")
+
+    $stbl := new_writer(stsd_box.len + 128)
+    stbl.put_bytes(&stsd_box)
+    stbl.put_bytes(&stts_box)
+    stbl.put_bytes(&stsc_box)
+    stbl.put_bytes(&stsz_box)
+    stbl.put_bytes(&stco_box)
+    stbl_box := wrap_box("stbl", &stbl.buf)
+
+    $minf := new_writer(xmhd_box.len + dinf_box.len + stbl_box.len)
+    minf.put_bytes(&xmhd_box)
+    minf.put_bytes(&dinf_box)
+    minf.put_bytes(&stbl_box)
+    minf_box := wrap_box("minf", &minf.buf)
+
+    $mdia := new_writer(mdhd_box.len + hdlr_box.len + minf_box.len)
+    mdia.put_bytes(&mdhd_box)
+    mdia.put_bytes(&hdlr_box)
+    mdia.put_bytes(&minf_box)
+    mdia_box := wrap_box("mdia", &mdia.buf)
+
+    $trak_udta := []u8{}
+    if s.title.len > 0 {
+        $nm := new_writer(s.title.len)
+        for k in 0:s.title.len { nm.put_u8(s.title[k] & 255) }
+        nm_box := wrap_box("name", &nm.buf)
+        trak_udta = wrap_box("udta", &nm_box)
+    }
+
+    $trak := new_writer(tkhd_box.len + mdia_box.len + trak_udta.len)
+    trak.put_bytes(&tkhd_box)
+    trak.put_bytes(&mdia_box)
+    if trak_udta.len > 0 { trak.put_bytes(&trak_udta) }
+    << wrap_box("trak", &trak.buf)
+}
+
+// Write a spec-compliant single-file fragmented MP4 (fMP4):
+//   ftyp(isom/iso6/mp41) + moov(mvhd, trak..., mvex/trex...) + keyframe-aligned [moof + mdat]...
+// Streams media payload bytes zero-copy from `m` via write_to_file.
+pub fn write_fragmented_mp4(m &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    if streams.len == 0 {
+        >> errors.new("mp4 fmp4: no streams selected")
+    }
+
+    $ftyp := new_writer(20)
+    ftyp.put_fourcc("isom")
+    ftyp.put_u32(0x00000200)
+    ftyp.put_fourcc("isom")
+    ftyp.put_fourcc("iso6")
+    ftyp.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp.buf)
+
+    $mvhd := new_writer(96)
+    mvhd.put_u32(0) mvhd.put_u32(0)
+    mvhd.put_u32(1000)
+    mvhd.put_u32(0) // duration=0 for fragmented MP4
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u16(0x0100)
+    mvhd.put_zeros(10)
+    mvhd.put_u32(0x00010000) mvhd.put_u32(0) mvhd.put_u32(0)
+    mvhd.put_u32(0) mvhd.put_u32(0x00010000) mvhd.put_u32(0)
+    mvhd.put_u32(0) mvhd.put_u32(0) mvhd.put_u32(0x40000000)
+    mvhd.put_zeros(24)
+    mvhd.put_u32(streams.len + 1)
+    mvhd_box := wrap_fullbox("mvhd", 0, 0, &mvhd.buf)
+
+    $mvex := new_writer(streams.len * 32)
+    for si in 0:streams.len {
+        $trex := new_writer(20)
+        trex.put_u32(si + 1) // track_ID
+        trex.put_u32(1)      // default_sample_description_index
+        trex.put_u32(0)
+        trex.put_u32(0)
+        trex.put_u32(0)
+        tb := wrap_fullbox("trex", 0, 0, &trex.buf)
+        mvex.put_bytes(&tb)
+    }
+    mvex_box := wrap_box("mvex", &mvex.buf)
+
+    $moov := new_writer(mvhd_box.len + mvex_box.len + 1024)
+    moov.put_bytes(&mvhd_box)
+    for si in 0:streams.len {
+        tb := build_frag_trak_box(&streams[si], si + 1)
+        moov.put_bytes(&tb)
+    }
+    moov.put_bytes(&mvex_box)
+    moov_box := wrap_box("moov", &moov.buf)
+
+    $fout := os.create(out_path + "") >>>
+    $total_written := 0
+    total_written += write_bytes_to_file(&fout, &ftyp_box) >>>
+    total_written += write_bytes_to_file(&fout, &moov_box) >>>
+
+    // Identify primary video stream for keyframe-aligned fragment boundaries
+    $v_idx := -1
+    for si in 0:streams.len {
+        if streams[si].kind == media.TRACK_VIDEO && streams[si].samples.len > 0 && v_idx < 0 {
+            v_idx = si
+        }
+    }
+
+    $cursors := []int{}
+    $running_dts := []int{}
+    $track_ts := []int{}
+    for si in 0:streams.len {
+        cursors.push(0)
+        ts := frag_track_timescale(&streams[si])
+        track_ts.push(ts)
+        $d0 := 0
+        if streams[si].samples.len > 0 && streams[si].samples[0].dts > 0 {
+            d0 = frag_rescale_val(streams[si].samples[0].dts, &streams[si], ts)
+        }
+        running_dts.push(d0)
+    }
+
+    $seq_num := 1
+    while true {
+        $any_rem := false
+        $first_rem := -1
+        for si in 0:streams.len {
+            if cursors[si] < streams[si].samples.len {
+                any_rem = true
+                if first_rem < 0 { first_rem = si }
+            }
+        }
+        if !any_rem { <- }
+
+        $end_dts_ms := -1
+        $v_end := 0
+        if v_idx >= 0 && cursors[v_idx] < streams[v_idx].samples.len {
+            $ve := cursors[v_idx] + 1
+            vn := streams[v_idx].samples.len
+            while ve < vn && !streams[v_idx].samples[ve].is_key {
+                ve += 1
+            }
+            v_end = ve
+            if ve < vn {
+                end_dts_ms = rational.to_ms(streams[v_idx].samples[ve].dts, streams[v_idx].timebase)
+            }
+        } else {
+            // Audio/subtitle-only fragment: group up to 50 samples per fragment
+            sn := streams[first_rem].samples.len
+            $fe := cursors[first_rem] + 50
+            if fe < sn {
+                end_dts_ms = rational.to_ms(streams[first_rem].samples[fe].dts, streams[first_rem].timebase)
+            }
+        }
+
+        $s_starts := []int{}
+        $s_ends := []int{}
+        $active := []int{}
+        for si in 0:streams.len {
+            st := cursors[si]
+            $en := st
+            if si == v_idx && v_idx >= 0 && st < streams[v_idx].samples.len {
+                en = v_end
+            } else if end_dts_ms < 0 {
+                en = streams[si].samples.len
+            } else {
+                sn := streams[si].samples.len
+                while en < sn {
+                    dms := rational.to_ms(streams[si].samples[en].dts, streams[si].timebase)
+                    if dms >= end_dts_ms && en > st { <- }
+                    if dms >= end_dts_ms { <- }
+                    en += 1
+                }
+            }
+            s_starts.push(st)
+            s_ends.push(en)
+            cursors[si] = en
+            if en > st { active.push(si) }
+        }
+        if active.len == 0 {
+            // Safety progress if timestamps were non-monotonic on secondary track
+            for si in 0:streams.len {
+                if cursors[si] < streams[si].samples.len {
+                    s_starts[si] = cursors[si]
+                    s_ends[si] = streams[si].samples.len
+                    cursors[si] = s_ends[si]
+                    active.push(si)
+                }
+            }
+            if active.len == 0 { <- }
+        }
+
+        // Build mfhd
+        $mfhd := new_writer(4)
+        mfhd.put_u32(seq_num)
+        mfhd_box := wrap_fullbox("mfhd", 0, 0, &mfhd.buf)
+        seq_num += 1
+
+        // Precompute exact moof_total and mdat_payload across all active tracks
+        $moof_total := 8 + mfhd_box.len
+        $mdat_payload := 0
+        $track_bytes := []int{}
+        for ai in 0:active.len {
+            si := active[ai]
+            cnt := s_ends[si] - s_starts[si]
+            // traf = 8 + tfhd(16) + tfdt(20) + trun(12 + 8 + cnt*16)
+            trun_total := 20 + cnt * 16
+            traf_total := 8 + 16 + 20 + trun_total
+            moof_total += traf_total
+            $tb := 0
+            for k in s_starts[si]:s_ends[si] {
+                tb += streams[si].samples[k].size
+            }
+            track_bytes.push(tb)
+            mdat_payload += tb
+        }
+
+        $mdat_hdr_len := 8
+        if 8 + mdat_payload > 0xffffffff { mdat_hdr_len = 16 }
+
+        // Build moof with accurate per-track trun data_offset pointing into mdat
+        $moof := new_writer(moof_total)
+        moof.put_bytes(&mfhd_box)
+        $track_mdat_off := 0
+        for ai in 0:active.len {
+            si := active[ai]
+            s := &streams[si]
+            ts := track_ts[si]
+            st := s_starts[si]
+            en := s_ends[si]
+            cnt := en - st
+
+            $tfhd := new_writer(4)
+            tfhd.put_u32(si + 1)
+            tfhd_box := wrap_fullbox("tfhd", 0, 0x020000, &tfhd.buf)
+
+            $tfdt := new_writer(8)
+            tfdt.put_u64(running_dts[si])
+            tfdt_box := wrap_fullbox("tfdt", 1, 0, &tfdt.buf)
+
+            data_offset := moof_total + mdat_hdr_len + track_mdat_off
+            track_mdat_off += track_bytes[ai]
+
+            $trun := new_writer(8 + cnt * 16)
+            trun.put_u32(cnt)
+            trun.put_u32(data_offset)
+            for k in st:en {
+                ent := s.samples[k]
+                $dur := frag_rescale_val(ent.duration, s, ts)
+                if dur <= 0 { dur = 1 }
+                $fl := 0x01010000 // non-sync
+                if ent.is_key || s.kind != media.TRACK_VIDEO { fl = 0x02000000 }
+                cts := frag_rescale_val(ent.pts - ent.dts, s, ts)
+                trun.put_u32(dur)
+                trun.put_u32(ent.size)
+                trun.put_u32(fl)
+                trun.put_u32(cts & 0xffffffff)
+                running_dts[si] += dur
+            }
+            trun_box := wrap_fullbox("trun", 1, 0x000F01, &trun.buf)
+
+            $traf := new_writer(tfhd_box.len + tfdt_box.len + trun_box.len)
+            traf.put_bytes(&tfhd_box)
+            traf.put_bytes(&tfdt_box)
+            traf.put_bytes(&trun_box)
+            traf_box := wrap_box("traf", &traf.buf)
+            moof.put_bytes(&traf_box)
+        }
+        moof_box := wrap_box("moof", &moof.buf)
+
+        $mdat_hdr := new_writer(mdat_hdr_len)
+        if mdat_hdr_len == 16 {
+            mdat_hdr.put_u32(1)
+            mdat_hdr.put_fourcc("mdat")
+            mdat_hdr.put_u64(16 + mdat_payload)
+        } else {
+            mdat_hdr.put_u32(8 + mdat_payload)
+            mdat_hdr.put_fourcc("mdat")
+        }
+
+        total_written += write_bytes_to_file(&fout, &moof_box) >>>
+        total_written += write_bytes_to_file(&fout, &mdat_hdr.buf) >>>
+
+        // Zero-copy stream each active track's samples in order with contiguous-span coalescing
+        for ai in 0:active.len {
+            si := active[ai]
+            st := s_starts[si]
+            en := s_ends[si]
+            $k := st
+            while k < en {
+                $ro := streams[si].samples[k].offset
+                $rl := streams[si].samples[k].size
+                k += 1
+                while k < en && streams[si].samples[k].offset == ro + rl {
+                    rl += streams[si].samples[k].size
+                    k += 1
+                }
+                if rl > 0 {
+                    total_written += m.write_to_file(&fout, ro, rl) >>>
+                }
+            }
+        }
+    }
+
+    fout.close() >>>
+    << total_written
+}

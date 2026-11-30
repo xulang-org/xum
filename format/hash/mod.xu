@@ -1,0 +1,289 @@
+@"github.com/xulang-org/xum/format/hash"
+
+#errors
+#ffi
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+
+// 100% Pure-Xu Zero-Copy FIPS 180-4 SHA-256 Media Stream & File Integrity Engine (`xum hash`):
+//   Hashes raw container bytes AND per-stream elementary compressed payloads (sample bytes +
+//   codec extradata) directly over `#os/mmap` with O(1) RAM (no decoding!).
+//   Because elementary stream hashes are container-invariant, two files produce IDENTICAL
+//   stream SHA-256 digests before and after `remux`, `fix`, `tag`, or `faststart` relocation!
+
+pub struct StreamHash {
+    pub id int
+    pub kind string
+    pub codec string
+    pub samples int
+    pub payload_bytes int
+    pub sha256 string
+}
+
+pub struct HashReport {
+    pub path string
+    pub format_name string
+    pub file_bytes int
+    pub file_sha256 string
+    pub media_sha256 string      // combined container-invariant hash of all media streams
+    pub streams []StreamHash
+    pub elapsed_ms f64
+}
+
+pub struct CompareHashReport {
+    pub path_a string
+    pub path_b string
+    pub file_identical bool
+    pub media_identical bool
+    pub file_sha256_a string
+    pub file_sha256_b string
+    pub media_sha256_a string
+    pub media_sha256_b string
+    pub elapsed_ms f64
+}
+
+fn close_m_hs(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+
+fn rotr32(x int, n int) int {
+    u := x & 0xFFFFFFFF
+    << ((u >> n) | (u << (32 - n))) & 0xFFFFFFFF
+}
+
+fn sha256_k(i int) int {
+    if i == 0 { << 0x428a2f98 } if i == 1 { << 0x71374491 } if i == 2 { << 0xb5c0fbcf } if i == 3 { << 0xe9b5dba5 }
+    if i == 4 { << 0x3956c25b } if i == 5 { << 0x59f111f1 } if i == 6 { << 0x923f82a4 } if i == 7 { << 0xab1c5ed5 }
+    if i == 8 { << 0xd807aa98 } if i == 9 { << 0x12835b01 } if i == 10 { << 0x243185be } if i == 11 { << 0x550c7dc3 }
+    if i == 12 { << 0x72be5d74 } if i == 13 { << 0x80deb1fe } if i == 14 { << 0x9bdc06a7 } if i == 15 { << 0xc19bf174 }
+    if i == 16 { << 0xe49b69c1 } if i == 17 { << 0xefbe4786 } if i == 18 { << 0x0fc19dc6 } if i == 19 { << 0x240ca1cc }
+    if i == 20 { << 0x2de92c6f } if i == 21 { << 0x4a7484aa } if i == 22 { << 0x5cb0a9dc } if i == 23 { << 0x76f988da }
+    if i == 24 { << 0x983e5152 } if i == 25 { << 0xa831c66d } if i == 26 { << 0xb00327c8 } if i == 27 { << 0xbf597fc7 }
+    if i == 28 { << 0xc6e00bf3 } if i == 29 { << 0xd5a79147 } if i == 30 { << 0x06ca6351 } if i == 31 { << 0x14292967 }
+    if i == 32 { << 0x27b70a85 } if i == 33 { << 0x2e1b2138 } if i == 34 { << 0x4d2c6dfc } if i == 35 { << 0x53380d13 }
+    if i == 36 { << 0x650a7354 } if i == 37 { << 0x766a0abb } if i == 38 { << 0x81c2c92e } if i == 39 { << 0x92722c85 }
+    if i == 40 { << 0xa2bfe8a1 } if i == 41 { << 0xa81a664b } if i == 42 { << 0xc24b8b70 } if i == 43 { << 0xc76c51a3 }
+    if i == 44 { << 0xd192e819 } if i == 45 { << 0xd6990624 } if i == 46 { << 0xf40e3585 } if i == 47 { << 0x106aa070 }
+    if i == 48 { << 0x19a4c116 } if i == 49 { << 0x1e376c08 } if i == 50 { << 0x2748774c } if i == 51 { << 0x34b0bcb5 }
+    if i == 52 { << 0x391c0cb3 } if i == 53 { << 0x4ed8aa4a } if i == 54 { << 0x5b9cca4f } if i == 55 { << 0x682e6ff3 }
+    if i == 56 { << 0x748f82ee } if i == 57 { << 0x78a5636f } if i == 58 { << 0x84c87814 } if i == 59 { << 0x8cc70208 }
+    if i == 60 { << 0x90befffa } if i == 61 { << 0xa4506ceb } if i == 62 { << 0xbef9a3f7 }
+    << 0xc67178f2
+}
+
+struct Sha256 {
+    h []int
+    buf []u8
+    buf_len int
+    total_bytes int
+    w []int
+}
+
+fn new_sha256() Sha256 {
+    h := [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
+    $buf := []u8{}
+    for i in 0:64 { buf.push(u8(0)) }
+    $w := []int{}
+    for i in 0:64 { w.push(0) }
+    << Sha256{h: h, buf: buf, buf_len: 0, total_bytes: 0, w: w}
+}
+
+fn (s $&Sha256) compress_buf() {
+    for i in 0:16 {
+        o := i * 4
+        s.w[i] = ((int(s.buf[o]) << 24) | (int(s.buf[o + 1]) << 16) | (int(s.buf[o + 2]) << 8) | int(s.buf[o + 3])) & 0xFFFFFFFF
+    }
+    for i in 16:64 {
+        w15 := s.w[i - 15] & 0xFFFFFFFF
+        w2 := s.w[i - 2] & 0xFFFFFFFF
+        s0 := (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)) & 0xFFFFFFFF
+        s1 := (rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)) & 0xFFFFFFFF
+        s.w[i] = (s.w[i - 16] + s0 + s.w[i - 7] + s1) & 0xFFFFFFFF
+    }
+    $a := s.h[0] $b := s.h[1] $c := s.h[2] $d := s.h[3]
+    $e := s.h[4] $f := s.h[5] $g := s.h[6] $hv := s.h[7]
+    for i in 0:64 {
+        sig1 := (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) & 0xFFFFFFFF
+        ch := ((e & f) ^ ((e ^ 0xFFFFFFFF) & g)) & 0xFFFFFFFF
+        t1 := (hv + sig1 + ch + sha256_k(i) + s.w[i]) & 0xFFFFFFFF
+        sig0 := (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) & 0xFFFFFFFF
+        maj := ((a & b) ^ (a & c) ^ (b & c)) & 0xFFFFFFFF
+        t2 := (sig0 + maj) & 0xFFFFFFFF
+        hv = g g = f f = e e = (d + t1) & 0xFFFFFFFF
+        d = c c = b b = a a = (t1 + t2) & 0xFFFFFFFF
+    }
+    s.h[0] = (s.h[0] + a) & 0xFFFFFFFF
+    s.h[1] = (s.h[1] + b) & 0xFFFFFFFF
+    s.h[2] = (s.h[2] + c) & 0xFFFFFFFF
+    s.h[3] = (s.h[3] + d) & 0xFFFFFFFF
+    s.h[4] = (s.h[4] + e) & 0xFFFFFFFF
+    s.h[5] = (s.h[5] + f) & 0xFFFFFFFF
+    s.h[6] = (s.h[6] + g) & 0xFFFFFFFF
+    s.h[7] = (s.h[7] + hv) & 0xFFFFFFFF
+}
+
+fn (s $&Sha256) update_bytes(data &[]u8) {
+    s.total_bytes += data.len
+    for i in 0:data.len {
+        s.buf[s.buf_len] = data[i]
+        s.buf_len += 1
+        if s.buf_len == 64 {
+            s.compress_buf()
+            s.buf_len = 0
+        }
+    }
+}
+
+fn (s $&Sha256) update_str(str &string) {
+    s.total_bytes += str.len
+    for i in 0:str.len {
+        s.buf[s.buf_len] = u8(str[i] & 255)
+        s.buf_len += 1
+        if s.buf_len == 64 {
+            s.compress_buf()
+            s.buf_len = 0
+        }
+    }
+}
+
+// Fast zero-copy raw memory pointer feeder (directly over #os/mmap without heap copies!)
+unsafe fn (s $&Sha256) update_ptr(ptr c_ptr, off int, length int) {
+    if length <= 0 { << }
+    s.total_bytes += length
+    $p := off
+    end := off + length
+    while p < end {
+        s.buf[s.buf_len] = ffi.read_u8(ptr, p)
+        s.buf_len += 1
+        p += 1
+        if s.buf_len == 64 {
+            s.compress_buf()
+            s.buf_len = 0
+        }
+    }
+}
+
+fn hex_nibble(v int) string {
+    n := v & 15
+    if n < 10 { << string_from_byte(48 + n) }
+    << string_from_byte(87 + n)
+}
+
+fn (s $&Sha256) finish_hex() string {
+    total_bits := s.total_bytes * 8
+    // Pad with 0x80 then zeros until buf_len == 56
+    s.buf[s.buf_len] = u8(0x80)
+    s.buf_len += 1
+    if s.buf_len > 56 {
+        while s.buf_len < 64 { s.buf[s.buf_len] = u8(0) s.buf_len += 1 }
+        s.compress_buf()
+        s.buf_len = 0
+    }
+    while s.buf_len < 56 { s.buf[s.buf_len] = u8(0) s.buf_len += 1 }
+    // Append 64-bit big-endian bit length
+    for i in 0:8 {
+        shift := (7 - i) * 8
+        s.buf[56 + i] = u8((total_bits >> shift) & 255)
+    }
+    s.compress_buf()
+    s.buf_len = 0
+
+    $out := ""
+    for i in 0:8 {
+        w := s.h[i] & 0xFFFFFFFF
+        for nib in 0:8 {
+            out = out + hex_nibble((w >> ((7 - nib) * 4)) & 15)
+        }
+    }
+    << out
+}
+
+pub fn sha256_string(s &string) string {
+    $ctx := new_sha256()
+    ctx.update_str(s)
+    << ctx.finish_hex()
+}
+
+pub fn hash_media_file(path string) HashReport {
+    t0 := now_ns()
+    if path.len == 0 {
+        >> errors.new("xum hash: requires <input>")
+    }
+    $m := mmap.open(path + "") >>>
+    info := detect.probe_mapping(&m, path + "") >>> (err) {
+        close_m_hs($&m)
+        >> errors.new("xum hash: " + err.msg())
+    }
+    fsize := info.file_size
+
+    // 1. Whole-file SHA-256 directly over zero-copy mmap
+    $fctx := new_sha256()
+    unsafe { fctx.update_ptr(m.raw_ptr(), 0, fsize) }
+    file_hex := fctx.finish_hex()
+
+    // 2. Per-stream container-invariant elementary payload SHA-256 + combined media SHA-256
+    $mctx := new_sha256()
+    $shashes := []StreamHash{}
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.samples.len == 0 { -> }
+        if s.kind != media.TRACK_VIDEO && s.kind != media.TRACK_AUDIO && s.kind != media.TRACK_SUBTITLE { -> }
+        $sctx := new_sha256()
+        sctx.update_bytes(&s.extradata)
+        $pbytes := 0
+        unsafe {
+            base := m.raw_ptr()
+            for j in 0:s.samples.len {
+                ent := s.samples[j]
+                if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                    sctx.update_ptr(base, ent.offset, ent.size)
+                    pbytes += ent.size
+                }
+            }
+        }
+        sh := sctx.finish_hex()
+        kname := media.track_kind_name(s.kind)
+        cname := media.codec_name(s.codec)
+        mctx.update_str(&kname)
+        mctx.update_str(&cname)
+        mctx.update_str(&sh)
+        shashes.push(StreamHash{
+            id: s.id,
+            kind: kname,
+            codec: cname,
+            samples: s.samples.len,
+            payload_bytes: pbytes,
+            sha256: sh
+        })
+    }
+    close_m_hs($&m)
+
+    media_hex := mctx.finish_hex()
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << HashReport{
+        path: path + "",
+        format_name: info.format_name + "",
+        file_bytes: fsize,
+        file_sha256: file_hex,
+        media_sha256: media_hex,
+        streams: shashes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn compare_media_hashes(path_a string, path_b string) CompareHashReport {
+    t0 := now_ns()
+    ha := hash_media_file(path_a + "") >>>
+    hb := hash_media_file(path_b + "") >>>
+    << CompareHashReport{
+        path_a: path_a + "",
+        path_b: path_b + "",
+        file_identical: ha.file_sha256 == hb.file_sha256,
+        media_identical: ha.media_sha256 == hb.media_sha256,
+        file_sha256_a: ha.file_sha256 + "",
+        file_sha256_b: hb.file_sha256 + "",
+        media_sha256_a: ha.media_sha256 + "",
+        media_sha256_b: hb.media_sha256 + "",
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

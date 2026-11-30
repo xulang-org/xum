@@ -1,0 +1,744 @@
+@"github.com/xulang-org/xum/format/gif"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Pure-Xu Hardware-Decoded Animated GIF89a Encoder (`xum gif`):
+//   1. VideoToolbox Hardware Decode -> Direct RGB24 Downscale (no intermediate PNG/YUV disk I/O!)
+//   2. 5-5-5 RGB Histogram + Heckbert Median-Cut 255-Color Optimal Global Palette (+ idx 255 transparent delta)
+//   3. Temporal-Stable 4x4 Bayer Ordered Dithering + Lazy-Cached 32K O(1) Nearest-Color LUT
+//   4. Frame-Delta Bounding-Box Transparency Cropping + O(1)-Clear Hash-Table Variable-Width LZW Encoder
+
+pub struct GifOptions {
+    pub input_path string
+    pub output_path string
+    pub width int         // default 480 (height auto-computed from aspect)
+    pub fps f64           // default 12.0
+    pub start_sec f64     // default 0.0
+    pub duration_sec f64  // <=0 = full clip (capped safely or whole clip)
+    pub dither bool       // default true (4x4 Bayer ordered dither)
+}
+
+pub struct GifReport {
+    pub input_path string
+    pub output_path string
+    pub width int
+    pub height int
+    pub frames int
+    pub fps f64
+    pub palette_colors int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_gif_options() GifOptions {
+    << GifOptions{
+        input_path: "",
+        output_path: "",
+        width: 480,
+        fps: 12.0,
+        start_sec: 0.0,
+        duration_sec: 0.0,
+        dither: true
+    }
+}
+
+struct ColorBox {
+    entries []int // indices into compact unique-color arrays
+    total_cnt int
+    r_min int
+    r_max int
+    g_min int
+    g_max int
+    b_min int
+    b_max int
+}
+
+fn clamp_u8(v int) int {
+    if v < 0 { << 0 }
+    if v > 255 { << 255 }
+    << v
+}
+
+fn close_m_quiet(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+
+fn build_box(indices []int, ur &[]int, ug &[]int, ub &[]int, uc &[]int) ColorBox {
+    $r0 := 255
+    $r1 := 0
+    $g0 := 255
+    $g1 := 0
+    $b0 := 255
+    $b1 := 0
+    $tot := 0
+    for i in 0:indices.len {
+        idx := indices[i]
+        r := ur[idx]
+        g := ug[idx]
+        b := ub[idx]
+        if r < r0 { r0 = r }
+        if r > r1 { r1 = r }
+        if g < g0 { g0 = g }
+        if g > g1 { g1 = g }
+        if b < b0 { b0 = b }
+        if b > b1 { b1 = b }
+        tot += uc[idx]
+    }
+    << ColorBox{
+        entries: indices,
+        total_cnt: tot,
+        r_min: r0, r_max: r1,
+        g_min: g0, g_max: g1,
+        b_min: b0, b_max: b1
+    }
+}
+
+// Compute up to 255 optimal palette RGB triplets (indices 0..254; index 255 reserved for transparent frame delta)
+fn build_median_cut_palette(frames &[][]u8, w int, h int) []u8 {
+    // 5-5-5 RGB histogram (32768 buckets)
+    $hist := []int{}
+    hist.reserve(32768)
+    for i in 0:32768 { hist.push(0) }
+
+    px_count := w * h
+    $step := 1
+    if frames.len * px_count > 1200000 { step = 2 }
+    if frames.len * px_count > 4000000 { step = 4 }
+
+    for fi in 0:frames.len {
+        fr := &frames[fi]
+        $pi := 0
+        while pi < px_count {
+            o := pi * 3
+            r5 := (int(fr[o]) >> 3) & 31
+            g5 := (int(fr[o + 1]) >> 3) & 31
+            b5 := (int(fr[o + 2]) >> 3) & 31
+            k := (r5 << 10) | (g5 << 5) | b5
+            hist[k] = hist[k] + 1
+            pi += step
+        }
+    }
+
+    $ur := []int{}
+    $ug := []int{}
+    $ub := []int{}
+    $uc := []int{}
+    $all_idx := []int{}
+    for k in 0:32768 {
+        cnt := hist[k]
+        if cnt > 0 {
+            id := ur.len
+            ur.push((((k >> 10) & 31) << 3) | 4)
+            ug.push((((k >> 5) & 31) << 3) | 4)
+            ub.push(((k & 31) << 3) | 4)
+            uc.push(cnt)
+            all_idx.push(id)
+        }
+    }
+
+    $pal := []u8{}
+    pal.reserve(256 * 3)
+    if all_idx.len == 0 {
+        for i in 0:768 { pal.push(u8(0)) }
+        << pal
+    }
+
+    $boxes := []ColorBox{}
+    boxes.push(build_box(all_idx, &ur, &ug, &ub, &uc))
+
+    max_colors := 255
+    while boxes.len < max_colors {
+        // Pick splittable box with largest perceptual score (max_span * sqrt-ish count proxy)
+        $best_bi := -1
+        $best_score := -1
+        for bi in 0:boxes.len {
+            bx := &boxes[bi]
+            if bx.entries.len < 2 { -> }
+            sr := bx.r_max - bx.r_min
+            sg := bx.g_max - bx.g_min
+            sb := bx.b_max - bx.b_min
+            $sp := sr
+            if sg > sp { sp = sg }
+            if sb > sp { sp = sb }
+            if sp <= 0 { -> }
+            score := sp * (bx.total_cnt + 16)
+            if score > best_score {
+                best_score = score
+                best_bi = bi
+            }
+        }
+        if best_bi < 0 { <- }
+
+        // Split chosen box along its widest channel around weighted median
+        bx := &boxes[best_bi]
+        sr := bx.r_max - bx.r_min
+        sg := bx.g_max - bx.g_min
+        sb := bx.b_max - bx.b_min
+        $axis := 0
+        if sg >= sr && sg >= sb { axis = 1 }
+        else if sb >= sr && sb >= sg { axis = 2 }
+
+        // 32-bin counting bucket along axis -> O(N) exact weighted median split (zero O(N log N) sort!)
+        $bin_cnt := []int{}
+        for b in 0:32 { bin_cnt.push(0) }
+        for j in 0:bx.entries.len {
+            id := bx.entries[j]
+            $v := ur[id]
+            if axis == 1 { v = ug[id] }
+            else if axis == 2 { v = ub[id] }
+            bn := (v >> 3) & 31
+            bin_cnt[bn] = bin_cnt[bn] + uc[id]
+        }
+        half := bx.total_cnt / 2
+        $acc := 0
+        $split_bin := 0
+        for b in 0:32 {
+            acc += bin_cnt[b]
+            if acc >= half { split_bin = b <- }
+        }
+        $left := []int{}
+        $right := []int{}
+        for j in 0:bx.entries.len {
+            id := bx.entries[j]
+            $v := ur[id]
+            if axis == 1 { v = ug[id] }
+            else if axis == 2 { v = ub[id] }
+            bn := (v >> 3) & 31
+            if bn <= split_bin { left.push(id) } else { right.push(id) }
+        }
+        if left.len == 0 || right.len == 0 {
+            // Fallback even half split when all entries land on one side of split_bin
+            $l2 := []int{}
+            $r2 := []int{}
+            mid := bx.entries.len / 2
+            for j in 0:bx.entries.len {
+                if j < mid { l2.push(bx.entries[j]) } else { r2.push(bx.entries[j]) }
+            }
+            left = l2
+            right = r2
+        }
+        $next_boxes := []ColorBox{}
+        next_boxes.reserve(boxes.len + 1)
+        for bi in 0:boxes.len {
+            if bi == best_bi {
+                $lc := []int{}
+                lc.reserve(left.len)
+                for k in 0:left.len { lc.push(left[k]) }
+                $rc := []int{}
+                rc.reserve(right.len)
+                for k in 0:right.len { rc.push(right[k]) }
+                next_boxes.push(build_box(lc, &ur, &ug, &ub, &uc))
+                next_boxes.push(build_box(rc, &ur, &ug, &ub, &uc))
+            } else {
+                // Clone entries
+                $ec := []int{}
+                ec.reserve(boxes[bi].entries.len)
+                for k in 0:boxes[bi].entries.len { ec.push(boxes[bi].entries[k]) }
+                next_boxes.push(ColorBox{
+                    entries: ec,
+                    total_cnt: boxes[bi].total_cnt,
+                    r_min: boxes[bi].r_min, r_max: boxes[bi].r_max,
+                    g_min: boxes[bi].g_min, g_max: boxes[bi].g_max,
+                    b_min: boxes[bi].b_min, b_max: boxes[bi].b_max
+                })
+            }
+        }
+        boxes = next_boxes
+    }
+
+    // Emit weighted centroid of each box into 256-entry RGB palette (index 255 = transparent sentinel)
+    for bi in 0:boxes.len {
+        bx := &boxes[bi]
+        $rs := 0
+        $gs := 0
+        $bs := 0
+        $wt := 0
+        for j in 0:bx.entries.len {
+            id := bx.entries[j]
+            w0 := uc[id]
+            rs += ur[id] * w0
+            gs += ug[id] * w0
+            bs += ub[id] * w0
+            wt += w0
+        }
+        if wt <= 0 { wt = 1 }
+        pal.push(u8(clamp_u8(rs / wt)))
+        pal.push(u8(clamp_u8(gs / wt)))
+        pal.push(u8(clamp_u8(bs / wt)))
+    }
+    while pal.len < 256 * 3 {
+        pal.push(u8(0))
+    }
+    << pal
+}
+
+fn nearest_palette_idx(r int, g int, b int, pal &[]u8, n_colors int) int {
+    $best_i := 0
+    $best_d := 2000000000
+    for i in 0:n_colors {
+        o := i * 3
+        dr := r - int(pal[o])
+        dg := g - int(pal[o + 1])
+        db := b - int(pal[o + 2])
+        // Rec.709 perceptual squared distance
+        d := dr * dr * 2 + dg * dg * 4 + db * db
+        if d < best_d {
+            best_d = d
+            best_i = i
+            if d == 0 { << i }
+        }
+    }
+    << best_i
+}
+
+// Fast O(1)-clear hash-table GIF89a Variable-Width LZW Encoder (min_code_size = 8)
+struct LzwWriter {
+    out []u8
+    sub []u8
+    bit_buf int
+    bit_cnt int
+}
+
+fn new_lzw_writer(cap int) LzwWriter {
+    $o := []u8{}
+    o.reserve(cap)
+    $sb := []u8{}
+    sb.reserve(256)
+    << LzwWriter{out: o, sub: sb, bit_buf: 0, bit_cnt: 0}
+}
+
+fn (w $&LzwWriter) flush_sub() {
+    if w.sub.len == 0 { << }
+    w.out.push(u8(w.sub.len))
+    for i in 0:w.sub.len { w.out.push(w.sub[i]) }
+    w.sub = []u8{}
+    w.sub.reserve(256)
+}
+
+fn (w $&LzwWriter) put_code(code int, width int) {
+    w.bit_buf = w.bit_buf | (code << w.bit_cnt)
+    w.bit_cnt += width
+    while w.bit_cnt >= 8 {
+        w.sub.push(u8(w.bit_buf & 255))
+        w.bit_buf = w.bit_buf >> 8
+        w.bit_cnt -= 8
+        if w.sub.len == 255 { w.flush_sub() }
+    }
+}
+
+fn (w $&LzwWriter) finish() {
+    if w.bit_cnt > 0 {
+        w.sub.push(u8(w.bit_buf & 255))
+        w.bit_buf = 0
+        w.bit_cnt = 0
+    }
+    w.flush_sub()
+    w.out.push(u8(0)) // Block terminator
+}
+
+fn lzw_encode_indices(indices &[]u8, tbl_keys $&[]int, tbl_vals $&[]int, tbl_gen $&[]int, gen_id $&int, dst $&[]u8) {
+    // min_code_size = 8 -> Clear = 256, EOI = 257, first dict code = 258
+    $w := new_lzw_writer(indices.len / 2 + 64)
+    w.out.push(u8(8)) // LZW minimum code size
+
+    clear_code := 256
+    eoi_code := 257
+    $next_code := 258
+    $code_bits := 9
+    $code_limit := 512
+
+    *gen_id = *gen_id + 1
+    $cur_gen := *gen_id
+    w.put_code(clear_code, code_bits)
+
+    if indices.len == 0 {
+        w.put_code(eoi_code, code_bits)
+        w.finish()
+        for b in 0:w.out.len { dst.push(w.out[b]) }
+        <<
+    }
+
+    $prefix := int(indices[0])
+    mask := 8191 // table size 8192 (power of 2)
+
+    for i in 1:indices.len {
+        sym := int(indices[i])
+        key := (prefix << 8) | sym
+        $slot := ((key * 2654435761) >> 19) & mask
+        $found := -1
+        while tbl_gen[slot] == cur_gen {
+            if tbl_keys[slot] == key {
+                found = tbl_vals[slot]
+                <-
+            }
+            slot = (slot + 1) & mask
+        }
+        if found >= 0 {
+            prefix = found
+        } else {
+            w.put_code(prefix, code_bits)
+            if next_code < 4096 {
+                tbl_keys[slot] = key
+                tbl_vals[slot] = next_code
+                tbl_gen[slot] = cur_gen
+                if next_code == code_limit && code_bits < 12 {
+                    code_bits += 1
+                    code_limit = code_limit * 2
+                }
+                next_code += 1
+            } else {
+                w.put_code(clear_code, code_bits)
+                *gen_id = *gen_id + 1
+                cur_gen = *gen_id
+                next_code = 258
+                code_bits = 9
+                code_limit = 512
+            }
+            prefix = sym
+        }
+    }
+    w.put_code(prefix, code_bits)
+    w.put_code(eoi_code, code_bits)
+    w.finish()
+    for b in 0:w.out.len { dst.push(w.out[b]) }
+}
+
+fn push_u16_le(buf $&[]u8, v int) {
+    buf.push(u8(v & 255))
+    buf.push(u8((v >> 8) & 255))
+}
+
+fn find_key_before(vs &media.StreamInfo, idx int) int {
+    $k := idx
+    if k >= vs.samples.len { k = vs.samples.len - 1 }
+    while k > 0 && !vs.samples[k].is_key { k -= 1 }
+    << k
+}
+
+pub fn encode_video_to_gif(opts &GifOptions) GifReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum gif: requires input path and -o output.gif path")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_m_quiet($&m)
+        >> errors.new("xum gif: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC {
+        close_m_quiet($&m)
+        >> errors.new("xum gif: hardware decode supports H.264 and HEVC (got " + media.codec_name(vs.codec) + ")")
+    }
+    if vs.width <= 0 || vs.height <= 0 {
+        close_m_quiet($&m)
+        >> errors.new("xum gif: invalid source video dimensions")
+    }
+
+    $dw := opts.width
+    if dw <= 0 { dw = 480 }
+    if dw > vs.width { dw = vs.width }
+    if (dw & 1) == 1 { dw += 1 }
+    $dh := (dw * vs.height) / vs.width
+    if (dh & 1) == 1 { dh += 1 }
+    if dh < 16 { dh = 16 }
+
+    $target_fps := opts.fps
+    if target_fps <= 0.1 { target_fps = 12.0 }
+    if target_fps > 50.0 { target_fps = 50.0 }
+    src_fps := vs.fps.to_f64()
+    $eff_src_fps := src_fps
+    if eff_src_fps <= 0.1 { eff_src_fps = 30.0 }
+
+    $ts := 1000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+    base_dts := vs.samples[0].dts
+    dur_sec := f64(info.duration_ms) / 1000.0
+    $s_sec := opts.start_sec
+    if s_sec < 0.0 { s_sec = 0.0 }
+    $e_sec := dur_sec
+    if opts.duration_sec > 0.0 && s_sec + opts.duration_sec < e_sec {
+        e_sec = s_sec + opts.duration_sec
+    }
+    if e_sec <= s_sec { e_sec = dur_sec }
+
+    // Find GOP sample range covering [s_sec, e_sec]
+    $si := 0
+    while si < vs.samples.len {
+        t := f64(vs.samples[si].pts - base_dts) / f64(ts)
+        if t >= s_sec { <- }
+        si += 1
+    }
+    $ei := si
+    while ei < vs.samples.len {
+        t := f64(vs.samples[ei].pts - base_dts) / f64(ts)
+        if t > e_sec { <- }
+        ei += 1
+    }
+    if ei <= si { ei = vs.samples.len }
+    g_start := find_key_before(vs, si)
+    skip_lead := si - g_start
+
+    // Hardware-decode directly into downscaled RGB24 frames via VideoToolbox!
+    $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+
+    frame_bytes := dw * dh * 3
+    $frames := [][]u8{}
+    $dec_idx := 0
+    $next_keep_t := 0.0
+    dt_target := 1.0 / target_fps
+
+    unsafe {
+        base_ptr := m.raw_ptr()
+        tmp_rgb := ffi.malloc(frame_bytes)
+        for j in g_start:ei {
+            ent := vs.samples[j]
+            if ent.size > 0 {
+                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            }
+            while dec.ready() {
+                got := dec.pop_y_into(tmp_rgb, frame_bytes)
+                if got == frame_bytes {
+                    if dec_idx >= skip_lead {
+                        t_rel := f64(dec_idx - skip_lead) / eff_src_fps
+                        if t_rel + 0.0005 >= next_keep_t {
+                            $fr := []u8{}
+                            fr.reserve(frame_bytes)
+                            for b in 0:frame_bytes { fr.push(ffi.read_u8(tmp_rgb, b)) }
+                            frames.push(fr)
+                            next_keep_t = next_keep_t + dt_target
+                        }
+                    }
+                    dec_idx += 1
+                }
+            }
+        }
+        _ := dec.flush() >>> (err) {
+            ffi.free(tmp_rgb)
+            dec.close()
+            close_m_quiet($&m)
+            >> errors.new(err.msg())
+        }
+        while dec.ready() {
+            got := dec.pop_y_into(tmp_rgb, frame_bytes)
+            if got == frame_bytes {
+                if dec_idx >= skip_lead {
+                    t_rel := f64(dec_idx - skip_lead) / eff_src_fps
+                    if t_rel + 0.0005 >= next_keep_t {
+                        $fr := []u8{}
+                        fr.reserve(frame_bytes)
+                        for b in 0:frame_bytes { fr.push(ffi.read_u8(tmp_rgb, b)) }
+                        frames.push(fr)
+                        next_keep_t = next_keep_t + dt_target
+                    }
+                }
+                dec_idx += 1
+            } else {
+                <-
+            }
+        }
+        ffi.free(tmp_rgb)
+    }
+    dec.close()
+    close_m_quiet($&m)
+
+    if frames.len == 0 {
+        >> errors.new("xum gif: decoded 0 video frames")
+    }
+
+    // Build optimal 255-color global Median-Cut palette (+ index 255 = transparent delta sentinel)
+    pal := build_median_cut_palette(&frames, dw, dh)
+    n_pal_colors := 255
+
+    // Lazy-cached 32K (5-5-5 RGB) nearest-color LUT for O(1) pixel quantization
+    $lut32k := []int{}
+    lut32k.reserve(32768)
+    for i in 0:32768 { lut32k.push(-1) }
+
+    // 4x4 Bayer ordered dithering matrix (scaled to [-14..+14] -> crisp gradients without temporal flicker!)
+    bayer := [
+        -15,  1, -11,  5,
+          9, -7,  13, -3,
+         -9,  7, -13,  3,
+         15, -1,  11, -5
+    ]
+
+    // Allocate reusable O(1)-clear LZW hash table
+    $tbl_keys := []int{}
+    $tbl_vals := []int{}
+    $tbl_gen := []int{}
+    tbl_keys.reserve(8192)
+    tbl_vals.reserve(8192)
+    tbl_gen.reserve(8192)
+    for i in 0:8192 {
+        tbl_keys.push(0)
+        tbl_vals.push(0)
+        tbl_gen.push(0)
+    }
+    $gen_id := 0
+
+    // Assemble GIF89a byte stream
+    $gif := []u8{}
+    gif.reserve(frames.len * dw * dh / 2 + 4096)
+    // Header "GIF89a"
+    gif.push(u8(71)) gif.push(u8(73)) gif.push(u8(70))
+    gif.push(u8(56)) gif.push(u8(57)) gif.push(u8(97))
+    // Logical Screen Descriptor
+    push_u16_le($&gif, dw)
+    push_u16_le($&gif, dh)
+    gif.push(u8(0xF7)) // Global Color Table flag=1, color res=7, sort=0, size=7 (256 entries)
+    gif.push(u8(0))    // Background color index
+    gif.push(u8(0))    // Pixel aspect ratio
+    // Global Color Table (256 * 3 = 768 bytes)
+    for i in 0:768 { gif.push(pal[i]) }
+    // NETSCAPE2.0 Infinite Loop Application Extension
+    gif.push(u8(0x21)) gif.push(u8(0xFF)) gif.push(u8(11))
+    gif.push(u8(78)) gif.push(u8(69)) gif.push(u8(84)) gif.push(u8(83))
+    gif.push(u8(67)) gif.push(u8(65)) gif.push(u8(80)) gif.push(u8(69))
+    gif.push(u8(50)) gif.push(u8(46)) gif.push(u8(48))
+    gif.push(u8(3)) gif.push(u8(1)) gif.push(u8(0)) gif.push(u8(0)) gif.push(u8(0))
+
+    $delay_cs := int((100.0 / target_fps) + 0.5)
+    if delay_cs < 2 { delay_cs = 2 }
+
+    $prev_idx := []u8{}
+    for fi in 0:frames.len {
+        fr := &frames[fi]
+        $cur_idx := []u8{}
+        cur_idx.reserve(dw * dh)
+        for y in 0:dh {
+            by_off := (y & 3) * 4
+            row_o := y * dw * 3
+            for x in 0:dw {
+                o := row_o + x * 3
+                $rv := int(fr[o])
+                $gv := int(fr[o + 1])
+                $bv := int(fr[o + 2])
+                if opts.dither {
+                    d := bayer[by_off + (x & 3)]
+                    rv = clamp_u8(rv + d)
+                    gv = clamp_u8(gv + d)
+                    bv = clamp_u8(bv + d)
+                }
+                k := ((rv >> 3) << 10) | ((gv >> 3) << 5) | (bv >> 3)
+                $ci := lut32k[k]
+                if ci < 0 {
+                    ci = nearest_palette_idx(((rv >> 3) << 3) | 4, ((gv >> 3) << 3) | 4, ((bv >> 3) << 3) | 4, &pal, n_pal_colors)
+                    lut32k[k] = ci
+                }
+                cur_idx.push(u8(ci))
+            }
+        }
+
+        // Frame delta bounding box + transparency index 255 for frames > 0
+        $min_x := 0
+        $min_y := 0
+        $max_x := dw - 1
+        $max_y := dh - 1
+        $use_trans := false
+        $sub_idx := []u8{}
+
+        if fi > 0 && prev_idx.len == cur_idx.len {
+            $fx0 := dw
+            $fy0 := dh
+            $fx1 := -1
+            $fy1 := -1
+            for y in 0:dh {
+                ro := y * dw
+                for x in 0:dw {
+                    if cur_idx[ro + x] != prev_idx[ro + x] {
+                        if x < fx0 { fx0 = x }
+                        if x > fx1 { fx1 = x }
+                        if y < fy0 { fy0 = y }
+                        if y > fy1 { fy1 = y }
+                    }
+                }
+            }
+            if fx1 < fx0 {
+                // Identical frame: emit 1x1 transparent patch
+                min_x = 0 min_y = 0 max_x = 0 max_y = 0
+                use_trans = true
+                sub_idx.push(u8(255))
+            } else {
+                min_x = fx0 min_y = fy0 max_x = fx1 max_y = fy1
+                use_trans = true
+                bw := max_x - min_x + 1
+                bh := max_y - min_y + 1
+                sub_idx.reserve(bw * bh)
+                for y in min_y:(max_y + 1) {
+                    ro := y * dw
+                    for x in min_x:(max_x + 1) {
+                        c := cur_idx[ro + x]
+                        if c == prev_idx[ro + x] { sub_idx.push(u8(255)) }
+                        else { sub_idx.push(c) }
+                    }
+                }
+            }
+        } else {
+            sub_idx.reserve(cur_idx.len)
+            for k in 0:cur_idx.len { sub_idx.push(cur_idx[k]) }
+        }
+        prev_idx = cur_idx
+
+        bw := max_x - min_x + 1
+        bh := max_y - min_y + 1
+
+        // Graphic Control Extension (disposal=1 Do Not Dispose, optional transparent idx 255)
+        gif.push(u8(0x21)) gif.push(u8(0xF9)) gif.push(u8(4))
+        if use_trans { gif.push(u8(0x05)) } else { gif.push(u8(0x04)) }
+        push_u16_le($&gif, delay_cs)
+        gif.push(u8(255)) // Transparent color index
+        gif.push(u8(0))
+
+        // Image Descriptor
+        gif.push(u8(0x2C))
+        push_u16_le($&gif, min_x)
+        push_u16_le($&gif, min_y)
+        push_u16_le($&gif, bw)
+        push_u16_le($&gif, bh)
+        gif.push(u8(0)) // Use Global Color Table, non-interlaced
+
+        // LZW compressed image payload (appended directly into gif buffer!)
+        lzw_encode_indices(&sub_idx, $&tbl_keys, $&tbl_vals, $&tbl_gen, $&gen_id, $&gif)
+    }
+
+    // GIF Trailer ';'
+    gif.push(u8(0x3B))
+
+    $out_str := make_string(gif.len)
+    for b in 0:gif.len { out_str[b] = int(gif[b]) }
+    os.write(opts.output_path + "", out_str + "") >>>
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << GifReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        width: dw,
+        height: dh,
+        frames: frames.len,
+        fps: target_fps,
+        palette_colors: n_pal_colors,
+        output_bytes: gif.len,
+        elapsed_ms: elapsed_ms
+    }
+}

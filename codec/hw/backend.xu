@@ -1,0 +1,156 @@
+@"github.com/xulang-org/xum/codec/hw"
+
+#gpu
+#gpu/video
+platform #"github.com/xulang-org/xum/core/platform"
+
+// Cross-Platform GPU Compute & Hardware Media Backend Registry.
+// Abstracts macOS (Apple Metal + VideoToolbox IOSurface), Linux/Windows/macOS
+// (Vulkan Compute + VA-API/NVDEC/MoltenVK), Windows (Direct3D 12 + Media Foundation),
+// and Web/Portable (WebGPU WGSL + WebCodecs) targets uniformly.
+
+pub struct BackendDescriptor {
+    pub id string
+    pub gpu_api string
+    pub shader_lang string
+    pub hw_codec_api string
+    pub surface_contract string
+    pub active_on_host bool
+    pub device_name string
+}
+
+fn close_hdev_quiet(hdev $&gpu.Device) {
+    _ := hdev.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn probe_headless_backend() []int {
+    if !gpu.is_headless_available(gpu.headless_options(gpu.AUTO, 0)) {
+        << [0, 0, video.EXT_NONE]
+    }
+    $hdev := gpu.open_headless(gpu.headless_options(gpu.AUTO, 0)) >>> (err) {
+        _ := err.msg()
+        << [0, 0, video.EXT_NONE]
+    }
+    be := hdev.backend() >>> (err) {
+        _ := err.msg()
+        close_hdev_quiet($&hdev)
+        << [0, 0, video.EXT_NONE]
+    }
+    ec := hdev.external_surface_caps() >>> (err) {
+        _ := err.msg()
+        close_hdev_quiet($&hdev)
+        << [0, 0, video.EXT_NONE]
+    }
+    close_hdev_quiet($&hdev)
+    << [1, be, ec.native_kind]
+}
+
+pub fn list_backends() []BackendDescriptor {
+    $out := []BackendDescriptor{}
+    is_mac := platform.is_macos()
+    is_lin := platform.is_linux()
+    is_win := platform.is_windows()
+
+    apple_ok := is_mac && apple_available()
+    $metal_dev := "unavailable"
+    if apple_ok { metal_dev = apple_device_name() }
+
+    caps := portable_hw_caps()
+    vk_ok := (caps & HW_CAP_VULKAN) != 0
+    $vk_dev := "target-codegen-ready"
+    if vk_ok { vk_dev = portable_gpu_name() }
+
+    $vk_hw := "VA-API / NVDEC / NVENC / MoltenVK (dlopen bridge)"
+    if is_lin {
+        if (caps & HW_CAP_CUDA) != 0 && (caps & HW_CAP_VAAPI) != 0 {
+            vk_hw = "Linux VA-API + NVIDIA CUDA/NVENC (dlopen bridge)"
+        } else if (caps & HW_CAP_CUDA) != 0 {
+            vk_hw = "Linux NVIDIA CUDA/NVENC/NVDEC (dlopen bridge)"
+        } else if (caps & HW_CAP_VAAPI) != 0 {
+            vk_hw = "Linux VA-API Hardware Codec (dlopen bridge)"
+        } else {
+            vk_hw = "Linux VA-API / NVDEC / NVENC (dlopen bridge)"
+        }
+    } else if is_win {
+        if (caps & HW_CAP_CUDA) != 0 {
+            vk_hw = "Windows Media Foundation + NVIDIA NVENC/NVDEC"
+        } else {
+            vk_hw = "Windows Media Foundation / DXVA2 / Vulkan Video"
+        }
+    } else if is_mac {
+        vk_hw = "MoltenVK + VideoToolbox (macOS)"
+    }
+
+    d3d_ok := is_win && ((caps & HW_CAP_D3D12) != 0)
+    $d3d_dev := "windows-target-ready"
+    if d3d_ok { d3d_dev = portable_gpu_name() }
+    $d3d_hw := "Windows Media Foundation + DXVA2 / D3D12 Video"
+    if (caps & HW_CAP_MEDIA_FOUNDATION) != 0 {
+        d3d_hw = "Windows Media Foundation (active) + D3D12 Video"
+    }
+
+    hl_info := probe_headless_backend()
+    hl_avail := hl_info[0] != 0
+    hl_backend := hl_info[1]
+    hl_ext_kind := hl_info[2]
+
+    $metal_active := apple_ok || (hl_avail && hl_backend == gpu.METAL)
+    $metal_gpu_api := "Apple Metal Compute + SDL3 #gpu Headless"
+    if hl_avail && hl_backend == gpu.METAL {
+        metal_gpu_api = "Apple Metal Compute + SDL3 #gpu Headless (active)"
+        if metal_dev == "unavailable" { metal_dev = "SDL3 Metal Headless Device" }
+    }
+    $vk_active := vk_ok || (hl_avail && hl_backend == gpu.VULKAN)
+    if hl_avail && hl_backend == gpu.VULKAN && vk_dev == "target-codegen-ready" {
+        vk_dev = "SDL3 Vulkan Headless Device"
+    }
+    $d3d_active := d3d_ok || (hl_avail && hl_backend == gpu.D3D12)
+    if hl_avail && hl_backend == gpu.D3D12 && d3d_dev == "windows-target-ready" {
+        d3d_dev = "SDL3 D3D12 Headless Device"
+    }
+    $metal_surf := "IOSurface + CVMetalTextureCache (0-copy) / SDL3 #gpu EXT_IOSURFACE"
+    if hl_avail && hl_backend == gpu.METAL && hl_ext_kind == video.EXT_IOSURFACE {
+        metal_surf = "IOSurface + CVMetalTextureCache (0-copy) / SDL3 #gpu EXT_IOSURFACE (active)"
+    }
+
+    out.push(BackendDescriptor{
+        id: "metal",
+        gpu_api: metal_gpu_api,
+        shader_lang: "MSL 2.4 (Single-Pass Fused + SDL3 #gpu Compute + Dual-Video)",
+        hw_codec_api: "VideoToolbox + AudioToolbox (H.264/HEVC/ProRes/AAC)",
+        surface_contract: metal_surf,
+        active_on_host: metal_active,
+        device_name: metal_dev
+    })
+    out.push(BackendDescriptor{
+        id: "vulkan",
+        gpu_api: "Vulkan 1.2 Compute + SDL3 #gpu Headless",
+        shader_lang: "GLSL 450 / SPIR-V (Single-Pass Fused + SDL3 #gpu Codegen Ready)",
+        hw_codec_api: vk_hw,
+        surface_contract: "DMA-BUF (EXT_DMABUF) / Win32 Handle / MoltenVK (VK_EXT_external_memory)",
+        active_on_host: vk_active,
+        device_name: vk_dev
+    })
+    out.push(BackendDescriptor{
+        id: "d3d12",
+        gpu_api: "Direct3D 12 Compute + SDL3 #gpu Headless",
+        shader_lang: "HLSL CS 6.0 / DXIL / SDL3 #gpu Register Space",
+        hw_codec_api: d3d_hw,
+        surface_contract: "ID3D12Resource (EXT_D3D12_RESOURCE) / DXGI Shared Handle",
+        active_on_host: d3d_active,
+        device_name: d3d_dev
+    })
+    out.push(BackendDescriptor{
+        id: "webgpu",
+        gpu_api: "WebGPU Compute",
+        shader_lang: "WGSL (76/76 VFX Single-Pass Fused Codegen Ready)",
+        hw_codec_api: "WebCodecs / Dawn / wgpu",
+        surface_contract: "GPUExternalTexture / GPUTexture",
+        active_on_host: false,
+        device_name: "target-codegen-ready"
+    })
+    << out
+}

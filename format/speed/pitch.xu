@@ -1,0 +1,160 @@
+@"github.com/xulang-org/xum/format/speed"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+timestretch #"github.com/xulang-org/xum/dsp/timestretch"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// 100% Pure-Xu Duration-Preserving Pitch Shifter (`xum pitch --semitones -12..+12`):
+//   Computes pitch ratio r = 2^(semitones/12), runs Pure-Xu WSOLA time-stretch by (1/r)
+//   (preserving pitch while scaling duration by r), then resamples by r (shifting pitch by r
+//   and restoring EXACT original duration!) with 100% zero-copy video passthrough!
+
+pub struct PitchOptions {
+    pub input_path string
+    pub output_path string
+    pub semitones f64      // -12.0 .. +12.0 (e.g., +12 = 1 octave up, -5 = 5 semitones down)
+    pub acodec string      // "aac" | "opus" | "wav"
+    pub abitrate_kbps int  // default 128
+}
+
+pub struct PitchReport {
+    pub input_path string
+    pub output_path string
+    pub semitones f64
+    pub pitch_ratio f64
+    pub video_zero_copy bool
+    pub audio_codec string
+    pub duration_sec f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_pitch_options() PitchOptions {
+    << PitchOptions{
+        input_path: "",
+        output_path: "",
+        semitones: 0.0,
+        acodec: "aac",
+        abitrate_kbps: 128
+    }
+}
+
+pub fn pitch_shift_pcm(pcm &[]f32, sr int, ch int, semitones f64) []f32 {
+    if ch <= 0 || sr <= 0 || pcm.len == 0 { << []f32{} }
+    $st := semitones
+    if st < -12.0 { st = -12.0 }
+    if st > 12.0 { st = 12.0 }
+    ratio := math.pow_f64(2.0, st / 12.0)
+    if ratio > 0.995 && ratio < 1.005 {
+        $cp := []f32{}
+        cp.reserve(pcm.len)
+        for i in 0:pcm.len { cp.push(pcm[i]) }
+        << cp
+    }
+    // Step 1: WSOLA stretch by (1/ratio) -> length becomes orig * ratio, pitch unchanged
+    stretched := timestretch.wsola_stretch(pcm, sr, ch, 1.0 / ratio)
+    // Step 2: Resample at speed `ratio` -> length returns to EXACT orig, pitch shifts by `ratio`!
+    shifted := timestretch.resample_speed(&stretched, ch, ratio)
+    << shifted
+}
+
+pub fn run_pitch(opts &PitchOptions) PitchReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum pitch: requires <input> and -o <output>")
+    }
+    if opts.semitones < -12.0 || opts.semitones > 12.0 {
+        >> errors.new("xum pitch: --semitones must be between -12 and +12")
+    }
+    ratio := math.pow_f64(2.0, opts.semitones / 12.0)
+
+    da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    sr := da.sample_rate
+    ch := da.channels
+    if sr <= 0 || ch <= 0 || da.pcm.len == 0 {
+        >> errors.new("xum pitch: invalid decoded audio")
+    }
+    dur_sec := f64(da.pcm.len / ch) / f64(sr)
+    shifted := pitch_shift_pcm(&da.pcm, sr, ch, opts.semitones)
+
+    low_in := strings.to_lower(&opts.input_path)
+    low_out := strings.to_lower(&opts.output_path)
+    if strings.has_suffix(&low_out, ".wav") || strings.has_suffix(&low_in, ".wav") {
+        wb := wav.write_wav_pcm16(opts.output_path + "", sr, ch, &shifted) >>>
+        << PitchReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            semitones: opts.semitones,
+            pitch_ratio: ratio,
+            video_zero_copy: false,
+            audio_codec: "wav",
+            duration_sec: dur_sec,
+            output_bytes: wb,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Container MP4/MOV/MKV/TS: 100% zero-copy video passthrough + pitch-shifted AAC/Opus!
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    $has_vid := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_vid = true
+        }
+    }
+
+    adat_path := opts.output_path + ".xum_pita_" + strconv.itoa(os.getpid()) + ".tmp"
+    $ac := strings.to_lower(&opts.acodec)
+    if ac.len == 0 || ac == "wav" { ac = "aac" }
+    aenc := audio_enc.encode_pcm_audio(&shifted, sr, ch, adat_path + "", ac, opts.abitrate_kbps, 0.0, out_streams.len + 1) >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    out_streams.push(media.clone_stream(&aenc.stream))
+    srcs.push(1)
+
+    $amap := mmap.open(adat_path + "") >>> (err) {
+        rm_quiet(adat_path + "")
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    out_b := mp4.write_faststart_dual(&m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_m_quiet($&amap)
+        rm_quiet(adat_path + "")
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    close_m_quiet($&amap)
+    rm_quiet(adat_path + "")
+    close_m_quiet($&m)
+
+    << PitchReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        semitones: opts.semitones,
+        pitch_ratio: ratio,
+        video_zero_copy: has_vid,
+        audio_codec: aenc.codec_name + "",
+        duration_sec: dur_sec,
+        output_bytes: out_b,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

@@ -1,0 +1,583 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#strconv
+#strings
+
+// Labeled `-filter_complex` DAG parser & output-pad path resolver:
+//   - Parses `;`-delimited chains with leading `[in_pad]...` and trailing `...[out_pad]` labels.
+//   - Resolves `-map [pad]` backwards through `split` / `asplit` fan-out or chained filters
+//     without leaking sibling branch filters into unrelated outputs.
+//   - Extracts per-input pre-filter chains for multi-input merges (`hstack`, `vstack`, `xfade`, `overlay`).
+
+pub struct DagChain {
+    pub in_pads []string
+    pub out_pads []string
+    pub steps []string
+    pub is_merge bool
+    pub merge_step string
+}
+
+fn trim_brackets(raw &string) string {
+    s := strings.trim_space(raw)
+    if strings.has_prefix(&s, "[") && strings.has_suffix(&s, "]") && s.len >= 2 {
+        << strings.trim_space(&s[1:s.len - 1])
+    }
+    << s
+}
+
+fn is_input_pad_ref(pad &string, in_idx_out $&int) bool {
+    p := strings.to_lower(pad)
+    if p.len == 0 { << false }
+    $colon := -1
+    for i in 0:p.len {
+        if (p[i] & 255) == 58 { colon = i <- }
+    }
+    $num_s := p + ""
+    if colon > 0 { num_s = p[0:colon] + "" }
+    $ok := true
+    if num_s.len == 0 { ok = false }
+    for i in 0:num_s.len {
+        c := num_s[i] & 255
+        if c < 48 || c > 57 { ok = false <- }
+    }
+    if !ok { << false }
+    num_copy := num_s + ""
+    val := strconv.atoi(&num_copy) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    *in_idx_out = val
+    << true
+}
+
+fn is_merge_filter_name(fname &string) bool {
+    << *fname == "hstack" || *fname == "vstack" || *fname == "xfade" || *fname == "wipe" ||
+       *fname == "pip" || *fname == "xstack" || *fname == "overlay" ||
+       *fname == "chromakey" || *fname == "colorkey" || *fname == "concat" ||
+       *fname == "psnr" || *fname == "ssim" || *fname == "amix" ||
+       *fname == "amerge" || *fname == "sidechaincompress" || *fname == "acrossfade"
+}
+
+pub fn parse_fc_chains(fc &string) []DagChain {
+    chains_raw := split_top_level(fc, 59) // ';'
+    $out := []DagChain{}
+    for ci in 0:chains_raw.len {
+        $seg := strings.trim_space(&chains_raw[ci])
+        if seg.len == 0 { -> }
+
+        $in_pads := []string{}
+        while strings.has_prefix(&seg, "[") {
+            $close := -1
+            for i in 1:seg.len {
+                if (seg[i] & 255) == 93 { close = i <- }
+            }
+            if close < 0 { <- }
+            lbl := strings.trim_space(&seg[1:close])
+            if lbl.len > 0 { in_pads.push(lbl) }
+            seg = strings.trim_space(&seg[close + 1:seg.len])
+        }
+
+        $out_pads_rev := []string{}
+        while strings.has_suffix(&seg, "]") {
+            $open := -1
+            $k := seg.len - 1
+            while k >= 0 {
+                if (seg[k] & 255) == 91 { open = k <- }
+                k -= 1
+            }
+            if open < 0 { <- }
+            lbl := strings.trim_space(&seg[open + 1:seg.len - 1])
+            if lbl.len > 0 { out_pads_rev.push(lbl) }
+            seg = strings.trim_space(&seg[0:open])
+        }
+        $out_pads := []string{}
+        $oi := out_pads_rev.len
+        while oi > 0 {
+            oi -= 1
+            out_pads.push(out_pads_rev[oi] + "")
+        }
+
+        steps_raw := split_top_level(&seg, 44) // ','
+        $steps := []string{}
+        for si in 0:steps_raw.len {
+            st := strings.trim_space(&steps_raw[si])
+            if st.len > 0 { steps.push(st) }
+        }
+        if steps.len == 0 { -> }
+
+        $is_m := false
+        $m_step := ""
+        last_idx := steps.len - 1
+        last_step := &steps[last_idx]
+        $fn_n := ""
+        $fn_b := ""
+        split_filter_name_body(last_step, $&fn_n, $&fn_b)
+        if in_pads.len >= 2 && is_merge_filter_name(&fn_n) {
+            is_m = true
+            m_step = last_step + ""
+        }
+        out.push(DagChain{
+            in_pads: in_pads,
+            out_pads: out_pads,
+            steps: steps,
+            is_merge: is_m,
+            merge_step: m_step
+        })
+    }
+    << out
+}
+
+pub fn fc_has_labeled_pads(fc &string) bool {
+    chains := parse_fc_chains(fc)
+    for i in 0:chains.len {
+        if chains[i].out_pads.len > 0 { << true }
+    }
+    << false
+}
+
+fn find_chain_by_out_pad(chains &[]DagChain, pad &string) int {
+    for i in 0:chains.len {
+        for j in 0:chains[i].out_pads.len {
+            if chains[i].out_pads[j] == *pad { << i }
+        }
+    }
+    << -1
+}
+
+fn collect_linear_branch(chains &[]DagChain, pad &string, depth int,
+                         steps_out $&[]string, in_idx_out $&int) bool {
+    if depth > 32 { << false }
+    ci := find_chain_by_out_pad(chains, pad)
+    if ci < 0 { << false }
+    c := &chains[ci]
+    if c.is_merge { << false }
+    if c.in_pads.len == 1 {
+        $idx := 0
+        if is_input_pad_ref(&c.in_pads[0], $&idx) {
+            *in_idx_out = idx
+        } else {
+            _ := collect_linear_branch(chains, &c.in_pads[0], depth + 1, steps_out, in_idx_out)
+        }
+    }
+    for si in 0:c.steps.len {
+        st := &c.steps[si]
+        $fn_n := ""
+        $fn_b := ""
+        split_filter_name_body(st, $&fn_n, $&fn_b)
+        if fn_n != "split" && fn_n != "asplit" && fn_n != "null" && fn_n != "anull" {
+            steps_out.push(st + "")
+        }
+    }
+    << true
+}
+
+fn append_pre_vf_for_input(plan $&FfPlan, in_idx int, branch_steps &[]string) {
+    if branch_steps.len == 0 || in_idx < 0 || in_idx > 16 { << }
+    while plan.pre_input_vfs.len <= in_idx {
+        plan.pre_input_vfs.push("")
+    }
+    $joined := ""
+    for k in 0:branch_steps.len {
+        if k > 0 { joined = joined + "," }
+        joined = joined + branch_steps[k]
+    }
+    if plan.pre_input_vfs[in_idx].len > 0 {
+        plan.pre_input_vfs[in_idx] = plan.pre_input_vfs[in_idx] + "," + joined
+    } else {
+        plan.pre_input_vfs[in_idx] = joined
+    }
+}
+
+fn clone_str_arr(xs &[]string) []string {
+    $out := []string{}
+    out.reserve(xs.len)
+    for i in 0:xs.len { out.push(xs[i] + "") }
+    << out
+}
+
+fn clone_dag_chain(c &DagChain) DagChain {
+    << DagChain{
+        in_pads: clone_str_arr(&c.in_pads),
+        out_pads: clone_str_arr(&c.out_pads),
+        steps: clone_str_arr(&c.steps),
+        is_merge: c.is_merge,
+        merge_step: c.merge_step + ""
+    }
+}
+
+pub fn is_audio_pad_spec(pad &string) bool {
+    low := strings.to_lower(pad)
+    << strings.contains(&low, ":a")
+}
+
+fn find_linear_root_pad(chains &[]DagChain, pad &string, depth int) string {
+    if depth > 32 { << *pad }
+    $dummy := 0
+    if is_input_pad_ref(pad, $&dummy) { << *pad }
+    ci := find_chain_by_out_pad(chains, pad)
+    if ci < 0 { << *pad }
+    c := &chains[ci]
+    if !c.is_merge && c.in_pads.len == 1 {
+        << find_linear_root_pad(chains, &c.in_pads[0], depth + 1)
+    }
+    << *pad
+}
+
+pub fn collect_mapped_fc_pads(fc_list &[]string, maps &[]string) []string {
+    $all_chains := []DagChain{}
+    for k in 0:fc_list.len {
+        chs := parse_fc_chains(&fc_list[k])
+        for j in 0:chs.len { all_chains.push(clone_dag_chain(&chs[j])) }
+    }
+    $out := []string{}
+    for k in 0:maps.len {
+        mp := strings.trim_space(&maps[k])
+        if strings.has_prefix(&mp, "[") && strings.has_suffix(&mp, "]") {
+            lbl := trim_brackets(&mp)
+            if lbl.len > 0 && find_chain_by_out_pad(&all_chains, &lbl) >= 0 {
+                if !str_in_slice(&out, &lbl) {
+                    out.push(lbl)
+                }
+            }
+        }
+    }
+    << out
+}
+
+pub fn apply_filter_complex_dag(fc_list &[]string, wp $&FfPlan) {
+    $all_chains := []DagChain{}
+    for k in 0:fc_list.len {
+        chs := parse_fc_chains(&fc_list[k])
+        for j in 0:chs.len { all_chains.push(clone_dag_chain(&chs[j])) }
+    }
+
+    // Check if this output maps any named `[pad]` matching an out_pad in the DAG
+    $mapped_pads := []string{}
+    for k in 0:wp.maps.len {
+        mp := strings.trim_space(&wp.maps[k])
+        if strings.has_prefix(&mp, "[") && strings.has_suffix(&mp, "]") {
+            lbl := trim_brackets(&mp)
+            if lbl.len > 0 && find_chain_by_out_pad(&all_chains, &lbl) >= 0 {
+                mapped_pads.push(lbl)
+            }
+        }
+    }
+
+    if mapped_pads.len == 0 {
+        for k in 0:fc_list.len {
+            parse_filter_complex(&fc_list[k], wp)
+        }
+        <<
+    }
+
+    for pi in 0:mapped_pads.len {
+        pad := &mapped_pads[pi]
+        ci := find_chain_by_out_pad(&all_chains, pad)
+        if ci < 0 { -> }
+        c := &all_chains[ci]
+        if c.is_merge {
+            for k in 0:c.in_pads.len {
+                $b_steps := []string{}
+                $b_idx := k
+                if is_input_pad_ref(&c.in_pads[k], $&b_idx) {
+                    // Direct input pad like `[0:v]` -> no pre-filter
+                } else {
+                    _ := collect_linear_branch(&all_chains, &c.in_pads[k], 0, $&b_steps, $&b_idx)
+                    if b_steps.len > 0 {
+                        append_pre_vf_for_input(wp, b_idx, &b_steps)
+                    }
+                }
+            }
+            for si in 0:c.steps.len {
+                parse_single_complex(&c.steps[si], wp)
+            }
+        } else {
+            $b_steps := []string{}
+            $b_idx := 0
+            _ := collect_linear_branch(&all_chains, pad, 0, $&b_steps, $&b_idx)
+            if mapped_pads.len == 1 {
+                root_p := find_linear_root_pad(&all_chains, pad, 0)
+                if is_audio_pad_spec(&root_p) {
+                    wp.no_video = true
+                    wp.is_audio_only = true
+                }
+            }
+            for si in 0:b_steps.len {
+                parse_single_complex(&b_steps[si], wp)
+            }
+        }
+    }
+}
+
+pub struct DagExecStep {
+    pub out_pad string
+    pub is_merge bool
+    pub in_pads []string
+    pub filters []string
+    pub merge_op string
+    pub merge_body string
+}
+
+fn is_plumbing_filter_name(fname &string) bool {
+    << *fname == "split" || *fname == "asplit" || *fname == "null" ||
+       *fname == "anull" || *fname == "copy" || *fname == "acopy"
+}
+
+fn str_in_slice(xs &[]string, v &string) bool {
+    for i in 0:xs.len {
+        if xs[i] == *v { << true }
+    }
+    << false
+}
+
+fn expand_fc_chains(fc_list &[]string) []DagChain {
+    $expanded := []DagChain{}
+    for k in 0:fc_list.len {
+        chs := parse_fc_chains(&fc_list[k])
+        for j in 0:chs.len {
+            c := &chs[j]
+            $m_idx := -1
+            if c.in_pads.len >= 2 {
+                for si in 0:c.steps.len {
+                    $fn_n := ""
+                    $fn_b := ""
+                    split_filter_name_body(&c.steps[si], $&fn_n, $&fn_b)
+                    if is_merge_filter_name(&fn_n) {
+                        m_idx = si
+                        <-
+                    }
+                }
+            }
+            if m_idx >= 0 && m_idx < c.steps.len - 1 {
+                $tag_base := strconv.itoa(expanded.len)
+                if c.out_pads.len > 0 { tag_base = c.out_pads[0] + "" }
+                m_out := "__fc_m_" + tag_base
+                $m_steps := []string{}
+                for si in 0:(m_idx + 1) { m_steps.push(c.steps[si] + "") }
+                expanded.push(DagChain{
+                    in_pads: clone_str_arr(&c.in_pads),
+                    out_pads: [m_out + ""],
+                    steps: m_steps,
+                    is_merge: true,
+                    merge_step: c.steps[m_idx] + ""
+                })
+                $post_steps := []string{}
+                for si in (m_idx + 1):c.steps.len { post_steps.push(c.steps[si] + "") }
+                expanded.push(DagChain{
+                    in_pads: [m_out + ""],
+                    out_pads: clone_str_arr(&c.out_pads),
+                    steps: post_steps,
+                    is_merge: false,
+                    merge_step: ""
+                })
+            } else {
+                expanded.push(clone_dag_chain(c))
+            }
+        }
+    }
+    << expanded
+}
+
+fn resolve_pad_alias(chains &[]DagChain, pad &string, depth int) string {
+    if depth > 32 { << *pad }
+    $dummy := 0
+    if is_input_pad_ref(pad, $&dummy) { << *pad }
+    ci := find_chain_by_out_pad(chains, pad)
+    if ci < 0 { << *pad }
+    c := &chains[ci]
+    if !c.is_merge && c.in_pads.len == 1 {
+        $all_plumbing := true
+        for si in 0:c.steps.len {
+            $fn_n := ""
+            $fn_b := ""
+            split_filter_name_body(&c.steps[si], $&fn_n, $&fn_b)
+            if !is_plumbing_filter_name(&fn_n) {
+                all_plumbing = false
+                <-
+            }
+        }
+        if all_plumbing {
+            << resolve_pad_alias(chains, &c.in_pads[0], depth + 1)
+        }
+    }
+    if c.out_pads.len > 1 {
+        << c.out_pads[0] + ""
+    }
+    << *pad
+}
+
+fn dag_visit_pad(chains &[]DagChain, pad &string, depth int,
+                 active $&[]string, emitted $&[]string, out_steps $&[]DagExecStep) {
+    if depth > 32 { << }
+    canon := resolve_pad_alias(chains, pad, 0)
+    $in_idx := 0
+    if is_input_pad_ref(&canon, $&in_idx) { << }
+    if str_in_slice(emitted, &canon) || str_in_slice(active, &canon) { << }
+    ci := find_chain_by_out_pad(chains, &canon)
+    if ci < 0 { << }
+
+    $next_active := clone_str_arr(active)
+    next_active.push(canon + "")
+    c := &chains[ci]
+    $res_ins := []string{}
+    for k in 0:c.in_pads.len {
+        rp := resolve_pad_alias(chains, &c.in_pads[k], 0)
+        res_ins.push(rp + "")
+        dag_visit_pad(chains, &rp, depth + 1, $&next_active, emitted, out_steps)
+    }
+
+    $filters := []string{}
+    $m_op := ""
+    $m_body := ""
+    if c.is_merge {
+        split_filter_name_body(&c.merge_step, $&m_op, $&m_body)
+        lim := c.steps.len - 1
+        for si in 0:lim {
+            $fn_n := ""
+            $fn_b := ""
+            split_filter_name_body(&c.steps[si], $&fn_n, $&fn_b)
+            if !is_plumbing_filter_name(&fn_n) {
+                filters.push(c.steps[si] + "")
+            }
+        }
+    } else {
+        for si in 0:c.steps.len {
+            $fn_n := ""
+            $fn_b := ""
+            split_filter_name_body(&c.steps[si], $&fn_n, $&fn_b)
+            if !is_plumbing_filter_name(&fn_n) {
+                filters.push(c.steps[si] + "")
+            }
+        }
+    }
+
+    out_steps.push(DagExecStep{
+        out_pad: canon + "",
+        is_merge: c.is_merge,
+        in_pads: res_ins,
+        filters: filters,
+        merge_op: m_op + "",
+        merge_body: m_body + ""
+    })
+    emitted.push(canon + "")
+}
+
+pub fn build_fc_exec_plan(fc_list &[]string, target_pad &string) []DagExecStep {
+    $all_chains := expand_fc_chains(fc_list)
+    if all_chains.len == 0 { << []DagExecStep{} }
+
+    $eff_target := strings.trim_space(target_pad)
+    if eff_target.len == 0 {
+        last_i := all_chains.len - 1
+        if all_chains[last_i].out_pads.len == 0 {
+            all_chains[last_i].out_pads.push("__fc_out")
+        }
+        eff_target = all_chains[last_i].out_pads[0] + ""
+    }
+
+    $active := []string{}
+    $emitted := []string{}
+    $out_steps := []DagExecStep{}
+    dag_visit_pad(&all_chains, &eff_target, 0, $&active, $&emitted, $&out_steps)
+    << out_steps
+}
+
+fn root_input_for_step_pad(steps &[]DagExecStep, pad &string, depth int) string {
+    if depth > 32 { << *pad }
+    $idx := 0
+    if is_input_pad_ref(pad, $&idx) { << *pad }
+    for i in 0:steps.len {
+        if steps[i].out_pad == *pad {
+            if steps[i].in_pads.len == 1 {
+                << root_input_for_step_pad(steps, &steps[i].in_pads[0], depth + 1)
+            }
+            << *pad
+        }
+    }
+    << *pad
+}
+
+fn merge_shares_input(steps &[]DagExecStep, merge_step &DagExecStep) bool {
+    $roots := []string{}
+    for i in 0:merge_step.in_pads.len {
+        r := root_input_for_step_pad(steps, &merge_step.in_pads[i], 0)
+        if str_in_slice(&roots, &r) { << true }
+        roots.push(r)
+    }
+    << false
+}
+
+fn steps_need_general_dag(steps &[]DagExecStep) bool {
+    $merge_cnt := 0
+    $merge_derived := []string{}
+    $has_post_merge := false
+    $has_shared_merge := false
+    for i in 0:steps.len {
+        st := &steps[i]
+        if st.is_merge {
+            merge_cnt += 1
+            merge_derived.push(st.out_pad + "")
+            if merge_shares_input(steps, st) { has_shared_merge = true }
+            if st.merge_op == "concat" {
+                if st.in_pads.len >= 3 || st.filters.len > 0 { << true }
+                for pi in 0:st.in_pads.len {
+                    $dummy := 0
+                    if !is_input_pad_ref(&st.in_pads[pi], $&dummy) { << true }
+                }
+            }
+        } else {
+            $from_merge := false
+            for pi in 0:st.in_pads.len {
+                if str_in_slice(&merge_derived, &st.in_pads[pi]) {
+                    from_merge = true
+                    <-
+                }
+            }
+            if from_merge {
+                if st.filters.len > 0 { has_post_merge = true }
+                merge_derived.push(st.out_pad + "")
+            }
+        }
+    }
+    << merge_cnt >= 2 || has_post_merge || has_shared_merge
+}
+
+pub fn needs_general_fc_dag(fc_list &[]string, maps &[]string) bool {
+    if fc_list.len == 0 { << false }
+    all_chains := expand_fc_chains(fc_list)
+    if all_chains.len == 0 { << false }
+
+    $has_dag_syntax := false
+    for i in 0:all_chains.len {
+        if all_chains[i].out_pads.len > 0 || all_chains[i].in_pads.len >= 2 {
+            has_dag_syntax = true
+            <-
+        }
+    }
+    if !has_dag_syntax { << false }
+
+    mapped_pads := collect_mapped_fc_pads(fc_list, maps)
+    if mapped_pads.len >= 2 { << true }
+
+    $targets := []string{}
+    for k in 0:maps.len {
+        mp := strings.trim_space(&maps[k])
+        if strings.has_prefix(&mp, "[") && strings.has_suffix(&mp, "]") {
+            lbl := trim_brackets(&mp)
+            if lbl.len > 0 && find_chain_by_out_pad(&all_chains, &lbl) >= 0 {
+                targets.push(lbl)
+            }
+        }
+    }
+    if targets.len == 0 {
+        targets.push("")
+    }
+
+    for ti in 0:targets.len {
+        steps := build_fc_exec_plan(fc_list, &targets[ti])
+        if steps_need_general_dag(&steps) {
+            << true
+        }
+    }
+    << false
+}

@@ -1,0 +1,283 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+imgcol #image/color
+#image/png
+#math
+#os
+#strconv
+#strings
+#sync/pool
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+enhance #"github.com/xulang-org/xum/dsp/enhance"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Pure-Xu M:N Multi-Core Broadcast Audio Spectrogram PNG Renderer (`xum spectrogram`).
+// Computes N=1024 Hann-windowed STFT columns across all CPU cores using `enhance.fft_inplace`,
+// maps dBFS power (-90..0 dB) onto scientific colormaps (Inferno / Viridis / Magma), and renders
+// crisp frequency ticks + dB colorbar legend directly via stdlib `#image/png`.
+
+pub struct SpectrogramReport {
+    pub input_path string
+    pub output_path string
+    pub width int
+    pub height int
+    pub palette string
+    pub max_hz int
+    pub duration_sec f64
+    pub sample_rate int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+fn lerp_u8(a int, b int, t f64) int {
+    v := int(f64(a) + f64(b - a) * t + 0.5)
+    if v < 0 { << 0 }
+    if v > 255 { << 255 }
+    << v
+}
+
+// 5-stop perceptual scientific colormaps (Inferno, Viridis, Magma)
+fn map_palette_rgb(t_in f64, pal_id int) []int {
+    $t := t_in
+    if t < 0.0 { t = 0.0 }
+    if t > 1.0 { t = 1.0 }
+    // Stop colors: 5 RGB triples
+    $rs := [0, 87, 187, 249, 252]
+    $gs := [0, 16, 55, 142, 255]
+    $bs := [4, 110, 84, 9, 164]
+    if pal_id == 1 {
+        // Viridis
+        rs = [68, 59, 33, 94, 253]
+        gs = [1, 82, 145, 201, 231]
+        bs = [84, 139, 140, 98, 37]
+    } else if pal_id == 2 {
+        // Magma
+        rs = [0, 81, 182, 251, 252]
+        gs = [0, 18, 54, 136, 253]
+        bs = [4, 124, 121, 97, 191]
+    }
+    pos := t * 4.0
+    $i0 := int(pos)
+    if i0 >= 4 { i0 = 3 }
+    i1 := i0 + 1
+    fr := pos - f64(i0)
+    << [lerp_u8(rs[i0], rs[i1], fr), lerp_u8(gs[i0], gs[i1], fr), lerp_u8(bs[i0], bs[i1], fr)]
+}
+
+struct SpecStripOut {
+    strip_id int
+    c0 int
+    c1 int
+    db_grid []f32 // (c1 - c0) * plot_h normalized [0..1]
+}
+
+fn compute_spec_strip(strip_id int, mono_ptr c_ptr, c0 int, c1 int, plot_w int, plot_h int,
+                      n_frames int, max_bin int, done chan SpecStripOut) {
+    n_fft := 1024
+    pi := 3.141592653589793
+    $hann := []f64{}
+    hann.reserve(n_fft)
+    for i in 0:n_fft {
+        hann.push(0.5 - 0.5 * math.cos((2.0 * pi * f64(i)) / f64(n_fft)))
+    }
+    cols := c1 - c0
+    $grid := []f32{}
+    grid.reserve(cols * plot_h)
+    $re := []f64{}
+    $im := []f64{}
+    re.reserve(n_fft)
+    im.reserve(n_fft)
+    for i in 0:n_fft { re.push(0.0) im.push(0.0) }
+
+    $span := n_frames - n_fft
+    if span < 1 { span = 1 }
+    inv_norm := 1.0 / (f64(n_fft) * 0.25)
+
+    $pw := plot_w
+    if pw < 1 { pw = 1 }
+    for col in c0:c1 {
+        start := (col * span) / pw
+        unsafe {
+            for i in 0:n_fft {
+                idx := start + i
+                $s := 0.0
+                if idx >= 0 && idx < n_frames { s = f64(ffi.read_f32(mono_ptr, idx * 4)) }
+                re[i] = s * hann[i]
+                im[i] = 0.0
+            }
+        }
+        enhance.fft_inplace($&re, $&im, false)
+        for py in 0:plot_h {
+            // Bottom = 0 Hz, Top = max_hz
+            frac := f64(plot_h - 1 - py) / f64(plot_h - 1)
+            $b := int(frac * f64(max_bin) + 0.5)
+            if b < 0 { b = 0 }
+            if b > 512 { b = 512 }
+            mag := math.sqrt(re[b] * re[b] + im[b] * im[b]) * inv_norm
+            $db := -96.0
+            if mag > 1e-6 { db = 20.0 * math.log10(mag) }
+            $norm := (db + 88.0) / 88.0
+            if norm < 0.0 { norm = 0.0 }
+            if norm > 1.0 { norm = 1.0 }
+            grid.push(f32(norm))
+        }
+    }
+    done <- SpecStripOut{strip_id: strip_id, c0: c0, c1: c1, db_grid: grid}
+}
+
+pub fn generate_spectrogram_png(input_path string, output_path string,
+                                width int, height int, max_hz int, palette string) SpectrogramReport {
+    t0 := now_ns()
+    if input_path.len == 0 || output_path.len == 0 {
+        >> errors.new("xum spectrogram: requires <input> and -o <spec.png>")
+    }
+    $w := width
+    $h := height
+    if w < 320 { w = 1280 }
+    if h < 160 { h = 512 }
+    pal_low := strings.to_lower(&palette)
+    $pal_id := 0
+    $pal_name := "inferno"
+    if pal_low == "viridis" { pal_id = 1 pal_name = "viridis" }
+    else if pal_low == "magma" { pal_id = 2 pal_name = "magma" }
+
+    da := loudness.decode_file_audio_f32(input_path + "") >>>
+    sr := da.sample_rate
+    ch := da.channels
+    if sr <= 0 || ch <= 0 || da.pcm.len == 0 {
+        >> errors.new("xum spectrogram: invalid decoded audio")
+    }
+    n_frames := da.pcm.len / ch
+    dur_sec := f64(n_frames) / f64(sr)
+
+    // Mono mixdown once
+    $mono := []f32{}
+    mono.reserve(n_frames)
+    if ch == 1 {
+        for i in 0:n_frames { mono.push(da.pcm[i]) }
+    } else {
+        for i in 0:n_frames {
+            mono.push(f32((f64(da.pcm[i * ch]) + f64(da.pcm[i * ch + 1])) * 0.5))
+        }
+    }
+
+    nyq := sr / 2
+    $mhz := max_hz
+    if mhz <= 0 || mhz > nyq { mhz = nyq }
+    if mhz < 1000 { mhz = 1000 }
+    $max_bin := (mhz * 1024) / sr
+    if max_bin > 512 { max_bin = 512 }
+    if max_bin < 8 { max_bin = 8 }
+
+    // Layout: left margin 16px, right colorbar 32px, top/bottom 16px
+    pad_l := 16
+    pad_r := 36
+    pad_t := 14
+    pad_b := 18
+    plot_w := w - pad_l - pad_r
+    plot_h := h - pad_t - pad_b
+
+    // Fan out STFT FFT strips across all CPU cores using native M:N `xu` coroutines!
+    $workers := pool.cpu_count()
+    if workers < 2 { workers = 2 }
+    if workers > 10 { workers = 10 }
+    actual := pool.set_max_procs(workers)
+    done := chan SpecStripOut{cap: workers}
+    unsafe {
+        mptr := ffi.f32_ptr(&mono)
+        for s in 0:workers {
+            c0 := (s * plot_w) / workers
+            c1 := ((s + 1) * plot_w) / workers
+            xu compute_spec_strip(s, mptr, c0, c1, plot_w, plot_h, n_frames, max_bin, done)
+        }
+    }
+
+    $img := image.new_rgba8(image.rect(0, 0, w, h))
+    // Fill dark studio background
+    img.fill_rgba(u8(12), u8(14), u8(20), u8(255))
+
+    // Build 256-entry colormap LUT for instant pixel plotting
+    $lut_r := []int{}
+    $lut_g := []int{}
+    $lut_b := []int{}
+    lut_r.reserve(256) lut_g.reserve(256) lut_b.reserve(256)
+    for k in 0:256 {
+        rgb := map_palette_rgb(f64(k) / 255.0, pal_id)
+        lut_r.push(rgb[0]) lut_g.push(rgb[1]) lut_b.push(rgb[2])
+    }
+
+    for s in 0:workers {
+        st := <-done
+        cols := st.c1 - st.c0
+        for ci in 0:cols {
+            px := pad_l + st.c0 + ci
+            base := ci * plot_h
+            for py in 0:plot_h {
+                $idx := int(f64(st.db_grid[base + py]) * 255.0 + 0.5)
+                if idx < 0 { idx = 0 }
+                if idx > 255 { idx = 255 }
+                img.set_rgba_u8(px, pad_t + py, u8(lut_r[idx]), u8(lut_g[idx]), u8(lut_b[idx]), u8(255))
+            }
+        }
+    }
+    if actual > 1 { pool.stop_scheduler() }
+
+    // Draw subtle horizontal frequency guide lines (25%, 50%, 75%) and right-side dB colorbar
+    grid_c := imgcol.rgba8(255, 255, 255, 45)
+    for q in 1:4 {
+        gy := pad_t + (plot_h * q) / 4
+        $x := pad_l
+        while x < pad_l + plot_w {
+            if ((x >> 2) & 1) == 0 { img.set_rgba(x, gy, grid_c) }
+            x += 1
+        }
+    }
+    bar_x := pad_l + plot_w + 10
+    $ph_m1 := plot_h - 1
+    if ph_m1 < 1 { ph_m1 = 1 }
+    for py in 0:plot_h {
+        $idx := 255 - (py * 255) / ph_m1
+        if idx < 0 { idx = 0 }
+        if idx > 255 { idx = 255 }
+        cr := u8(lut_r[idx])
+        cg := u8(lut_g[idx])
+        cb := u8(lut_b[idx])
+        for dx in 0:14 {
+            if bar_x + dx < w { img.set_rgba_u8(bar_x + dx, pad_t + py, cr, cg, cb, u8(255)) }
+        }
+    }
+
+    // Border around plot
+    bdr := imgcol.rgba8(64, 72, 90, 255)
+    for x in pad_l:(pad_l + plot_w) {
+        img.set_rgba(x, pad_t, bdr)
+        img.set_rgba(x, pad_t + plot_h - 1, bdr)
+    }
+    for y in pad_t:(pad_t + plot_h) {
+        img.set_rgba(pad_l, y, bdr)
+        img.set_rgba(pad_l + plot_w - 1, y, bdr)
+    }
+
+    $out_bytes := hw.portable_img_save_rgba8(output_path + "", &img.pix, img.rect.dx(), img.rect.dy())
+    if out_bytes <= 0 {
+        enc := png.encode_rgba8_string(&img) >>>
+        os.write(output_path + "", enc + "") >>>
+        out_bytes = enc.len
+    }
+
+    << SpectrogramReport{
+        input_path: input_path + "",
+        output_path: output_path + "",
+        width: w,
+        height: h,
+        palette: pal_name,
+        max_hz: mhz,
+        duration_sec: dur_sec,
+        sample_rate: sr,
+        output_bytes: out_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

@@ -1,0 +1,839 @@
+@"github.com/xulang-org/xum/graph/onnx"
+
+#errors
+#ffi
+#image
+#image/png
+#image/jpeg
+#os
+#os/mmap
+#simd
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Cross-Platform ONNX Runtime Neural Model Inspection + Live Image & Video Inference (`xum onnx`).
+// Image mode works cross-platform (macOS/Linux/Windows) using `#image/png` & `#image/jpeg`.
+// Video mode pairs macOS VideoToolbox hardware decode/encode with zero-copy audio passthrough.
+
+pub struct OnnxOptions {
+    pub model_path string
+    pub input_path string
+    pub output_path string
+    pub provider string
+    pub blend f64
+    pub input_scale f64
+    pub vcodec string
+    pub bitrate_kbps int
+    pub inspect_only bool
+}
+
+pub fn default_onnx_options() OnnxOptions {
+    << OnnxOptions{
+        model_path: "",
+        input_path: "",
+        output_path: "",
+        provider: "auto",
+        blend: 1.0,
+        input_scale: 0.0,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        inspect_only: false
+    }
+}
+
+pub struct OnnxReport {
+    pub model_path string
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub provider string
+    pub runtime_version string
+    pub width int
+    pub height int
+    pub frames_processed int
+    pub fps f64
+    pub mean_abs_diff f64
+    pub audio_zero_copy bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub model_info_json string
+    pub session_info_json string
+}
+
+fn close_map_o(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_quiet_o(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn find_vid_o(info &media.ContainerInfo) int {
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 { << i }
+    }
+    << -1
+}
+
+fn is_image_path_o(path &string) bool {
+    low := strings.to_lower(path)
+    << strings.has_suffix(&low, ".png") ||
+       strings.has_suffix(&low, ".jpg") ||
+       strings.has_suffix(&low, ".jpeg")
+}
+
+struct OnnxRgbImage {
+    width int
+    height int
+    rgb []u8
+}
+
+fn decode_image_rgb24_pure_o(path string) OnnxRgbImage {
+    raw := os.read(path + "") >>>
+    if raw.len < 8 {
+        >> errors.new("xum onnx: image file too small: " + path)
+    }
+    b0 := raw[0] & 255
+    b1 := raw[1] & 255
+    b2 := raw[2] & 255
+    b3 := raw[3] & 255
+
+    if b0 == 137 && b1 == 80 && b2 == 78 && b3 == 71 {
+        img := png.decode_rgba8_string(&raw) >>>
+        w := img.rect.dx()
+        h := img.rect.dy()
+        if w <= 0 || h <= 0 || img.pix.len < w * h * 4 {
+            >> errors.new("xum onnx: decoded empty image: " + path)
+        }
+        npx := w * h
+        $rgb := make_bytes(npx * 3)
+        _ := simd.rgba32_to_rgb24(&img.pix, $&rgb, npx) >>>
+        << OnnxRgbImage{width: w, height: h, rgb: rgb}
+    } else if b0 == 255 && b1 == 216 {
+        img := jpeg.decode(&raw) >>>
+        w := img.rect.dx()
+        h := img.rect.dy()
+        if w <= 0 || h <= 0 || img.pix.len < w * h * 4 {
+            >> errors.new("xum onnx: decoded empty image: " + path)
+        }
+        npx := w * h
+        $rgb := make_bytes(npx * 3)
+        for k in 0:npx {
+            off := k * 4
+            d3 := k * 3
+            rgb[d3] = u8(img.pix[off] & 255)
+            rgb[d3 + 1] = u8(img.pix[off + 1] & 255)
+            rgb[d3 + 2] = u8(img.pix[off + 2] & 255)
+        }
+        << OnnxRgbImage{width: w, height: h, rgb: rgb}
+    }
+    >> errors.new("xum onnx: unsupported image format (expected PNG or JPEG): " + path)
+}
+
+fn decode_image_rgb24_o(path string) OnnxRgbImage {
+    if hw.portable_available() {
+        $m := mmap.open(path + "") >>> (err) {
+            _ := err.msg()
+            << decode_image_rgb24_pure_o(path + "") >>>
+        }
+        $w := 0
+        $h := 0
+        $fast := []u8{}
+        if m.len() > 0 {
+            unsafe {
+                fast = hw.portable_img_decode_rgb24_ptr(m.raw_ptr(), m.len(), $&w, $&h)
+            }
+        }
+        close_map_o($&m)
+        if w > 0 && h > 0 && fast.len == w * h * 3 {
+            << OnnxRgbImage{width: w, height: h, rgb: fast}
+        }
+    }
+    << decode_image_rgb24_pure_o(path + "") >>>
+}
+
+fn encode_rgb24_png_o(rgb &[]u8, w int, h int) string {
+    $img := image.new_rgba8(image.rect(0, 0, w, h))
+    npx := w * h
+    _ := simd.rgb24_to_rgba32(rgb, $&img.pix, npx) >>>
+    << png.encode_rgba8_string(&img) >>>
+}
+
+fn compute_rgb24_mad(a &[]u8, b &[]u8, w int, h int) f64 {
+    if hw.portable_available() {
+        m := hw.portable_rgb24_mad(a, b, w, h)
+        if m >= 0.0 { << m }
+    }
+    nbytes := w * h * 3
+    if nbytes <= 0 || a.len < nbytes || b.len < nbytes { << 0.0 }
+    << simd.mad_u8(a, b, nbytes) >>> (err) {
+        _ := err
+        << 0.0
+    }
+}
+
+struct OnnxCodecPlan {
+    dst_codec int
+    ctag string
+    ebox string
+}
+
+fn resolve_vcodec_o(vcodec &string) OnnxCodecPlan {
+    vc_low := strings.to_lower(vcodec)
+    if vc_low == "h264" || vc_low == "avc" {
+        << OnnxCodecPlan{dst_codec: media.CODEC_H264, ctag: "avc1", ebox: "avcC"}
+    }
+    if vc_low == "av1" || vc_low == "svtav1" || vc_low == "libsvtav1" {
+        << OnnxCodecPlan{dst_codec: media.CODEC_AV1, ctag: "av01", ebox: "av1C"}
+    }
+    if vc_low == "prores" {
+        << OnnxCodecPlan{dst_codec: media.CODEC_PRORES, ctag: "apcn", ebox: ""}
+    }
+    << OnnxCodecPlan{dst_codec: media.CODEC_HEVC, ctag: "hvc1", ebox: "hvcC"}
+}
+
+fn alloc_u8_buf(n int) []u8 {
+    if n <= 0 { << []u8{} }
+    << make_bytes(n)
+}
+
+fn pack_rgb24_to_rgba(rgb &[]u8, npx int, rgba $&[]u8) {
+    if hw.portable_rgb24_to_rgba32(rgb, rgba, npx) { << }
+    if npx <= 0 || rgb.len < npx * 3 { << }
+    need := npx * 4
+    if rgba.len < need { rgba.resize_zero(need) }
+    _ := simd.rgb24_to_rgba32(rgb, rgba, npx) >>> (err) {
+        _ := err
+        <<
+    }
+}
+
+// Normalize packed u8 image bytes to f32 tensor values (dst[i] = f32(src[i]) * scale + bias) via #simd.
+pub fn normalize_u8_to_f32(src &[]u8, dst $&[]f32, scale f32, bias f32) int {
+    if src.len <= 0 { << 0 }
+    if dst.len < src.len {
+        dst.reserve(src.len)
+        while dst.len < src.len { dst.push(f32(0.0)) }
+    }
+    << simd.u8_to_f32_norm(src, dst, src.len, scale, bias) >>>
+}
+
+fn flush_dec_o(dec &hw.AppleDecoder) string {
+    _ := dec.flush() >>> (err) {
+        << err.msg()
+    }
+    << ""
+}
+
+unsafe fn drain_onnx_frames(dec &hw.AppleDecoder, sess &hw.OnnxSession, enc &hw.ImgEncoder,
+                              frame_bytes int, w int, h int,
+                              blend_f f32, in_scale f32,
+                              in_rgb $&[]u8, out_rgb $&[]u8, rgba $&[]u8,
+                              pts $&int, dur_tick int, frames $&int, mad_sum $&f64) string {
+    npx := w * h
+    while dec.ready() {
+        got := dec.pop_y_into(ffi.bytes_mut_ptr(in_rgb), frame_bytes)
+        if got != frame_bytes { <- }
+        rc := sess.run_rgb24(in_rgb, w, h, out_rgb, blend_f, in_scale) >>> (err) {
+            << err.msg()
+        }
+        if rc < 0 {
+            << "ONNX inference error " + strconv.itoa(rc)
+        }
+        *mad_sum = *mad_sum + compute_rgb24_mad(in_rgb, out_rgb, w, h)
+        pack_rgb24_to_rgba(out_rgb, npx, rgba)
+        _ := enc.set_slot_rgba(0, rgba, w, h) >>> (err) {
+            << err.msg()
+        }
+        _ := enc.render_frame(f32(1.0), f32(0.0), f32(0.0), f32(1.0), f32(0.0), f32(0.0), f32(0.0), false, *pts, dur_tick) >>> (err) {
+            << err.msg()
+        }
+        *pts = *pts + dur_tick
+        *frames = *frames + 1
+    }
+    << ""
+}
+
+fn drain_portable_onnx_frames(dec &hw.PortableVideoDecoder, sess &hw.OnnxSession, enc &hw.PortableVideoEncoder,
+                               w int, h int, blend_f f32, in_scale f32,
+                               in_rgb $&[]u8, out_rgb $&[]u8,
+                               pts $&int, frames $&int, mad_sum $&f64) string {
+    $dec_pts := 0
+    while dec.ready() > 0 {
+        pop_rc := dec.pop_rgb24(in_rgb, $&dec_pts)
+        if pop_rc == 0 { <- }
+        if pop_rc < 0 {
+            << "portable decoder pop_rgb24 failed (rc=" + strconv.itoa(pop_rc) + ")"
+        }
+        rc := sess.run_rgb24(in_rgb, w, h, out_rgb, blend_f, in_scale) >>> (err) {
+            << err.msg()
+        }
+        if rc < 0 {
+            << "ONNX inference error " + strconv.itoa(rc)
+        }
+        *mad_sum = *mad_sum + compute_rgb24_mad(in_rgb, out_rgb, w, h)
+        erc := enc.feed_rgb24(out_rgb, *pts, 1)
+        if erc < 0 {
+            << "portable encoder feed_rgb24 failed (rc=" + strconv.itoa(erc) + ")"
+        }
+        *pts = *pts + 1
+        *frames = *frames + 1
+    }
+    << ""
+}
+
+fn normalize_portable_onnx_samples(enc &hw.PortableVideoEncoder, tick_scale int) []media.SampleEntry {
+    scnt := enc.sample_count()
+    $out := []media.SampleEntry{}
+    out.reserve(scnt)
+    for i in 0:scnt {
+        out.push(media.SampleEntry{
+            offset: enc.sample_field(i, 0),
+            size: enc.sample_field(i, 1),
+            pts: enc.sample_field(i, 2),
+            dts: enc.sample_field(i, 3),
+            duration: enc.sample_field(i, 4),
+            is_key: enc.sample_field(i, 5) != 0
+        })
+    }
+    if scnt == 0 { << out }
+    base_dts := out[0].dts
+    for i in 0:scnt {
+        out[i].dts = out[i].dts - base_dts
+        out[i].pts = out[i].pts - base_dts
+    }
+    for i in 0:scnt {
+        if i + 1 < scnt {
+            d := out[i + 1].dts - out[i].dts
+            if d > 0 { out[i].duration = d }
+            else if out[i].duration <= 0 { out[i].duration = 1 }
+        } else if out[i].duration <= 0 {
+            if scnt > 1 && out[scnt - 2].duration > 0 { out[i].duration = out[scnt - 2].duration }
+            else { out[i].duration = 1 }
+        }
+        if out[i].duration <= 0 { out[i].duration = 1 }
+    }
+    if tick_scale > 1 {
+        for i in 0:scnt {
+            out[i].pts = out[i].pts * tick_scale
+            out[i].dts = out[i].dts * tick_scale
+            out[i].duration = out[i].duration * tick_scale
+        }
+    }
+    << out
+}
+
+fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string, rt_ver string,
+                           model_info string, sess_info_in string,
+                           blend_f f32, in_scale f32, t0 int) OnnxReport {
+    $sess_info := sess_info_in + ""
+    $m := mmap.open(opts.input_path + "") >>> (err) {
+        sess.close()
+        >> errors.new(err.msg())
+    }
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_o(&info)
+    if vidx < 0 {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new("xum onnx: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new("xum onnx: invalid video dimensions")
+    }
+
+    caps := hw.portable_video_codec_caps()
+    $plan := resolve_vcodec_o(&opts.vcodec)
+    if plan.dst_codec == media.CODEC_PRORES || (plan.dst_codec == media.CODEC_HEVC && (caps & hw.VCAP_HEVC_ENC) == 0) {
+        if (caps & hw.VCAP_H264_ENC) != 0 {
+            plan = OnnxCodecPlan{dst_codec: media.CODEC_H264, ctag: "avc1", ebox: "avcC"}
+        } else if (caps & hw.VCAP_HEVC_ENC) != 0 {
+            plan = OnnxCodecPlan{dst_codec: media.CODEC_HEVC, ctag: "hvc1", ebox: "hvcC"}
+        }
+    }
+
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        fps_num = vs.fps.num
+        fps_den = vs.fps.den
+    }
+    $fps_val := f64(fps_num) / f64(fps_den)
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    $gop := int(fps_val + 0.5) * 2
+    if gop < 1 { gop = 60 }
+    vdat_path := opts.output_path + ".xum_onnxv_" + strconv.itoa(os.getpid()) + ".tmp"
+
+    $pdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new(err.msg())
+    }
+    $penc := hw.open_portable_video_encoder(plan.dst_codec, w, h, fps_num, fps_den, opts.bitrate_kbps * 1000, gop, vdat_path + "") >>> (err) {
+        pdec.close()
+        close_map_o($&m)
+        sess.close()
+        >> errors.new(err.msg())
+    }
+
+    frame_bytes := w * h * 3
+    $in_rgb := alloc_u8_buf(frame_bytes)
+    $out_rgb := alloc_u8_buf(frame_bytes)
+    $pts := 0
+    $frames := 0
+    $mad_sum := 0.0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        for j in 0:vs.samples.len {
+            ent := vs.samples[j]
+            if ent.size > 0 {
+                frc := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                if frc < 0 {
+                    loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
+                    <-
+                }
+            }
+            derr := drain_portable_onnx_frames(&pdec, sess, &penc, w, h,
+                                               blend_f, in_scale, $&in_rgb, $&out_rgb,
+                                               $&pts, $&frames, $&mad_sum)
+            if derr.len > 0 {
+                loop_err = derr
+                <-
+            }
+        }
+        if loop_err.len == 0 {
+            fl_rc := pdec.flush()
+            if fl_rc < 0 {
+                loop_err = "portable decoder flush failed (rc=" + strconv.itoa(fl_rc) + ")"
+            } else {
+                loop_err = drain_portable_onnx_frames(&pdec, sess, &penc, w, h,
+                                                      blend_f, in_scale, $&in_rgb, $&out_rgb,
+                                                      $&pts, $&frames, $&mad_sum)
+            }
+        }
+    }
+
+    pdec.close()
+    stats_j := sess.stats_json()
+    if sess_info.len == 0 && stats_j.len > 0 { sess_info = stats_j }
+    sess.close()
+
+    if loop_err.len > 0 {
+        penc.close()
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new("xum onnx: " + loop_err)
+    }
+
+    efl := penc.flush()
+    if efl < 0 {
+        penc.close()
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new("xum onnx: portable encoder flush failed (rc=" + strconv.itoa(efl) + ")")
+    }
+
+    ed := penc.extradata()
+    vsamps := normalize_portable_onnx_samples(&penc, fps_den)
+    penc.close()
+
+    scnt := vsamps.len
+    if scnt == 0 {
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new("xum onnx: portable encoder emitted 0 video frames")
+    }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = plan.dst_codec
+    vstream.codec_tag = plan.ctag + ""
+    vstream.extradata_box = plan.ebox + ""
+    vstream.timebase = rational.make(1, fps_num)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = color.bt709()
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(1)
+    $has_aud := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_aud = true
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new(err.msg())
+    }
+    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_map_o($&vmap)
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_o($&vmap)
+    rm_quiet_o(vdat_path + "")
+    close_map_o($&m)
+
+    $enc_frames := frames
+    if enc_frames <= 0 { enc_frames = scnt }
+    $mean_mad := 0.0
+    if frames > 0 { mean_mad = mad_sum / f64(frames) }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(enc_frames) / (elapsed_ms / 1000.0) }
+
+    << OnnxReport{
+        model_path: opts.model_path + "",
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: "video",
+        provider: prov,
+        runtime_version: rt_ver,
+        width: w,
+        height: h,
+        frames_processed: enc_frames,
+        fps: efps,
+        mean_abs_diff: mean_mad,
+        audio_zero_copy: has_aud,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        model_info_json: model_info,
+        session_info_json: sess_info
+    }
+}
+
+pub fn run_onnx(opts &OnnxOptions) OnnxReport {
+    t0 := now_ns()
+    if opts.model_path.len == 0 {
+        >> errors.new("xum onnx: requires --model <path.onnx>")
+    }
+
+    $prov := opts.provider + ""
+    if prov.len == 0 { prov = "auto" }
+
+    model_info := hw.onnx_inspect_model(opts.model_path + "") >>>
+    rt_ver := hw.onnx_runtime_version()
+
+    if opts.inspect_only || opts.input_path.len == 0 {
+        $sess_info := "{}"
+        if hw.onnx_available() {
+            $sess := hw.open_onnx_session(opts.model_path + "", prov + "") >>>
+            sess_info = sess.info_json()
+            sess.close()
+        }
+        elapsed_ms := f64(now_ns() - t0) / 1000000.0
+        << OnnxReport{
+            model_path: opts.model_path + "",
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            mode: "inspect",
+            provider: prov,
+            runtime_version: rt_ver,
+            width: 0,
+            height: 0,
+            frames_processed: 0,
+            fps: 0.0,
+            mean_abs_diff: 0.0,
+            audio_zero_copy: false,
+            output_bytes: 0,
+            elapsed_ms: elapsed_ms,
+            model_info_json: model_info,
+            session_info_json: sess_info
+        }
+    }
+
+    if opts.output_path.len == 0 {
+        >> errors.new("xum onnx: requires -o <output>")
+    }
+    if !hw.onnx_available() {
+        >> errors.new("xum onnx: ONNX Runtime unavailable (libxum_onnx_bridge / onnxruntime required)")
+    }
+
+    $blend := opts.blend
+    if blend < 0.0 { blend = 0.0 }
+    if blend > 1.0 { blend = 1.0 }
+    in_scale := f32(opts.input_scale)
+    blend_f := f32(blend)
+
+    $sess := hw.open_onnx_session(opts.model_path + "", prov + "") >>>
+    $sess_info := sess.info_json()
+
+    if is_image_path_o(&opts.input_path) {
+        src := decode_image_rgb24_o(opts.input_path + "") >>> (err) {
+            sess.close()
+            >> errors.new(err.msg())
+        }
+        w := src.width
+        h := src.height
+        $out_rgb := alloc_u8_buf(w * h * 3)
+        rc := sess.run_rgb24(&src.rgb, w, h, $&out_rgb, blend_f, in_scale) >>> (err) {
+            sess.close()
+            >> errors.new(err.msg())
+        }
+        stats_j := sess.stats_json()
+        if sess_info.len == 0 && stats_j.len > 0 { sess_info = stats_j }
+        sess.close()
+
+        if rc < 0 || out_rgb.len < w * h * 3 {
+            >> errors.new("xum onnx: inference failed on image (rc=" + strconv.itoa(rc) + ")")
+        }
+
+        mad := compute_rgb24_mad(&src.rgb, &out_rgb, w, h)
+        $out_bytes := hw.portable_img_save_png_rgb24(opts.output_path + "", &out_rgb, w, h)
+        if out_bytes <= 0 {
+            encoded := encode_rgb24_png_o(&out_rgb, w, h) >>>
+            os.write(opts.output_path + "", encoded + "") >>>
+            out_bytes = encoded.len
+        }
+
+        elapsed_ms := f64(now_ns() - t0) / 1000000.0
+        $fps := 0.0
+        if elapsed_ms > 0.1 { fps = 1000.0 / elapsed_ms }
+        << OnnxReport{
+            model_path: opts.model_path + "",
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            mode: "image",
+            provider: prov,
+            runtime_version: rt_ver,
+            width: w,
+            height: h,
+            frames_processed: 1,
+            fps: fps,
+            mean_abs_diff: mad,
+            audio_zero_copy: false,
+            output_bytes: out_bytes,
+            elapsed_ms: elapsed_ms,
+            model_info_json: model_info,
+            session_info_json: sess_info
+        }
+    }
+
+    if !hw.apple_available() {
+        if !hw.portable_video_available() {
+            sess.close()
+            >> errors.new("xum onnx: video decode/encode requires macOS VideoToolbox or portable video codec bridge; on Linux/Windows pass PNG/JPEG image frames")
+        }
+        << run_onnx_portable_video($&sess, opts, prov + "", rt_ver + "", model_info + "", sess_info + "", blend_f, in_scale, t0) >>>
+    }
+
+    $m := mmap.open(opts.input_path + "") >>> (err) {
+        sess.close()
+        >> errors.new(err.msg())
+    }
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new(err.msg())
+    }
+    vidx := find_vid_o(&info)
+    if vidx < 0 {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new("xum onnx: input has no video stream")
+    }
+    vs := &info.streams[vidx]
+    w := vs.width
+    h := vs.height
+    if w <= 0 || h <= 0 {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new("xum onnx: invalid video dimensions")
+    }
+
+    $fps_val := vs.fps.to_f64()
+    if fps_val <= 0.5 { fps_val = 30.0 }
+    fps_i := int(fps_val + 0.5)
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+
+    plan := resolve_vcodec_o(&opts.vcodec)
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_onnxv_" + strconv.itoa(os.getpid()) + ".tmp"
+
+    $dec := hw.open_apple_decoder_rgb24(vs.codec, w, h, &vs.extradata, vs.has_bframes, w, h) >>> (err) {
+        close_map_o($&m)
+        sess.close()
+        >> errors.new(err.msg())
+    }
+    $enc := hw.open_img_encoder(plan.dst_codec, w, h, out_ts, opts.bitrate_kbps * 1000, fps_i * 2, f32(0.72), vdat_path + "") >>> (err) {
+        dec.close()
+        close_map_o($&m)
+        sess.close()
+        >> errors.new(err.msg())
+    }
+
+    npx := w * h
+    frame_bytes := npx * 3
+    $in_rgb := alloc_u8_buf(frame_bytes)
+    $out_rgb := alloc_u8_buf(frame_bytes)
+    $rgba := alloc_u8_buf(npx * 4)
+    $pts := 0
+    $frames := 0
+    $mad_sum := 0.0
+    $loop_err := ""
+
+    unsafe {
+        base := m.raw_ptr()
+        for j in 0:vs.samples.len {
+            ent := vs.samples[j]
+            if ent.size > 0 {
+                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+            }
+            derr := drain_onnx_frames(&dec, &sess, &enc, frame_bytes, w, h,
+                                      blend_f, in_scale, $&in_rgb, $&out_rgb, $&rgba,
+                                      $&pts, dur_tick, $&frames, $&mad_sum)
+            if derr.len > 0 {
+                loop_err = derr
+                <-
+            }
+        }
+        if loop_err.len == 0 {
+            loop_err = flush_dec_o(&dec)
+        }
+        if loop_err.len == 0 {
+            loop_err = drain_onnx_frames(&dec, &sess, &enc, frame_bytes, w, h,
+                                         blend_f, in_scale, $&in_rgb, $&out_rgb, $&rgba,
+                                         $&pts, dur_tick, $&frames, $&mad_sum)
+        }
+    }
+
+    dec.close()
+    stats_j := sess.stats_json()
+    if sess_info.len == 0 && stats_j.len > 0 { sess_info = stats_j }
+    sess.close()
+
+    if loop_err.len > 0 {
+        enc.close()
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new("xum onnx: " + loop_err)
+    }
+
+    enc.finish() >>> (err) {
+        enc.close()
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new(err.msg())
+    }
+
+    ed := enc.extradata()
+    scnt := enc.sample_count()
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        $sdur := enc.sample_field(i, 4)
+        if sdur <= 0 { sdur = dur_tick }
+        vsamps.push(media.SampleEntry{
+            offset: enc.sample_field(i, 0),
+            size: enc.sample_field(i, 1),
+            pts: enc.sample_field(i, 2),
+            dts: enc.sample_field(i, 3),
+            duration: sdur,
+            is_key: enc.sample_field(i, 5) != 0
+        })
+    }
+    enc.close()
+
+    if scnt == 0 {
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new("xum onnx: encoder emitted 0 video frames")
+    }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = plan.dst_codec
+    vstream.codec_tag = plan.ctag + ""
+    vstream.extradata_box = plan.ebox + ""
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = color.bt709()
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    // Mux processed video (src 1) + all audio streams zero-copy passthrough (src 0)
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(1)
+    $has_aud := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_aud = true
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new(err.msg())
+    }
+    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_map_o($&vmap)
+        rm_quiet_o(vdat_path + "")
+        close_map_o($&m)
+        >> errors.new(err.msg())
+    }
+    close_map_o($&vmap)
+    rm_quiet_o(vdat_path + "")
+    close_map_o($&m)
+
+    $enc_frames := frames
+    if enc_frames <= 0 { enc_frames = scnt }
+    $mean_mad := 0.0
+    if frames > 0 { mean_mad = mad_sum / f64(frames) }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(enc_frames) / (elapsed_ms / 1000.0) }
+
+    << OnnxReport{
+        model_path: opts.model_path + "",
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: "video",
+        provider: prov,
+        runtime_version: rt_ver,
+        width: w,
+        height: h,
+        frames_processed: enc_frames,
+        fps: efps,
+        mean_abs_diff: mean_mad,
+        audio_zero_copy: has_aud,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        model_info_json: model_info,
+        session_info_json: sess_info
+    }
+}

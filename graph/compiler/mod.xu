@@ -1,0 +1,530 @@
+@"github.com/xulang-org/xum/graph/compiler"
+
+#errors
+#gpu/video
+#strconv
+#sync/pool
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+ir #"github.com/xulang-org/xum/graph/ir"
+codegen #"github.com/xulang-org/xum/gpu_filter/codegen"
+hw #"github.com/xulang-org/xum/codec/hw"
+av1 #"github.com/xulang-org/xum/codec/av1"
+
+// MediaGraph Compiler:
+//   Pass 1: Validate input/output codecs, dimensions (even-aligned for 4:2:0), and ColorMeta.
+//           Auto-insert HDR->SDR tone mapping and BT.2020->BT.709 gamut mapping when needed.
+//   Pass 2: Fuse all active pixel & spatial stages into ONE Metal Compute Shader (0 intermediate copies).
+//   Pass 3: Emit a transparent, inspectable CompiledPlan for `xum plan` and `xum run`.
+
+pub struct CompiledPlan {
+    pub src_stream_idx int
+    pub src_width int
+    pub src_height int
+    pub dst_width int
+    pub dst_height int
+    pub src_pix_fmt int
+    pub dst_pix_fmt int
+    pub dst_codec int
+    pub src_color color.ColorMeta
+    pub dst_color color.ColorMeta
+    pub fused_passes int
+    pub zero_copy_expected bool
+    pub decode_engine string
+    pub filter_engine string
+    pub encode_engine string
+    pub fused_stages []string
+    pub notes []string
+    pub msl_source string
+    pub fusion_cfg codegen.FusionConfig
+    pub pipe_cfg hw.PipeConfig
+    pub uniforms hw.FilterUniforms
+    pub has_overlay bool
+    pub has_lut3d bool
+    pub has_sub bool
+}
+
+fn round_even(v int) int {
+    if v <= 2 { << 2 }
+    if (v & 1) == 1 { << v + 1 }
+    << v
+}
+
+fn abs_f(x f64) f64 {
+    if x < 0.0 { << 0.0 - x }
+    << x
+}
+
+pub fn compile(info &media.ContainerInfo, spec &ir.TranscodeSpec) CompiledPlan {
+    // Locate primary video stream
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        >> errors.new("graph/compiler: input contains no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC {
+        >> errors.new("graph/compiler: M1 VideoToolbox hardware decode currently supports H.264 and HEVC (got " + media.codec_name(vs.codec) + ")")
+    }
+    if vs.width <= 0 || vs.height <= 0 {
+        >> errors.new("graph/compiler: invalid video dimensions")
+    }
+
+    // Target codec (VideoToolbox HEVC/H.264 OR Dynamic dlopen SVT-AV1)
+    $dst_codec := media.CODEC_HEVC
+    if spec.vcodec == "h264" || spec.vcodec == "avc" || spec.vcodec == "x264" {
+        dst_codec = media.CODEC_H264
+    } else if spec.vcodec == "hevc" || spec.vcodec == "h265" || spec.vcodec == "x265" {
+        dst_codec = media.CODEC_HEVC
+    } else if spec.vcodec == "av1" || spec.vcodec == "svtav1" || spec.vcodec == "libsvtav1" {
+        if !av1.encoder_available() {
+            >> errors.new("graph/compiler: AV1 requested but dynamic libSvtAv1Enc plugin is unavailable")
+        }
+        dst_codec = media.CODEC_AV1
+    } else if spec.vcodec == "prores" || spec.vcodec == "prores422" || spec.vcodec == "apcn" {
+        dst_codec = media.CODEC_PRORES
+    } else {
+        >> errors.new("graph/compiler: unsupported video codec '" + spec.vcodec + "' (use hevc, h264, av1, or prores)")
+    }
+
+    // Resolve crop rectangle
+    $cx := 0
+    $cy := 0
+    $cw := vs.width
+    $ch := vs.height
+    if spec.has_crop {
+        cx = spec.crop_x
+        cy = spec.crop_y
+        cw = spec.crop_w
+        ch = spec.crop_h
+        if cx < 0 || cy < 0 || cw <= 0 || ch <= 0 || cx + cw > vs.width || cy + ch > vs.height {
+            >> errors.new("graph/compiler: crop rectangle out of source bounds")
+        }
+    }
+
+    // Resolve output dimensions (swap aspect automatically on 90/270 GPU rotation!)
+    $rot := spec.rotate_deg
+    if rot != 0 && rot != 90 && rot != 180 && rot != 270 {
+        >> errors.new("graph/compiler: --rotate must be 0, 90, 180, or 270")
+    }
+    $eff_cw := cw
+    $eff_ch := ch
+    if rot == 90 || rot == 270 {
+        eff_cw = ch
+        eff_ch = cw
+    }
+    if eff_cw <= 0 { eff_cw = 2 }
+    if eff_ch <= 0 { eff_ch = 2 }
+    $dw := spec.dst_width
+    $dh := spec.dst_height
+    if dw <= 0 && dh <= 0 {
+        dw = eff_cw
+        dh = eff_ch
+    } else if dw <= 0 {
+        dw = (eff_cw * dh) / eff_ch
+    } else if dh <= 0 {
+        dh = (eff_ch * dw) / eff_cw
+    }
+    dw = round_even(dw)
+    dh = round_even(dh)
+
+    // Pass 1: Color & HDR Contract Resolution
+    $src_c := color.clone(&vs.color)
+    if !src_c.explicit {
+        // Default unspecified HD content to BT.709 limited, SD to BT.601
+        if vs.height >= 720 {
+            src_c.primaries = color.PRI_BT709
+            src_c.transfer = color.TRC_BT709
+            src_c.matrix = color.MAT_BT709
+        } else {
+            src_c.primaries = color.PRI_SMPTE170M
+            src_c.transfer = color.TRC_SMPTE170M
+            src_c.matrix = color.MAT_SMPTE170M
+        }
+    }
+
+    $src_pix := video.PIXEL_NV12
+    if src_c.bit_depth >= 10 { src_pix = video.PIXEL_P010 }
+
+    $notes := []string{}
+    $want_hdr_out := false
+    if spec.hdr_mode == ir.HDR_PRESERVE {
+        if !src_c.is_hdr() {
+            notes.push("Input is SDR; --hdr preserve keeps SDR BT.709")
+        } else if dst_codec == media.CODEC_H264 {
+            >> errors.new("graph/compiler: --hdr preserve requires 10-bit HEVC (--vcodec hevc); H.264 is 8-bit SDR")
+        } else {
+            want_hdr_out = true
+        }
+    } else if spec.hdr_mode == ir.HDR_AUTO {
+        // Auto-tonemap HDR->SDR when targeting 8-bit or H.264, preserve on explicit 10-bit HEVC/AV1
+        if src_c.is_hdr() && (dst_codec == media.CODEC_HEVC || dst_codec == media.CODEC_AV1) && spec.bit_depth == 10 {
+            want_hdr_out = true
+        }
+    }
+
+    $dst_bd := spec.bit_depth
+    if dst_bd <= 0 {
+        if want_hdr_out || dst_codec == media.CODEC_PRORES { dst_bd = 10 } else { dst_bd = 8 }
+    }
+    if dst_codec == media.CODEC_H264 && dst_bd > 8 {
+        dst_bd = 8
+        want_hdr_out = false
+        notes.push("H.264 hardware encoder is 8-bit; clamped bit depth to 8-bit SDR")
+    }
+
+    $dst_pix := video.PIXEL_NV12
+    if dst_bd >= 10 { dst_pix = video.PIXEL_P010 }
+
+    $dst_c := color.bt709()
+    dst_c.bit_depth = dst_bd
+    if want_hdr_out {
+        dst_c = color.clone(&src_c)
+        dst_c.bit_depth = 10
+        dst_c.explicit = true
+    }
+
+    $do_tonemap := src_c.is_hdr() && !want_hdr_out
+    $tm_method := spec.tonemap_method
+    if do_tonemap && tm_method == ir.TONEMAP_NONE {
+        tm_method = ir.TONEMAP_BT2390
+    }
+    $do_gamut := do_tonemap && (src_c.primaries == color.PRI_BT2020)
+    $do_grade := abs_f(spec.exposure) > 0.001 || abs_f(spec.contrast - 1.0) > 0.001 ||
+                 abs_f(spec.saturation - 1.0) > 0.001 || abs_f(spec.gamma - 1.0) > 0.001
+    $do_sharpen := spec.sharpen > 0.001
+    $do_blur := spec.blur > 0.01
+    $do_vignette := spec.vignette > 0.001
+    $do_overlay := spec.overlay_badge || spec.overlay_path.len > 0
+    $do_lut3d := spec.lut_path.len > 0 || (spec.lut_size >= 2 && spec.lut_rgba32f.len >= spec.lut_size * spec.lut_size * spec.lut_size * 4)
+    $do_sub := spec.subtitle_path.len > 0 || spec.sub_cues_text.len > 0
+    $do_hq_bloom := codegen.fx_uses_hq_bloom(&spec.fx_spec)
+    $pp_hops := 0
+    if spec.reframe_mode == ir.REFRAME_NONE { pp_hops = codegen.fx_pingpong_stages(&spec.fx_spec) }
+    do_pingpong := pp_hops > 0
+    $do_tc := spec.burn_timecode
+
+    $stages := []string{}
+    stages.push("zero_copy_sample(" + video.format_name(src_pix) + " IOSurface -> MTLTexture)")
+    if spec.has_crop {
+        stages.push("crop(" + strconv.itoa(cx) + "," + strconv.itoa(cy) + "," + strconv.itoa(cw) + "x" + strconv.itoa(ch) + ")")
+    }
+    if rot != 0 { stages.push("rotate(" + strconv.itoa(rot) + "deg)") }
+    if spec.flip_h || spec.flip_v { stages.push("flip") }
+    // Compute GPU Portrait/Letterbox Reframe geometry when reframe_mode != NONE
+    $fg_x0 := 0.0
+    $fg_y0 := 0.0
+    $fg_w := 1.0
+    $fg_h := 1.0
+    $bg_x0 := 0.0
+    $bg_y0 := 0.0
+    $bg_w := 1.0
+    $bg_h := 1.0
+    if spec.reframe_mode != ir.REFRAME_NONE {
+        src_ar := f64(eff_cw) / f64(eff_ch)
+        dst_ar := f64(dw) / f64(dh)
+        if src_ar > dst_ar {
+            // Source is wider than target (e.g. 16:9 -> 9:16 portrait): letterbox top/bottom, cover-zoom horizontally
+            fg_h = dst_ar / src_ar
+            fg_y0 = (1.0 - fg_h) * 0.5
+            bg_w = dst_ar / src_ar
+            bg_x0 = (1.0 - bg_w) * 0.5
+        } else if src_ar < dst_ar {
+            // Source is taller than target (e.g. 9:16 -> 16:9 landscape): pillarbox left/right, cover-zoom vertically
+            fg_w = src_ar / dst_ar
+            fg_x0 = (1.0 - fg_w) * 0.5
+            bg_h = src_ar / dst_ar
+            bg_y0 = (1.0 - bg_h) * 0.5
+        }
+    }
+    $bg_rad := spec.bg_blur_sigma
+    if bg_rad <= 0.1 { bg_rad = 18.0 }
+
+    if spec.reframe_mode == ir.REFRAME_BLUR {
+        stages.push("gpu_reframe_blur_bg(" + strconv.itoa(dw) + "x" + strconv.itoa(dh) + ", 13-tap bokeh, 0 copies)")
+    } else if spec.reframe_mode == ir.REFRAME_PAD {
+        stages.push("gpu_letterbox_pad(" + strconv.itoa(dw) + "x" + strconv.itoa(dh) + ")")
+    } else if dw != eff_cw || dh != eff_ch {
+        stages.push("scale(" + strconv.itoa(dw) + "x" + strconv.itoa(dh) + ", " + ir.scale_filter_name(spec.scale_filter) + ")")
+    }
+    if do_blur { stages.push("gaussian_blur_9tap") }
+    if spec.denoise > 0.005 { stages.push("gpu_bilateral_denoise_5x5") }
+    if do_sharpen { stages.push("cas_sharpen") }
+    if do_tonemap {
+        stages.push("hdr_eotf(" + color.transfer_name(src_c.transfer) + ")")
+        if do_gamut { stages.push("gamut(bt2020->bt709)") }
+        stages.push("tonemap(" + ir.tonemap_name(tm_method) + ") + oetf(bt709)")
+        notes.push("Auto-inserted HDR(" + src_c.hdr_label() + ") -> SDR(BT.709) tone mapping via " + ir.tonemap_name(tm_method))
+    }
+    if do_grade { stages.push("color_grade(exp/contrast/sat/gamma)") }
+    if abs_f(spec.wb_temp) > 0.005 || abs_f(spec.wb_tint) > 0.005 { stages.push("white_balance(temp/tint)") }
+    if do_lut3d { stages.push("lut3d(hardware MTLTexture3D trilinear)") }
+    if do_vignette { stages.push("vignette") }
+    if spec.grain > 0.005 { stages.push("gpu_film_grain(luma-weighted)") }
+    if do_overlay {
+        if spec.overlay_path.len > 0 { stages.push("gpu_overlay_blend(PNG/JPEG RGBA8)") }
+        else { stages.push("gpu_overlay_blend(RGBA8 badge)") }
+    }
+    if do_sub {
+        stages.push("gpu_subtitle_burnin(CoreText -> cached MTLTexture, 0 frame copies)")
+    }
+    if do_tc {
+        stages.push("gpu_smpte_timecode_hud(HH:MM:SS:FF, 0 CPU cost)")
+    }
+    redact_cnt := codegen.count_redact_zones(&spec.redact_spec)
+    if redact_cnt > 0 {
+        stages.push("gpu_privacy_redact(" + strconv.itoa(redact_cnt) + " zones, 0 extra passes)")
+    }
+    fx_parsed := codegen.parse_fx_spec(&spec.fx_spec)
+    if fx_parsed.len > 0 {
+        $fx_lbl := ""
+        for fi in 0:fx_parsed.len {
+            if fi > 0 { fx_lbl = fx_lbl + "+" }
+            fx_lbl = fx_lbl + fx_parsed[fi].name
+        }
+        stages.push("gpu_vfx(" + fx_lbl + ", 100% 0-copy Metal, 0 extra passes)")
+    }
+    stages.push("zero_copy_store(" + video.format_name(dst_pix) + " 2x2 block -> IOSurface)")
+
+    if spec.copy_audio && (spec.acodec == "opus" || spec.acodec == "aac" || spec.loudnorm_lufs < 0.0) {
+        $ac_lbl := "AudioToolbox AAC-LC"
+        if spec.acodec == "opus" { ac_lbl = "dynamic libopus" }
+        $anote := "Audio pipeline: AudioToolbox/WAV decode -> " + ac_lbl + " (" + strconv.itoa(spec.abitrate_kbps) + " kbps)"
+        if spec.loudnorm_lufs < 0.0 {
+            anote = anote + " + Pure-Xu BS.1770-4 EBU R128 loudnorm (" + strconv.itoa(int(spec.loudnorm_lufs)) + " LUFS)"
+        }
+        notes.push(anote)
+    }
+
+    // Pass 2: Compile Fused Metal Compute Shader (1 single dispatch!)
+    fcfg := codegen.FusionConfig{
+        src_matrix: src_c.matrix,
+        src_primaries: src_c.primaries,
+        src_transfer: src_c.transfer,
+        src_full_range: src_c.full_range,
+        dst_matrix: dst_c.matrix,
+        dst_primaries: dst_c.primaries,
+        dst_transfer: dst_c.transfer,
+        dst_full_range: dst_c.full_range,
+        scale_filter: spec.scale_filter,
+        do_tonemap: do_tonemap,
+        tonemap_method: tm_method,
+        do_gamut_2020_to_709: do_gamut,
+        do_grade: do_grade,
+        do_sharpen: do_sharpen,
+        do_vignette: do_vignette,
+        do_overlay: do_overlay,
+        do_lut3d: do_lut3d,
+        do_sub: do_sub,
+        do_hq_bloom: do_hq_bloom,
+        do_pingpong: do_pingpong,
+        do_blur: do_blur,
+        do_timecode: do_tc,
+        rotate_deg: rot,
+        rotate_rad: spec.rotate_rad,
+        flip_h: spec.flip_h,
+        flip_v: spec.flip_v,
+        reframe_mode: spec.reframe_mode,
+        fg_x0: fg_x0,
+        fg_y0: fg_y0,
+        fg_w: fg_w,
+        fg_h: fg_h,
+        bg_x0: bg_x0,
+        bg_y0: bg_y0,
+        bg_w: bg_w,
+        bg_h: bg_h,
+        bg_blur_rad: bg_rad,
+        redact_spec: spec.redact_spec + "",
+        fx_spec: spec.fx_spec + "",
+        fx_start: spec.fx_start,
+        fx_end: spec.fx_end,
+        fx_fade: spec.fx_fade,
+        denoise: spec.denoise,
+        grain: spec.grain,
+        wb_temp: spec.wb_temp,
+        wb_tint: spec.wb_tint
+    }
+    msl := codegen.emit_msl(&fcfg)
+
+    $peak := spec.peak_nits
+    if peak <= 0.0 {
+        if src_c.has_cll && src_c.max_cll > 203 {
+            peak = f64(src_c.max_cll)
+        } else if src_c.has_mastering && src_c.mastering_max_nits > 203 {
+            peak = f64(src_c.mastering_max_nits)
+        } else {
+            peak = 1000.0
+        }
+    }
+
+    $ts := 1000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 {
+        ts = vs.timebase.den
+    }
+
+    $allow_bf := 0
+    if spec.allow_bframes { allow_bf = 1 }
+    $src_bf := 0
+    if vs.has_bframes { src_bf = 1 }
+    $dst_fr := 0
+    if dst_c.full_range { dst_fr = 1 }
+    $src_fr := 0
+    if src_c.full_range { src_fr = 1 }
+    $q := f32(0.0)
+    $br := spec.bitrate_kbps * 1000
+    if br <= 0 {
+        q = f32(spec.quality)
+        if q <= f32(0.0) { q = f32(0.65) }
+    }
+    $gop := spec.gop_size
+    if gop <= 0 { gop = 60 }
+
+    $fps_num := 60
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        fps_num = vs.fps.num
+        fps_den = vs.fps.den
+    }
+    $av1_p := spec.av1_preset
+    if av1_p < 0 { av1_p = 8 }
+    $av1_c := spec.crf
+    if av1_c <= 0 { av1_c = 32 }
+    $av1_lp := 0
+    if dst_codec == media.CODEC_AV1 {
+        $eff_jobs := spec.jobs
+        nc := pool.cpu_count()
+        if eff_jobs <= 0 {
+            if nc >= 8 { eff_jobs = 4 } else if nc >= 4 { eff_jobs = 2 } else { eff_jobs = 1 }
+        }
+        // SVT-AV1 4.x level_of_parallelism is 1..6 (0=auto):
+        // 1 for >=3 concurrent M:N GOP workers, 2 for 2 workers -> avoids thread thrashing!
+        if eff_jobs >= 3 {
+            av1_lp = 1
+        } else if eff_jobs == 2 {
+            av1_lp = 2
+        }
+    }
+
+    $ov_w := spec.overlay_w
+    $ov_h := spec.overlay_h
+    if spec.overlay_badge && spec.overlay_path.len == 0 {
+        if ov_w <= 0 { ov_w = 180 }
+        if ov_h <= 0 { ov_h = 52 }
+    }
+
+    $pad_flag := 0
+    if do_hq_bloom { pad_flag = pad_flag | 1 }
+    if pp_hops > 0 { pad_flag = pad_flag | (pp_hops << 1) }
+    pipe_cfg := hw.PipeConfig{
+        src_codec: i32(vs.codec),
+        dst_codec: i32(dst_codec),
+        src_width: i32(vs.width),
+        src_height: i32(vs.height),
+        dst_width: i32(dw),
+        dst_height: i32(dh),
+        src_pix_fmt: i32(src_pix),
+        dst_pix_fmt: i32(dst_pix),
+        timescale: i32(ts),
+        bitrate_bps: i32(br),
+        allow_bframes: i32(allow_bf),
+        src_has_bframes: i32(src_bf),
+        keyframe_interval: i32(gop),
+        dst_primaries: i32(dst_c.primaries),
+        dst_transfer: i32(dst_c.transfer),
+        dst_matrix: i32(dst_c.matrix),
+        dst_full_range: i32(dst_fr),
+        quality: q,
+        av1_preset: i32(av1_p),
+        av1_crf: i32(av1_c),
+        av1_lp: i32(av1_lp),
+        fps_num: i32(fps_num),
+        fps_den: i32(fps_den),
+        pad_cfg: i32(pad_flag)
+    }
+
+    $tc_fps_val := 30
+    if fps_den > 0 && fps_num > 0 { tc_fps_val = fps_num / fps_den }
+    if tc_fps_val <= 0 { tc_fps_val = 30 }
+
+    uniforms := hw.FilterUniforms{
+        src_w: u32(vs.width),
+        src_h: u32(vs.height),
+        dst_w: u32(dw),
+        dst_h: u32(dh),
+        crop_x: f32(f64(cx) / f64(vs.width)),
+        crop_y: f32(f64(cy) / f64(vs.height)),
+        crop_w: f32(f64(cw) / f64(vs.width)),
+        crop_h: f32(f64(ch) / f64(vs.height)),
+        exposure: f32(spec.exposure),
+        contrast: f32(spec.contrast),
+        saturation: f32(spec.saturation),
+        gamma: f32(spec.gamma),
+        sharpen: f32(spec.sharpen),
+        vignette: f32(spec.vignette),
+        peak_nits: f32(peak),
+        ov_x: f32(spec.overlay_x),
+        ov_y: f32(spec.overlay_y),
+        ov_w: f32(ov_w),
+        ov_h: f32(ov_h),
+        ov_opacity: f32(spec.overlay_opacity),
+        has_overlay: u32(0),
+        src_full_range: u32(src_fr),
+        dst_full_range: u32(dst_fr),
+        has_lut3d: u32(0),
+        sub_x: f32(0.0),
+        sub_y: f32(0.0),
+        sub_w: f32(0.0),
+        sub_h: f32(0.0),
+        has_sub: u32(0),
+        blur_radius: f32(spec.blur),
+        tc_frame_num: u32(0),
+        tc_fps: u32(tc_fps_val),
+        audio_energy: f32(0.0),
+        audio_bass: f32(0.0),
+        has_audio_reactive: u32(0),
+        pad_u0: u32(0)
+    }
+
+    dev_name := hw.apple_device_name()
+    $enc_desc := "Apple VideoToolbox ASIC (" + video.format_name(dst_pix) + " IOSurface -> " + media.codec_name(dst_codec) + ")"
+    if dst_codec == media.CODEC_AV1 {
+        $lp_s := "auto"
+        if av1_lp > 0 { lp_s = strconv.itoa(av1_lp) }
+        enc_desc = "Dynamic SVT-AV1 Plugin (dlopen, preset=" + strconv.itoa(av1_p) +
+            ", crf=" + strconv.itoa(av1_c) + ", lp=" + lp_s + ", " + strconv.itoa(dst_bd) + "-bit)"
+    }
+    $fpasses := 1
+    if do_hq_bloom { fpasses += 2 }
+    if pp_hops > 0 { fpasses += pp_hops }
+    << CompiledPlan{
+        src_stream_idx: vidx,
+        src_width: vs.width,
+        src_height: vs.height,
+        dst_width: dw,
+        dst_height: dh,
+        src_pix_fmt: src_pix,
+        dst_pix_fmt: dst_pix,
+        dst_codec: dst_codec,
+        src_color: src_c,
+        dst_color: dst_c,
+        fused_passes: fpasses,
+        zero_copy_expected: true,
+        decode_engine: "Apple VideoToolbox ASIC (" + media.codec_name(vs.codec) + " -> " + video.format_name(src_pix) + " IOSurface)",
+        filter_engine: "Apple Metal Compute [" + dev_name + "] (1 Fused Pass, Zero-Copy CVMetalTextureCache)",
+        encode_engine: enc_desc,
+        fused_stages: stages,
+        notes: notes,
+        msl_source: msl,
+        fusion_cfg: fcfg,
+        pipe_cfg: pipe_cfg,
+        uniforms: uniforms,
+        has_overlay: do_overlay,
+        has_lut3d: do_lut3d,
+        has_sub: do_sub
+    }
+}

@@ -1,0 +1,1046 @@
+@"github.com/xulang-org/xum/format/mp4"
+
+#errors
+#os/mmap
+#strconv
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+
+// 100% Pure Xu, memory-safe, zero-copy ISOBMFF / MP4 / MOV / fMP4 demuxer.
+// Reads box structure directly from #os/mmap without loading media payload
+// bytes into heap memory. Guards recursion depth, box sizes, and table counts
+// against malformed or adversarial files.
+
+const MAX_BOX_DEPTH = 16
+const MAX_SAMPLES_PER_TRACK = 10000000
+
+struct BoxHeader {
+    kind string
+    start int
+    data_start int
+    end int
+    size int
+}
+
+struct SttsEntry {
+    count int
+    delta int
+}
+
+struct CttsEntry {
+    count int
+    offset int
+}
+
+struct StscEntry {
+    first_chunk int
+    samples_per_chunk int
+    desc_index int
+}
+
+struct TrackBuild {
+    stream media.StreamInfo
+    stts []SttsEntry
+    ctts []CttsEntry
+    ctts_version int
+    stsc []StscEntry
+    stsz_default int
+    stsz_count int
+    stsz_sizes []int
+    chunk_offsets []int
+    sync_samples []int
+    has_stss bool
+    // Fragmented MP4 (trex defaults)
+    default_sample_duration int
+    default_sample_size int
+    default_sample_flags int
+}
+
+fn new_track_build() TrackBuild {
+    << TrackBuild{
+        stream: media.empty_stream(0),
+        stts: []SttsEntry{},
+        ctts: []CttsEntry{},
+        ctts_version: 0,
+        stsc: []StscEntry{},
+        stsz_default: 0,
+        stsz_count: 0,
+        stsz_sizes: []int{},
+        chunk_offsets: []int{},
+        sync_samples: []int{},
+        has_stss: false,
+        default_sample_duration: 0,
+        default_sample_size: 0,
+        default_sample_flags: 0
+    }
+}
+
+fn read_box_header(m &mmap.Mapping, pos int, limit int) BoxHeader {
+    if pos + 8 > limit {
+        >> errors.new("mp4: truncated box header")
+    }
+    raw_size := m.u32_be(pos) >>>
+    kind := m.string_at(pos + 4, 4) >>>
+    $data_start := pos + 8
+    $size := raw_size
+    if raw_size == 1 {
+        if pos + 16 > limit { >> errors.new("mp4: truncated 64-bit box header") }
+        size = m.u64_be(pos + 8) >>>
+        data_start = pos + 16
+        if size < 16 { >> errors.new("mp4: invalid 64-bit box size") }
+    } else if raw_size == 0 {
+        size = limit - pos
+    } else if raw_size < 8 {
+        >> errors.new("mp4: invalid box size < 8")
+    }
+    $end := pos + size
+    if end > limit || end < data_start {
+        >> errors.new("mp4: box extends beyond container limit")
+    }
+    << BoxHeader{kind: kind, start: pos, data_start: data_start, end: end, size: size}
+}
+
+fn indent_str(depth int) string {
+    $s := ""
+    for i in 0:depth { s = s + "  " }
+    << s
+}
+
+fn decode_iso639(packed int) string {
+    c0 := ((packed >> 10) & 0x1f) + 0x60
+    c1 := ((packed >> 5) & 0x1f) + 0x60
+    c2 := (packed & 0x1f) + 0x60
+    if c0 >= 97 && c0 <= 122 && c1 >= 97 && c1 <= 122 && c2 >= 97 && c2 <= 122 {
+        << string_from_byte(c0) + string_from_byte(c1) + string_from_byte(c2)
+    }
+    << "und"
+}
+
+fn codec_from_fourcc(tag &string) int {
+    if *tag == "avc1" || *tag == "avc3" || *tag == "avc2" || *tag == "avc4" { << media.CODEC_H264 }
+    if *tag == "hvc1" || *tag == "hev1" || *tag == "dvh1" || *tag == "dvhe" { << media.CODEC_HEVC }
+    if *tag == "av01" { << media.CODEC_AV1 }
+    if *tag == "vp09" { << media.CODEC_VP9 }
+    if *tag == "vp08" { << media.CODEC_VP8 }
+    if *tag == "apch" || *tag == "apcn" || *tag == "apcs" || *tag == "apco" || *tag == "ap4h" || *tag == "ap4x" { << media.CODEC_PRORES }
+    if *tag == "mp4v" { << media.CODEC_MPEG4 }
+    if *tag == "mp2v" || *tag == "mpg2" { << media.CODEC_MPEG2 }
+    if *tag == "jpeg" || *tag == "mjpa" || *tag == "mjpb" { << media.CODEC_MJPEG }
+    if *tag == "mp4a" { << media.CODEC_AAC }
+    if *tag == "Opus" { << media.CODEC_OPUS }
+    if *tag == "fLaC" { << media.CODEC_FLAC }
+    if *tag == "alac" { << media.CODEC_ALAC }
+    if *tag == "ac-3" { << media.CODEC_AC3 }
+    if *tag == "ec-3" { << media.CODEC_EAC3 }
+    if *tag == ".mp3" { << media.CODEC_MP3 }
+    if *tag == "sowt" || *tag == "twos" || *tag == "lpcm" || *tag == "in24" || *tag == "fl32" { << media.CODEC_PCM }
+    if *tag == "tx3g" { << media.CODEC_TX3G }
+    if *tag == "wvtt" { << media.CODEC_WEBVTT }
+    << media.CODEC_UNKNOWN
+}
+
+struct EsdsInfo {
+    oti int
+    asc []u8
+}
+
+fn parse_esds_info(m &mmap.Mapping, start int, end int) EsdsInfo {
+    // FullBox: version(1)+flags(3)
+    $p := start + 4
+    $oti := 0
+    // Walk MPEG-4 descriptors (tag + base-128 length) to find OTI (tag 0x04) & tag 0x05 (DecoderSpecificInfo)
+    while p + 2 <= end {
+        tag := int(m.byte_at(p) >>> (err) { << EsdsInfo{oti: oti, asc: []u8{}} })
+        p += 1
+        $dlen := 0
+        $nbytes := 0
+        while p < end && nbytes < 4 {
+            b := int(m.byte_at(p) >>> (err) { << EsdsInfo{oti: oti, asc: []u8{}} })
+            p += 1
+            nbytes += 1
+            dlen = (dlen << 7) | (b & 0x7f)
+            if (b & 0x80) == 0 { <- }
+        }
+        if dlen < 0 || p + dlen > end { << EsdsInfo{oti: oti, asc: []u8{}} }
+        if tag == 3 {
+            // ES_Descriptor: ES_ID(2), flags(1)
+            if p + 3 > end { << EsdsInfo{oti: oti, asc: []u8{}} }
+            flags := int(m.byte_at(p + 2) >>> (err) { << EsdsInfo{oti: oti, asc: []u8{}} })
+            p += 3
+            if (flags & 0x80) != 0 { p += 2 }
+            if (flags & 0x40) != 0 {
+                if p >= end { << EsdsInfo{oti: oti, asc: []u8{}} }
+                ulen := int(m.byte_at(p) >>> (err) { << EsdsInfo{oti: oti, asc: []u8{}} })
+                p += 1 + ulen
+            }
+            if (flags & 0x20) != 0 { p += 2 }
+        } else if tag == 4 {
+            // DecoderConfigDescriptor: objectType(1), streamType(1), bufSize(3), maxBr(4), avgBr(4) = 13 bytes
+            if p + 13 > end { << EsdsInfo{oti: oti, asc: []u8{}} }
+            b_oti := m.byte_at(p) >>> (err) {
+                _ := err.msg()
+                << EsdsInfo{oti: oti, asc: []u8{}}
+            }
+            oti = int(b_oti)
+            p += 13
+        } else if tag == 5 {
+            // DecoderSpecificInfo = AudioSpecificConfig / VideoSeqHeader
+            asc := m.read_bytes(p, dlen) >>> (err) { << EsdsInfo{oti: oti, asc: []u8{}} }
+            << EsdsInfo{oti: oti, asc: asc}
+        } else {
+            p += dlen
+        }
+    }
+    << EsdsInfo{oti: oti, asc: []u8{}}
+}
+
+fn copy_extradata(s $&media.StreamInfo, src &[]u8, box_name string) {
+    s.extradata = []u8{}
+    s.extradata.reserve(src.len)
+    for i in 0:src.len { s.extradata.push(src[i]) }
+    s.extradata_box = box_name + ""
+}
+
+fn parse_stsd(m &mmap.Mapping, start int, end int, s $&media.StreamInfo) int {
+    if start + 8 > end { << 0 }
+    entry_count := m.u32_be(start + 4) >>>
+    if entry_count <= 0 { << 0 }
+    $pos := start + 8
+    // Parse first sample description entry
+    if pos + 8 > end { << 0 }
+    eh := read_box_header(m, pos, end) >>>
+    s.codec_tag = eh.kind + ""
+    c := codec_from_fourcc(&eh.kind)
+    if c != media.CODEC_UNKNOWN { s.codec = c }
+
+    // Video sample entry header: 6 reserved + 2 data_ref_idx + 16 pre_def + 2 width + 2 height + 50 tail = 78 bytes
+    if s.kind == media.TRACK_VIDEO && eh.data_start + 78 <= eh.end {
+        w := m.u16_be(eh.data_start + 24) >>>
+        h := m.u16_be(eh.data_start + 26) >>>
+        if w > 0 && h > 0 {
+            s.width = w
+            s.height = h
+        }
+        $sub := eh.data_start + 78
+        while sub + 8 <= eh.end {
+            sh := read_box_header(m, sub, eh.end) >>> (err) { <- }
+            if sh.kind == "avcC" {
+                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
+                copy_extradata(s, &raw, "avcC")
+                bitstream.parse_avcc(&raw, s)
+            } else if sh.kind == "hvcC" {
+                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
+                copy_extradata(s, &raw, "hvcC")
+                bitstream.parse_hvcc(&raw, s)
+            } else if sh.kind == "av1C" {
+                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
+                copy_extradata(s, &raw, "av1C")
+                bitstream.parse_av1c(&raw, s)
+            } else if sh.kind == "vpcC" {
+                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
+                copy_extradata(s, &raw, "vpcC")
+                bitstream.parse_vpcc(&raw, s)
+            } else if sh.kind == "esds" {
+                ei := parse_esds_info(m, sh.data_start, sh.end)
+                if ei.oti >= 0x60 && ei.oti <= 0x65 {
+                    s.codec = media.CODEC_MPEG2
+                }
+                if ei.asc.len > 0 && s.extradata.len == 0 {
+                    copy_extradata(s, &ei.asc, "esds")
+                }
+            } else if sh.kind == "colr" && sh.data_start + 11 <= sh.end {
+                ctype := m.string_at(sh.data_start, 4) >>> (err) { <- }
+                if ctype == "nclx" || ctype == "nclc" {
+                    pri := m.u16_be(sh.data_start + 4) >>> (err) { <- }
+                    trc := m.u16_be(sh.data_start + 6) >>> (err) { <- }
+                    mat := m.u16_be(sh.data_start + 8) >>> (err) { <- }
+                    s.color.primaries = pri
+                    s.color.transfer = trc
+                    s.color.matrix = mat
+                    if ctype == "nclx" && sh.data_start + 11 <= sh.end {
+                        fr := int(m.byte_at(sh.data_start + 10) >>> (err) { <- })
+                        s.color.full_range = ((fr & 0x80) != 0)
+                    }
+                    s.color.explicit = true
+                }
+            } else if sh.kind == "clli" && sh.data_start + 4 <= sh.end {
+                s.color.max_cll = m.u16_be(sh.data_start) >>> (err) { <- }
+                s.color.max_fall = m.u16_be(sh.data_start + 2) >>> (err) { <- }
+                s.color.has_cll = true
+            } else if sh.kind == "mdcv" && sh.data_start + 24 <= sh.end {
+                max_lum := m.u32_be(sh.data_start + 16) >>> (err) { <- }
+                min_lum := m.u32_be(sh.data_start + 20) >>> (err) { <- }
+                s.color.mastering_max_nits = max_lum / 10000
+                s.color.mastering_min_nits_x10000 = min_lum
+                s.color.has_mastering = true
+            }
+            sub = sh.end
+        }
+    } else if s.kind == media.TRACK_AUDIO && eh.data_start + 28 <= eh.end {
+        // Audio sample entry: 6 res + 2 idx + 2 version + 6 res + 2 ch + 2 bps + 4 res + 4 sr(16.16)
+        version := m.u16_be(eh.data_start + 8) >>>
+        ch := m.u16_be(eh.data_start + 16) >>>
+        bps := m.u16_be(eh.data_start + 18) >>>
+        sr_fixed := m.u32_be(eh.data_start + 24) >>>
+        if ch > 0 { s.channels = ch }
+        if bps > 0 { s.bits_per_sample = bps }
+        if (sr_fixed >> 16) > 0 { s.sample_rate = sr_fixed >> 16 }
+
+        $sub := eh.data_start + 28
+        if version == 1 && sub + 16 <= eh.end { sub += 16 }
+        else if version == 2 && sub + 36 <= eh.end { sub += 36 }
+        while sub + 8 <= eh.end {
+            sh := read_box_header(m, sub, eh.end) >>> (err) { <- }
+            if sh.kind == "esds" {
+                ei := parse_esds_info(m, sh.data_start, sh.end)
+                if ei.oti == 0x6B || ei.oti == 0x69 {
+                    s.codec = media.CODEC_MP3
+                } else if ei.asc.len > 0 {
+                    copy_extradata(s, &ei.asc, "esds")
+                    bitstream.parse_aac_config(&ei.asc, s)
+                }
+            } else if sh.kind == "dOps" {
+                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
+                copy_extradata(s, &raw, "dOps")
+                bitstream.parse_opus_config(&raw, s)
+            } else if sh.kind == "dfLa" || sh.kind == "alac" || sh.kind == "dac3" || sh.kind == "dec3" {
+                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
+                copy_extradata(s, &raw, sh.kind + "")
+            }
+            sub = sh.end
+        }
+    }
+    << 0
+}
+
+fn parse_stbl_box(m &mmap.Mapping, bh &BoxHeader, tb $&TrackBuild) int {
+    if bh.kind == "stts" && bh.data_start + 8 <= bh.end {
+        cnt := m.u32_be(bh.data_start + 4) >>>
+        if cnt < 0 || cnt > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive stts entries") }
+        $p := bh.data_start + 8
+        for i in 0:cnt {
+            if p + 8 > bh.end { <- }
+            sc := m.u32_be(p) >>>
+            sd := m.u32_be(p + 4) >>>
+            tb.stts.push(SttsEntry{count: sc, delta: sd})
+            p += 8
+        }
+    } else if bh.kind == "ctts" && bh.data_start + 8 <= bh.end {
+        ver := int(m.byte_at(bh.data_start) >>>)
+        tb.ctts_version = ver
+        cnt := m.u32_be(bh.data_start + 4) >>>
+        if cnt < 0 || cnt > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive ctts entries") }
+        $p := bh.data_start + 8
+        for i in 0:cnt {
+            if p + 8 > bh.end { <- }
+            sc := m.u32_be(p) >>>
+            $co := 0
+            if ver == 1 { co = m.i32_be(p + 4) >>> } else { co = m.u32_be(p + 4) >>> }
+            tb.ctts.push(CttsEntry{count: sc, offset: co})
+            p += 8
+        }
+    } else if bh.kind == "stsc" && bh.data_start + 8 <= bh.end {
+        cnt := m.u32_be(bh.data_start + 4) >>>
+        if cnt < 0 || cnt > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive stsc entries") }
+        $p := bh.data_start + 8
+        for i in 0:cnt {
+            if p + 12 > bh.end { <- }
+            fc := m.u32_be(p) >>>
+            spc := m.u32_be(p + 4) >>>
+            sdi := m.u32_be(p + 8) >>>
+            tb.stsc.push(StscEntry{first_chunk: fc, samples_per_chunk: spc, desc_index: sdi})
+            p += 12
+        }
+    } else if bh.kind == "stsz" && bh.data_start + 12 <= bh.end {
+        tb.stsz_default = m.u32_be(bh.data_start + 4) >>>
+        tb.stsz_count = m.u32_be(bh.data_start + 8) >>>
+        if tb.stsz_count < 0 || tb.stsz_count > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive stsz count") }
+        if tb.stsz_default == 0 {
+            tb.stsz_sizes.reserve(tb.stsz_count)
+            $p := bh.data_start + 12
+            for i in 0:tb.stsz_count {
+                if p + 4 > bh.end { <- }
+                sz := m.u32_be(p) >>>
+                tb.stsz_sizes.push(sz)
+                p += 4
+            }
+        }
+    } else if bh.kind == "stco" && bh.data_start + 8 <= bh.end {
+        cnt := m.u32_be(bh.data_start + 4) >>>
+        if cnt < 0 || cnt > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive stco entries") }
+        tb.chunk_offsets.reserve(cnt)
+        $p := bh.data_start + 8
+        for i in 0:cnt {
+            if p + 4 > bh.end { <- }
+            off := m.u32_be(p) >>>
+            tb.chunk_offsets.push(off)
+            p += 4
+        }
+    } else if bh.kind == "co64" && bh.data_start + 8 <= bh.end {
+        cnt := m.u32_be(bh.data_start + 4) >>>
+        if cnt < 0 || cnt > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive co64 entries") }
+        tb.chunk_offsets.reserve(cnt)
+        $p := bh.data_start + 8
+        for i in 0:cnt {
+            if p + 8 > bh.end { <- }
+            off := m.u64_be(p) >>>
+            tb.chunk_offsets.push(off)
+            p += 8
+        }
+    } else if bh.kind == "stss" && bh.data_start + 8 <= bh.end {
+        tb.has_stss = true
+        cnt := m.u32_be(bh.data_start + 4) >>>
+        if cnt < 0 || cnt > MAX_SAMPLES_PER_TRACK { >> errors.new("mp4: excessive stss entries") }
+        tb.sync_samples.reserve(cnt)
+        $p := bh.data_start + 8
+        for i in 0:cnt {
+            if p + 4 > bh.end { <- }
+            sn := m.u32_be(p) >>>
+            tb.sync_samples.push(sn)
+            p += 4
+        }
+    }
+    << 0
+}
+
+fn build_track_samples(tb $&TrackBuild, file_size int) {
+    n := tb.stsz_count
+    if n <= 0 || tb.chunk_offsets.len == 0 || tb.stsc.len == 0 { << }
+    tb.stream.samples.reserve(n)
+
+    // Precompute sample offsets & sizes by walking chunks using stsc.
+    $sample_offsets := []int{}
+    $sample_sizes := []int{}
+    sample_offsets.reserve(n)
+    sample_sizes.reserve(n)
+
+    num_chunks := tb.chunk_offsets.len
+    $stsc_idx := 0
+    $sidx := 0
+    for c in 0:num_chunks {
+        chunk_num := c + 1
+        while stsc_idx + 1 < tb.stsc.len && tb.stsc[stsc_idx + 1].first_chunk <= chunk_num {
+            stsc_idx += 1
+        }
+        spc := tb.stsc[stsc_idx].samples_per_chunk
+        $cur_off := tb.chunk_offsets[c]
+        for k in 0:spc {
+            if sidx >= n { <- }
+            $sz := tb.stsz_default
+            if sz == 0 && sidx < tb.stsz_sizes.len {
+                sz = tb.stsz_sizes[sidx]
+            }
+            if cur_off < 0 || sz < 0 || cur_off + sz > file_size {
+                // Clamp/stop cleanly on truncated media payload
+                <-
+            }
+            sample_offsets.push(cur_off)
+            sample_sizes.push(sz)
+            cur_off += sz
+            sidx += 1
+        }
+        if sidx >= n { <- }
+    }
+
+    actual_n := sample_offsets.len
+    // Walk stts, ctts, and stss in linear O(N) time.
+    $stts_i := 0
+    $stts_rem := 0
+    $stts_delta := 0
+    if tb.stts.len > 0 {
+        stts_rem = tb.stts[0].count
+        stts_delta = tb.stts[0].delta
+    }
+    $ctts_i := 0
+    $ctts_rem := 0
+    $ctts_off := 0
+    if tb.ctts.len > 0 {
+        ctts_rem = tb.ctts[0].count
+        ctts_off = tb.ctts[0].offset
+    }
+    $stss_i := 0
+    $dts := 0
+
+    for i in 0:actual_n {
+        while stts_rem <= 0 && stts_i + 1 < tb.stts.len {
+            stts_i += 1
+            stts_rem = tb.stts[stts_i].count
+            stts_delta = tb.stts[stts_i].delta
+        }
+        $dur := stts_delta
+        if stts_rem > 0 { stts_rem -= 1 }
+
+        while ctts_rem <= 0 && ctts_i + 1 < tb.ctts.len {
+            ctts_i += 1
+            ctts_rem = tb.ctts[ctts_i].count
+            ctts_off = tb.ctts[ctts_i].offset
+        }
+        $cts := 0
+        if ctts_rem > 0 {
+            cts = ctts_off
+            ctts_rem -= 1
+        }
+
+        $is_key := !tb.has_stss
+        if tb.has_stss {
+            sample_num := i + 1
+            while stss_i < tb.sync_samples.len && tb.sync_samples[stss_i] < sample_num {
+                stss_i += 1
+            }
+            if stss_i < tb.sync_samples.len && tb.sync_samples[stss_i] == sample_num {
+                is_key = true
+            }
+        }
+
+        tb.stream.samples.push(media.SampleEntry{
+            offset: sample_offsets[i],
+            size: sample_sizes[i],
+            pts: dts + cts,
+            dts: dts,
+            duration: dur,
+            is_key: is_key
+        })
+        dts += dur
+    }
+}
+
+fn u32_to_i32_mp4(u int) int {
+    if u >= 2147483648 { << u - 4294967296 }
+    << u
+}
+
+fn iabs_mp4(v int) int {
+    if v < 0 { << 0 - v }
+    << v
+}
+
+fn parse_tkhd_rotation(m &mmap.Mapping, mat_off int) int {
+    a := u32_to_i32_mp4(m.u32_be(mat_off) >>> (err) { << 0 })
+    b := u32_to_i32_mp4(m.u32_be(mat_off + 4) >>> (err) { << 0 })
+    d := u32_to_i32_mp4(m.u32_be(mat_off + 16) >>> (err) { << 0 })
+    _ := d
+    aa := iabs_mp4(a)
+    ab := iabs_mp4(b)
+    if ab > aa && ab > 0 {
+        if b > 0 { << 90 }
+        << 270
+    }
+    if a < 0 { << 180 }
+    << 0
+}
+
+fn parse_trak(m &mmap.Mapping, start int, end int, depth int, movie_ts int, info $&media.ContainerInfo, tracks $&[]TrackBuild) int {
+    if depth > MAX_BOX_DEPTH { >> errors.new("mp4: box nesting too deep") }
+    $tb := new_track_build()
+    $pos := start
+    while pos + 8 <= end {
+        bh := read_box_header(m, pos, end) >>>
+        info.box_tree.push(indent_str(depth) + bh.kind + " @" + strconv.itoa(bh.start) + " (" + strconv.itoa(bh.size) + "B)")
+        if bh.kind == "tkhd" && bh.data_start + 4 <= bh.end {
+            ver := int(m.byte_at(bh.data_start) >>>)
+            if ver == 1 && bh.data_start + 96 <= bh.end {
+                tb.stream.id = m.u32_be(bh.data_start + 20) >>>
+                tb.stream.rotation_deg = parse_tkhd_rotation(m, bh.data_start + 52)
+                dw := (m.u32_be(bh.data_start + 88) >>>) >> 16
+                dh := (m.u32_be(bh.data_start + 92) >>>) >> 16
+                if dw > 0 && dh > 0 && tb.stream.width == 0 {
+                    tb.stream.width = dw
+                    tb.stream.height = dh
+                }
+            } else if ver == 0 && bh.data_start + 84 <= bh.end {
+                tb.stream.id = m.u32_be(bh.data_start + 12) >>>
+                tb.stream.rotation_deg = parse_tkhd_rotation(m, bh.data_start + 40)
+                dw := (m.u32_be(bh.data_start + 76) >>>) >> 16
+                dh := (m.u32_be(bh.data_start + 80) >>>) >> 16
+                if dw > 0 && dh > 0 && tb.stream.width == 0 {
+                    tb.stream.width = dw
+                    tb.stream.height = dh
+                }
+            }
+        } else if bh.kind == "edts" {
+            raw := m.read_bytes(bh.data_start, bh.end - bh.data_start) >>> (err) {
+                pos = bh.end
+                ->
+            }
+            tb.stream.edts_raw = []u8{}
+            tb.stream.edts_raw.reserve(raw.len)
+            for i in 0:raw.len { tb.stream.edts_raw.push(raw[i]) }
+            $ep := bh.data_start
+            while ep + 8 <= bh.end {
+                eb := read_box_header(m, ep, bh.end) >>> (err) { <- }
+                if eb.kind == "elst" && eb.data_start + 8 <= eb.end {
+                    ever := int(m.byte_at(eb.data_start) >>> (e) { << 0 })
+                    ecnt := m.u32_be(eb.data_start + 4) >>> (e) { << 0 }
+                    if ecnt >= 1 && movie_ts > 0 {
+                        if ever == 0 && eb.data_start + 20 <= eb.end {
+                            seg_dur := m.u32_be(eb.data_start + 8) >>> (e) { << 0 }
+                            med_time := m.u32_be(eb.data_start + 12) >>> (e) { << 0 }
+                            if med_time == 0xffffffff && seg_dur > 0 {
+                                tb.stream.start_offset_ms = (seg_dur * 1000) / movie_ts
+                            }
+                        } else if ever == 1 && eb.data_start + 28 <= eb.end {
+                            seg_dur := m.u64_be(eb.data_start + 8) >>> (e) { << 0 }
+                            med_time := m.u64_be(eb.data_start + 16) >>> (e) { << 0 }
+                            if med_time < 0 && seg_dur > 0 {
+                                tb.stream.start_offset_ms = (seg_dur * 1000) / movie_ts
+                            }
+                        }
+                    }
+                }
+                ep = eb.end
+            }
+        } else if bh.kind == "udta" {
+            $up := bh.data_start
+            while up + 8 <= bh.end {
+                ub := read_box_header(m, up, bh.end) >>> (err) { <- }
+                if ub.kind == "name" && ub.end > ub.data_start {
+                    nm := m.string_at(ub.data_start, ub.end - ub.data_start) >>> (e) { << 0 }
+                    if nm.len > 0 { tb.stream.title = nm + "" }
+                }
+                up = ub.end
+            }
+        } else if bh.kind == "mdia" {
+            $mp := bh.data_start
+            while mp + 8 <= bh.end {
+                mb := read_box_header(m, mp, bh.end) >>>
+                info.box_tree.push(indent_str(depth + 1) + mb.kind + " @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
+                if mb.kind == "mdhd" && mb.data_start + 24 <= mb.end {
+                    ver := int(m.byte_at(mb.data_start) >>>)
+                    if ver == 1 && mb.data_start + 36 <= mb.end {
+                        ts := m.u32_be(mb.data_start + 20) >>>
+                        dur := m.u64_be(mb.data_start + 24) >>>
+                        lang := m.u16_be(mb.data_start + 32) >>>
+                        if ts > 0 { tb.stream.timebase = rational.make(1, ts) }
+                        if dur > 0 { tb.stream.duration_ticks = dur }
+                        tb.stream.language = decode_iso639(lang)
+                    } else if ver == 0 && mb.data_start + 24 <= mb.end {
+                        ts := m.u32_be(mb.data_start + 12) >>>
+                        dur := m.u32_be(mb.data_start + 16) >>>
+                        lang := m.u16_be(mb.data_start + 20) >>>
+                        if ts > 0 { tb.stream.timebase = rational.make(1, ts) }
+                        if dur > 0 && dur != 0xffffffff { tb.stream.duration_ticks = dur }
+                        tb.stream.language = decode_iso639(lang)
+                    }
+                } else if mb.kind == "hdlr" && mb.data_start + 12 <= mb.end {
+                    htype := m.string_at(mb.data_start + 8, 4) >>>
+                    if htype == "vide" { tb.stream.kind = media.TRACK_VIDEO }
+                    else if htype == "soun" { tb.stream.kind = media.TRACK_AUDIO }
+                    else if htype == "subt" || htype == "text" || htype == "sbtl" { tb.stream.kind = media.TRACK_SUBTITLE }
+                    else { tb.stream.kind = media.TRACK_DATA }
+                } else if mb.kind == "minf" {
+                    $ip := mb.data_start
+                    while ip + 8 <= mb.end {
+                        ib := read_box_header(m, ip, mb.end) >>>
+                        if ib.kind == "stbl" {
+                            info.box_tree.push(indent_str(depth + 2) + "stbl @" + strconv.itoa(ib.start) + " (" + strconv.itoa(ib.size) + "B)")
+                            $sp := ib.data_start
+                            while sp + 8 <= ib.end {
+                                sb := read_box_header(m, sp, ib.end) >>>
+                                if sb.kind == "stsd" {
+                                    parse_stsd(m, sb.data_start, sb.end, $&tb.stream) >>>
+                                } else {
+                                    parse_stbl_box(m, &sb, $&tb) >>>
+                                }
+                                sp = sb.end
+                            }
+                        }
+                        ip = ib.end
+                    }
+                }
+                mp = mb.end
+            }
+        }
+        pos = bh.end
+    }
+    build_track_samples($&tb, info.file_size)
+    tracks.push(tb)
+    << 0
+}
+
+fn find_track_idx(tracks &[]TrackBuild, id int) int {
+    for i in 0:tracks.len {
+        if tracks[i].stream.id == id { << i }
+    }
+    << -1
+}
+
+// Parse fragmented MP4 `moof` box to index samples in CMAF / DASH / fMP4 files.
+fn parse_moof(m &mmap.Mapping, moof &BoxHeader, tracks $&[]TrackBuild, file_size int) int {
+    $pos := moof.data_start
+    while pos + 8 <= moof.end {
+        bh := read_box_header(m, pos, moof.end) >>>
+        if bh.kind == "traf" {
+            $track_id := -1
+            $base_data_off := moof.start
+            $def_dur := 0
+            $def_size := 0
+            $def_flags := 0
+            $base_decode_time := -1
+            $has_base_time := false
+            $tidx := -1
+
+            $tp := bh.data_start
+            while tp + 8 <= bh.end {
+                tb := read_box_header(m, tp, bh.end) >>>
+                if tb.kind == "tfhd" && tb.data_start + 8 <= tb.end {
+                    flags := m.u24_be(tb.data_start + 1) >>>
+                    track_id = m.u32_be(tb.data_start + 4) >>>
+                    tidx = find_track_idx(tracks, track_id)
+                    if tidx >= 0 {
+                        def_dur = tracks[tidx].default_sample_duration
+                        def_size = tracks[tidx].default_sample_size
+                        def_flags = tracks[tidx].default_sample_flags
+                    }
+                    $off := tb.data_start + 8
+                    if (flags & 0x000001) != 0 && off + 8 <= tb.end {
+                        base_data_off = m.u64_be(off) >>>
+                        off += 8
+                    }
+                    if (flags & 0x000002) != 0 && off + 4 <= tb.end { off += 4 } // sample_desc_index
+                    if (flags & 0x000008) != 0 && off + 4 <= tb.end {
+                        def_dur = m.u32_be(off) >>>
+                        off += 4
+                    }
+                    if (flags & 0x000010) != 0 && off + 4 <= tb.end {
+                        def_size = m.u32_be(off) >>>
+                        off += 4
+                    }
+                    if (flags & 0x000020) != 0 && off + 4 <= tb.end {
+                        def_flags = m.u32_be(off) >>>
+                        off += 4
+                    }
+                } else if tb.kind == "tfdt" && tb.data_start + 8 <= tb.end {
+                    ver := int(m.byte_at(tb.data_start) >>>)
+                    if ver == 1 && tb.data_start + 12 <= tb.end {
+                        base_decode_time = m.u64_be(tb.data_start + 4) >>>
+                        has_base_time = true
+                    } else if ver == 0 {
+                        base_decode_time = m.u32_be(tb.data_start + 4) >>>
+                        has_base_time = true
+                    }
+                } else if tb.kind == "trun" && tidx >= 0 && tb.data_start + 8 <= tb.end {
+                    ver := int(m.byte_at(tb.data_start) >>>)
+                    flags := m.u24_be(tb.data_start + 1) >>>
+                    scount := m.u32_be(tb.data_start + 4) >>>
+                    $off := tb.data_start + 8
+                    $cur_off := base_data_off
+                    if (flags & 0x000001) != 0 && off + 4 <= tb.end {
+                        data_off := m.i32_be(off) >>>
+                        cur_off = base_data_off + data_off
+                        off += 4
+                    }
+                    $first_flags := def_flags
+                    $has_first_flags := false
+                    if (flags & 0x000004) != 0 && off + 4 <= tb.end {
+                        first_flags = m.u32_be(off) >>>
+                        has_first_flags = true
+                        off += 4
+                    }
+                    $dts := 0
+                    if has_base_time {
+                        dts = base_decode_time
+                    } else if tracks[tidx].stream.samples.len > 0 {
+                        last := tracks[tidx].stream.samples[tracks[tidx].stream.samples.len - 1]
+                        dts = last.dts + last.duration
+                    }
+                    for i in 0:scount {
+                        $sdur := def_dur
+                        $ssz := def_size
+                        $sflg := def_flags
+                        if i == 0 && has_first_flags { sflg = first_flags }
+                        $scts := 0
+                        if (flags & 0x000100) != 0 {
+                            if off + 4 > tb.end { <- }
+                            sdur = m.u32_be(off) >>>
+                            off += 4
+                        }
+                        if (flags & 0x000200) != 0 {
+                            if off + 4 > tb.end { <- }
+                            ssz = m.u32_be(off) >>>
+                            off += 4
+                        }
+                        if (flags & 0x000400) != 0 {
+                            if off + 4 > tb.end { <- }
+                            sflg = m.u32_be(off) >>>
+                            off += 4
+                        }
+                        if (flags & 0x000800) != 0 {
+                            if off + 4 > tb.end { <- }
+                            if ver == 1 { scts = m.i32_be(off) >>> } else { scts = m.u32_be(off) >>> }
+                            off += 4
+                        }
+                        if cur_off >= 0 && ssz >= 0 && cur_off + ssz <= file_size {
+                            // ISO 14496-12: sample_is_non_sync_sample is bit 16 (0x00010000)
+                            is_key := ((sflg & 0x00010000) == 0)
+                            tracks[tidx].stream.samples.push(media.SampleEntry{
+                                offset: cur_off,
+                                size: ssz,
+                                pts: dts + scts,
+                                dts: dts,
+                                duration: sdur,
+                                is_key: is_key
+                            })
+                        }
+                        cur_off += ssz
+                        dts += sdur
+                    }
+                    base_decode_time = dts
+                    has_base_time = true
+                }
+                tp = tb.end
+            }
+        }
+        pos = bh.end
+    }
+    << 0
+}
+
+fn ilst_fourcc_to_key(m &mmap.Mapping, pos int) string {
+    b0 := int(m.byte_at(pos) >>> (e) { << "" })
+    b1 := int(m.byte_at(pos + 1) >>> (e) { << "" })
+    b2 := int(m.byte_at(pos + 2) >>> (e) { << "" })
+    b3 := int(m.byte_at(pos + 3) >>> (e) { << "" })
+    if b0 == 0xA9 {
+        if b1 == 110 && b2 == 97 && b3 == 109 { << "title" }
+        if b1 == 65 && b2 == 82 && b3 == 84 { << "artist" }
+        if b1 == 97 && b2 == 108 && b3 == 98 { << "album" }
+        if b1 == 100 && b2 == 97 && b3 == 121 { << "date" }
+        if b1 == 99 && b2 == 109 && b3 == 116 { << "comment" }
+        if b1 == 116 && b2 == 111 && b3 == 111 { << "encoder" }
+        if b1 == 103 && b2 == 101 && b3 == 110 { << "genre" }
+    }
+    if b0 == 99 && b1 == 111 && b2 == 118 && b3 == 114 { << "covr" }
+    << ""
+}
+
+fn parse_ilst(m &mmap.Mapping, start int, end int, info $&media.ContainerInfo) {
+    $pos := start
+    while pos + 8 <= end {
+        ib := read_box_header(m, pos, end) >>> (err) { <- }
+        key := ilst_fourcc_to_key(m, ib.start + 4)
+        if key.len > 0 {
+            $dp := ib.data_start
+            while dp + 8 <= ib.end {
+                db := read_box_header(m, dp, ib.end) >>> (err) { <- }
+                if db.kind == "data" && db.data_start + 8 <= db.end {
+                    dtype := m.u32_be(db.data_start) >>> (err) {
+                        dp = db.end
+                        ->
+                    }
+                    payload_off := db.data_start + 8
+                    payload_len := db.end - payload_off
+                    if payload_len > 0 {
+                        if key == "covr" {
+                            info.cover_offset = payload_off
+                            info.cover_size = payload_len
+                            if dtype == 13 {
+                                info.cover_format = "jpeg"
+                            } else if dtype == 14 {
+                                info.cover_format = "png"
+                            } else {
+                                m0 := int(m.byte_at(payload_off) >>> (e) { << })
+                                if m0 == 0xFF { info.cover_format = "jpeg" }
+                                else if m0 == 0x89 { info.cover_format = "png" }
+                                else { info.cover_format = "image" }
+                            }
+                        } else if dtype == 1 || dtype == 0 {
+                            val := m.string_at(payload_off, payload_len) >>> (err) {
+                                dp = db.end
+                                ->
+                            }
+                            info.tags.push(media.TagEntry{key: key + "", value: val})
+                        }
+                    }
+                }
+                dp = db.end
+            }
+        }
+        pos = ib.end
+    }
+}
+
+fn parse_udta(m &mmap.Mapping, start int, end int, info $&media.ContainerInfo) {
+    $pos := start
+    while pos + 8 <= end {
+        bh := read_box_header(m, pos, end) >>> (err) { <- }
+        if bh.kind == "chpl" && bh.data_start + 5 <= bh.end {
+            ver := int(m.byte_at(bh.data_start) >>> (e) { << })
+            $p := bh.data_start + 4
+            $cnt := 0
+            if ver == 1 {
+                if p + 5 > bh.end { pos = bh.end -> }
+                p += 4 // reserved
+                cnt = int(m.byte_at(p) >>> (e) { << })
+                p += 1
+            } else {
+                if p + 1 > bh.end { pos = bh.end -> }
+                cnt = int(m.byte_at(p) >>> (e) { << })
+                p += 1
+            }
+            for ci in 0:cnt {
+                if p + 9 > bh.end { <- }
+                start_100ns := m.u64_be(p) >>> (e) { <- }
+                p += 8
+                tlen := int(m.byte_at(p) >>> (e) { <- })
+                p += 1
+                if p + tlen > bh.end { <- }
+                title := m.string_at(p, tlen) >>> (e) { <- }
+                p += tlen
+                info.chapters.push(media.ChapterEntry{start_ms: start_100ns / 10000, title: title})
+            }
+        } else if bh.kind == "meta" && bh.data_start + 8 <= bh.end {
+            // ISO-BMFF `meta` is a FullBox (+4B version/flags); QuickTime `meta` may omit them.
+            $mp := bh.data_start
+            if mp + 12 <= bh.end {
+                probe4 := m.string_at(mp + 8, 4) >>> (e) { << }
+                if probe4 == "hdlr" || probe4 == "ilst" || probe4 == "keys" {
+                    mp += 4
+                }
+            }
+            while mp + 8 <= bh.end {
+                mb := read_box_header(m, mp, bh.end) >>> (err) { <- }
+                if mb.kind == "ilst" {
+                    parse_ilst(m, mb.data_start, mb.end, info)
+                }
+                mp = mb.end
+            }
+        }
+        pos = bh.end
+    }
+}
+
+// Parse an open mmap'd MP4/MOV/fMP4 file into a ContainerInfo.
+pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
+    size := m.len()
+    if size < 8 {
+        >> errors.new("mp4: file too small")
+    }
+    $info := media.empty_container(path, "mp4", size)
+    $tracks := []TrackBuild{}
+    $movie_timescale := 1000
+    $movie_duration := 0
+
+    $pos := 0
+    while pos + 8 <= size {
+        bh := read_box_header(m, pos, size) >>> (err) {
+            info.diagnostics.push(media.Diagnostic{
+                severity: "warn",
+                code: "TRUNCATED_BOX",
+                message: "Stopped parsing top-level boxes at offset " + strconv.itoa(pos) + ": " + err.msg()
+            })
+            <-
+        }
+        info.box_tree.push(bh.kind + " @" + strconv.itoa(bh.start) + " (" + strconv.itoa(bh.size) + "B)")
+        if bh.kind == "ftyp" && bh.data_start + 8 <= bh.end {
+            info.major_brand = m.string_at(bh.data_start, 4) >>>
+            if info.major_brand == "qt  " { info.format_name = "mov" }
+            $bp := bh.data_start + 8
+            while bp + 4 <= bh.end {
+                brand := m.string_at(bp, 4) >>>
+                info.compatible_brands.push(brand)
+                bp += 4
+            }
+        } else if bh.kind == "mdat" {
+            if info.mdat_offset < 0 { info.mdat_offset = bh.start }
+        } else if bh.kind == "moov" {
+            if info.moov_offset < 0 { info.moov_offset = bh.start }
+            $mp := bh.data_start
+            while mp + 8 <= bh.end {
+                mb := read_box_header(m, mp, bh.end) >>>
+                if mb.kind == "mvhd" && mb.data_start + 24 <= mb.end {
+                    info.box_tree.push("  mvhd @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
+                    ver := int(m.byte_at(mb.data_start) >>>)
+                    if ver == 1 && mb.data_start + 32 <= mb.end {
+                        movie_timescale = m.u32_be(mb.data_start + 20) >>>
+                        movie_duration = m.u64_be(mb.data_start + 24) >>>
+                    } else if ver == 0 && mb.data_start + 20 <= mb.end {
+                        movie_timescale = m.u32_be(mb.data_start + 12) >>>
+                        movie_duration = m.u32_be(mb.data_start + 16) >>>
+                    }
+                } else if mb.kind == "trak" {
+                    info.box_tree.push("  trak @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
+                    parse_trak(m, mb.data_start, mb.end, 2, movie_timescale, $&info, $&tracks) >>>
+                } else if mb.kind == "udta" {
+                    info.box_tree.push("  udta @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
+                    parse_udta(m, mb.data_start, mb.end, $&info)
+                } else if mb.kind == "mvex" {
+                    info.is_fragmented = true
+                    info.box_tree.push("  mvex @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
+                    $ep := mb.data_start
+                    while ep + 8 <= mb.end {
+                        eb := read_box_header(m, ep, mb.end) >>>
+                        if eb.kind == "trex" && eb.data_start + 24 <= eb.end {
+                            tid := m.u32_be(eb.data_start + 4) >>>
+                            tidx := find_track_idx(&tracks, tid)
+                            if tidx >= 0 {
+                                tracks[tidx].default_sample_duration = m.u32_be(eb.data_start + 12) >>>
+                                tracks[tidx].default_sample_size = m.u32_be(eb.data_start + 16) >>>
+                                tracks[tidx].default_sample_flags = m.u32_be(eb.data_start + 20) >>>
+                            }
+                        }
+                        ep = eb.end
+                    }
+                }
+                mp = mb.end
+            }
+        } else if bh.kind == "moof" {
+            info.is_fragmented = true
+            parse_moof(m, &bh, $&tracks, size) >>>
+        }
+        pos = bh.end
+    }
+
+    if info.moov_offset >= 0 && info.mdat_offset >= 0 {
+        info.is_faststart = (info.moov_offset < info.mdat_offset)
+        if !info.is_faststart {
+            info.diagnostics.push(media.Diagnostic{
+                severity: "warn",
+                code: "MOOV_AT_END",
+                message: "moov atom is after mdat (not streaming/faststart optimized); run `xum remux` to fix"
+            })
+        }
+    }
+    if info.is_fragmented {
+        info.diagnostics.push(media.Diagnostic{
+            severity: "info",
+            code: "FRAGMENTED_MP4",
+            message: "Fragmented MP4 (fMP4/CMAF) layout detected"
+        })
+    }
+
+    $max_dur_ms := 0
+    if movie_timescale > 0 && movie_duration > 0 {
+        max_dur_ms = rational.to_ms(movie_duration, rational.make(1, movie_timescale))
+    }
+
+    for i in 0:tracks.len {
+        media.analyze_stream_stats($&tracks[i].stream)
+        s := &tracks[i].stream
+        if s.duration_ms > max_dur_ms { max_dur_ms = s.duration_ms }
+        if s.kind == media.TRACK_VIDEO {
+            if s.is_vfr {
+                info.diagnostics.push(media.Diagnostic{
+                    severity: "info",
+                    code: "VFR_DETECTED",
+                    message: "Track #" + strconv.itoa(s.id) + " uses variable frame rate (VFR)"
+                })
+            }
+            if s.color.is_hdr() {
+                info.diagnostics.push(media.Diagnostic{
+                    severity: "info",
+                    code: "HDR_STREAM",
+                    message: "Track #" + strconv.itoa(s.id) + " carries " + s.color.summary()
+                })
+            }
+        }
+        info.streams.push(media.clone_stream(s))
+    }
+
+    info.duration_ms = max_dur_ms
+    if info.duration_ms > 0 && info.file_size > 0 {
+        info.bitrate_bps = rational.mul_div(info.file_size * 8, 1000, info.duration_ms) >>> (err) { << info }
+    }
+    << info
+}

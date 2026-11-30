@@ -1,0 +1,660 @@
+@"github.com/xulang-org/xum/graph/timeline"
+
+#encoding/json
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+hw #"github.com/xulang-org/xum/codec/hw"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Declarative GPU Non-Linear Multi-Clip Timeline NLE Engine (`xum timeline`):
+//   Assembles multiple source clips with independent [start, end] trim points,
+//   hardware Apple Metal 16-ring GPU transitions (`xfade` dissolve, `fade` dip-to-black,
+//   or `cut`), synchronized equal-power raised-cosine audio crossfades, optional looping
+//   auto-ducked BGM track, and optional BS.1770-4 loudness normalization into a single
+//   Faststart MP4 via VideoToolbox HEVC/H.264/ProRes + AudioToolbox AAC/Opus!
+
+pub struct TimelineClip {
+    pub src string
+    pub start_sec f64         // default 0.0
+    pub end_sec f64           // <=0 means full clip duration
+    pub transition string     // incoming transition from previous clip: "cut" | "xfade" | "fade"
+    pub trans_sec f64         // transition duration in seconds (default 0.5 for xfade/fade)
+}
+
+pub struct TimelineOptions {
+    pub clips []TimelineClip
+    pub output_path string
+    pub width int             // default 1280
+    pub height int            // default 720
+    pub fps int               // default 30
+    pub vcodec string         // "hevc" | "h264" | "prores"
+    pub bitrate_kbps int      // <=0 quality mode
+    pub acodec string         // "aac" | "opus"
+    pub bgm_path string       // optional background music track
+    pub bgm_db f64            // BGM level in dB (default -16.0)
+    pub loudnorm_lufs f64     // <0 enables BS.1770-4 loudnorm (e.g. -14.0)
+}
+
+pub struct TimelineReport {
+    pub output_path string
+    pub clips_count int
+    pub transitions_count int
+    pub width int
+    pub height int
+    pub fps int
+    pub frames_encoded int
+    pub zero_copy_pct f64
+    pub duration_sec f64
+    pub has_bgm bool
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_timeline_options() TimelineOptions {
+    << TimelineOptions{
+        clips: []TimelineClip{},
+        output_path: "",
+        width: 1280,
+        height: 720,
+        fps: 30,
+        vcodec: "hevc",
+        bitrate_kbps: 0,
+        acodec: "aac",
+        bgm_path: "",
+        bgm_db: -16.0,
+        loudnorm_lufs: 0.0
+    }
+}
+
+fn close_m_tl(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_tl(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn parse_f64_tl(s &string) f64 {
+    $neg := false
+    $i := 0
+    if i < s.len && (s[i] & 255) == 45 { neg = true i += 1 }
+    $whole := 0.0
+    $frac := 0.0
+    $div := 1.0
+    $in_f := false
+    while i < s.len {
+        c := s[i] & 255
+        if c == 46 { in_f = true }
+        else if c >= 48 && c <= 57 {
+            d := f64(c - 48)
+            if !in_f { whole = whole * 10.0 + d }
+            else { div = div * 10.0 frac = frac + d / div }
+        }
+        i += 1
+    }
+    res := whole + frac
+    if neg { << 0.0 - res }
+    << res
+}
+
+fn jstr_tl(doc &json.Doc, node int) string {
+    if node < 0 { << "" }
+    << doc.as_string(node) >>> (err) { << doc.text(node) }
+}
+
+fn jf64_tl(doc &json.Doc, node int, def f64) f64 {
+    if node < 0 { << def }
+    t := doc.text(node)
+    if t.len == 0 { << def }
+    << parse_f64_tl(&t)
+}
+
+fn jint_tl(doc &json.Doc, node int, def int) int {
+    if node < 0 { << def }
+    t := doc.text(node)
+    << strconv.atoi(t) >>> (err) { << def }
+}
+
+// Parse CLI clip shorthand: "clip.mp4" or "clip.mp4:0.5-2.5"
+pub fn parse_clip_arg(arg &string, default_trans string, default_trans_sec f64) TimelineClip {
+    $src := arg + ""
+    $s0 := 0.0
+    $s1 := 0.0
+    // Find last ':' after any path separator so Windows/Unix paths stay clean
+    $colon := -1
+    for i in 0:arg.len {
+        c := arg[i] & 255
+        if c == 58 { colon = i }
+    }
+    if colon > 0 && colon + 1 < arg.len {
+        rhs := arg[(colon + 1):arg.len] + ""
+        dash := strings.index_of(&rhs, "-")
+        if dash > 0 {
+            src = arg[0:colon] + ""
+            lhs_t := rhs[0:dash] + ""
+            rhs_t := rhs[(dash + 1):rhs.len] + ""
+            s0 = parse_f64_tl(&lhs_t)
+            s1 = parse_f64_tl(&rhs_t)
+        }
+    }
+    << TimelineClip{
+        src: src,
+        start_sec: s0,
+        end_sec: s1,
+        transition: default_trans + "",
+        trans_sec: default_trans_sec
+    }
+}
+
+// Parse a declarative JSON timeline EDL file into TimelineOptions
+pub fn load_timeline_json(path string) TimelineOptions {
+    raw := os.read(path + "") >>>
+    doc := json.parse(&raw)
+    if !doc.ok() {
+        >> errors.new("xum timeline: JSON parse error: " + doc.error())
+    }
+    root := doc.root()
+    $opts := default_timeline_options()
+    nw := doc.get(root, "width") if nw >= 0 { opts.width = jint_tl(&doc, nw, 1280) }
+    nh := doc.get(root, "height") if nh >= 0 { opts.height = jint_tl(&doc, nh, 720) }
+    nf := doc.get(root, "fps") if nf >= 0 { opts.fps = jint_tl(&doc, nf, 30) }
+    nv := doc.get(root, "vcodec") if nv >= 0 { v := jstr_tl(&doc, nv) opts.vcodec = strings.to_lower(&v) }
+    na := doc.get(root, "acodec") if na >= 0 { v := jstr_tl(&doc, na) opts.acodec = strings.to_lower(&v) }
+    no := doc.get(root, "output") if no >= 0 { opts.output_path = jstr_tl(&doc, no) }
+    nb := doc.get(root, "bgm") if nb >= 0 { opts.bgm_path = jstr_tl(&doc, nb) }
+    nbd := doc.get(root, "bgm_db") if nbd >= 0 { opts.bgm_db = jf64_tl(&doc, nbd, -16.0) }
+    nln := doc.get(root, "loudnorm") if nln >= 0 { opts.loudnorm_lufs = jf64_tl(&doc, nln, 0.0) }
+    nbr := doc.get(root, "bitrate_kbps") if nbr >= 0 { opts.bitrate_kbps = jint_tl(&doc, nbr, 0) }
+
+    cn := doc.get(root, "clips")
+    if cn < 0 {
+        >> errors.new("xum timeline: JSON missing 'clips' array")
+    }
+    n_clips := doc.count(cn)
+    for i in 0:n_clips {
+        item := doc.at(cn, i)
+        if item < 0 { -> }
+        src := jstr_tl(&doc, doc.get(item, "src"))
+        if src.len == 0 { -> }
+        st := jf64_tl(&doc, doc.get(item, "start"), 0.0)
+        en := jf64_tl(&doc, doc.get(item, "end"), 0.0)
+        $tr := jstr_tl(&doc, doc.get(item, "transition"))
+        if tr.len == 0 { tr = "cut" }
+        tsec := jf64_tl(&doc, doc.get(item, "trans_sec"), 0.5)
+        opts.clips.push(TimelineClip{
+            src: src,
+            start_sec: st,
+            end_sec: en,
+            transition: strings.to_lower(&tr),
+            trans_sec: tsec
+        })
+    }
+    << opts
+}
+
+// Decode a clip's audio into 48 kHz stereo PCM using direct PTS packet range seeking (`[start_sec .. start_sec + dur_sec]`)
+fn load_clip_audio_48k(path string, start_sec f64, dur_sec f64) []f32 {
+    sr_out := 48000
+    n_out := int(dur_sec * f64(sr_out) + 0.5)
+    if n_out <= 0 { << []f32{} }
+    $out := []f32{}
+    out.reserve(n_out * 2)
+    for i in 0:(n_out * 2) { out.push(f32(0.0)) }
+
+    da := loudness.decode_file_audio_range_f32(path + "", start_sec, dur_sec) >>> (err) { << out }
+    sr := da.sample_rate
+    ch := da.channels
+    if sr <= 0 || ch <= 0 || da.pcm.len == 0 { << out }
+    in_frames := da.pcm.len / ch
+    step := f64(sr) / f64(sr_out)
+
+    for oi in 0:n_out {
+        pos := f64(oi) * step
+        idx := int(pos)
+        if idx >= 0 && idx < in_frames {
+            l := da.pcm[idx * ch]
+            $r := l
+            if ch >= 2 { r = da.pcm[idx * ch + 1] }
+            out[oi * 2] = l
+            out[oi * 2 + 1] = r
+        }
+    }
+    << out
+}
+
+pub fn transition_mode_id(name &string) int {
+    k := strings.to_lower(name)
+    if k == "xfade" || k == "dissolve" { << 1 }
+    if k == "fade" || k == "dip" { << 2 }
+    if k == "wipe" { << 3 }
+    if k == "iris" { << 4 }
+    if k == "zoom" { << 5 }
+    if k == "glitch-cut" || k == "glitch" { << 6 }
+    if k == "spin" { << 7 }
+    if k == "burn" { << 8 }
+    << 0
+}
+
+struct ClipStreamPlan {
+    m mmap.Mapping
+    info media.ContainerInfo
+    vidx int
+    src_fps f64
+    src_ts int
+    s0 f64
+    want_f int
+    idr int
+}
+
+fn prepare_clip_stream(clip &TimelineClip, dst_fps int) ClipStreamPlan {
+    $m := mmap.open(clip.src + "") >>>
+    info := detect.probe_mapping(&m, clip.src + "") >>> (err) {
+        close_m_tl($&m)
+        >> errors.new("xum timeline (" + clip.src + "): " + err.msg())
+    }
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        close_m_tl($&m)
+        >> errors.new("xum timeline: clip has no video stream: " + clip.src)
+    }
+    vs := &info.streams[vidx]
+    $src_fps := vs.fps.to_f64()
+    if src_fps <= 0.5 { src_fps = 30.0 }
+    $src_ts := 90000
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    total_src := vs.samples.len
+    src_dur := f64(total_src) / src_fps
+
+    $s0 := clip.start_sec
+    if s0 < 0.0 { s0 = 0.0 }
+    $s1 := clip.end_sec
+    if s1 <= s0 || s1 > src_dur { s1 = src_dur }
+    dur := s1 - s0
+    if dur < 0.04 {
+        close_m_tl($&m)
+        >> errors.new("xum timeline: trimmed clip duration too short: " + clip.src)
+    }
+    want_f := int(dur * f64(dst_fps) + 0.5)
+    if want_f < 1 {
+        close_m_tl($&m)
+        >> errors.new("xum timeline: zero target frames for clip")
+    }
+    $start_sample := int(s0 * src_fps)
+    if start_sample >= total_src { start_sample = total_src - 1 }
+    if start_sample < 0 { start_sample = 0 }
+    $idr := start_sample
+    while idr > 0 && !vs.samples[idr].is_key { idr -= 1 }
+
+    << ClipStreamPlan{
+        m: m, info: info, vidx: vidx, src_fps: src_fps, src_ts: src_ts,
+        s0: s0, want_f: want_f, idr: idr
+    }
+}
+
+fn try_open_nle_src(nle &hw.NlePipe, vs &media.StreamInfo) string {
+    $src_c := vs.codec
+    if vs.color.is_hdr() || vs.color.bit_depth >= 10 { src_c = vs.codec | 256 }
+    _ := nle.open_src(src_c, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) { << err.msg() }
+    << ""
+}
+
+fn probe_first_hdr(path string) int {
+    info := detect.probe_file(path + "") >>> (err) { << 0 }
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO {
+            if info.streams[i].color.is_hdr() || info.streams[i].color.bit_depth >= 10 {
+                if info.streams[i].color.transfer == color.TRC_HLG { << 2 }
+                << 1
+            }
+            << 0
+        }
+    }
+    << 0
+}
+
+pub fn run_timeline(opts &TimelineOptions) TimelineReport {
+    t0 := now_ns()
+    if opts.clips.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum timeline: requires at least 1 clip and -o <output.mp4>")
+    }
+    if !hw.apple_available() {
+        >> errors.new("xum timeline: Apple Metal/VideoToolbox unavailable")
+    }
+
+    $w := opts.width
+    $h := opts.height
+    if w <= 0 { w = 1280 }
+    if h <= 0 { h = 720 }
+    if (w & 1) == 1 { w += 1 }
+    if (h & 1) == 1 { h += 1 }
+    $fps := opts.fps
+    if fps <= 0 { fps = 30 }
+    if fps > 120 { fps = 120 }
+
+    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when timeline starts from an HDR clip!
+    hdr_f := probe_first_hdr(opts.clips[0].src + "")
+    is_hdr := (hdr_f > 0)
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC $ctag := "hvc1" $ebox := "hvcC"
+    if !is_hdr && (vc_low == "h264" || vc_low == "avc") { dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" }
+    else if vc_low == "prores" { dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" }
+    $dst_codec_p := dst_codec
+    $out_col := color.bt709()
+    if is_hdr {
+        dst_codec_p = dst_codec | (hdr_f << 8)
+        out_col.primaries = color.PRI_BT2020
+        out_col.matrix = color.MAT_BT2020_NCL
+        if hdr_f == 2 { out_col.transfer = color.TRC_HLG } else { out_col.transfer = color.TRC_PQ }
+        out_col.bit_depth = 10
+        out_col.full_range = false
+        out_col.explicit = true
+    }
+
+    ts := fps * 1000
+    dur_tick := 1000
+    vdat_path := opts.output_path + ".xum_tlv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $nle := hw.open_nle_pipe(dst_codec_p, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, 0.72, vdat_path + "") >>>
+
+    // 100% Zero-Copy Streaming Multi-Clip NLE:
+    //   Only holds `prev_tail_len` (~15 frames = 0.5s) NV12 IOSurface handles in VRAM — NEVER full clips in RAM!
+    $prev_tail_len := 0
+    $master_pcm := []f32{}
+    sr_a := 48000
+    $frames_out := 0
+    $trans_cnt := 0
+    $loop_err := ""
+
+    for ci in 0:opts.clips.len {
+        clip := &opts.clips[ci]
+        $cp := prepare_clip_stream(clip, fps) >>> (err) {
+            nle.close() rm_q_tl(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        nf := cp.want_f
+
+        $tr_in := 0
+        tr_mode := transition_mode_id(&clip.transition)
+        if ci > 0 && prev_tail_len > 0 && tr_mode > 0 {
+            tr_in = prev_tail_len
+            if tr_in > nf / 2 { tr_in = nf / 2 }
+            if tr_in > 0 { trans_cnt += 1 }
+        }
+
+        $tr_out := 0
+        next_ci := ci + 1
+        if next_ci < opts.clips.len {
+            nxt := &opts.clips[next_ci]
+            if transition_mode_id(&nxt.transition) > 0 {
+                $want_t := int(nxt.trans_sec * f64(fps) + 0.5)
+                if want_t < 2 { want_t = 2 }
+                if want_t > (nf - tr_in) / 2 { want_t = (nf - tr_in) / 2 }
+                if want_t > 0 { tr_out = want_t }
+            }
+        }
+
+        // 1. Flush any un-overlapped frames from previous clip's NV12 IOSurface tail
+        if prev_tail_len > tr_in {
+            rem := prev_tail_len - tr_in
+            for pi in 0:rem {
+                nle.timeline_op(1, pi, 0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                frames_out += 1
+            }
+        }
+
+        // 2. Stream current clip's VideoToolbox NV12 IOSurfaces on-demand (0 CPU video copies!)
+        if loop_err.len == 0 {
+            vidx := cp.vidx
+            vs := &cp.info.streams[vidx]
+            total_src := vs.samples.len
+            loop_err = try_open_nle_src(&nle, vs)
+            body_end := nf - tr_out
+            tail_off := prev_tail_len - tr_in
+            if loop_err.len == 0 {
+                unsafe {
+                    base := cp.m.raw_ptr()
+                    $cur_src_idx := cp.idr - 1
+                    $spos := cp.idr
+                    $flushed := false
+                    $have_cur := false
+                    for oi in 0:nf {
+                        target_t := cp.s0 + f64(oi) / f64(fps)
+                        $need_src := int(target_t * cp.src_fps + 0.001)
+                        if need_src >= total_src { need_src = total_src - 1 }
+                        while cur_src_idx < need_src {
+                            while spos < total_src && spos < cur_src_idx + 10 {
+                                ent := vs.samples[spos]
+                                spos += 1
+                                if ent.size > 0 {
+                                    nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, cp.src_ts) >>> (err) {
+                                        loop_err = err.msg()
+                                        <-
+                                    }
+                                }
+                            }
+                            if loop_err.len > 0 { <- }
+                            if spos >= total_src && !flushed {
+                                flushed = true
+                                _ := nle.flush_src()
+                            }
+                            if !nle.pop_src() { <- }
+                            have_cur = true
+                            cur_src_idx += 1
+                        }
+                        if loop_err.len > 0 || !have_cur { <- }
+
+                        if oi < tr_in {
+                            u := f64(oi + 1) / f64(tr_in + 1)
+                            nle.timeline_op(2, tail_off + oi, tr_mode, u, frames_out * dur_tick, dur_tick) >>> (err) {
+                                loop_err = err.msg()
+                                <-
+                            }
+                            frames_out += 1
+                        } else if oi < body_end {
+                            nle.timeline_op(0, 0, 0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
+                                loop_err = err.msg()
+                                <-
+                            }
+                            frames_out += 1
+                        } else {
+                            // Zero-copy CVPixelBufferRetain into next_tail for next clip's transition!
+                            nle.timeline_op(3, 0, 0, 0.0, 0, 0) >>> (err) {
+                                loop_err = err.msg()
+                                <-
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        close_m_tl($&cp.m)
+        if loop_err.len == 0 {
+            _ := nle.timeline_op(4, 0, 0, 0.0, 0, 0)
+            prev_tail_len = tr_out
+        }
+
+        // 3. Stitch synchronized 48kHz stereo audio with equal-power raised-cosine crossfade!
+        clip_dur := f64(nf) / f64(fps)
+        cpcm := load_clip_audio_48k(clip.src + "", clip.start_sec, clip_dur)
+        cf_frames := cpcm.len / 2
+        if ci == 0 || tr_in <= 0 {
+            for k in 0:cpcm.len { master_pcm.push(cpcm[k]) }
+        } else {
+            $ov := (tr_in * sr_a) / fps
+            m_frames := master_pcm.len / 2
+            if ov > m_frames { ov = m_frames }
+            if ov > cf_frames { ov = cf_frames }
+            base_f := m_frames - ov
+            half_pi := 1.5707963267948966
+            for k in 0:ov {
+                u := f64(k) / f64(ov)
+                g_out := math.cos(u * half_pi)
+                g_in := math.sin(u * half_pi)
+                mo := (base_f + k) * 2
+                master_pcm[mo] = f32(f64(master_pcm[mo]) * g_out + f64(cpcm[k * 2]) * g_in)
+                master_pcm[mo + 1] = f32(f64(master_pcm[mo + 1]) * g_out + f64(cpcm[k * 2 + 1]) * g_in)
+            }
+            for k in ov:cf_frames {
+                master_pcm.push(cpcm[k * 2])
+                master_pcm.push(cpcm[k * 2 + 1])
+            }
+        }
+
+        if loop_err.len > 0 { <- }
+    }
+
+    if loop_err.len > 0 {
+        nle.close() rm_q_tl(vdat_path + "")
+        >> errors.new("xum timeline: " + loop_err)
+    }
+
+    nle.finish() >>> (err) {
+        nle.close() rm_q_tl(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    ed := nle.extradata()
+    scnt := nle.sample_count()
+    fc := nle.stat(0)
+    zc := nle.stat(1)
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: nle.sample_field(i, 0),
+            size: nle.sample_field(i, 1),
+            pts: nle.sample_field(i, 2),
+            dts: nle.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: nle.sample_field(i, 5) != 0
+        })
+    }
+    nle.close()
+    $zc_pct := 100.0
+    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = out_col
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    // Optional looping BGM mix with subtle dialogue-aware ducking
+    $has_bgm := false
+    if opts.bgm_path.len > 0 && master_pcm.len > 0 {
+        bda := loudness.decode_file_audio_f32(opts.bgm_path + "") >>> (err) {
+            rm_q_tl(vdat_path + "")
+            >> errors.new("xum timeline --bgm: " + err.msg())
+        }
+        bsr := bda.sample_rate
+        bch := bda.channels
+        if bsr > 0 && bch > 0 && bda.pcm.len > 0 {
+            bin_f := bda.pcm.len / bch
+            if bin_f > 0 {
+                has_bgm = true
+                bgm_gain := math.pow_f64(10.0, opts.bgm_db / 20.0)
+                m_frames := master_pcm.len / 2
+                step := f64(bsr) / f64(sr_a)
+                $env := 0.0
+                for fi in 0:m_frames {
+                    ml := f64(master_pcm[fi * 2])
+                    mr := f64(master_pcm[fi * 2 + 1])
+                    $a := ml
+                    if a < 0.0 { a = 0.0 - a }
+                    $ar := mr
+                    if ar < 0.0 { ar = 0.0 - ar }
+                    if ar > a { a = ar }
+                    if a > env { env = env * 0.96 + a * 0.04 } else { env = env * 0.9992 + a * 0.0008 }
+                    $duck := 1.0
+                    if env > 0.04 {
+                        duck = 1.0 / (1.0 + (env - 0.04) * 8.0)
+                        if duck < 0.35 { duck = 0.35 }
+                    }
+                    bidx := int(f64(fi) * step) % bin_f
+                    bl := f64(bda.pcm[bidx * bch])
+                    $br := bl
+                    if bch >= 2 { br = f64(bda.pcm[bidx * bch + 1]) }
+                    $ol := ml + bl * bgm_gain * duck
+                    $or_v := mr + br * bgm_gain * duck
+                    if ol < -0.99 { ol = -0.99 } else if ol > 0.99 { ol = 0.99 }
+                    if or_v < -0.99 { or_v = -0.99 } else if or_v > 0.99 { or_v = 0.99 }
+                    master_pcm[fi * 2] = f32(ol)
+                    master_pcm[fi * 2 + 1] = f32(or_v)
+                }
+            }
+        }
+    }
+
+    adat_path := opts.output_path + ".xum_tla_" + strconv.itoa(os.getpid()) + ".tmp"
+    $ac := strings.to_lower(&opts.acodec)
+    if ac.len == 0 { ac = "aac" }
+    aenc := audio_enc.encode_pcm_audio(&master_pcm, sr_a, 2, adat_path + "", ac, 160, opts.loudnorm_lufs, 2) >>> (err) {
+        rm_q_tl(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(vstream)
+    srcs.push(0)
+    out_streams.push(media.clone_stream(&aenc.stream))
+    srcs.push(1)
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_q_tl(vdat_path + "") rm_q_tl(adat_path + "")
+        >> errors.new(err.msg())
+    }
+    $amap := mmap.open(adat_path + "") >>> (err) {
+        close_m_tl($&vmap) rm_q_tl(vdat_path + "") rm_q_tl(adat_path + "")
+        >> errors.new(err.msg())
+    }
+    out_bytes := mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_m_tl($&amap) close_m_tl($&vmap) rm_q_tl(vdat_path + "") rm_q_tl(adat_path + "")
+        >> errors.new(err.msg())
+    }
+    close_m_tl($&amap)
+    close_m_tl($&vmap)
+    rm_q_tl(vdat_path + "")
+    rm_q_tl(adat_path + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(frames_out) / (elapsed_ms / 1000.0) }
+
+    << TimelineReport{
+        output_path: opts.output_path + "",
+        clips_count: opts.clips.len,
+        transitions_count: trans_cnt,
+        width: w,
+        height: h,
+        fps: fps,
+        frames_encoded: frames_out,
+        zero_copy_pct: zc_pct,
+        duration_sec: f64(frames_out) / f64(fps),
+        has_bgm: has_bgm,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

@@ -1,0 +1,466 @@
+@"github.com/xulang-org/xum/agent/contract"
+
+#errors
+#os
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Agent Contract, Typed Errors, NDJSON Progress, Path Sandbox, and Budget Guards.
+
+pub const E_INVALID_ARGS = "E_INVALID_ARGS"
+pub const E_PATH_SANDBOX = "E_PATH_SANDBOX"
+pub const E_NO_CLOBBER = "E_NO_CLOBBER"
+pub const E_NETWORK_DISABLED = "E_NETWORK_DISABLED"
+pub const E_BUDGET_EXCEEDED = "E_BUDGET_EXCEEDED"
+pub const E_CODEC_UNSUPPORTED = "E_CODEC_UNSUPPORTED"
+pub const E_IO = "E_IO"
+pub const E_VERIFY_RETRY = "E_VERIFY_RETRY"
+pub const E_TIMEOUT = "E_TIMEOUT"
+pub const E_INTERNAL = "E_INTERNAL"
+
+pub struct AgentError {
+    pub code string
+    pub message string
+    pub retryable bool
+    pub hint string
+}
+
+pub struct ProgressEmitter {
+    pub enabled bool
+    pub command string
+}
+
+pub struct GuardPolicy {
+    pub sandbox_dir string
+    pub no_clobber bool
+    pub no_network bool
+    pub max_duration_sec f64
+    pub max_output_bytes int
+    pub timeout_sec int
+}
+
+pub fn new_progress(command string, enabled bool) ProgressEmitter {
+    << ProgressEmitter{enabled: enabled, command: command + ""}
+}
+
+pub fn (p &ProgressEmitter) emit(stage string, pct f64, detail string) {
+    if !p.enabled { << }
+    $clamped := pct
+    if clamped < 0.0 { clamped = 0.0 }
+    if clamped > 100.0 { clamped = 100.0 }
+    line := "{\"event\":\"progress\"" +
+        ",\"command\":" + cfmt.json_escape(&p.command) +
+        ",\"stage\":" + cfmt.json_escape(&stage) +
+        ",\"pct\":" + cfmt.format_f2(clamped) +
+        ",\"detail\":" + cfmt.json_escape(&detail) + "}"
+    eprintln(line)
+}
+
+pub fn default_guard_policy() GuardPolicy {
+    << GuardPolicy{
+        sandbox_dir: "",
+        no_clobber: false,
+        no_network: false,
+        max_duration_sec: 0.0,
+        max_output_bytes: 0,
+        timeout_sec: 0
+    }
+}
+
+pub fn classify_error(msg &string) AgentError {
+    raw := msg + ""
+    low := strings.to_lower(&raw)
+
+    if strings.has_prefix(&raw, E_PATH_SANDBOX) ||
+        strings.contains(&low, "sandbox") ||
+        strings.contains(&low, "escapes") ||
+        strings.contains(&low, "outside root") {
+        << AgentError{
+            code: E_PATH_SANDBOX,
+            message: raw,
+            retryable: false,
+            hint: "Use input and output paths inside the configured --sandbox directory."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_NO_CLOBBER) ||
+        strings.contains(&low, "no-clobber") ||
+        strings.contains(&low, "no_clobber") ||
+        strings.contains(&low, "already exists") {
+        << AgentError{
+            code: E_NO_CLOBBER,
+            message: raw,
+            retryable: false,
+            hint: "Specify a new output path or omit --no-clobber to allow overwriting."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_NETWORK_DISABLED) ||
+        strings.contains(&low, "network disabled") ||
+        strings.contains(&low, "no-network") ||
+        strings.contains(&low, "no_network") ||
+        strings.contains(&low, "network output blocked") ||
+        strings.contains(&low, "network input blocked") {
+        << AgentError{
+            code: E_NETWORK_DISABLED,
+            message: raw,
+            retryable: false,
+            hint: "Pass a local file path instead of a URL, or omit --no-network."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_BUDGET_EXCEEDED) ||
+        strings.contains(&low, "budget") ||
+        strings.contains(&low, "max_duration") ||
+        strings.contains(&low, "max_output") ||
+        strings.contains(&low, "exceeds max") {
+        << AgentError{
+            code: E_BUDGET_EXCEEDED,
+            message: raw,
+            retryable: false,
+            hint: "Increase --max-duration / --max-size budget, or trim/re-encode to a smaller target."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_VERIFY_RETRY) ||
+        strings.contains(&low, "verify-edit") ||
+        strings.contains(&low, "verdict: retry") ||
+        strings.contains(&low, "repair_hints") {
+        << AgentError{
+            code: E_VERIFY_RETRY,
+            message: raw,
+            retryable: true,
+            hint: "Review verify-edit repair_hints and re-run with adjusted encoding or trim parameters."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_TIMEOUT) ||
+        strings.contains(&low, "timeout") ||
+        strings.contains(&low, "timed out") ||
+        strings.contains(&low, "deadline") {
+        << AgentError{
+            code: E_TIMEOUT,
+            message: raw,
+            retryable: true,
+            hint: "Increase --timeout or process a shorter time range / lower resolution."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_CODEC_UNSUPPORTED) ||
+        strings.contains(&low, "unsupported codec") ||
+        strings.contains(&low, "unsupported format") ||
+        strings.contains(&low, "unknown codec") ||
+        strings.contains(&low, "codec not available") ||
+        strings.contains(&low, "encoder not available") ||
+        strings.contains(&low, "decoder not available") {
+        << AgentError{
+            code: E_CODEC_UNSUPPORTED,
+            message: raw,
+            retryable: false,
+            hint: "Run 'xum doctor --json' to inspect available codecs and pick h264, hevc, av1, aac, or opus."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_INVALID_ARGS) ||
+        strings.contains(&low, "requires ") ||
+        strings.contains(&low, "missing ") ||
+        strings.contains(&low, "unknown flag") ||
+        strings.contains(&low, "unknown command") ||
+        strings.contains(&low, "invalid ") {
+        << AgentError{
+            code: E_INVALID_ARGS,
+            message: raw,
+            retryable: false,
+            hint: "Run 'xum schema <command>' to inspect required parameters and valid value ranges."
+        }
+    }
+
+    if strings.has_prefix(&raw, E_IO) ||
+        strings.contains(&low, "no such file") ||
+        strings.contains(&low, "not found") ||
+        strings.contains(&low, "permission denied") ||
+        strings.contains(&low, "cannot open") ||
+        strings.contains(&low, "failed to open") ||
+        strings.contains(&low, "enoent") ||
+        strings.contains(&low, "eacces") ||
+        strings.contains(&low, "read:") ||
+        strings.contains(&low, "write:") ||
+        strings.contains(&low, "stat:") {
+        << AgentError{
+            code: E_IO,
+            message: raw,
+            retryable: true,
+            hint: "Verify that paths exist, parent directories are writable, and disk space is available."
+        }
+    }
+
+    << AgentError{
+        code: E_INTERNAL,
+        message: raw,
+        retryable: false,
+        hint: "Run 'xum doctor --json' to inspect runtime readiness and retry if transient."
+    }
+}
+
+pub fn format_envelope_ok(command string, data_json &string, artifacts &[]string, elapsed_ms f64) string {
+    trimmed := strings.trim_space(data_json)
+    $payload := "{}"
+    if trimmed.len > 0 { payload = trimmed }
+
+    $art := "["
+    for i in 0:artifacts.len {
+        a := &artifacts[i]
+        if i > 0 { art = art + "," }
+        art = art + cfmt.json_escape(a)
+    }
+    art = art + "]"
+
+    << "{\"ok\":true" +
+        ",\"version\":" + cfmt.json_escape(&cfmt.XUM_VERSION) +
+        ",\"command\":" + cfmt.json_escape(&command) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(elapsed_ms) +
+        ",\"artifacts\":" + art +
+        ",\"data\":" + payload + "}"
+}
+
+pub fn format_envelope_err(command string, err &AgentError, elapsed_ms f64) string {
+    << "{\"ok\":false" +
+        ",\"version\":" + cfmt.json_escape(&cfmt.XUM_VERSION) +
+        ",\"command\":" + cfmt.json_escape(&command) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(elapsed_ms) +
+        ",\"error\":{\"code\":" + cfmt.json_escape(&err.code) +
+        ",\"message\":" + cfmt.json_escape(&err.message) +
+        ",\"retryable\":" + cfmt.bool_str(err.retryable) +
+        ",\"hint\":" + cfmt.json_escape(&err.hint) + "}}"
+}
+
+fn is_ascii_alpha(c int) bool {
+    b := c & 255
+    << (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_drive_abs(s &string) bool {
+    if s.len < 2 { << false }
+    if !is_ascii_alpha(s[0]) { << false }
+    if (s[1] & 255) != 58 { << false }
+    if s.len == 2 { << true }
+    << (s[2] & 255) == 47
+}
+
+fn is_network_url(raw &string) bool {
+    t := strings.trim_space(raw)
+    low := strings.to_lower(&t)
+    if strings.has_prefix(&low, "http://") { << true }
+    if strings.has_prefix(&low, "https://") { << true }
+    if strings.has_prefix(&low, "rtmp://") { << true }
+    if strings.has_prefix(&low, "rtmps://") { << true }
+    if strings.has_prefix(&low, "rtsp://") { << true }
+    << false
+}
+
+pub fn normalize_rel_or_abs(raw &string) string {
+    t := strings.trim_space(raw)
+    if t.len == 0 { << "" }
+    $s := strings.replace_all(&t, "\\", "/")
+
+    $is_abs := false
+    if (s[0] & 255) == 47 || is_drive_abs(&s) {
+        is_abs = true
+    }
+    if !is_abs {
+        cwd_raw := os.getwd()
+        cwd := strings.replace_all(&cwd_raw, "\\", "/")
+        if cwd.len > 0 {
+            if (cwd[cwd.len - 1] & 255) == 47 {
+                s = cwd + s
+            } else {
+                s = cwd + "/" + s
+            }
+        }
+    }
+
+    $prefix := ""
+    $rest := s + ""
+    if is_drive_abs(&s) {
+        drive := strings.to_upper(&s[0:2])
+        prefix = drive + "/"
+        if s.len > 2 {
+            rest = s[2:s.len] + ""
+        } else {
+            rest = ""
+        }
+    } else if s.len > 0 && (s[0] & 255) == 47 {
+        prefix = "/"
+        rest = s[1:s.len] + ""
+    }
+
+    parts := strings.split(&rest, "/")
+    $stack := []string{}
+    for i in 0:parts.len {
+        seg := &parts[i]
+        if seg.len == 0 || *seg == "." { -> }
+        if *seg == ".." {
+            if stack.len > 0 {
+                $trimmed := []string{}
+                last := stack.len - 1
+                for j in 0:last {
+                    el := &stack[j]
+                    trimmed.push(el + "")
+                }
+                stack = trimmed
+            } else if prefix.len == 0 {
+                stack.push("..")
+            }
+        } else {
+            stack.push(*seg + "")
+        }
+    }
+
+    if stack.len == 0 {
+        if prefix.len > 0 { << prefix }
+        << "."
+    }
+    << prefix + strings.join(stack, "/")
+}
+
+fn is_within_sandbox(norm_path &string, norm_sandbox &string) bool {
+    $np := norm_path + ""
+    $ns := norm_sandbox + ""
+    if platform.is_windows() {
+        np = strings.to_lower(&np)
+        ns = strings.to_lower(&ns)
+    }
+    if np == ns { << true }
+    if ns == "/" {
+        << strings.has_prefix(&np, "/")
+    }
+    if ns.len > 0 && (ns[ns.len - 1] & 255) == 47 {
+        << strings.has_prefix(&np, ns)
+    }
+    << strings.has_prefix(&np, ns + "/")
+}
+
+pub fn check_input_path(pol &GuardPolicy, path &string) int {
+    t := strings.trim_space(path)
+    if t.len == 0 {
+        >> errors.new("E_INVALID_ARGS: input path is empty")
+    }
+    if is_network_url(&t) {
+        if pol.no_network {
+            >> errors.new("E_NETWORK_DISABLED: network input blocked by --no-network policy: " + t)
+        }
+        << 0
+    }
+    if pol.sandbox_dir.len > 0 {
+        norm_sb := normalize_rel_or_abs(&pol.sandbox_dir)
+        norm_p := normalize_rel_or_abs(&t)
+        if !is_within_sandbox(&norm_p, &norm_sb) {
+            >> errors.new("E_PATH_SANDBOX: input path '" + norm_p + "' escapes sandbox '" + norm_sb + "'")
+        }
+    }
+    << 0
+}
+
+fn path_exists(p string) bool {
+    _ := os.stat(p + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+pub fn check_output_path(pol &GuardPolicy, path &string) int {
+    t := strings.trim_space(path)
+    if t.len == 0 {
+        >> errors.new("E_INVALID_ARGS: output path is empty")
+    }
+    if is_network_url(&t) {
+        if pol.no_network {
+            >> errors.new("E_NETWORK_DISABLED: network output blocked by --no-network policy: " + t)
+        }
+        << 0
+    }
+    norm_p := normalize_rel_or_abs(&t)
+    if pol.sandbox_dir.len > 0 {
+        norm_sb := normalize_rel_or_abs(&pol.sandbox_dir)
+        if !is_within_sandbox(&norm_p, &norm_sb) {
+            >> errors.new("E_PATH_SANDBOX: output path '" + norm_p + "' escapes sandbox '" + norm_sb + "'")
+        }
+    }
+    if pol.no_clobber {
+        if path_exists(t + "") {
+            >> errors.new("E_NO_CLOBBER: output path already exists and --no-clobber is set: " + t)
+        }
+    }
+    << 0
+}
+
+pub fn check_budget(pol &GuardPolicy, duration_sec f64, output_bytes int) int {
+    if pol.max_duration_sec > 0.0 && duration_sec > pol.max_duration_sec {
+        >> errors.new("E_BUDGET_EXCEEDED: duration " + cfmt.format_f2(duration_sec) +
+            "s exceeds max_duration_sec " + cfmt.format_f2(pol.max_duration_sec) + "s")
+    }
+    if pol.max_output_bytes > 0 && output_bytes > pol.max_output_bytes {
+        >> errors.new("E_BUDGET_EXCEEDED: output size " + strconv.itoa(output_bytes) +
+            " bytes exceeds max_output_bytes " + strconv.itoa(pol.max_output_bytes))
+    }
+    << 0
+}
+
+pub fn parse_size_bytes(raw &string) int {
+    t := strings.trim_space(raw)
+    if t.len == 0 { << 0 }
+    low := strings.to_lower(&t)
+
+    $mult := 1
+    $num_str := low + ""
+    if strings.has_suffix(&low, "gib") {
+        mult = 1073741824
+        num_str = low[0:low.len - 3] + ""
+    } else if strings.has_suffix(&low, "mib") {
+        mult = 1048576
+        num_str = low[0:low.len - 3] + ""
+    } else if strings.has_suffix(&low, "kib") {
+        mult = 1024
+        num_str = low[0:low.len - 3] + ""
+    } else if strings.has_suffix(&low, "gb") {
+        mult = 1000000000
+        num_str = low[0:low.len - 2] + ""
+    } else if strings.has_suffix(&low, "mb") {
+        mult = 1000000
+        num_str = low[0:low.len - 2] + ""
+    } else if strings.has_suffix(&low, "kb") {
+        mult = 1000
+        num_str = low[0:low.len - 2] + ""
+    } else if strings.has_suffix(&low, "g") {
+        mult = 1073741824
+        num_str = low[0:low.len - 1] + ""
+    } else if strings.has_suffix(&low, "m") {
+        mult = 1048576
+        num_str = low[0:low.len - 1] + ""
+    } else if strings.has_suffix(&low, "k") {
+        mult = 1024
+        num_str = low[0:low.len - 1] + ""
+    } else if strings.has_suffix(&low, "b") {
+        mult = 1
+        num_str = low[0:low.len - 1] + ""
+    }
+
+    trimmed_num := strings.trim_space(&num_str)
+    if trimmed_num.len == 0 { << 0 }
+    $has_digit := false
+    for i in 0:trimmed_num.len {
+        c := trimmed_num[i] & 255
+        if c >= 48 && c <= 57 {
+            has_digit = true
+        } else if c != 46 {
+            << 0
+        }
+    }
+    if !has_digit { << 0 }
+    val := cfmt.parse_f64(&trimmed_num)
+    if val <= 0.0 { << 0 }
+    << int(val * f64(mult) + 0.5)
+}

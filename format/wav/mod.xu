@@ -1,0 +1,167 @@
+@"github.com/xulang-org/xum/format/wav"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+
+// 100% Pure-Xu Zero-Copy RIFF/WAVE Audio Reader & Writer (PCM16, PCM24, IEEE Float32).
+
+pub struct WavAudio {
+    pub sample_rate int
+    pub channels int
+    pub bits_per_sample int
+    pub audio_format int   // 1 = PCM, 3 = IEEE float
+    pub samples_f32 []f32  // interleaved normalized [-1.0 .. 1.0]
+}
+
+fn rd_u16_le(m &mmap.Mapping, off int) int {
+    << m.u16_le(off) >>> (err) { << 0 }
+}
+
+fn rd_u32_le(m &mmap.Mapping, off int) int {
+    << m.u32_le(off) >>> (err) { << 0 }
+}
+
+fn rd_u8(m &mmap.Mapping, off int) int {
+    s := m.string_at(off, 1) >>> (err) { << 0 }
+    if s.len == 0 { << 0 }
+    << s[0] & 255
+}
+
+pub fn read_wav_file(path string) WavAudio {
+    $m := mmap.open(path + "") >>>
+    sz := m.len()
+    if sz < 44 {
+        m.close() >>> (e) { >> errors.new("wav: file too small") }
+        >> errors.new("wav: file too small")
+    }
+    riff := m.string_at(0, 4) >>>
+    wave := m.string_at(8, 4) >>>
+    if riff != "RIFF" || wave != "WAVE" {
+        m.close() >>> (e) { >> errors.new("wav: not a RIFF/WAVE file") }
+        >> errors.new("wav: not a RIFF/WAVE file")
+    }
+
+    $fmt_tag := 0
+    $ch := 0
+    $sr := 0
+    $bps := 0
+    $data_off := -1
+    $data_sz := 0
+
+    $pos := 12
+    while pos + 8 <= sz {
+        cid := m.string_at(pos, 4) >>>
+        $csz := rd_u32_le(&m, pos + 4)
+        body := pos + 8
+        if body + csz > sz { csz = sz - body }
+        if cid == "fmt " && csz >= 16 {
+            fmt_tag = rd_u16_le(&m, body)
+            ch = rd_u16_le(&m, body + 2)
+            sr = rd_u32_le(&m, body + 4)
+            bps = rd_u16_le(&m, body + 14)
+        } else if cid == "data" {
+            data_off = body
+            data_sz = csz
+        }
+        pos = body + csz
+        if (pos & 1) == 1 { pos += 1 }
+    }
+
+    if data_off < 0 || ch <= 0 || sr <= 0 {
+        m.close() >>> (e) { >> errors.new("wav: missing fmt or data chunk") }
+        >> errors.new("wav: missing fmt or data chunk")
+    }
+
+    $out := []f32{}
+    if fmt_tag == 1 && bps == 16 {
+        cnt := data_sz / 2
+        out.reserve(cnt)
+        inv := 1.0 / 32768.0
+        for i in 0:cnt {
+            u := rd_u16_le(&m, data_off + i * 2)
+            $s := u
+            if s >= 32768 { s -= 65536 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else if fmt_tag == 1 && bps == 24 {
+        cnt := data_sz / 3
+        out.reserve(cnt)
+        inv := 1.0 / 8388608.0
+        for i in 0:cnt {
+            o := data_off + i * 3
+            $s := rd_u8(&m, o) | (rd_u8(&m, o + 1) << 8) | (rd_u8(&m, o + 2) << 16)
+            if s >= 8388608 { s -= 16777216 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else if fmt_tag == 3 && bps == 32 {
+        cnt := data_sz / 4
+        out.reserve(cnt)
+        for i in 0:cnt {
+            bits := rd_u32_le(&m, data_off + i * 4)
+            // IEEE 754 f32 bit decode
+            sign := (bits >> 31) & 1
+            exp := (bits >> 23) & 255
+            frac := bits & 0x7fffff
+            $v := 0.0
+            if exp == 0 {
+                v = f64(frac) * math.pow_f64(2.0, -149.0)
+            } else if exp < 255 {
+                v = (1.0 + f64(frac) / 8388608.0) * math.pow_f64(2.0, f64(exp - 127))
+            }
+            if sign != 0 { v = 0.0 - v }
+            out.push(f32(v))
+        }
+    } else {
+        m.close() >>> (e) { >> errors.new("wav: unsupported format=" + strconv.itoa(fmt_tag) + " bps=" + strconv.itoa(bps)) }
+        >> errors.new("wav: unsupported format=" + strconv.itoa(fmt_tag) + " bps=" + strconv.itoa(bps))
+    }
+
+    m.close() >>> (e) {
+        << WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: fmt_tag, samples_f32: out}
+    }
+    << WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: fmt_tag, samples_f32: out}
+}
+
+// Write interleaved float32 samples as standard 16-bit PCM WAV file.
+pub fn write_wav_pcm16(path string, sr int, channels int, samples &[]f32) int {
+    data_bytes := samples.len * 2
+    total := 44 + data_bytes
+    $buf := make_string(total)
+    riff_sz := total - 8
+    byte_rate := sr * channels * 2
+    block_align := channels * 2
+    // "RIFF" + size
+    buf[0] = 82 buf[1] = 73 buf[2] = 70 buf[3] = 70
+    buf[4] = riff_sz & 255 buf[5] = (riff_sz >> 8) & 255 buf[6] = (riff_sz >> 16) & 255 buf[7] = (riff_sz >> 24) & 255
+    // "WAVEfmt "
+    buf[8] = 87 buf[9] = 65 buf[10] = 86 buf[11] = 69
+    buf[12] = 102 buf[13] = 109 buf[14] = 116 buf[15] = 32
+    buf[16] = 16 buf[17] = 0 buf[18] = 0 buf[19] = 0
+    buf[20] = 1 buf[21] = 0 // PCM
+    buf[22] = channels & 255 buf[23] = (channels >> 8) & 255
+    buf[24] = sr & 255 buf[25] = (sr >> 8) & 255 buf[26] = (sr >> 16) & 255 buf[27] = (sr >> 24) & 255
+    buf[28] = byte_rate & 255 buf[29] = (byte_rate >> 8) & 255 buf[30] = (byte_rate >> 16) & 255 buf[31] = (byte_rate >> 24) & 255
+    buf[32] = block_align & 255 buf[33] = (block_align >> 8) & 255
+    buf[34] = 16 buf[35] = 0
+    // "data" + size
+    buf[36] = 100 buf[37] = 97 buf[38] = 116 buf[39] = 97
+    buf[40] = data_bytes & 255 buf[41] = (data_bytes >> 8) & 255 buf[42] = (data_bytes >> 16) & 255 buf[43] = (data_bytes >> 24) & 255
+
+    for i in 0:samples.len {
+        $v := f64(samples[i])
+        if v > 1.0 { v = 1.0 }
+        if v < -1.0 { v = -1.0 }
+        $iv := int(v * 32767.0)
+        if iv < -32768 { iv = -32768 }
+        if iv > 32767 { iv = 32767 }
+        if iv < 0 { iv += 65536 }
+        o := 44 + i * 2
+        buf[o] = iv & 255
+        buf[o + 1] = (iv >> 8) & 255
+    }
+    os.write(path + "", buf + "") >>>
+    << total
+}

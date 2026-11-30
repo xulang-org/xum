@@ -1,0 +1,174 @@
+@"github.com/xulang-org/xum/format/loop"
+
+#errors
+#os
+#os/mmap
+#strconv
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+
+// 100% Pure-Xu Zero-Copy Lossless Seamless Looper (`xum loop`):
+//   Repeats any MP4/MOV/MKV/TS clip N times (`--count N`) or up to a target duration (`--duration S`)
+//   with ZERO video/audio re-encoding over `#os/mmap`. Reconstructs monotonic cumulative DTS/PTS
+//   timestamps (preserving B-frame CTS and exact A/V sync across every iteration) and writes a
+//   canonical Faststart MP4!
+
+pub struct LoopOptions {
+    pub input_path string
+    pub output_path string
+    pub count int           // number of total loops (default 2; overridden if target_sec > 0)
+    pub target_sec f64      // >0: loop until output duration >= target_sec (trimmed cleanly to target_sec)
+    pub no_audio bool
+}
+
+pub struct LoopReport {
+    pub input_path string
+    pub output_path string
+    pub loops int
+    pub input_duration_sec f64
+    pub output_duration_sec f64
+    pub streams int
+    pub video_frames int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_loop_options() LoopOptions {
+    << LoopOptions{
+        input_path: "",
+        output_path: "",
+        count: 2,
+        target_sec: 0.0,
+        no_audio: false
+    }
+}
+
+fn close_m_lp(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+
+fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, out_id int) media.StreamInfo {
+    $st := media.clone_stream(src)
+    st.id = out_id
+    n := src.samples.len
+    if n == 0 || loops <= 0 {
+        st.samples = []media.SampleEntry{}
+        << st
+    }
+    tb := src.timebase.to_f64()
+    base_dts := src.samples[0].dts
+    last := src.samples[n - 1]
+    $cycle_dur := (last.dts + last.duration) - base_dts
+    if cycle_dur <= 0 {
+        $sum_d := 0
+        for i in 0:n { sum_d += src.samples[i].duration }
+        cycle_dur = sum_d
+    }
+    if cycle_dur <= 0 { cycle_dur = n * 1000 }
+
+    $max_ticks := -1
+    if target_sec > 0.01 && tb > 0.0 {
+        max_ticks = int(target_sec / tb + 0.5)
+    }
+
+    $out_samps := []media.SampleEntry{}
+    out_samps.reserve(n * loops)
+    $stopped := false
+    for lp in 0:loops {
+        if stopped { <- }
+        off_t := lp * cycle_dur
+        for i in 0:n {
+            sm := src.samples[i]
+            rel_dts := sm.dts - base_dts
+            cts := sm.pts - sm.dts
+            ndts := off_t + rel_dts
+            if max_ticks > 0 && ndts >= max_ticks {
+                stopped = true
+                <-
+            }
+            out_samps.push(media.SampleEntry{
+                offset: sm.offset,
+                size: sm.size,
+                pts: ndts + cts,
+                dts: ndts,
+                duration: sm.duration,
+                is_key: sm.is_key
+            })
+        }
+    }
+    st.samples = out_samps
+    st.duration_ticks = 0
+    st.duration_ms = 0
+    media.analyze_stream_stats($&st)
+    << st
+}
+
+pub fn run_loop(opts &LoopOptions) LoopReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum loop: requires <input> and -o <output.mp4>")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_lp($&m)
+        >> errors.new(err.msg())
+    }
+    in_dur := f64(info.duration_ms) / 1000.0
+    if in_dur <= 0.02 {
+        close_m_lp($&m)
+        >> errors.new("xum loop: input duration too short")
+    }
+
+    $loops := opts.count
+    if opts.target_sec > 0.05 {
+        loops = int(opts.target_sec / in_dur) + 1
+        if f64(loops - 1) * in_dur >= opts.target_sec - 0.01 && loops > 1 {
+            loops -= 1
+        }
+    }
+    if loops < 1 { loops = 1 }
+    if loops > 500 { loops = 500 }
+
+    $out_streams := []media.StreamInfo{}
+    $next_id := 1
+    $vframes := 0
+    $out_dur := 0.0
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.samples.len == 0 { -> }
+        if opts.no_audio && s.kind == media.TRACK_AUDIO { -> }
+        if s.kind != media.TRACK_VIDEO && s.kind != media.TRACK_AUDIO { -> }
+        ls := build_looped_stream(s, loops, opts.target_sec, next_id)
+        if ls.samples.len == 0 { -> }
+        if ls.kind == media.TRACK_VIDEO {
+            vframes = ls.samples.len
+            out_dur = f64(ls.duration_ms) / 1000.0
+        } else if out_dur <= 0.0 {
+            out_dur = f64(ls.duration_ms) / 1000.0
+        }
+        out_streams.push(ls)
+        next_id += 1
+    }
+    if out_streams.len == 0 {
+        close_m_lp($&m)
+        >> errors.new("xum loop: no valid video/audio streams found")
+    }
+
+    out_bytes := mp4.write_faststart(&m, &out_streams, opts.output_path + "") >>> (err) {
+        close_m_lp($&m)
+        >> errors.new(err.msg())
+    }
+    close_m_lp($&m)
+
+    << LoopReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        loops: loops,
+        input_duration_sec: in_dur,
+        output_duration_sec: out_dur,
+        streams: out_streams.len,
+        video_frames: vframes,
+        output_bytes: out_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

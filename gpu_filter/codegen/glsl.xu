@@ -1,0 +1,197 @@
+@"github.com/xulang-org/xum/gpu_filter/codegen"
+
+color #"github.com/xulang-org/xum/core/color"
+ir #"github.com/xulang-org/xum/graph/ir"
+
+// Cross-Platform Vulkan 1.2 / GLSL 450 Compute Shader Fusion Generator.
+// Compiles the exact same xum `FusionConfig` MediaGraph IR into a single-pass
+// Vulkan Compute Shader (`xum_fused_kernel`) targeting Linux VAAPI / NVDEC + DMA-BUF.
+
+fn glsl_f(v f64) string {
+    // Reuse exact 6-decimal float formatter without trailing 'f'
+    t := msl_f(v)
+    if t.len > 1 { << t[0:t.len - 1] + "" }
+    << "0.0"
+}
+
+fn glsl_ycbcr_to_rgb(matrix int) string {
+    $s := "vec3 ycbcr_to_rgb(float y, vec2 uv, uint full_range) {\n"
+    s = s + "    float fy = (full_range != 0u) ? y : (y - (16.0 / 255.0)) * (255.0 / 219.0);\n"
+    s = s + "    float cb = (full_range != 0u) ? (uv.x - 0.5) : (uv.x - (128.0 / 255.0)) * (255.0 / 224.0);\n"
+    s = s + "    float cr = (full_range != 0u) ? (uv.y - 0.5) : (uv.y - (128.0 / 255.0)) * (255.0 / 224.0);\n"
+    if matrix == color.MAT_BT2020_NCL || matrix == color.MAT_BT2020_CL {
+        s = s + "    return clamp(vec3(fy + 1.474600 * cr, fy - 0.164553 * cb - 0.571353 * cr, fy + 1.881400 * cb), 0.0, 1.0);\n"
+    } else if matrix == color.MAT_SMPTE170M || matrix == color.MAT_BT470BG {
+        s = s + "    return clamp(vec3(fy + 1.402000 * cr, fy - 0.344136 * cb - 0.714136 * cr, fy + 1.772000 * cb), 0.0, 1.0);\n"
+    } else {
+        s = s + "    return clamp(vec3(fy + 1.574800 * cr, fy - 0.187324 * cb - 0.468124 * cr, fy + 1.855600 * cb), 0.0, 1.0);\n"
+    }
+    s = s + "}\n\n"
+    << s
+}
+
+fn glsl_rgb_to_ycbcr(matrix int) string {
+    $s := "vec3 rgb_to_ycbcr(vec3 rgb, uint full_range) {\n"
+    s = s + "    rgb = clamp(rgb, 0.0, 1.0);\n"
+    if matrix == color.MAT_BT2020_NCL || matrix == color.MAT_BT2020_CL {
+        s = s + "    float y  =  0.262700 * rgb.r + 0.678000 * rgb.g + 0.059300 * rgb.b;\n"
+        s = s + "    float cb = -0.139630 * rgb.r - 0.360370 * rgb.g + 0.500000 * rgb.b;\n"
+        s = s + "    float cr =  0.500000 * rgb.r - 0.459786 * rgb.g - 0.040214 * rgb.b;\n"
+    } else if matrix == color.MAT_SMPTE170M || matrix == color.MAT_BT470BG {
+        s = s + "    float y  =  0.299000 * rgb.r + 0.587000 * rgb.g + 0.114000 * rgb.b;\n"
+        s = s + "    float cb = -0.168736 * rgb.r - 0.331264 * rgb.g + 0.500000 * rgb.b;\n"
+        s = s + "    float cr =  0.500000 * rgb.r - 0.418688 * rgb.g - 0.081312 * rgb.b;\n"
+    } else {
+        s = s + "    float y  =  0.212600 * rgb.r + 0.715200 * rgb.g + 0.072200 * rgb.b;\n"
+        s = s + "    float cb = -0.114572 * rgb.r - 0.385428 * rgb.g + 0.500000 * rgb.b;\n"
+        s = s + "    float cr =  0.500000 * rgb.r - 0.454153 * rgb.g - 0.045847 * rgb.b;\n"
+    }
+    s = s + "    if (full_range != 0u) return vec3(y, cb + 0.5, cr + 0.5);\n"
+    s = s + "    return vec3(y * (219.0 / 255.0) + (16.0 / 255.0),\n"
+    s = s + "                cb * (224.0 / 255.0) + (128.0 / 255.0),\n"
+    s = s + "                cr * (224.0 / 255.0) + (128.0 / 255.0));\n"
+    s = s + "}\n\n"
+    << s
+}
+
+pub fn emit_vulkan_glsl(cfg &FusionConfig) string {
+    $s := "#version 450\n"
+    s = s + "layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;\n\n"
+    s = s + "layout(set = 0, binding = 0) uniform sampler2D srcY;\n"
+    s = s + "layout(set = 0, binding = 1) uniform sampler2D srcUV;\n"
+    s = s + "layout(set = 0, binding = 2, r8)   uniform writeonly image2D dstY;\n"
+    s = s + "layout(set = 0, binding = 3, rg8)  uniform writeonly image2D dstUV;\n"
+    if cfg.do_overlay { s = s + "layout(set = 0, binding = 4) uniform sampler2D ovTex;\n" }
+    if cfg.do_lut3d { s = s + "layout(set = 0, binding = 5) uniform sampler3D lutTex;\n" }
+    if cfg.do_sub { s = s + "layout(set = 0, binding = 6) uniform sampler2D subTex;\n" }
+    s = s + "\nlayout(std140, set = 0, binding = 7) uniform XumUniforms {\n"
+    s = s + "    uvec4 dims;       // src_w, src_h, dst_w, dst_h\n"
+    s = s + "    vec4  crop;       // crop_x, crop_y, crop_w, crop_h\n"
+    s = s + "    vec4  grade;      // exposure, contrast, saturation, gamma\n"
+    s = s + "    vec4  fx;         // sharpen, vignette, peak_nits, blur_radius\n"
+    s = s + "    vec4  ov_rect;    // ov_x, ov_y, ov_w, ov_h\n"
+    s = s + "    uvec4 flags;      // has_overlay, src_full_range, dst_full_range, has_lut3d\n"
+    s = s + "    vec4  sub_rect;   // sub_x, sub_y, sub_w, sub_h\n"
+    s = s + "    uvec4 tc_info;    // has_sub, tc_frame_num, tc_fps, ov_opacity_u16\n"
+    s = s + "} u;\n\n"
+
+    s = s + glsl_ycbcr_to_rgb(cfg.src_matrix)
+    s = s + glsl_rgb_to_ycbcr(cfg.dst_matrix)
+
+    s = s + "vec3 sample_src_rgb(vec2 uv) {\n"
+    s = s + "    return ycbcr_to_rgb(texture(srcY, uv).r, texture(srcUV, uv).rg, u.flags.y);\n"
+    s = s + "}\n\n"
+
+    if cfg.do_tonemap {
+        s = s + "vec3 eotf_hdr_to_linear(vec3 v) {\n"
+        if cfg.src_transfer == color.TRC_PQ {
+            s = s + "    vec3 vp = pow(max(v, vec3(0.0)), vec3(1.0 / 78.84375));\n"
+            s = s + "    return pow(max(vp - 0.8359375, vec3(0.0)) / max(18.8515625 - 18.6875 * vp, vec3(1e-6)), vec3(1.0 / 0.1593017578125)) * (10000.0 / 203.0);\n"
+        } else {
+            s = s + "    vec3 lo = (v * v) / 3.0;\n"
+            s = s + "    vec3 hi = (exp((v - 0.55991073) / 0.17883277) + 0.28466892) / 12.0;\n"
+            s = s + "    vec3 lin = mix(hi, lo, lessThanEqual(v, vec3(0.5)));\n"
+            s = s + "    return lin * pow(max(dot(lin, vec3(0.2627, 0.6780, 0.0593)), 1e-6), 0.2) * (1000.0 / 203.0);\n"
+        }
+        s = s + "}\n"
+        s = s + "vec3 apply_tonemap(vec3 x) {\n"
+        s = s + "    vec3 a = x * (2.51 * x + 0.03);\n"
+        s = s + "    vec3 b = x * (2.43 * x + 0.59) + 0.14;\n"
+        s = s + "    return clamp(a / max(b, vec3(1e-6)), 0.0, 1.0);\n"
+        s = s + "}\n"
+        s = s + "vec3 oetf_bt709(vec3 l) {\n"
+        s = s + "    l = clamp(l, 0.0, 1.0);\n"
+        s = s + "    return mix(1.099 * pow(max(l, vec3(1e-6)), vec3(0.45)) - 0.099, 4.5 * l, lessThan(l, vec3(0.018)));\n"
+        s = s + "}\n\n"
+    }
+
+    s = s + "vec3 eval_pixel(uint px, uint py) {\n"
+    s = s + "    vec2 norm = (vec2(float(px), float(py)) + 0.5) / vec2(float(u.dims.z), float(u.dims.w));\n"
+    if cfg.rotate_deg == 90 { s = s + "    norm = vec2(norm.y, 1.0 - norm.x);\n" }
+    else if cfg.rotate_deg == 180 { s = s + "    norm = vec2(1.0 - norm.x, 1.0 - norm.y);\n" }
+    else if cfg.rotate_deg == 270 { s = s + "    norm = vec2(1.0 - norm.y, norm.x);\n" }
+    if cfg.flip_h { s = s + "    norm.x = 1.0 - norm.x;\n" }
+    if cfg.flip_v { s = s + "    norm.y = 1.0 - norm.y;\n" }
+    s = s + emit_rot_rad_setup("glsl", "u.dims.z", "u.dims.w", cfg.rotate_rad)
+
+    if cfg.reframe_mode != 0 {
+        s = s + "    const vec2 FG_O = vec2(" + glsl_f(cfg.fg_x0) + ", " + glsl_f(cfg.fg_y0) + ");\n"
+        s = s + "    const vec2 FG_S = vec2(" + glsl_f(cfg.fg_w) + ", " + glsl_f(cfg.fg_h) + ");\n"
+        s = s + "    bool in_fg = all(greaterThanEqual(norm, FG_O)) && all(lessThanEqual(norm, FG_O + FG_S));\n"
+        s = s + "    vec2 src_uv = u.crop.xy + clamp((norm - FG_O) / max(FG_S, vec2(1e-5)), 0.0, 1.0) * u.crop.zw;\n"
+        s = s + "    vec3 rgb = in_fg ? sample_src_rgb(src_uv) : vec3(0.0);\n"
+        if cfg.reframe_mode == ir.REFRAME_BLUR {
+            s = s + "    if (!in_fg) {\n"
+            s = s + "        vec2 bg_uv = u.crop.xy + (vec2(" + glsl_f(cfg.bg_x0) + ", " + glsl_f(cfg.bg_y0) + ") + norm * vec2(" + glsl_f(cfg.bg_w) + ", " + glsl_f(cfg.bg_h) + ")) * u.crop.zw;\n"
+            s = s + "        vec2 r1 = vec2(" + glsl_f(cfg.bg_blur_rad) + ") / vec2(float(u.dims.x), float(u.dims.y));\n"
+            s = s + "        rgb = (sample_src_rgb(bg_uv) * 0.28 + sample_src_rgb(bg_uv + vec2(r1.x, 0.0)) * 0.18 + sample_src_rgb(bg_uv - vec2(r1.x, 0.0)) * 0.18 + sample_src_rgb(bg_uv + vec2(0.0, r1.y)) * 0.18 + sample_src_rgb(bg_uv - vec2(0.0, r1.y)) * 0.18) * 0.72;\n"
+            s = s + "    }\n"
+        }
+    } else {
+        s = s + "    vec2 src_uv = u.crop.xy + norm * u.crop.zw;\n"
+        s = s + "    vec3 rgb = sample_src_rgb(src_uv);\n"
+        if rot_rad_active(cfg.rotate_rad) {
+            s = s + "    if (rot_oob) { rgb = vec3(0.0); }\n"
+        }
+    }
+
+    if cfg.do_tonemap {
+        s = s + "    vec3 lin = eotf_hdr_to_linear(rgb);\n"
+        if cfg.do_gamut_2020_to_709 {
+            s = s + "    lin = max(vec3(1.6604910*lin.r - 0.5876411*lin.g - 0.0728499*lin.b, -0.1245505*lin.r + 1.1328999*lin.g - 0.0083494*lin.b, -0.0181508*lin.r - 0.1005789*lin.g + 1.1187297*lin.b), vec3(0.0));\n"
+        }
+        s = s + "    rgb = oetf_bt709(apply_tonemap(lin));\n"
+    }
+    if cfg.do_grade {
+        s = s + "    rgb = (rgb * exp2(u.grade.x) - 0.5) * u.grade.y + 0.5;\n"
+        s = s + "    rgb = mix(vec3(dot(rgb, vec3(0.2126, 0.7152, 0.0722))), rgb, u.grade.z);\n"
+        s = s + "    rgb = pow(clamp(rgb, 0.0, 1.0), vec3(1.0 / max(u.grade.w, 0.05)));\n"
+    }
+    if cfg.do_lut3d {
+        s = s + "    if (u.flags.w != 0u) { rgb = clamp(texture(lutTex, clamp(rgb, 0.0, 1.0)).rgb, 0.0, 1.0); }\n"
+    }
+    if cfg.do_vignette {
+        s = s + "    vec2 dc = norm - 0.5;\n"
+        s = s + "    rgb *= (1.0 - clamp(dot(dc, dc) * 2.2 * u.fx.y, 0.0, 0.85));\n"
+    }
+    fx_stages_g := parse_fx_spec(&cfg.fx_spec)
+    if fx_stages_g.len > 0 {
+        s = s + emit_glsl_fx_block(&fx_stages_g)
+    }
+    if cfg.do_overlay {
+        s = s + "    if (u.flags.x != 0u) {\n"
+        s = s + "        vec2 ouv = (vec2(float(px), float(py)) - u.ov_rect.xy) / max(u.ov_rect.zw, vec2(1.0));\n"
+        s = s + "        if (all(greaterThanEqual(ouv, vec2(0.0))) && all(lessThanEqual(ouv, vec2(1.0)))) {\n"
+        s = s + "            vec4 ov = texture(ovTex, ouv);\n"
+        s = s + "            rgb = mix(rgb, ov.rgb, ov.a);\n"
+        s = s + "        }\n"
+        s = s + "    }\n"
+    }
+    if cfg.do_sub {
+        s = s + "    if (u.tc_info.x != 0u) {\n"
+        s = s + "        vec2 suv = (vec2(float(px), float(py)) - u.sub_rect.xy) / max(u.sub_rect.zw, vec2(1.0));\n"
+        s = s + "        if (all(greaterThanEqual(suv, vec2(0.0))) && all(lessThanEqual(suv, vec2(1.0)))) {\n"
+        s = s + "            vec4 sv = texture(subTex, suv);\n"
+        s = s + "            rgb = clamp(sv.rgb + rgb * (1.0 - sv.a), 0.0, 1.0);\n"
+        s = s + "        }\n"
+        s = s + "    }\n"
+    }
+    s = s + "    return rgb_to_ycbcr(rgb, u.flags.z);\n"
+    s = s + "}\n\n"
+
+    s = s + "void main() {\n"
+    s = s + "    uvec2 gid = gl_GlobalInvocationID.xy;\n"
+    s = s + "    uint x0 = gid.x * 2u; uint y0 = gid.y * 2u;\n"
+    s = s + "    if (x0 >= u.dims.z || y0 >= u.dims.w) return;\n"
+    s = s + "    uint x1 = min(x0 + 1u, u.dims.z - 1u); uint y1 = min(y0 + 1u, u.dims.w - 1u);\n"
+    s = s + "    vec3 p00 = eval_pixel(x0, y0); vec3 p10 = eval_pixel(x1, y0);\n"
+    s = s + "    vec3 p01 = eval_pixel(x0, y1); vec3 p11 = eval_pixel(x1, y1);\n"
+    s = s + "    imageStore(dstY, ivec2(x0, y0), vec4(p00.x, 0.0, 0.0, 1.0));\n"
+    s = s + "    if (x0 + 1u < u.dims.z) imageStore(dstY, ivec2(x1, y0), vec4(p10.x, 0.0, 0.0, 1.0));\n"
+    s = s + "    if (y0 + 1u < u.dims.w) imageStore(dstY, ivec2(x0, y1), vec4(p01.x, 0.0, 0.0, 1.0));\n"
+    s = s + "    if (x0 + 1u < u.dims.z && y0 + 1u < u.dims.w) imageStore(dstY, ivec2(x1, y1), vec4(p11.x, 0.0, 0.0, 1.0));\n"
+    s = s + "    vec2 avg_uv = (p00.yz + p10.yz + p01.yz + p11.yz) * 0.25;\n"
+    s = s + "    imageStore(dstUV, ivec2(gid), vec4(avg_uv, 0.0, 1.0));\n"
+    s = s + "}\n"
+    << s
+}

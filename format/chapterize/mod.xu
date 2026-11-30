@@ -1,0 +1,234 @@
+@"github.com/xulang-org/xum/format/chapterize"
+
+#errors
+#os
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+tag #"github.com/xulang-org/xum/format/tag"
+metrics #"github.com/xulang-org/xum/metrics"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+
+// Smart Auto-Chapterizer & YouTube Timestamp Generator (`xum chapterize`):
+//   Automatically discovers logical chapters via:
+//     - `--mode scenes`  : M:N hardware VideoToolbox scene-cut detection
+//     - `--mode silence` : Podcast/lecture speech pause boundaries via BS.1770/RMS silence detector
+//     - `--mode even`    : Fixed-interval chapters (`--interval S`)
+//     - `--mode auto`    : Uses hardware scene cuts for video, silence breaks for audio-only!
+//   Outputs YouTube description timestamps (`0:00 Intro`, `0:12 Chapter 2`, ...) and
+//   optionally injects ISOBMFF `chpl` chapters zero-copy into `-o <chaptered.mp4>`!
+
+pub struct ChapterizeOptions {
+    pub input_path string
+    pub output_path string     // optional: write zero-copy MP4 with embedded `chpl` chapters
+    pub youtube_path string    // optional: write YouTube timestamp list `.txt`
+    pub mode string            // "auto" | "scenes" | "silence" | "even"
+    pub min_sec f64            // minimum gap between chapters (default 2.0)
+    pub max_chapters int       // default 20
+    pub scene_threshold f64    // default 0.25
+    pub silence_db f64         // default -35.0 dBFS
+    pub silence_min_sec f64    // default 0.6s
+    pub interval_sec f64       // for `--mode even` (default 30.0)
+    pub prefix string          // chapter label prefix (default "Chapter")
+}
+
+pub struct ChapterItem {
+    pub index int
+    pub start_ms int
+    pub start_sec f64
+    pub timestamp string       // "0:00" or "1:02:15"
+    pub title string
+}
+
+pub struct ChapterizeReport {
+    pub input_path string
+    pub output_path string
+    pub youtube_path string
+    pub mode_used string
+    pub duration_sec f64
+    pub chapters []ChapterItem
+    pub youtube_text string
+    pub embedded_mp4 bool
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_chapterize_options() ChapterizeOptions {
+    << ChapterizeOptions{
+        input_path: "",
+        output_path: "",
+        youtube_path: "",
+        mode: "auto",
+        min_sec: 2.0,
+        max_chapters: 20,
+        scene_threshold: 0.25,
+        silence_db: -35.0,
+        silence_min_sec: 0.6,
+        interval_sec: 30.0,
+        prefix: "Chapter"
+    }
+}
+
+pub fn format_yt_timestamp(sec f64) string {
+    $tot := int(sec + 0.5)
+    if tot < 0 { tot = 0 }
+    hrs := tot / 3600
+    rem := tot % 3600
+    mins := rem / 60
+    secs := rem % 60
+    $ss := strconv.itoa(secs)
+    if ss.len < 2 { ss = "0" + ss }
+    if hrs > 0 {
+        $ms := strconv.itoa(mins)
+        if ms.len < 2 { ms = "0" + ms }
+        << strconv.itoa(hrs) + ":" + ms + ":" + ss
+    }
+    << strconv.itoa(mins) + ":" + ss
+}
+
+pub fn build_chapters_from_marks(marks &[]f64, min_sec f64, max_ch int, prefix &string) []ChapterItem {
+    $out := []ChapterItem{}
+    $m_gap := min_sec
+    if m_gap < 0.2 { m_gap = 0.2 }
+    $cap := max_ch
+    if cap <= 0 { cap = 20 }
+    $pref := prefix + ""
+    if pref.len == 0 { pref = "Chapter" }
+
+    // Always start with chapter 1 at 0:00
+    out.push(ChapterItem{
+        index: 1,
+        start_ms: 0,
+        start_sec: 0.0,
+        timestamp: "0:00",
+        title: "Intro"
+    })
+    $last_sec := 0.0
+    for i in 0:marks.len {
+        if out.len >= cap { <- }
+        t := marks[i]
+        if t >= last_sec + m_gap {
+            idx := out.len + 1
+            out.push(ChapterItem{
+                index: idx,
+                start_ms: int(t * 1000.0 + 0.5),
+                start_sec: t,
+                timestamp: format_yt_timestamp(t),
+                title: pref + " " + strconv.itoa(idx)
+            })
+            last_sec = t
+        }
+    }
+    << out
+}
+
+pub fn run_chapterize(opts &ChapterizeOptions) ChapterizeReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 {
+        >> errors.new("xum chapterize: requires <input> [--mode auto|scenes|silence|even] [-o out.mp4] [--youtube yt.txt]")
+    }
+
+    $mode := strings.to_lower(&opts.mode)
+    if mode != "scenes" && mode != "silence" && mode != "even" { mode = "auto" }
+
+    $has_video := false
+    $dur_sec := 0.0
+    low := strings.to_lower(&opts.input_path)
+    if !strings.has_suffix(&low, ".wav") {
+        info := detect.probe_file(opts.input_path + "") >>> (err) {
+            >> errors.new("xum chapterize: " + err.msg())
+        }
+        dur_sec = f64(info.duration_ms) / 1000.0
+        for i in 0:info.streams.len {
+            if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+                has_video = true
+            }
+        }
+    }
+
+    if mode == "auto" {
+        if has_video { mode = "scenes" } else { mode = "silence" }
+    }
+
+    $marks := []f64{}
+    if mode == "scenes" {
+        sc := metrics.detect_scenes(opts.input_path + "", opts.scene_threshold, opts.min_sec, 0, "") >>>
+        if sc.fps_src > 0.5 && sc.frames > 0 { dur_sec = f64(sc.frames) / sc.fps_src }
+        for i in 0:sc.scenes.len {
+            if sc.scenes[i].start_sec > 0.1 {
+                marks.push(sc.scenes[i].start_sec)
+            }
+        }
+    } else if mode == "silence" {
+        sr := loudness.detect_silence_file(opts.input_path + "", opts.silence_db, opts.silence_min_sec) >>>
+        dur_sec = sr.duration_sec
+        // Place each chapter start at the resume point right after a pause!
+        for i in 0:sr.spans.len {
+            t_resume := sr.spans[i].end_sec
+            if t_resume > 0.5 && t_resume + 0.5 < dur_sec {
+                marks.push(t_resume)
+            }
+        }
+    } else {
+        $iv := opts.interval_sec
+        if iv < 1.0 { iv = 30.0 }
+        if dur_sec <= 0.0 {
+            da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+            dch := da.channels
+            dsr := da.sample_rate
+            if dsr > 0 && dch > 0 {
+                dur_sec = f64(da.pcm.len / dch) / f64(dsr)
+            }
+        }
+        $t := iv
+        while t + 0.5 < dur_sec {
+            marks.push(t)
+            t = t + iv
+        }
+    }
+
+    pref := opts.prefix + ""
+    items := build_chapters_from_marks(&marks, opts.min_sec, opts.max_chapters, &pref)
+
+    $yt_lines := []string{}
+    for i in 0:items.len {
+        yt_lines.push(items[i].timestamp + " " + items[i].title)
+    }
+    yt_text := strings.join(yt_lines, "\n") + "\n"
+
+    if opts.youtube_path.len > 0 {
+        os.write(opts.youtube_path + "", yt_text + "") >>>
+    }
+
+    $embedded := false
+    $out_bytes := 0
+    if opts.output_path.len > 0 {
+        $to := tag.default_tag_options()
+        to.input_path = opts.input_path + ""
+        to.output_path = opts.output_path + ""
+        for i in 0:items.len {
+            to.chapters.push(media.ChapterEntry{
+                start_ms: items[i].start_ms,
+                title: items[i].title + ""
+            })
+        }
+        trep := tag.run_tag(&to) >>>
+        embedded = true
+        out_bytes = trep.output_bytes
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << ChapterizeReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        youtube_path: opts.youtube_path + "",
+        mode_used: mode,
+        duration_sec: dur_sec,
+        chapters: items,
+        youtube_text: yt_text,
+        embedded_mp4: embedded,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

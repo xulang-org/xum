@@ -1,0 +1,1137 @@
+@"github.com/xulang-org/xum/dsp/loudness"
+
+#bytes/span
+#errors
+#ffi
+#math
+#os/mmap
+#simd
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+wav #"github.com/xulang-org/xum/format/wav"
+audio #"github.com/xulang-org/xum/codec/audio"
+
+// 100% Pure-Xu Broadcast Audio DSP Engine:
+//   1. ITU-R BS.1770-4 / EBU R128 Integrated Loudness (LUFS), Loudness Range (LRA),
+//      Sample Peak (dBFS), and 4x Oversampled True Peak (dBTP).
+//   2. Loudness Normalization Gain + Soft-Clip Peak Limiter (`--loudnorm`).
+//   3. RMS Silence & Speech Region Detector (`xum silence`).
+
+pub struct LoudnessReport {
+    pub path string
+    pub sample_rate int
+    pub channels int
+    pub duration_sec f64
+    pub integrated_lufs f64
+    pub lra_lu f64
+    pub sample_peak_dbfs f64
+    pub true_peak_dbtp f64
+    pub elapsed_ms f64
+}
+
+pub struct SilenceSpan {
+    pub start_sec f64
+    pub end_sec f64
+    pub duration_sec f64
+}
+
+pub struct SilenceReport {
+    pub path string
+    pub duration_sec f64
+    pub threshold_db f64
+    pub min_sec f64
+    pub spans []SilenceSpan
+    pub elapsed_ms f64
+}
+
+struct BiquadState {
+    x1 f64
+    x2 f64
+    y1 f64
+    y2 f64
+}
+
+pub struct R128Meter {
+    pub sample_rate int
+    pub channels int
+    s1 []BiquadState   // Stage 1: ITU-R BS.1770-4 Pre-filter high-shelf
+    s2 []BiquadState   // Stage 2: ITU-R BS.1770-4 RLB high-pass
+    // 100ms sub-block energy accumulators (4800 samples at 48kHz; 4 sub-blocks = 400ms block with 75% overlap!)
+    hop_samples int
+    hop_count int
+    hop_sq []f64       // weighted sum-of-squares for current 100ms hop
+    hop_energies []f64 // mean weighted energy per 100ms hop
+    // Peak tracking (sample peak + 4-sample Catmull-Rom true peak history)
+    prev0 []f64
+    prev1 []f64
+    prev2 []f64
+    sample_peak f64
+    true_peak f64
+    total_frames int
+}
+
+pub fn new_r128_meter(sr int, channels int) R128Meter {
+    $ch := channels
+    if ch <= 0 { ch = 2 }
+    if ch > 8 { ch = 8 }
+    $s1 := []BiquadState{}
+    $s2 := []BiquadState{}
+    $hs := []f64{}
+    $p0 := []f64{}
+    $p1 := []f64{}
+    $p2 := []f64{}
+    for c in 0:ch {
+        s1.push(BiquadState{x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0})
+        s2.push(BiquadState{x1: 0.0, x2: 0.0, y1: 0.0, y2: 0.0})
+        hs.push(0.0)
+        p0.push(0.0)
+        p1.push(0.0)
+        p2.push(0.0)
+    }
+    $hop := sr / 10
+    if hop < 100 { hop = 4800 }
+    << R128Meter{
+        sample_rate: sr,
+        channels: ch,
+        s1: s1,
+        s2: s2,
+        hop_samples: hop,
+        hop_count: 0,
+        hop_sq: hs,
+        hop_energies: []f64{},
+        prev0: p0,
+        prev1: p1,
+        prev2: p2,
+        sample_peak: 0.0,
+        true_peak: 0.0,
+        total_frames: 0
+    }
+}
+
+fn chan_weight(ch_idx int, total_ch int) f64 {
+    if total_ch >= 4 && (ch_idx == 3 && total_ch == 6) { << 0.0 } // LFE excluded by BS.1770-4
+    if total_ch >= 5 && ch_idx >= 4 { << 1.4125375446227544 }      // +1.5 dB surround weight
+    << 1.0
+}
+
+fn abs_f(x f64) f64 {
+    if x < 0.0 { << 0.0 - x }
+    << x
+}
+
+// Feed interleaved float32 PCM frames (n_frames * channels floats) into BS.1770-4 K-weighting meter.
+pub fn (m $&R128Meter) feed_f32_slice(pcm &[]f32, n_frames int) {
+    ch := m.channels
+    if n_frames <= 0 || ch <= 0 || pcm.len < n_frames * ch { << }
+    unsafe {
+        m.feed_f32_ptr(ffi.f32_ptr(pcm), n_frames)
+    }
+}
+
+pub unsafe fn (m $&R128Meter) feed_f32_ptr(pcm c_ptr, n_frames int) {
+    ch := m.channels
+    if n_frames <= 0 || ch <= 0 || ffi.is_null(pcm) { << }
+
+    // Exact ITU-R BS.1770-4 Stage 1 & Stage 2 coefficients at 48000 Hz
+    s1_b0 := 1.53512485958697
+    s1_b1 := -2.69169618940638
+    s1_b2 := 1.19839281085285
+    s1_a1 := -1.69065929318241
+    s1_a2 := 0.73248077421585
+
+    s2_b0 := 1.0
+    s2_b1 := -2.0
+    s2_b2 := 1.0
+    s2_a1 := -1.99004745483398
+    s2_a2 := 0.99007225036621
+
+    $sp := m.sample_peak
+    $tp := m.true_peak
+    $hc := m.hop_count
+    hs := m.hop_samples
+    inv := 1.0 / f64(hs)
+
+    if ch == 2 {
+        st1_0 := m.s1[0]
+        st1_1 := m.s1[1]
+        st2_0 := m.s2[0]
+        st2_1 := m.s2[1]
+        $s1x1_0 := st1_0.x1
+        $s1x2_0 := st1_0.x2
+        $s1y1_0 := st1_0.y1
+        $s1y2_0 := st1_0.y2
+        $s1x1_1 := st1_1.x1
+        $s1x2_1 := st1_1.x2
+        $s1y1_1 := st1_1.y1
+        $s1y2_1 := st1_1.y2
+        $s2x1_0 := st2_0.x1
+        $s2x2_0 := st2_0.x2
+        $s2y1_0 := st2_0.y1
+        $s2y2_0 := st2_0.y2
+        $s2x1_1 := st2_1.x1
+        $s2x2_1 := st2_1.x2
+        $s2y1_1 := st2_1.y1
+        $s2y2_1 := st2_1.y2
+        $p0_0 := m.prev0[0]
+        $p1_0 := m.prev1[0]
+        $p2_0 := m.prev2[0]
+        $p0_1 := m.prev0[1]
+        $p1_1 := m.prev1[1]
+        $p2_1 := m.prev2[1]
+        $hsq0 := m.hop_sq[0]
+        $hsq1 := m.hop_sq[1]
+
+        for fi in 0:n_frames {
+            off := fi * 8
+
+            x0 := f64(ffi.read_f32(pcm, off))
+            ax0 := abs_f(x0)
+            if ax0 > sp { sp = ax0 }
+            if ax0 > tp { tp = ax0 }
+            amid0 := abs_f(0.5625 * (p1_0 + p2_0) - 0.0625 * (p0_0 + x0))
+            if amid0 > tp { tp = amid0 }
+            aq1_0 := abs_f(-0.0703125 * p0_0 + 0.8671875 * p1_0 + 0.2265625 * p2_0 - 0.0234375 * x0)
+            if aq1_0 > tp { tp = aq1_0 }
+            aq3_0 := abs_f(-0.0234375 * p0_0 + 0.2265625 * p1_0 + 0.8671875 * p2_0 - 0.0703125 * x0)
+            if aq3_0 > tp { tp = aq3_0 }
+            p0_0 = p1_0
+            p1_0 = p2_0
+            p2_0 = x0
+            y1_0 := s1_b0 * x0 + s1_b1 * s1x1_0 + s1_b2 * s1x2_0 - s1_a1 * s1y1_0 - s1_a2 * s1y2_0
+            s1x2_0 = s1x1_0
+            s1x1_0 = x0
+            s1y2_0 = s1y1_0
+            s1y1_0 = y1_0
+            y2_0 := s2_b0 * y1_0 + s2_b1 * s2x1_0 + s2_b2 * s2x2_0 - s2_a1 * s2y1_0 - s2_a2 * s2y2_0
+            s2x2_0 = s2x1_0
+            s2x1_0 = y1_0
+            s2y2_0 = s2y1_0
+            s2y1_0 = y2_0
+            hsq0 = hsq0 + y2_0 * y2_0
+
+            x1 := f64(ffi.read_f32(pcm, off + 4))
+            ax1 := abs_f(x1)
+            if ax1 > sp { sp = ax1 }
+            if ax1 > tp { tp = ax1 }
+            amid1 := abs_f(0.5625 * (p1_1 + p2_1) - 0.0625 * (p0_1 + x1))
+            if amid1 > tp { tp = amid1 }
+            aq1_1 := abs_f(-0.0703125 * p0_1 + 0.8671875 * p1_1 + 0.2265625 * p2_1 - 0.0234375 * x1)
+            if aq1_1 > tp { tp = aq1_1 }
+            aq3_1 := abs_f(-0.0234375 * p0_1 + 0.2265625 * p1_1 + 0.8671875 * p2_1 - 0.0703125 * x1)
+            if aq3_1 > tp { tp = aq3_1 }
+            p0_1 = p1_1
+            p1_1 = p2_1
+            p2_1 = x1
+            y1_1 := s1_b0 * x1 + s1_b1 * s1x1_1 + s1_b2 * s1x2_1 - s1_a1 * s1y1_1 - s1_a2 * s1y2_1
+            s1x2_1 = s1x1_1
+            s1x1_1 = x1
+            s1y2_1 = s1y1_1
+            s1y1_1 = y1_1
+            y2_1 := s2_b0 * y1_1 + s2_b1 * s2x1_1 + s2_b2 * s2x2_1 - s2_a1 * s2y1_1 - s2_a2 * s2y2_1
+            s2x2_1 = s2x1_1
+            s2x1_1 = y1_1
+            s2y2_1 = s2y1_1
+            s2y1_1 = y2_1
+            hsq1 = hsq1 + y2_1 * y2_1
+
+            hc += 1
+            if hc >= hs {
+                m.hop_energies.push(hsq0 * inv + hsq1 * inv)
+                hsq0 = 0.0
+                hsq1 = 0.0
+                hc = 0
+            }
+        }
+
+        m.s1[0] = BiquadState{x1: s1x1_0, x2: s1x2_0, y1: s1y1_0, y2: s1y2_0}
+        m.s1[1] = BiquadState{x1: s1x1_1, x2: s1x2_1, y1: s1y1_1, y2: s1y2_1}
+        m.s2[0] = BiquadState{x1: s2x1_0, x2: s2x2_0, y1: s2y1_0, y2: s2y2_0}
+        m.s2[1] = BiquadState{x1: s2x1_1, x2: s2x2_1, y1: s2y1_1, y2: s2y2_1}
+        m.prev0[0] = p0_0
+        m.prev1[0] = p1_0
+        m.prev2[0] = p2_0
+        m.prev0[1] = p0_1
+        m.prev1[1] = p1_1
+        m.prev2[1] = p2_1
+        m.hop_sq[0] = hsq0
+        m.hop_sq[1] = hsq1
+        m.sample_peak = sp
+        m.true_peak = tp
+        m.hop_count = hc
+        m.total_frames += n_frames
+    } else if ch == 1 {
+        st1 := m.s1[0]
+        st2 := m.s2[0]
+        $s1x1 := st1.x1
+        $s1x2 := st1.x2
+        $s1y1 := st1.y1
+        $s1y2 := st1.y2
+        $s2x1 := st2.x1
+        $s2x2 := st2.x2
+        $s2y1 := st2.y1
+        $s2y2 := st2.y2
+        $p0 := m.prev0[0]
+        $p1 := m.prev1[0]
+        $p2 := m.prev2[0]
+        $hsq := m.hop_sq[0]
+
+        for fi in 0:n_frames {
+            x := f64(ffi.read_f32(pcm, fi * 4))
+            ax := abs_f(x)
+            if ax > sp { sp = ax }
+            if ax > tp { tp = ax }
+            amid := abs_f(0.5625 * (p1 + p2) - 0.0625 * (p0 + x))
+            if amid > tp { tp = amid }
+            aq1 := abs_f(-0.0703125 * p0 + 0.8671875 * p1 + 0.2265625 * p2 - 0.0234375 * x)
+            if aq1 > tp { tp = aq1 }
+            aq3 := abs_f(-0.0234375 * p0 + 0.2265625 * p1 + 0.8671875 * p2 - 0.0703125 * x)
+            if aq3 > tp { tp = aq3 }
+            p0 = p1
+            p1 = p2
+            p2 = x
+            y1 := s1_b0 * x + s1_b1 * s1x1 + s1_b2 * s1x2 - s1_a1 * s1y1 - s1_a2 * s1y2
+            s1x2 = s1x1
+            s1x1 = x
+            s1y2 = s1y1
+            s1y1 = y1
+            y2 := s2_b0 * y1 + s2_b1 * s2x1 + s2_b2 * s2x2 - s2_a1 * s2y1 - s2_a2 * s2y2
+            s2x2 = s2x1
+            s2x1 = y1
+            s2y2 = s2y1
+            s2y1 = y2
+            hsq = hsq + y2 * y2
+
+            hc += 1
+            if hc >= hs {
+                m.hop_energies.push(hsq * inv)
+                hsq = 0.0
+                hc = 0
+            }
+        }
+
+        m.s1[0] = BiquadState{x1: s1x1, x2: s1x2, y1: s1y1, y2: s1y2}
+        m.s2[0] = BiquadState{x1: s2x1, x2: s2x2, y1: s2y1, y2: s2y2}
+        m.prev0[0] = p0
+        m.prev1[0] = p1
+        m.prev2[0] = p2
+        m.hop_sq[0] = hsq
+        m.sample_peak = sp
+        m.true_peak = tp
+        m.hop_count = hc
+        m.total_frames += n_frames
+    } else {
+        m.sample_peak = sp
+        m.true_peak = tp
+        m.hop_count = hc
+        for fi in 0:n_frames {
+            base := fi * ch
+            for c in 0:ch {
+                x := f64(ffi.read_f32(pcm, (base + c) * 4))
+                ax := abs_f(x)
+                if ax > m.sample_peak { m.sample_peak = ax }
+                if ax > m.true_peak { m.true_peak = ax }
+
+                p0 := m.prev0[c]
+                p1 := m.prev1[c]
+                p2 := m.prev2[c]
+                p3 := x
+                mid := 0.5625 * (p1 + p2) - 0.0625 * (p0 + p3)
+                amid := abs_f(mid)
+                if amid > m.true_peak { m.true_peak = amid }
+                q1 := -0.0703125 * p0 + 0.8671875 * p1 + 0.2265625 * p2 - 0.0234375 * p3
+                aq1 := abs_f(q1)
+                if aq1 > m.true_peak { m.true_peak = aq1 }
+                q3 := -0.0234375 * p0 + 0.2265625 * p1 + 0.8671875 * p2 - 0.0703125 * p3
+                aq3 := abs_f(q3)
+                if aq3 > m.true_peak { m.true_peak = aq3 }
+                m.prev0[c] = p1
+                m.prev1[c] = p2
+                m.prev2[c] = p3
+
+                st1 := m.s1[c]
+                y1 := s1_b0 * x + s1_b1 * st1.x1 + s1_b2 * st1.x2 - s1_a1 * st1.y1 - s1_a2 * st1.y2
+                m.s1[c] = BiquadState{x1: x, x2: st1.x1, y1: y1, y2: st1.y1}
+
+                st2 := m.s2[c]
+                y2 := s2_b0 * y1 + s2_b1 * st2.x1 + s2_b2 * st2.x2 - s2_a1 * st2.y1 - s2_a2 * st2.y2
+                m.s2[c] = BiquadState{x1: y1, x2: st2.x1, y1: y2, y2: st2.y1}
+
+                m.hop_sq[c] = m.hop_sq[c] + y2 * y2
+            }
+
+            m.hop_count += 1
+            m.total_frames += 1
+            if m.hop_count >= hs {
+                $e_sum := 0.0
+                for c in 0:ch {
+                    e_sum = e_sum + chan_weight(c, ch) * (m.hop_sq[c] * inv)
+                    m.hop_sq[c] = 0.0
+                }
+                m.hop_energies.push(e_sum)
+                m.hop_count = 0
+            }
+        }
+    }
+}
+
+fn sort_f64(arr $&[]f64) {
+    n := arr.len
+    gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+    for g in 0:gaps.len {
+        gap := gaps[g]
+        $i := gap
+        while i < n {
+            tmp := arr[i]
+            $j := i
+            while j >= gap && arr[j - gap] > tmp {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = tmp
+            i += 1
+        }
+    }
+}
+
+pub fn (m &R128Meter) finalize(path string, elapsed_ms f64) LoudnessReport {
+    n_hops := m.hop_energies.len
+    // 1. 400ms gating blocks (4 consecutive 100ms hops, 75% overlap)
+    $blocks_z := []f64{}
+    $blocks_l := []f64{}
+    if n_hops >= 4 {
+        for i in 0:(n_hops - 3) {
+            z := (m.hop_energies[i] + m.hop_energies[i + 1] + m.hop_energies[i + 2] + m.hop_energies[i + 3]) * 0.25
+            if z > 1e-12 {
+                l := -0.691 + 10.0 * math.log10(z)
+                blocks_z.push(z)
+                blocks_l.push(l)
+            }
+        }
+    } else if n_hops > 0 {
+        $z := 0.0
+        for i in 0:n_hops { z = z + m.hop_energies[i] }
+        z = z / f64(n_hops)
+        if z > 1e-12 {
+            blocks_z.push(z)
+            blocks_l.push(-0.691 + 10.0 * math.log10(z))
+        }
+    }
+
+    // Absolute gate (-70 LUFS)
+    $abs_sum := 0.0
+    $abs_cnt := 0
+    for i in 0:blocks_l.len {
+        if blocks_l[i] > -70.0 {
+            abs_sum = abs_sum + blocks_z[i]
+            abs_cnt += 1
+        }
+    }
+
+    $integrated := -70.0
+    if abs_cnt > 0 {
+        gamma_r := -0.691 + 10.0 * math.log10(abs_sum / f64(abs_cnt)) - 10.0
+        $rel_sum := 0.0
+        $rel_cnt := 0
+        for i in 0:blocks_l.len {
+            if blocks_l[i] > -70.0 && blocks_l[i] > gamma_r {
+                rel_sum = rel_sum + blocks_z[i]
+                rel_cnt += 1
+            }
+        }
+        if rel_cnt > 0 {
+            integrated = -0.691 + 10.0 * math.log10(rel_sum / f64(rel_cnt))
+        }
+    }
+
+    // Loudness Range (LRA, EBU Tech 3342: 3.0s short-term blocks = 30 hops, -20 LU relative gate)
+    $lra := 0.0
+    if n_hops >= 30 {
+        $st_z := []f64{}
+        $st_l := []f64{}
+        $abs_st_sum := 0.0
+        $abs_st_cnt := 0
+        for i in 0:(n_hops - 29) {
+            $z := 0.0
+            for k in 0:30 { z = z + m.hop_energies[i + k] }
+            z = z / 30.0
+            if z > 1e-12 {
+                l := -0.691 + 10.0 * math.log10(z)
+                if l > -70.0 {
+                    st_z.push(z)
+                    st_l.push(l)
+                    abs_st_sum = abs_st_sum + z
+                    abs_st_cnt += 1
+                }
+            }
+        }
+        if abs_st_cnt >= 2 {
+            st_gate := -0.691 + 10.0 * math.log10(abs_st_sum / f64(abs_st_cnt)) - 20.0
+            $kept := []f64{}
+            for i in 0:st_l.len {
+                if st_l[i] > st_gate { kept.push(st_l[i]) }
+            }
+            if kept.len >= 2 {
+                sort_f64($&kept)
+                i10 := (kept.len * 10) / 100
+                $i95 := (kept.len * 95) / 100
+                if i95 >= kept.len { i95 = kept.len - 1 }
+                lra = kept[i95] - kept[i10]
+                if lra < 0.0 { lra = 0.0 }
+            }
+        }
+    }
+
+    $sp_db := -120.0
+    if m.sample_peak > 1e-10 { sp_db = 20.0 * math.log10(m.sample_peak) }
+    $tp_db := -120.0
+    if m.true_peak > 1e-10 { tp_db = 20.0 * math.log10(m.true_peak) }
+    $dur := 0.0
+    if m.sample_rate > 0 { dur = f64(m.total_frames) / f64(m.sample_rate) }
+
+    << LoudnessReport{
+        path: path + "",
+        sample_rate: m.sample_rate,
+        channels: m.channels,
+        duration_sec: dur,
+        integrated_lufs: integrated,
+        lra_lu: lra,
+        sample_peak_dbfs: sp_db,
+        true_peak_dbtp: tp_db,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// Apply linear loudness gain + smooth tanh soft-clip ceiling (-1.0 dBTP = 0.89125) in-place.
+pub fn apply_loudnorm_gain(pcm $&[]f32, current_lufs f64, target_lufs f64) f64 {
+    if current_lufs <= -69.5 { << 0.0 }
+    gain_db := target_lufs - current_lufs
+    lin_gain := math.pow_f64(10.0, gain_db / 20.0)
+    ceil := 0.891250938 // -1.0 dBFS ceiling
+    knee := 0.82
+    headroom := ceil - knee
+    for i in 0:pcm.len {
+        $v := f64(pcm[i]) * lin_gain
+        av := abs_f(v)
+        if av > knee {
+            // Smooth soft-knee saturation approaching ceil cleanly without hard clipping
+            over := (av - knee) / headroom
+            sat := knee + headroom * math.tanh(over)
+            if v < 0.0 { v = 0.0 - sat } else { v = sat }
+        }
+        pcm[i] = f32(v)
+    }
+    << gain_db
+}
+
+// Decode all audio from WAV or MP4/MOV/MKV/WebM (AAC / Opus) into 48kHz interleaved Float32 PCM.
+pub struct DecodedAudio {
+    pub sample_rate int
+    pub channels int
+    pub pcm []f32
+}
+
+fn mp3_bitrate_kbps(ver_id int, br_idx int) int {
+    if br_idx <= 0 || br_idx >= 15 { << 0 }
+    if ver_id == 3 {
+        // MPEG-1 Layer III bitrates (kbps)
+        t := [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+        << t[br_idx]
+    }
+    // MPEG-2 / MPEG-2.5 Layer III bitrates (kbps)
+    t2 := [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+    << t2[br_idx]
+}
+
+fn mp3_samplerate(ver_id int, sr_idx int) int {
+    if sr_idx < 0 || sr_idx >= 3 { << 0 }
+    if ver_id == 3 {
+        t := [44100, 48000, 32000]
+        << t[sr_idx]
+    }
+    if ver_id == 2 {
+        t2 := [22050, 24000, 16000]
+        << t2[sr_idx]
+    }
+    if ver_id == 0 {
+        t25 := [11025, 12000, 8000]
+        << t25[sr_idx]
+    }
+    << 0
+}
+
+fn byte_or0(m &mmap.Mapping, pos int) int {
+    b := m.byte_at(pos) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << int(b)
+}
+
+fn str_or_empty(m &mmap.Mapping, pos int, n int) string {
+    s := m.string_at(pos, n) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+    << s
+}
+
+fn is_raw_mp3(m &mmap.Mapping, low_path &string) bool {
+    if strings.has_suffix(low_path, ".mp3") { << true }
+    n := m.len()
+    if n < 4 { << false }
+    b0 := byte_or0(m, 0)
+    b1 := byte_or0(m, 1)
+    b2 := byte_or0(m, 2)
+    if b0 == 0x49 && b1 == 0x44 && b2 == 0x33 { << true } // "ID3"
+    if b0 == 0xFF && (b1 & 0xE6) == 0xE2 { << true } // MPEG audio sync Layer III
+    << false
+}
+
+fn is_raw_flac(m &mmap.Mapping, low_path &string) bool {
+    if strings.has_suffix(low_path, ".flac") { << true }
+    n := m.len()
+    if n < 8 { << false }
+    t := str_or_empty(m, 0, 4)
+    << t == "fLaC"
+}
+
+fn decode_raw_mp3_mapping(m &mmap.Mapping) DecodedAudio {
+    n := m.len()
+    $pos := 0
+    if n >= 10 {
+        b0 := byte_or0(m, 0)
+        b1 := byte_or0(m, 1)
+        b2 := byte_or0(m, 2)
+        if b0 == 0x49 && b1 == 0x44 && b2 == 0x33 {
+            s0 := byte_or0(m, 6) & 0x7F
+            s1 := byte_or0(m, 7) & 0x7F
+            s2 := byte_or0(m, 8) & 0x7F
+            s3 := byte_or0(m, 9) & 0x7F
+            pos = 10 + ((s0 << 21) | (s1 << 14) | (s2 << 7) | s3)
+        }
+    }
+    $spans_off := []int{}
+    $spans_len := []int{}
+    $sr := 0
+    $ch := 2
+    while pos + 4 <= n {
+        b0 := byte_or0(m, pos)
+        b1 := byte_or0(m, pos + 1)
+        if b0 == 0xFF && (b1 & 0xE0) == 0xE0 {
+            ver_id := (b1 >> 3) & 3
+            layer := (b1 >> 1) & 3
+            if ver_id != 1 && layer == 1 {
+                b2 := byte_or0(m, pos + 2)
+                b3 := byte_or0(m, pos + 3)
+                br_k := mp3_bitrate_kbps(ver_id, (b2 >> 4) & 0xF)
+                fr_sr := mp3_samplerate(ver_id, (b2 >> 2) & 3)
+                pad := (b2 >> 1) & 1
+                ch_m := (b3 >> 6) & 3
+                if br_k > 0 && fr_sr > 0 {
+                    $coeff := 72000
+                    if ver_id == 3 { coeff = 144000 }
+                    flen := (coeff * br_k) / fr_sr + pad
+                    if flen >= 24 && pos + flen <= n {
+                        if sr == 0 {
+                            sr = fr_sr
+                            if ch_m == 3 { ch = 1 } else { ch = 2 }
+                        }
+                        spans_off.push(pos)
+                        spans_len.push(flen)
+                        pos += flen
+                        ->
+                    }
+                }
+            }
+        }
+        pos += 1
+    }
+    if spans_off.len == 0 || sr <= 0 {
+        >> errors.new("dsp/loudness: no valid MP3 frames found")
+    }
+    $dec := audio.open_decoder(media.CODEC_MP3, sr, ch, &[]u8{}) >>>
+    max_f := 8192
+    $pcm := []f32{}
+    pcm.reserve(spans_off.len * 1152 * ch)
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(max_f * ch * 4)
+        for i in 0:spans_off.len {
+            nf := dec.decode_ptr(ffi.offset(base, spans_off[i]), spans_len[i], tmp, max_f)
+            if nf > 0 {
+                cnt := nf * ch
+                for k in 0:cnt { pcm.push(ffi.read_f32(tmp, k * 4)) }
+            }
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
+fn flac_crc8(m &mmap.Mapping, start int, len int) int {
+    $crc := 0
+    for i in 0:len {
+        b := byte_or0(m, start + i)
+        crc = crc ^ b
+        for _ in 0:8 {
+            if (crc & 0x80) != 0 {
+                crc = ((crc << 1) ^ 0x07) & 0xFF
+            } else {
+                crc = (crc << 1) & 0xFF
+            }
+        }
+    }
+    << crc
+}
+
+fn flac_header_end_if_valid(m &mmap.Mapping, pos int, limit int, var_block int) int {
+    if pos + 6 > limit { << -1 }
+    b0 := byte_or0(m, pos)
+    b1 := byte_or0(m, pos + 1)
+    if b0 != 0xFF || (b1 & 0xFE) != 0xF8 { << -1 }
+    if var_block >= 0 && (b1 & 1) != var_block { << -1 }
+    b2 := byte_or0(m, pos + 2)
+    b3 := byte_or0(m, pos + 3)
+    bs_code := (b2 >> 4) & 0xF
+    sr_code := b2 & 0xF
+    ch_code := (b3 >> 4) & 0xF
+    sz_code := (b3 >> 1) & 7
+    if bs_code == 0 || sr_code == 15 || ch_code > 10 || sz_code == 3 || sz_code == 7 || (b3 & 1) != 0 {
+        << -1
+    }
+    // Decode UTF-8 coded frame/sample number length starting at pos + 4
+    u0 := byte_or0(m, pos + 4)
+    $u_len := 1
+    if (u0 & 0x80) == 0 { u_len = 1 }
+    else if (u0 & 0xE0) == 0xC0 { u_len = 2 }
+    else if (u0 & 0xF0) == 0xE0 { u_len = 3 }
+    else if (u0 & 0xF8) == 0xF0 { u_len = 4 }
+    else if (u0 & 0xFC) == 0xF8 { u_len = 5 }
+    else if (u0 & 0xFE) == 0xFC { u_len = 6 }
+    else if u0 == 0xFE { u_len = 7 }
+    else { << -1 }
+    $extra := 0
+    if bs_code == 6 { extra += 1 }
+    else if bs_code == 7 { extra += 2 }
+    if sr_code == 12 { extra += 1 }
+    else if sr_code == 13 || sr_code == 14 { extra += 2 }
+    crc_idx := pos + 4 + u_len + extra
+    if crc_idx + 1 > limit { << -1 }
+    hdr_len := crc_idx - pos
+    expected := flac_crc8(m, pos, hdr_len)
+    got := byte_or0(m, crc_idx)
+    if expected != got { << -1 }
+    << crc_idx + 1
+}
+
+fn decode_raw_flac_mapping(m &mmap.Mapping) DecodedAudio {
+    n := m.len()
+    if n < 42 { >> errors.new("dsp/loudness: truncated FLAC file") }
+    magic := str_or_empty(m, 0, 4)
+    if magic != "fLaC" { >> errors.new("dsp/loudness: invalid FLAC magic header") }
+    $pos := 4
+    $si := []u8{}
+    $sr := 48000
+    $ch := 2
+    while pos + 4 <= n {
+        hdr := byte_or0(m, pos)
+        is_last := (hdr & 0x80) != 0
+        btype := hdr & 0x7F
+        b0 := byte_or0(m, pos + 1)
+        b1 := byte_or0(m, pos + 2)
+        b2 := byte_or0(m, pos + 3)
+        blen := (b0 << 16) | (b1 << 8) | b2
+        pos += 4
+        if pos + blen > n { <- }
+        if btype == 0 && blen >= 34 {
+            si_raw := m.read_bytes(pos, 34) >>> (err) {
+                _ := err.msg()
+                <-
+            }
+            for k in 0:si_raw.len { si.push(si_raw[k]) }
+            sr = (int(si[10]) << 12) | (int(si[11]) << 4) | ((int(si[12]) >> 4) & 0xF)
+            ch = ((int(si[12]) >> 1) & 7) + 1
+            if sr <= 0 { sr = 48000 }
+            if ch <= 0 { ch = 2 }
+        }
+        pos += blen
+        if is_last { <- }
+    }
+    if si.len < 34 || pos >= n {
+        >> errors.new("dsp/loudness: missing FLAC STREAMINFO or audio frames")
+    }
+    $frame_starts := []int{}
+    $var_blk := -1
+    $cur := pos
+    while cur + 6 <= n {
+        hend := flac_header_end_if_valid(m, cur, n, var_blk)
+        if hend > 0 {
+            if var_blk < 0 {
+                var_blk = byte_or0(m, cur + 1) & 1
+            }
+            frame_starts.push(cur)
+            cur = hend
+        } else {
+            cur += 1
+        }
+    }
+    if frame_starts.len == 0 {
+        frame_starts.push(pos)
+    }
+
+    $dec := audio.open_decoder(media.CODEC_FLAC, sr, ch, &si) >>>
+    max_f := 16384
+    $pcm := []f32{}
+    pcm.reserve(frame_starts.len * 4096 * ch)
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(max_f * ch * 4)
+        for i in 0:frame_starts.len {
+            f0 := frame_starts[i]
+            $f1 := n
+            if i + 1 < frame_starts.len { f1 = frame_starts[i + 1] }
+            fsz := f1 - f0
+            if fsz <= 0 { -> }
+            nf := dec.decode_ptr(ffi.offset(base, f0), fsz, tmp, max_f)
+            if nf > 0 {
+                cnt := nf * ch
+                for k in 0:cnt { pcm.push(ffi.read_f32(tmp, k * 4)) }
+            }
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
+pub fn decode_file_audio_f32(path string) DecodedAudio {
+    low := strings.to_lower(&path)
+    if strings.has_suffix(&low, ".wav") {
+        w := wav.read_wav_file(path + "") >>>
+        if w.channels <= 0 || w.sample_rate <= 0 { >> errors.new("dsp/loudness: invalid WAV metadata") }
+        // Simple linear resample to 48000 Hz if WAV is another rate (e.g. 44100 Hz)
+        if w.sample_rate == 48000 {
+            $out := []f32{}
+            out.reserve(w.samples_f32.len)
+            for i in 0:w.samples_f32.len { out.push(w.samples_f32[i]) }
+            << DecodedAudio{sample_rate: 48000, channels: w.channels, pcm: out}
+        }
+        in_frames := w.samples_f32.len / w.channels
+        out_frames := (in_frames * 48000) / w.sample_rate
+        $out := []f32{}
+        out.reserve(out_frames * w.channels)
+        ratio := f64(w.sample_rate) / 48000.0
+        for fi in 0:out_frames {
+            src_pos := f64(fi) * ratio
+            i0 := int(src_pos)
+            $i1 := i0 + 1
+            if i1 >= in_frames { i1 = in_frames - 1 }
+            frac := src_pos - f64(i0)
+            for c in 0:w.channels {
+                v0 := f64(w.samples_f32[i0 * w.channels + c])
+                v1 := f64(w.samples_f32[i1 * w.channels + c])
+                out.push(f32(v0 + (v1 - v0) * frac))
+            }
+        }
+        << DecodedAudio{sample_rate: 48000, channels: w.channels, pcm: out}
+    }
+
+    $m := mmap.open(path + "") >>>
+    if is_raw_mp3(&m, &low) {
+        da := decode_raw_mp3_mapping(&m) >>> (err) {
+            m.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        m.close() >>> (e2) { << da }
+        << da
+    }
+    if is_raw_flac(&m, &low) {
+        da := decode_raw_flac_mapping(&m) >>> (err) {
+            m.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        m.close() >>> (e2) { << da }
+        << da
+    }
+    info := detect.probe_mapping(&m, path + "") >>> (err) {
+        m.close() >>> (e2) { >> errors.new(err.msg()) }
+        >> errors.new(err.msg())
+    }
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            aidx = i
+            <-
+        }
+    }
+    if aidx < 0 {
+        m.close() >>> (e2) { >> errors.new("dsp/loudness: input has no audio stream") }
+        >> errors.new("dsp/loudness: input has no audio stream")
+    }
+    au := &info.streams[aidx]
+    $ch := au.channels
+    if ch <= 0 { ch = 2 }
+    $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>> (err) {
+        m.close() >>> (e2) { >> errors.new(err.msg()) }
+        >> errors.new(err.msg())
+    }
+
+    max_f := 8192
+    $pcm := []f32{}
+    pcm.reserve(au.samples.len * 1024 * ch)
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(max_f * ch * 4)
+        for i in 0:au.samples.len {
+            ent := au.samples[i]
+            if ent.size <= 0 { -> }
+            nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
+            if nf > 0 {
+                cnt := nf * ch
+                for k in 0:cnt { pcm.push(ffi.read_f32(tmp, k * 4)) }
+            }
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    m.close() >>> (e2) {
+        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+    }
+    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
+// Fast PTS Range-Seeking Audio Decoder: skips decoding packets outside [start_sec - 0.25 .. start_sec + dur_sec + 0.15]!
+// Eliminates O(full_file) audio decode overhead when `xum timeline` trims short clips from long source videos.
+pub fn decode_file_audio_range_f32(path string, start_sec f64, dur_sec f64) DecodedAudio {
+    $st_sec := start_sec
+    if st_sec < 0.0 { st_sec = 0.0 }
+    if st_sec <= 0.01 && dur_sec <= 0.0 {
+        << decode_file_audio_f32(path + "") >>>
+    }
+
+    low := strings.to_lower(&path)
+    if strings.has_suffix(&low, ".wav") {
+        w := wav.read_wav_file(path + "") >>>
+        if w.channels <= 0 || w.sample_rate <= 0 { >> errors.new("dsp/loudness: invalid WAV metadata") }
+        in_frames := w.samples_f32.len / w.channels
+        $want_dur := dur_sec
+        if want_dur <= 0.0 {
+            want_dur = f64(in_frames) / f64(w.sample_rate) - st_sec
+            if want_dur < 0.0 { want_dur = 0.0 }
+        }
+        out_frames := int(want_dur * 48000.0 + 0.5)
+        $out := []f32{}
+        out.reserve(out_frames * w.channels)
+        ratio := f64(w.sample_rate) / 48000.0
+        start_f := st_sec * f64(w.sample_rate)
+        for fi in 0:out_frames {
+            src_pos := start_f + f64(fi) * ratio
+            i0 := int(src_pos)
+            if i0 < 0 || i0 >= in_frames {
+                for c in 0:w.channels { out.push(f32(0.0)) }
+            } else {
+                $i1 := i0 + 1
+                if i1 >= in_frames { i1 = in_frames - 1 }
+                frac := src_pos - f64(i0)
+                for c in 0:w.channels {
+                    v0 := f64(w.samples_f32[i0 * w.channels + c])
+                    v1 := f64(w.samples_f32[i1 * w.channels + c])
+                    out.push(f32(v0 + (v1 - v0) * frac))
+                }
+            }
+        }
+        << DecodedAudio{sample_rate: 48000, channels: w.channels, pcm: out}
+    }
+
+    $m := mmap.open(path + "") >>>
+    if is_raw_mp3(&m, &low) {
+        da := decode_raw_mp3_mapping(&m) >>> (err) {
+            m.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        m.close() >>> (e2) { << da }
+        << da
+    }
+    if is_raw_flac(&m, &low) {
+        da := decode_raw_flac_mapping(&m) >>> (err) {
+            m.close() >>> (e2) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        m.close() >>> (e2) { << da }
+        << da
+    }
+    info := detect.probe_mapping(&m, path + "") >>> (err) {
+        m.close() >>> (e2) { >> errors.new(err.msg()) }
+        >> errors.new(err.msg())
+    }
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            aidx = i
+            <-
+        }
+    }
+    if aidx < 0 {
+        m.close() >>> (e2) { >> errors.new("dsp/loudness: input has no audio stream") }
+        >> errors.new("dsp/loudness: input has no audio stream")
+    }
+    au := &info.streams[aidx]
+    $ch := au.channels
+    if ch <= 0 { ch = 2 }
+    $tb_sec := au.timebase.to_f64()
+    if tb_sec <= 0.0 {
+        if au.sample_rate > 0 { tb_sec = 1.0 / f64(au.sample_rate) } else { tb_sec = 1.0 / 48000.0 }
+    }
+    base_pts := au.samples[0].pts
+    $prime_sec := st_sec - 0.25
+    if prime_sec < 0.0 { prime_sec = 0.0 }
+    $end_sec := 1e12
+    if dur_sec > 0.0 { end_sec = st_sec + dur_sec }
+    stop_pkt_sec := end_sec + 0.15
+
+    // Binary/linear seek to first packet at or before prime_sec (back up 2 packets for MDCT warmup)
+    $s_idx := 0
+    for i in 0:au.samples.len {
+        t := f64(au.samples[i].pts - base_pts) * tb_sec
+        if t >= prime_sec { s_idx = i <- }
+    }
+    if s_idx >= 2 { s_idx = s_idx - 2 } else { s_idx = 0 }
+
+    $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>> (err) {
+        m.close() >>> (e2) { >> errors.new(err.msg()) }
+        >> errors.new(err.msg())
+    }
+
+    t0_sec := f64(au.samples[s_idx].pts - base_pts) * tb_sec
+    skip_frames := int((st_sec - t0_sec) * 48000.0 + 0.5)
+    $want_frames := 1000000000
+    if dur_sec > 0.0 { want_frames = int(dur_sec * 48000.0 + 0.5) }
+    $est_cap := 96000
+    if dur_sec > 0.0 { est_cap = want_frames + 4096 }
+    $pcm := []f32{}
+    pcm.reserve(est_cap * ch)
+
+    max_f := 8192
+    $seen_frames := 0
+    $kept_frames := 0
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(max_f * ch * 4)
+        for i in s_idx:au.samples.len {
+            ent := au.samples[i]
+            pkt_t := f64(ent.pts - base_pts) * tb_sec
+            if pkt_t > stop_pkt_sec && kept_frames >= want_frames { <- }
+            if ent.size <= 0 { -> }
+            nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
+            if nf > 0 {
+                for fi in 0:nf {
+                    if seen_frames >= skip_frames && kept_frames < want_frames {
+                        foff := fi * ch
+                        for c in 0:ch { pcm.push(ffi.read_f32(tmp, (foff + c) * 4)) }
+                        kept_frames += 1
+                    }
+                    seen_frames += 1
+                }
+                if kept_frames >= want_frames { <- }
+            }
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    m.close() >>> (e2) {
+        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+    }
+    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
+pub fn analyze_file_loudness(path string) LoudnessReport {
+    t0 := now_ns()
+    da := decode_file_audio_f32(path + "") >>>
+    if da.channels <= 0 { >> errors.new("dsp/loudness: invalid channel count") }
+    $meter := new_r128_meter(da.sample_rate, da.channels)
+    n_frames := da.pcm.len / da.channels
+    if n_frames > 0 {
+        meter.feed_f32_slice(&da.pcm, n_frames)
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << meter.finalize(path + "", elapsed_ms)
+}
+
+// Compute overall RMS level in dBFS for a float32 PCM buffer using #simd.
+pub fn pcm_rms_dbfs(pcm &[]f32) f64 {
+    if pcm.len <= 0 { << -120.0 }
+    rms := simd.rms_f32(pcm, pcm.len) >>> (err) {
+        _ := err
+        << 0.0
+    }
+    if rms <= 1e-10 { << -120.0 }
+    << 20.0 * math.log10(rms)
+}
+
+// Pure-Xu RMS Silence Detector (`xum silence <input> --threshold -35 --min-sec 0.5`).
+pub fn detect_silence_file(path string, threshold_db f64, min_sec f64) SilenceReport {
+    t0 := now_ns()
+    da := decode_file_audio_f32(path + "") >>>
+    ch := da.channels
+    sr := da.sample_rate
+    if ch <= 0 || sr <= 0 { >> errors.new("dsp/loudness: invalid audio parameters") }
+    n_frames := da.pcm.len / ch
+    dur_sec := f64(n_frames) / f64(sr)
+
+    // 20ms analysis window (960 frames at 48kHz)
+    win := sr / 50
+    thresh_lin := math.pow_f64(10.0, threshold_db / 20.0)
+    thresh_sq := thresh_lin * thresh_lin
+
+    pcm_span := span.from_f32(&da.pcm)
+    $spans := []SilenceSpan{}
+    $in_sil := false
+    $sil_start := 0.0
+    $pos := 0
+    while pos < n_frames {
+        $end := pos + win
+        if end > n_frames { end = n_frames }
+        cnt := (end - pos) * ch
+        sub := pcm_span.sub(pos * ch, end * ch) >>>
+        $sq := 0.0
+        unsafe {
+            sq = f64(simd.sum_sq_f32_ptr(sub.raw_ptr(), cnt))
+        }
+        mean_sq := sq / f64(cnt)
+        t_cur := f64(pos) / f64(sr)
+        if mean_sq < thresh_sq {
+            if !in_sil {
+                in_sil = true
+                sil_start = t_cur
+            }
+        } else {
+            if in_sil {
+                d := t_cur - sil_start
+                if d >= min_sec {
+                    spans.push(SilenceSpan{start_sec: sil_start, end_sec: t_cur, duration_sec: d})
+                }
+                in_sil = false
+            }
+        }
+        pos = end
+    }
+    if in_sil {
+        d := dur_sec - sil_start
+        if d >= min_sec {
+            spans.push(SilenceSpan{start_sec: sil_start, end_sec: dur_sec, duration_sec: d})
+        }
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << SilenceReport{
+        path: path + "",
+        duration_sec: dur_sec,
+        threshold_db: threshold_db,
+        min_sec: min_sec,
+        spans: spans,
+        elapsed_ms: elapsed_ms
+    }
+}

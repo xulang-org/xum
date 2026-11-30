@@ -1,0 +1,288 @@
+@"github.com/xulang-org/xum/codec/hw"
+
+#errors
+#ffi
+#ffi/dl
+#strconv
+platform #"github.com/xulang-org/xum/core/platform"
+
+// Cross-Platform ONNX Runtime Dynamic AI Bridge FFI front-end
+// (`libxum_onnx_bridge.dylib` / `libxum_onnx_bridge.so` / `xum_onnx_bridge.dll`).
+// Dynamically loads ONNX Runtime on macOS, Linux, and Windows with zero hard-linked deps.
+// Uses #ffi process slot 12.
+
+const SLOT_XUM_ONNX = 12
+const ONNX_OFF_LIB = 0
+const ONNX_OFF_LOADED = 8
+const ONNX_OFF_SYMS = 16
+
+const OSYM_AVAILABLE = 0
+const OSYM_RUNTIME_VERSION = 1
+const OSYM_PROVIDERS_JSON = 2
+const OSYM_INSPECT_MODEL = 3
+const OSYM_SESS_CREATE = 4
+const OSYM_SESS_INFO_JSON = 5
+const OSYM_SESS_RUN_RGB24 = 6
+const OSYM_SESS_STATS_JSON = 7
+const OSYM_SESS_DESTROY = 8
+const OSYM_LAST = 8
+
+extern "C" fn c_onnx_available(fn_ptr c_ptr) int = dynamic
+extern "C" fn c_onnx_runtime_version(fn_ptr c_ptr, out_buf c_ptr, cap int) int = dynamic
+extern "C" fn c_onnx_providers_json(fn_ptr c_ptr, out_json c_ptr, cap int) int = dynamic
+extern "C" fn c_onnx_inspect_model(fn_ptr c_ptr, model_path c_ptr, out_json c_ptr, cap int) int = dynamic
+extern "C" fn c_onnx_sess_create(fn_ptr c_ptr, model_path c_ptr, provider c_ptr, err_buf c_ptr, err_cap int) c_ptr = dynamic
+extern "C" fn c_onnx_sess_info_json(fn_ptr c_ptr, sess c_ptr, out_json c_ptr, cap int) int = dynamic
+extern "C" fn c_onnx_sess_run_rgb24(fn_ptr c_ptr, sess c_ptr, in_rgb c_ptr, w int, h int,
+                                    out_rgb c_ptr, blend f32, input_scale f32,
+                                    err_buf c_ptr, err_cap int) int = dynamic
+extern "C" fn c_onnx_sess_stats_json(fn_ptr c_ptr, sess c_ptr, out_json c_ptr, cap int) int = dynamic
+extern "C" fn c_onnx_sess_destroy(fn_ptr c_ptr, sess c_ptr) = dynamic
+
+fn onnx_sym_name(i int) string {
+    if i == OSYM_AVAILABLE { << "xum_onnx_available" }
+    if i == OSYM_RUNTIME_VERSION { << "xum_onnx_runtime_version" }
+    if i == OSYM_PROVIDERS_JSON { << "xum_onnx_providers_json" }
+    if i == OSYM_INSPECT_MODEL { << "xum_onnx_inspect_model" }
+    if i == OSYM_SESS_CREATE { << "xum_onnx_session_create" }
+    if i == OSYM_SESS_INFO_JSON { << "xum_onnx_session_info_json" }
+    if i == OSYM_SESS_RUN_RGB24 { << "xum_onnx_session_run_rgb24" }
+    if i == OSYM_SESS_STATS_JSON { << "xum_onnx_session_stats_json" }
+    if i == OSYM_SESS_DESTROY { << "xum_onnx_session_destroy" }
+    << ""
+}
+
+fn onnx_sym_names() []string {
+    $names := []string{}
+    for k in 0:OSYM_LAST + 1 {
+        names.push(onnx_sym_name(k))
+    }
+    << names
+}
+
+fn onnx_state_blob() c_ptr {
+    unsafe {
+        << dl.atomic_get_or_alloc_ptr(ffi.process_ptr(SLOT_XUM_ONNX), 256)
+    }
+}
+
+fn onnx_sym(i int) c_ptr {
+    unsafe {
+        p := onnx_state_blob()
+        if ffi.is_null(p) || i < 0 || i > OSYM_LAST { << ffi.null() }
+        << ffi.read_ptr(p, ONNX_OFF_SYMS + i * 8)
+    }
+}
+
+fn onnx_ensure_loaded() bool {
+    unsafe {
+        p := onnx_state_blob()
+        if ffi.is_null(p) { << false }
+        cur := ffi.read_i64(p, ONNX_OFF_LOADED)
+        if cur == 1 { << true }
+        if cur == -1 { << false }
+
+        cands := platform.native_lib_candidates("XUM_ONNX_BRIDGE_LIB", "xum_onnx_bridge")
+        $lib := dl.open_any(&cands, true)
+        if !lib.is_valid() {
+            ffi.write_i64(p, ONNX_OFF_LOADED, -1)
+            << false
+        }
+        names := onnx_sym_names()
+        syms := lib.resolve_all(&names) >>> (err) {
+            _ := err
+            lib.close()
+            ffi.write_i64(p, ONNX_OFF_LOADED, -1)
+            << false
+        }
+        for k in 0:syms.len {
+            ffi.write_ptr(p, ONNX_OFF_SYMS + k * 8, syms[k])
+        }
+        ffi.write_ptr(p, ONNX_OFF_LIB, lib.raw())
+        ffi.write_i64(p, ONNX_OFF_LOADED, 1)
+        << true
+    }
+}
+
+pub fn onnx_bridge_loaded() bool {
+    << onnx_ensure_loaded()
+}
+
+pub fn onnx_available() bool {
+    if !onnx_ensure_loaded() { << false }
+    unsafe { << c_onnx_available(onnx_sym(OSYM_AVAILABLE)) == 1 }
+}
+
+pub fn onnx_runtime_version() string {
+    if !onnx_ensure_loaded() { << "not-installed" }
+    unsafe {
+        cap := 128
+        buf := ffi.calloc(cap)
+        if ffi.is_null(buf) { << "not-installed" }
+        $n := c_onnx_runtime_version(onnx_sym(OSYM_RUNTIME_VERSION), buf, cap)
+        $s := "not-installed"
+        if n > 0 {
+            if n > cap - 1 { n = cap - 1 }
+            s = ffi.string_n(buf, n)
+        }
+        ffi.free(buf)
+        << s
+    }
+}
+
+pub fn onnx_providers_json() string {
+    if !onnx_ensure_loaded() {
+        << "{\"bridge_loaded\":false,\"available\":false,\"version\":\"not-installed\",\"providers\":[]}"
+    }
+    unsafe {
+        cap := 8192
+        buf := ffi.calloc(cap)
+        if ffi.is_null(buf) { << "{}" }
+        $n := c_onnx_providers_json(onnx_sym(OSYM_PROVIDERS_JSON), buf, cap)
+        $s := "{}"
+        if n > 0 {
+            if n > cap - 1 { n = cap - 1 }
+            s = ffi.string_n(buf, n)
+        }
+        ffi.free(buf)
+        << s
+    }
+}
+
+pub fn onnx_inspect_model(model_path string) string {
+    if !onnx_ensure_loaded() { >> errors.new("hw/onnx: ONNX Runtime bridge library unavailable") }
+    if model_path.len == 0 { >> errors.new("hw/onnx: model_path is empty") }
+    cap := 16384
+    $rc := -1
+    $out := ""
+    unsafe {
+        mp := ffi.cstring(&model_path)
+        buf := ffi.calloc(cap)
+        if !ffi.is_null(mp) && !ffi.is_null(buf) {
+            rc = c_onnx_inspect_model(onnx_sym(OSYM_INSPECT_MODEL), mp, buf, cap)
+            if rc > 0 {
+                $n := rc
+                if n > cap - 1 { n = cap - 1 }
+                out = ffi.string_n(buf, n)
+            }
+        }
+        if !ffi.is_null(buf) { ffi.free(buf) }
+        if !ffi.is_null(mp) { ffi.free(mp) }
+    }
+    if rc <= 0 {
+        >> errors.new("hw/onnx: failed to inspect ONNX model (rc=" + strconv.itoa(rc) + ")")
+    }
+    << out
+}
+
+pub struct OnnxSession {
+    handle c_ptr
+    active bool
+}
+
+pub fn open_onnx_session(model_path string, provider string) OnnxSession {
+    if !onnx_ensure_loaded() { >> errors.new("hw/onnx: ONNX Runtime bridge library unavailable") }
+    if model_path.len == 0 { >> errors.new("hw/onnx: model_path is empty") }
+    $handle := ffi.null()
+    $err_text := ""
+    unsafe {
+        mp := ffi.cstring(&model_path)
+        prov := ffi.cstring(&provider)
+        err_buf := ffi.calloc(512)
+        $ecap := 0
+        if !ffi.is_null(err_buf) { ecap = 512 }
+        if !ffi.is_null(mp) && !ffi.is_null(prov) {
+            handle = c_onnx_sess_create(onnx_sym(OSYM_SESS_CREATE), mp, prov, err_buf, ecap)
+            if ffi.is_null(handle) && !ffi.is_null(err_buf) {
+                err_text = ffi.string_from(err_buf)
+            }
+        }
+        if !ffi.is_null(err_buf) { ffi.free(err_buf) }
+        if !ffi.is_null(prov) { ffi.free(prov) }
+        if !ffi.is_null(mp) { ffi.free(mp) }
+    }
+    if ffi.is_null(handle) {
+        if err_text.len == 0 { err_text = "failed to create ONNX session" }
+        >> errors.new("hw/onnx: " + err_text)
+    }
+    << OnnxSession{handle: handle, active: true}
+}
+
+fn onnx_sess_query_json(sess c_ptr, sym_idx int, cap int) string {
+    unsafe {
+        buf := ffi.calloc(cap)
+        if ffi.is_null(buf) { << "{}" }
+        $n := 0
+        if sym_idx == OSYM_SESS_INFO_JSON {
+            n = c_onnx_sess_info_json(onnx_sym(sym_idx), sess, buf, cap)
+        } else {
+            n = c_onnx_sess_stats_json(onnx_sym(sym_idx), sess, buf, cap)
+        }
+        $out := "{}"
+        if n > 0 {
+            if n > cap - 1 { n = cap - 1 }
+            out = ffi.string_n(buf, n)
+        }
+        ffi.free(buf)
+        << out
+    }
+}
+
+pub fn (s &OnnxSession) info_json() string {
+    if !s.active || ffi.is_null(s.handle) { << "{}" }
+    << onnx_sess_query_json(s.handle, OSYM_SESS_INFO_JSON, 16384)
+}
+
+pub fn (s &OnnxSession) run_rgb24(in_rgb &[]u8, w int, h int, out_rgb $&[]u8, blend f32, input_scale f32) int {
+    if !s.active || ffi.is_null(s.handle) { >> errors.new("hw/onnx: OnnxSession closed") }
+    if w <= 0 || h <= 0 { >> errors.new("hw/onnx: invalid RGB24 dimensions") }
+    need := w * h * 3
+    if in_rgb.len < need { >> errors.new("hw/onnx: input RGB24 buffer too small") }
+    if out_rgb.len < need {
+        out_rgb.reserve(need)
+        while out_rgb.len < need { out_rgb.push(u8(0)) }
+    }
+    $rc := -1
+    $err_text := ""
+    unsafe {
+        err_buf := ffi.calloc(512)
+        $ecap := 0
+        if !ffi.is_null(err_buf) { ecap = 512 }
+        rc = c_onnx_sess_run_rgb24(
+            onnx_sym(OSYM_SESS_RUN_RGB24),
+            s.handle,
+            ffi.bytes_ptr(in_rgb), w, h,
+            ffi.bytes_mut_ptr(out_rgb),
+            blend, input_scale,
+            err_buf, ecap
+        )
+        if rc != 0 && !ffi.is_null(err_buf) {
+            err_text = ffi.string_from(err_buf)
+        }
+        if !ffi.is_null(err_buf) { ffi.free(err_buf) }
+    }
+    if rc != 0 {
+        if err_text.len == 0 {
+            err_text = "xum_onnx_session_run_rgb24 failed (rc=" + strconv.itoa(rc) + ")"
+        }
+        >> errors.new("hw/onnx: " + err_text)
+    }
+    << 0
+}
+
+pub fn (s &OnnxSession) stats_json() string {
+    if !s.active || ffi.is_null(s.handle) { << "{}" }
+    << onnx_sess_query_json(s.handle, OSYM_SESS_STATS_JSON, 8192)
+}
+
+pub fn (s $&OnnxSession) close() {
+    if !s.active { << }
+    h := s.handle
+    s.handle = ffi.null()
+    s.active = false
+    if !ffi.is_null(h) {
+        unsafe { c_onnx_sess_destroy(onnx_sym(OSYM_SESS_DESTROY), h) }
+    }
+}
+
+fn (s $&OnnxSession) drop() { s.close() }

@@ -1,0 +1,371 @@
+@"github.com/xulang-org/xum/codec/audio"
+
+#errors
+#ffi
+#ffi/dl
+#strconv
+platform #"github.com/xulang-org/xum/core/platform"
+
+// Dynamic FFI front-end for xum_audio_bridge
+// (macOS AudioToolbox AAC + Linux/Windows FDK-AAC/MediaFoundation + cross-platform dlopen libopus).
+// Uses #ffi process slot 7.
+
+const SLOT_XUM_AUDIO = 7
+const OFF_LOADED = 0
+const OFF_SYMS = 8
+
+const SYM_OPUS_AVAIL = 0
+const SYM_ADEC_CREATE = 1
+const SYM_ADEC_DECODE = 2
+const SYM_ADEC_DESTROY = 3
+const SYM_OPUS_CREATE = 4
+const SYM_OPUS_PRESKIP = 5
+const SYM_OPUS_ENCODE = 6
+const SYM_OPUS_DESTROY = 7
+const SYM_AAC_CREATE = 8
+const SYM_AAC_ASC = 9
+const SYM_AAC_ENCODE = 10
+const SYM_AAC_DESTROY = 11
+const SYM_WHISPER_AVAIL = 12
+const SYM_WHISPER_SYSINFO = 13
+const SYM_AENC_CREATE = 14
+const SYM_AENC_FRAME_SIZE = 15
+const SYM_AENC_EXTRA = 16
+const SYM_AENC_ENCODE = 17
+const SYM_AENC_DESTROY = 18
+const SYM_LAST = 18
+
+extern "C" fn c_opus_avail(fp c_ptr) int = dynamic
+extern "C" fn c_adec_create(fp c_ptr, codec int, sr int, ch int, extra c_ptr, elen int) c_ptr = dynamic
+extern "C" fn c_adec_decode(fp c_ptr, h c_ptr, pkt c_ptr, plen int, out_f32 c_ptr, max_frames int) int = dynamic
+extern "C" fn c_adec_destroy(fp c_ptr, h c_ptr) = dynamic
+extern "C" fn c_opus_create(fp c_ptr, sr int, ch int, br int) c_ptr = dynamic
+extern "C" fn c_opus_preskip(fp c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_opus_encode(fp c_ptr, h c_ptr, pcm c_ptr, fsz int, out_pkt c_ptr, max_b int) int = dynamic
+extern "C" fn c_opus_destroy(fp c_ptr, h c_ptr) = dynamic
+extern "C" fn c_aac_create(fp c_ptr, sr int, ch int, br int) c_ptr = dynamic
+extern "C" fn c_aac_asc(fp c_ptr, h c_ptr, dst c_ptr, cap int) int = dynamic
+extern "C" fn c_aac_encode(fp c_ptr, h c_ptr, pcm c_ptr, nf int, out_pkt c_ptr, max_b int) int = dynamic
+extern "C" fn c_aac_destroy(fp c_ptr, h c_ptr) = dynamic
+extern "C" fn c_whisper_avail(fp c_ptr) int = dynamic
+extern "C" fn c_whisper_sysinfo(fp c_ptr, out_buf c_ptr, cap int) int = dynamic
+extern "C" fn c_aenc_create(fp c_ptr, codec int, sr int, ch int, br int) c_ptr = dynamic
+extern "C" fn c_aenc_frame_size(fp c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_aenc_extra(fp c_ptr, h c_ptr, dst c_ptr, cap int) int = dynamic
+extern "C" fn c_aenc_encode(fp c_ptr, h c_ptr, pcm c_ptr, nf int, out_pkt c_ptr, max_b int) int = dynamic
+extern "C" fn c_aenc_destroy(fp c_ptr, h c_ptr) = dynamic
+
+fn sym_name(i int) string {
+    if i == SYM_OPUS_AVAIL { << "xum_audio_opus_available" }
+    if i == SYM_ADEC_CREATE { << "xum_adec_create" }
+    if i == SYM_ADEC_DECODE { << "xum_adec_decode" }
+    if i == SYM_ADEC_DESTROY { << "xum_adec_destroy" }
+    if i == SYM_OPUS_CREATE { << "xum_opus_enc_create" }
+    if i == SYM_OPUS_PRESKIP { << "xum_opus_enc_preskip" }
+    if i == SYM_OPUS_ENCODE { << "xum_opus_enc_encode_f32" }
+    if i == SYM_OPUS_DESTROY { << "xum_opus_enc_destroy" }
+    if i == SYM_AAC_CREATE { << "xum_aac_enc_create" }
+    if i == SYM_AAC_ASC { << "xum_aac_enc_asc_copy" }
+    if i == SYM_AAC_ENCODE { << "xum_aac_enc_encode_f32" }
+    if i == SYM_AAC_DESTROY { << "xum_aac_enc_destroy" }
+    if i == SYM_WHISPER_AVAIL { << "xum_whisper_native_available" }
+    if i == SYM_WHISPER_SYSINFO { << "xum_whisper_system_info" }
+    if i == SYM_AENC_CREATE { << "xum_aenc_create" }
+    if i == SYM_AENC_FRAME_SIZE { << "xum_aenc_frame_size" }
+    if i == SYM_AENC_EXTRA { << "xum_aenc_extradata_copy" }
+    if i == SYM_AENC_ENCODE { << "xum_aenc_encode_f32" }
+    if i == SYM_AENC_DESTROY { << "xum_aenc_destroy" }
+    << ""
+}
+
+fn sym_names() []string {
+    $names := []string{}
+    for k in 0:SYM_LAST + 1 {
+        names.push(sym_name(k))
+    }
+    << names
+}
+
+fn audio_state_blob() c_ptr {
+    unsafe {
+        << dl.atomic_get_or_alloc_ptr(ffi.process_ptr(SLOT_XUM_AUDIO), 512)
+    }
+}
+
+fn ensure_loaded() bool {
+    unsafe {
+        st := audio_state_blob()
+        if ffi.is_null(st) { << false }
+        cur := ffi.read_i64(st, OFF_LOADED)
+        if cur == 1 { << true }
+        if cur == -1 { << false }
+
+        cands := platform.native_lib_candidates("XUM_AUDIO_LIB", "xum_audio_bridge")
+        $lib := dl.open_any(&cands, true)
+        if !lib.is_valid() {
+            ffi.write_i64(st, OFF_LOADED, -1)
+            << false
+        }
+        names := sym_names()
+        syms := lib.resolve_all(&names) >>> (err) {
+            _ := err
+            lib.close()
+            ffi.write_i64(st, OFF_LOADED, -1)
+            << false
+        }
+        for k in 0:syms.len {
+            ffi.write_ptr(st, OFF_SYMS + k * 8, syms[k])
+        }
+        ffi.write_i64(st, OFF_LOADED, 1)
+        << true
+    }
+}
+
+fn sym(i int) c_ptr {
+    unsafe {
+        st := audio_state_blob()
+        if ffi.is_null(st) { << ffi.null() }
+        << ffi.read_ptr(st, OFF_SYMS + i * 8)
+    }
+}
+
+pub fn audio_bridge_available() bool {
+    << ensure_loaded()
+}
+
+pub fn opus_available() bool {
+    if !ensure_loaded() { << false }
+    unsafe { << c_opus_avail(sym(SYM_OPUS_AVAIL)) == 1 }
+}
+
+pub fn whisper_native_available() bool {
+    if !ensure_loaded() { << false }
+    unsafe { << c_whisper_avail(sym(SYM_WHISPER_AVAIL)) == 1 }
+}
+
+pub fn whisper_system_info() string {
+    if !ensure_loaded() { << "unavailable" }
+    unsafe {
+        cap := 512
+        buf := ffi.calloc(cap)
+        if ffi.is_null(buf) { << "unavailable" }
+        $n := c_whisper_sysinfo(sym(SYM_WHISPER_SYSINFO), buf, cap)
+        $s := "unavailable"
+        if n > 0 {
+            if n > cap - 1 { n = cap - 1 }
+            s = ffi.string_n(buf, n)
+        }
+        ffi.free(buf)
+        << s
+    }
+}
+
+pub struct AudioDecoder {
+    handle c_ptr
+    active bool
+    pub channels int
+    pub out_sr int
+}
+
+pub fn open_decoder(codec int, src_sr int, channels int, extradata &[]u8) AudioDecoder {
+    if !ensure_loaded() { >> errors.new("codec/audio: " + platform.lib_filename("xum_audio_bridge") + " unavailable") }
+    $ch := channels
+    if ch <= 0 { ch = 2 }
+    $h := ffi.null()
+    unsafe {
+        h = c_adec_create(sym(SYM_ADEC_CREATE), codec, src_sr, ch, ffi.bytes_ptr(extradata), extradata.len)
+    }
+    if ffi.is_null(h) {
+        >> errors.new("codec/audio: failed to open audio decoder (codec=" + strconv.itoa(codec) + ")")
+    }
+    << AudioDecoder{handle: h, active: true, channels: ch, out_sr: 48000}
+}
+
+pub unsafe fn (d &AudioDecoder) decode_ptr(pkt c_ptr, plen int, out_f32 c_ptr, max_frames int) int {
+    if !d.active { << 0 }
+    << c_adec_decode(sym(SYM_ADEC_DECODE), d.handle, pkt, plen, out_f32, max_frames)
+}
+
+pub fn (d $&AudioDecoder) close() {
+    if !d.active { << }
+    h := d.handle
+    d.handle = ffi.null()
+    d.active = false
+    if !ffi.is_null(h) { unsafe { c_adec_destroy(sym(SYM_ADEC_DESTROY), h) } }
+}
+
+fn (d $&AudioDecoder) drop() { d.close() }
+
+pub struct OpusEncoder {
+    handle c_ptr
+    active bool
+    pub sample_rate int
+    pub channels int
+    pub preskip int
+}
+
+pub fn open_opus_encoder(sample_rate int, channels int, bitrate_bps int) OpusEncoder {
+    if !opus_available() { >> errors.new("codec/audio: dynamic libopus plugin unavailable") }
+    $sr := sample_rate
+    if sr <= 0 { sr = 48000 }
+    $ch := 2
+    if channels == 1 { ch = 1 }
+    $h := ffi.null()
+    $ps := 312
+    unsafe {
+        h = c_opus_create(sym(SYM_OPUS_CREATE), sr, ch, bitrate_bps)
+        if !ffi.is_null(h) { ps = c_opus_preskip(sym(SYM_OPUS_PRESKIP), h) }
+    }
+    if ffi.is_null(h) { >> errors.new("codec/audio: failed to create Opus encoder") }
+    << OpusEncoder{handle: h, active: true, sample_rate: sr, channels: ch, preskip: ps}
+}
+
+pub unsafe fn (e &OpusEncoder) encode_f32_ptr(pcm c_ptr, frame_size int, out_pkt c_ptr, max_bytes int) int {
+    if !e.active { << -1 }
+    << c_opus_encode(sym(SYM_OPUS_ENCODE), e.handle, pcm, frame_size, out_pkt, max_bytes)
+}
+
+pub fn (e $&OpusEncoder) close() {
+    if !e.active { << }
+    h := e.handle
+    e.handle = ffi.null()
+    e.active = false
+    if !ffi.is_null(h) { unsafe { c_opus_destroy(sym(SYM_OPUS_DESTROY), h) } }
+}
+
+fn (e $&OpusEncoder) drop() { e.close() }
+
+// Build 19-byte RFC 7845 OpusHead (for Matroska/WebM CodecPrivate and MP4 dOps conversion)
+pub fn build_opus_head(channels int, preskip int, orig_sr int) []u8 {
+    $b := []u8{}
+    b.reserve(19)
+    // "OpusHead"
+    b.push(u8(79)) b.push(u8(112)) b.push(u8(117)) b.push(u8(115))
+    b.push(u8(72)) b.push(u8(101)) b.push(u8(97))  b.push(u8(100))
+    b.push(u8(1)) // version
+    b.push(u8(channels & 255))
+    b.push(u8(preskip & 255))
+    b.push(u8((preskip >> 8) & 255))
+    b.push(u8(orig_sr & 255))
+    b.push(u8((orig_sr >> 8) & 255))
+    b.push(u8((orig_sr >> 16) & 255))
+    b.push(u8((orig_sr >> 24) & 255))
+    b.push(u8(0)) b.push(u8(0)) // output gain = 0
+    b.push(u8(0)) // channel mapping family 0 (mono/stereo)
+    << b
+}
+
+pub struct AacEncoder {
+    handle c_ptr
+    active bool
+    pub sample_rate int
+    pub channels int
+    pub asc []u8
+}
+
+pub fn open_aac_encoder(sample_rate int, channels int, bitrate_bps int) AacEncoder {
+    if !ensure_loaded() { >> errors.new("codec/audio: " + platform.lib_filename("xum_audio_bridge") + " unavailable") }
+    $sr := sample_rate
+    if sr <= 0 { sr = 48000 }
+    $ch := 2
+    if channels == 1 { ch = 1 }
+    $h := ffi.null()
+    $asc := []u8{}
+    unsafe {
+        h = c_aac_create(sym(SYM_AAC_CREATE), sr, ch, bitrate_bps)
+        if !ffi.is_null(h) {
+            buf := ffi.malloc(32)
+            n := c_aac_asc(sym(SYM_AAC_ASC), h, buf, 32)
+            if n > 0 {
+                for i in 0:n { asc.push(ffi.read_u8(buf, i)) }
+            }
+            ffi.free(buf)
+        }
+    }
+    if ffi.is_null(h) { >> errors.new("codec/audio: failed to create AudioToolbox AAC-LC encoder") }
+    << AacEncoder{handle: h, active: true, sample_rate: sr, channels: ch, asc: asc}
+}
+
+pub unsafe fn (e &AacEncoder) encode_f32_ptr(pcm c_ptr, n_frames int, out_pkt c_ptr, max_bytes int) int {
+    if !e.active { << -1 }
+    << c_aac_encode(sym(SYM_AAC_ENCODE), e.handle, pcm, n_frames, out_pkt, max_bytes)
+}
+
+pub fn (e $&AacEncoder) close() {
+    if !e.active { << }
+    h := e.handle
+    e.handle = ffi.null()
+    e.active = false
+    if !ffi.is_null(h) { unsafe { c_aac_destroy(sym(SYM_AAC_DESTROY), h) } }
+}
+
+fn (e $&AacEncoder) drop() { e.close() }
+
+pub struct GenericAudioEncoder {
+    handle c_ptr
+    active bool
+    pub codec int
+    pub sample_rate int
+    pub channels int
+    pub frame_size int
+    pub extradata []u8
+}
+
+pub fn open_generic_encoder(codec int, sample_rate int, channels int, bitrate_bps int) GenericAudioEncoder {
+    if !ensure_loaded() { >> errors.new("codec/audio: " + platform.lib_filename("xum_audio_bridge") + " unavailable") }
+    $sr := sample_rate
+    if sr <= 0 { sr = 48000 }
+    $ch := channels
+    if ch <= 0 || ch > 8 { ch = 2 }
+    $h := ffi.null()
+    $fs := 1024
+    $ed := []u8{}
+    unsafe {
+        h = c_aenc_create(sym(SYM_AENC_CREATE), codec, sr, ch, bitrate_bps)
+        if !ffi.is_null(h) {
+            fsv := c_aenc_frame_size(sym(SYM_AENC_FRAME_SIZE), h)
+            if fsv > 0 { fs = fsv }
+            el := c_aenc_extra(sym(SYM_AENC_EXTRA), h, ffi.null(), 0)
+            if el > 0 {
+                buf := ffi.malloc(el)
+                n := c_aenc_extra(sym(SYM_AENC_EXTRA), h, buf, el)
+                if n > 0 {
+                    for i in 0:n { ed.push(ffi.read_u8(buf, i)) }
+                }
+                ffi.free(buf)
+            }
+        }
+    }
+    if ffi.is_null(h) {
+        >> errors.new("codec/audio: failed to open generic audio encoder (codec=" + strconv.itoa(codec) + ")")
+    }
+    << GenericAudioEncoder{
+        handle: h,
+        active: true,
+        codec: codec,
+        sample_rate: sr,
+        channels: ch,
+        frame_size: fs,
+        extradata: ed
+    }
+}
+
+pub unsafe fn (e &GenericAudioEncoder) encode_f32_ptr(pcm c_ptr, n_frames int, out_pkt c_ptr, max_bytes int) int {
+    if !e.active { << -1 }
+    << c_aenc_encode(sym(SYM_AENC_ENCODE), e.handle, pcm, n_frames, out_pkt, max_bytes)
+}
+
+pub unsafe fn (e &GenericAudioEncoder) flush_pkt_ptr(out_pkt c_ptr, max_bytes int) int {
+    if !e.active { << -1 }
+    << c_aenc_encode(sym(SYM_AENC_ENCODE), e.handle, ffi.null(), 0, out_pkt, max_bytes)
+}
+
+pub fn (e $&GenericAudioEncoder) close() {
+    if !e.active { << }
+    h := e.handle
+    e.handle = ffi.null()
+    e.active = false
+    if !ffi.is_null(h) { unsafe { c_aenc_destroy(sym(SYM_AENC_DESTROY), h) } }
+}
+
+fn (e $&GenericAudioEncoder) drop() { e.close() }

@@ -1,0 +1,1169 @@
+@"github.com/xulang-org/xum/cli/cmd_format"
+
+#flag
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+concat #"github.com/xulang-org/xum/format/concat"
+trim #"github.com/xulang-org/xum/format/trim"
+gif #"github.com/xulang-org/xum/format/gif"
+speed #"github.com/xulang-org/xum/format/speed"
+tag #"github.com/xulang-org/xum/format/tag"
+subtitle #"github.com/xulang-org/xum/format/subtitle"
+split #"github.com/xulang-org/xum/format/split"
+fix #"github.com/xulang-org/xum/format/fix"
+loop #"github.com/xulang-org/xum/format/loop"
+mux #"github.com/xulang-org/xum/format/mux"
+chapterize #"github.com/xulang-org/xum/format/chapterize"
+tracks #"github.com/xulang-org/xum/format/tracks"
+ir #"github.com/xulang-org/xum/graph/ir"
+dsl #"github.com/xulang-org/xum/graph/dsl"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+lut #"github.com/xulang-org/xum/gpu_filter/lut"
+visual #"github.com/xulang-org/xum/preview/visual"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+chelp #"github.com/xulang-org/xum/cli/help"
+
+pub fn cmd_remux(args &[]string) int {
+    $fs := flag.new_set("remux")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("no-video", false, "drop video streams")
+    fs.define_bool("no-audio", false, "drop audio streams")
+    fs.define_bool("no-sub", false, "drop subtitle streams")
+    fs.define_string("format", "", "target container format (mp4|mkv|webm|ts)")
+    fs.define_int("track", 0, "specific track ID")
+    fs.define_string("start", "", "start time")
+    fs.define_string("duration", "", "duration")
+    prc := cfmt.parse_cli_flags($&fs, args, "remux")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := detect.RemuxOptions{
+        input_path: "",
+        output_path: "",
+        output_format: fs.get_string("format"),
+        no_video: fs.get_bool("no-video"),
+        no_audio: fs.get_bool("no-audio"),
+        no_sub: fs.get_bool("no-sub"),
+        track_id: fs.get_int("track"),
+        start_ms: 0,
+        duration_ms: 0
+    }
+    if fs.is_set("start") {
+        sv := fs.get_string("start")
+        opts.start_ms = cfmt.parse_time_ms(&sv)
+    }
+    if fs.is_set("duration") {
+        dv := fs.get_string("duration")
+        opts.duration_ms = cfmt.parse_time_ms(&dv)
+    }
+    rest := fs.args()
+    if rest.len >= 1 { opts.input_path = rest[0] + "" }
+    if rest.len >= 2 { opts.output_path = rest[1] + "" }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum remux: requires <input> and <output>")
+        chelp.print_usage(cfmt.XUM_VERSION)
+        << 2
+    }
+    t0 := now_ns()
+    rep := detect.remux_file(&opts) >>> (err) {
+        eprintln("xum remux: " + err.msg())
+        << 1
+    }
+    elapsed_ns := now_ns() - t0
+    elapsed_ms := f64(elapsed_ns) / 1000000.0
+    $mb_s := 0.0
+    if elapsed_ns > 0 {
+        mb_s = (f64(rep.output_bytes) / 1048576.0) / (f64(elapsed_ns) / 1000000000.0)
+    }
+    if as_json {
+        println("{\"input_format\":" + cfmt.json_escape(&rep.input_format) +
+            ",\"output_format\":" + cfmt.json_escape(&rep.output_format) +
+            ",\"input_bytes\":" + strconv.itoa(rep.input_bytes) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"streams_copied\":" + strconv.itoa(rep.streams_copied) +
+            ",\"samples_copied\":" + strconv.itoa(rep.samples_copied) +
+            ",\"faststart\":" + cfmt.bool_str(rep.faststart) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(elapsed_ms) +
+            ",\"throughput_mib_s\":" + cfmt.format_f2(mb_s) + "}")
+    } else {
+        $fs_note := ""
+        if rep.faststart { fs_note = " [faststart]" }
+        println("xum remux: " + rep.input_format + " -> " + rep.output_format + fs_note +
+            "  |  streams=" + strconv.itoa(rep.streams_copied) +
+            "  samples=" + strconv.itoa(rep.samples_copied) +
+            "  out=" + cfmt.format_bytes(rep.output_bytes) +
+            "  (" + cfmt.format_f2(elapsed_ms) + " ms, " + cfmt.format_f2(mb_s) + " MiB/s)")
+    }
+    << 0
+}
+
+
+
+fn parse_ladder_str(raw &string, vcodec string) []scheduler.AbrRenditionSpec {
+    $out := []scheduler.AbrRenditionSpec{}
+    items := strings.split(raw, ",")
+    for i in 0:items.len {
+        it := items[i] + ""
+        t := strings.trim_space(&it)
+        if t.len == 0 { -> }
+        parts := strings.split(&t, ":")
+        $tmp := ir.default_spec()
+        dsl.parse_resize_into(&parts[0], $&tmp) >>>
+        $br := 0
+        if parts.len >= 2 { br = dsl.parse_bitrate_kbps(&parts[1]) }
+        out.push(scheduler.AbrRenditionSpec{
+            width: tmp.dst_width,
+            height: tmp.dst_height,
+            bitrate_kbps: br,
+            vcodec: vcodec + ""
+        })
+    }
+    << out
+}
+
+
+
+pub fn cmd_package(args &[]string) int {
+    $input_p := ""
+    $out_dir := ""
+    $ladder_raw := "1080p:5M,720p:2.5M,480p:1M"
+    $vcodec := "hevc"
+    $seg_sec := 2.0
+    $hdr_mode := ir.HDR_SDR
+    $tm := ir.TONEMAP_BT2390
+    $sf := ir.SCALE_BICUBIC
+    $copy_audio := true
+    $write_dash := true
+    $as_json := false
+
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--no-audio" { copy_audio = false }
+        else if a == "--dash" { write_dash = true }
+        else if a == "--no-dash" { write_dash = false }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 out_dir = args[i] + "" }
+        else if a == "--ladder" && i + 1 < args.len { i += 1 ladder_raw = args[i] + "" }
+        else if a == "--vcodec" && i + 1 < args.len { i += 1 vcodec = strings.to_lower(&args[i]) }
+        else if a == "--seg-sec" && i + 1 < args.len { i += 1 seg_sec = cfmt.parse_f64(&args[i]) }
+        else if a == "--hdr" && i + 1 < args.len {
+            i += 1
+            hm := strings.to_lower(&args[i])
+            if hm == "preserve" { hdr_mode = ir.HDR_PRESERVE }
+            else if hm == "auto" { hdr_mode = ir.HDR_AUTO }
+            else { hdr_mode = ir.HDR_SDR }
+        } else if a == "--tonemap" && i + 1 < args.len {
+            i += 1
+            ts := strings.to_lower(&args[i])
+            if ts == "aces" { tm = ir.TONEMAP_ACES }
+            else if ts == "hable" { tm = ir.TONEMAP_HABLE }
+            else if ts == "reinhard" { tm = ir.TONEMAP_REINHARD }
+            else { tm = ir.TONEMAP_BT2390 }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum package: unknown flag " + a)
+            << 2
+        } else if input_p.len == 0 {
+            input_p = a + ""
+        } else if out_dir.len == 0 {
+            out_dir = a + ""
+        }
+        i += 1
+    }
+    if input_p.len == 0 || out_dir.len == 0 {
+        eprintln("xum package: requires <input> and -o <out_dir>")
+        << 2
+    }
+    rends := parse_ladder_str(&ladder_raw, vcodec + "") >>> (err) {
+        eprintln("xum package: " + err.msg())
+        << 2
+    }
+    pspec := scheduler.AbrPackageSpec{
+        input_path: input_p,
+        output_dir: out_dir,
+        renditions: rends,
+        seg_sec: seg_sec,
+        hdr_mode: hdr_mode,
+        tonemap_method: tm,
+        scale_filter: sf,
+        copy_audio: copy_audio,
+        write_dash: write_dash
+    }
+    rep := scheduler.run_abr_package(&pspec) >>> (err) {
+        eprintln("xum package: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output_dir\":" + cfmt.json_escape(&rep.output_dir) +
+            ",\"master_playlist\":" + cfmt.json_escape(&rep.master_playlist) +
+            ",\"dash_manifest\":" + cfmt.json_escape(&rep.dash_manifest) +
+            ",\"renditions\":" + strconv.itoa(rep.renditions) +
+            ",\"segments_per_rendition\":" + strconv.itoa(rep.segments_per_rendition) +
+            ",\"frames_decoded\":" + strconv.itoa(rep.frames_decoded) +
+            ",\"frames_filtered\":" + strconv.itoa(rep.frames_filtered) +
+            ",\"has_audio\":" + cfmt.bool_str(rep.has_audio) +
+            ",\"total_bytes\":" + strconv.itoa(rep.total_bytes) +
+            ",\"gpu_ms\":" + cfmt.format_f2(rep.gpu_ms) +
+            ",\"total_ms\":" + cfmt.format_f2(rep.total_ms) +
+            ",\"fps\":" + cfmt.format_f2(rep.fps) + "}")
+    } else {
+        println("xum package: 1-Decode -> " + strconv.itoa(rep.renditions) + " ABR CMAF/HLS Renditions -> " + rep.master_playlist)
+        println("  Speed  : " + strconv.itoa(rep.frames_filtered) + " src frames in " + cfmt.format_f2(rep.total_ms) +
+            " ms (" + cfmt.format_f2(rep.fps) + " src fps, GPU=" + cfmt.format_f2(rep.gpu_ms) + " ms)")
+        println("  Output : " + strconv.itoa(rep.segments_per_rendition) + " segments/rendition  |  audio=" +
+            cfmt.bool_str(rep.has_audio) + "  |  total=" + cfmt.format_bytes(rep.total_bytes))
+    }
+    << 0
+}
+
+
+
+pub fn cmd_concat(args &[]string) int {
+    $fs := flag.new_set("concat")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_string_alias("output", "o", "", "output file path")
+    prc := cfmt.parse_cli_flags($&fs, args, "concat")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    out_p := fs.get_string("output")
+    inputs := fs.args()
+    if inputs.len < 2 || out_p.len == 0 {
+        eprintln("xum concat: requires at least 2 <input> files and -o <output.mp4>")
+        << 2
+    }
+    rep := concat.concat_files(&inputs, out_p + "") >>> (err) {
+        eprintln("xum concat: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"inputs\":" + strconv.itoa(rep.inputs) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"streams_copied\":" + strconv.itoa(rep.streams_copied) +
+            ",\"total_samples\":" + strconv.itoa(rep.total_samples) +
+            ",\"total_duration_ms\":" + strconv.itoa(rep.total_duration_ms) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum concat: " + strconv.itoa(rep.inputs) + " clips -> " + rep.output_path +
+            " [faststart, zero-copy]  |  streams=" + strconv.itoa(rep.streams_copied) +
+            "  samples=" + strconv.itoa(rep.total_samples) + "  dur=" + rational.format_ms(rep.total_duration_ms) +
+            "  out=" + cfmt.format_bytes(rep.output_bytes) + " (" + cfmt.format_f2(rep.elapsed_ms) + " ms)")
+    }
+    << 0
+}
+
+
+
+pub fn cmd_trim(args &[]string) int {
+    $fs := flag.new_set("trim")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("remove-silence", false, "auto jumpcut silent segments")
+    fs.define_bool_alias("accurate", "reencode", false, "frame-accurate re-encode")
+    fs.define_string_alias("output", "o", "", "output file path")
+    fs.define_float64_alias("threshold", "t", -35.0, "silence threshold dBFS")
+    fs.define_float64("min-sec", 0.50, "minimum silence sec")
+    fs.define_float64("pad", 0.10, "speech padding sec")
+    fs.define_float64("start", 0.0, "trim start sec")
+    fs.define_float64("end", 0.0, "trim end sec")
+    fs.define_string("acodec", "aac", "audio codec")
+    fs.define_string("vcodec", "", "video codec")
+    prc := cfmt.parse_cli_flags($&fs, args, "trim")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := trim.default_trim_options()
+    if fs.is_set("remove-silence") { opts.remove_silence = fs.get_bool("remove-silence") }
+    if fs.is_set("accurate") { opts.accurate = fs.get_bool("accurate") }
+    if fs.is_set("output") { opts.output_path = fs.get_string("output") }
+    if fs.is_set("threshold") { opts.threshold_db = fs.get_float64("threshold") }
+    if fs.is_set("min-sec") { opts.min_silence_sec = fs.get_float64("min-sec") }
+    if fs.is_set("pad") { opts.pad_sec = fs.get_float64("pad") }
+    if fs.is_set("start") { opts.start_sec = fs.get_float64("start") }
+    if fs.is_set("end") { opts.end_sec = fs.get_float64("end") }
+    if fs.is_set("acodec") {
+        ac := fs.get_string("acodec")
+        opts.acodec = strings.to_lower(&ac)
+    }
+    if fs.is_set("vcodec") {
+        vc := fs.get_string("vcodec")
+        opts.vcodec = strings.to_lower(&vc)
+    }
+    rest := fs.args()
+    if rest.len >= 1 { opts.input_path = rest[0] + "" }
+    if opts.output_path.len == 0 && rest.len >= 2 { opts.output_path = rest[1] + "" }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum trim: requires <input> and -o <output.mp4>")
+        << 2
+    }
+    rep := trim.run_trim(&opts) >>> (err) {
+        eprintln("xum trim: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"mode\":" + cfmt.json_escape(&rep.mode) +
+            ",\"input_duration_sec\":" + cfmt.format_f2(rep.input_duration_sec) +
+            ",\"kept_duration_sec\":" + cfmt.format_f2(rep.kept_duration_sec) +
+            ",\"removed_duration_sec\":" + cfmt.format_f2(rep.removed_duration_sec) +
+            ",\"saved_pct\":" + cfmt.format_f2(rep.saved_pct) +
+            ",\"kept_segments\":" + strconv.itoa(rep.kept_segments) +
+            ",\"silent_spans_removed\":" + strconv.itoa(rep.silent_spans_removed) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum trim [" + rep.mode + "]: " + cfmt.format_f2(rep.input_duration_sec) + "s -> " +
+            cfmt.format_f2(rep.kept_duration_sec) + "s  (removed " + cfmt.format_f2(rep.removed_duration_sec) +
+            "s / " + cfmt.format_f2(rep.saved_pct) + "%, " + strconv.itoa(rep.kept_segments) + " segments, " +
+            cfmt.format_bytes(rep.output_bytes) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_gif(args &[]string) int {
+    $fs := flag.new_set("gif")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("no-dither", false, "disable Bayer ordered dithering")
+    fs.define_string_alias("output", "o", "", "output GIF path")
+    fs.define_int_alias("width", "w", 480, "output GIF width")
+    fs.define_float64("fps", 12.0, "output frame rate")
+    fs.define_float64("start", 0.0, "start sec")
+    fs.define_float64_alias("duration", "t", 0.0, "duration sec")
+    prc := cfmt.parse_cli_flags($&fs, args, "gif")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := gif.default_gif_options()
+    if fs.get_bool("no-dither") { opts.dither = false }
+    if fs.is_set("output") { opts.output_path = fs.get_string("output") }
+    if fs.is_set("width") { opts.width = fs.get_int("width") }
+    if fs.is_set("fps") { opts.fps = fs.get_float64("fps") }
+    if fs.is_set("start") { opts.start_sec = fs.get_float64("start") }
+    if fs.is_set("duration") { opts.duration_sec = fs.get_float64("duration") }
+    rest := fs.args()
+    if rest.len >= 1 { opts.input_path = rest[0] + "" }
+    if opts.output_path.len == 0 && rest.len >= 2 { opts.output_path = rest[1] + "" }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum gif: requires <input> and -o <output.gif>")
+        << 2
+    }
+    rep := gif.encode_video_to_gif(&opts) >>> (err) {
+        eprintln("xum gif: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) +
+            ",\"frames\":" + strconv.itoa(rep.frames) +
+            ",\"fps\":" + cfmt.format_f2(rep.fps) +
+            ",\"palette_colors\":" + strconv.itoa(rep.palette_colors) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum gif: " + strconv.itoa(rep.width) + "x" + strconv.itoa(rep.height) + " (" +
+            strconv.itoa(rep.frames) + " frames @ " + cfmt.format_f2(rep.fps) + " fps, " +
+            strconv.itoa(rep.palette_colors) + " Median-Cut colors, " + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_speed(args &[]string) int {
+    $fs := flag.new_set("speed")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("no-keep-pitch", false, "disable pitch preservation")
+    fs.define_bool("keep-pitch", true, "enable WSOLA pitch preservation")
+    fs.define_string_alias("output", "o", "", "output file path")
+    fs.define_float64_alias("rate", "r", 2.0, "speed multiplier (0.25..4.0)")
+    fs.alias("speed", "rate")
+    fs.define_string("acodec", "aac", "audio codec")
+    fs.define_string("abitrate", "", "audio bitrate")
+    prc := cfmt.parse_cli_flags($&fs, args, "speed")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := speed.default_speed_options()
+    if fs.is_set("no-keep-pitch") { opts.keep_pitch = false }
+    if fs.is_set("keep-pitch") { opts.keep_pitch = fs.get_bool("keep-pitch") }
+    if fs.is_set("output") { opts.output_path = fs.get_string("output") }
+    if fs.is_set("rate") { opts.rate = fs.get_float64("rate") }
+    if fs.is_set("acodec") {
+        ac := fs.get_string("acodec")
+        opts.acodec = strings.to_lower(&ac)
+    }
+    if fs.is_set("abitrate") {
+        ab := fs.get_string("abitrate")
+        opts.abitrate_kbps = dsl.parse_bitrate_kbps(&ab)
+    }
+    rest := fs.args()
+    if rest.len >= 1 { opts.input_path = rest[0] + "" }
+    if opts.output_path.len == 0 && rest.len >= 2 { opts.output_path = rest[1] + "" }
+    rep := speed.run_speed(&opts) >>> (err) {
+        eprintln("xum speed: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"rate\":" + cfmt.format_f2(rep.rate) +
+            ",\"keep_pitch\":" + cfmt.bool_str(rep.keep_pitch) +
+            ",\"video_zero_copy\":" + cfmt.bool_str(rep.video_zero_copy) +
+            ",\"audio_codec\":" + cfmt.json_escape(&rep.audio_codec) +
+            ",\"input_duration_sec\":" + cfmt.format_f2(rep.input_duration_sec) +
+            ",\"output_duration_sec\":" + cfmt.format_f2(rep.output_duration_sec) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        $pm := "WSOLA pitch-preserved"
+        if !rep.keep_pitch { pm = "resampled" }
+        println("xum speed [" + cfmt.format_f2(rep.rate) + "x, " + pm + "]: " +
+            cfmt.format_f2(rep.input_duration_sec) + "s -> " + cfmt.format_f2(rep.output_duration_sec) + "s  |  " +
+            "video_zero_copy=" + cfmt.bool_str(rep.video_zero_copy) + "  audio=" + rep.audio_codec +
+            "  (" + cfmt.format_bytes(rep.output_bytes) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)  ->  " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_tag(args &[]string) int {
+    $opts := tag.default_tag_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--clear-tags" { opts.clear_tags = true }
+        else if a == "--auto-chapters" { opts.auto_chapters = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--title" && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "title", value: args[i] + ""}) }
+        else if a == "--artist" && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "artist", value: args[i] + ""}) }
+        else if a == "--album" && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "album", value: args[i] + ""}) }
+        else if (a == "--date" || a == "--year") && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "date", value: args[i] + ""}) }
+        else if a == "--comment" && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "comment", value: args[i] + ""}) }
+        else if a == "--encoder" && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "encoder", value: args[i] + ""}) }
+        else if a == "--genre" && i + 1 < args.len { i += 1 opts.tags.push(media.TagEntry{key: "genre", value: args[i] + ""}) }
+        else if a == "--cover" && i + 1 < args.len { i += 1 opts.cover_path = args[i] + "" }
+        else if a == "--chapters" && i + 1 < args.len {
+            i += 1
+            chs := tag.parse_chapters_spec(&args[i])
+            for k in 0:chs.len { opts.chapters.push(media.ChapterEntry{start_ms: chs[k].start_ms, title: chs[k].title + ""}) }
+        } else if a == "--scene-threshold" && i + 1 < args.len { i += 1 opts.scene_threshold = cfmt.parse_f64(&args[i]) }
+        else if a == "--scene-min-sec" && i + 1 < args.len { i += 1 opts.scene_min_sec = cfmt.parse_f64(&args[i]) }
+        else if (a == "--sub" || a == "--subtitle") && i + 1 < args.len { i += 1 opts.sub_path = args[i] + "" }
+        else if a == "--sub-lang" && i + 1 < args.len { i += 1 opts.sub_lang = strings.to_lower(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum tag: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := tag.run_tag(&opts) >>> (err) {
+        eprintln("xum tag: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"tags\":" + strconv.itoa(rep.tag_count) +
+            ",\"chapters\":" + strconv.itoa(rep.chapter_count) +
+            ",\"has_cover\":" + cfmt.bool_str(rep.has_cover) +
+            ",\"cover_format\":" + cfmt.json_escape(&rep.cover_format) +
+            ",\"cover_bytes\":" + strconv.itoa(rep.cover_bytes) +
+            ",\"has_soft_sub\":" + cfmt.bool_str(rep.has_soft_sub) +
+            ",\"sub_cues\":" + strconv.itoa(rep.sub_cues) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum tag [zero-copy]: tags=" + strconv.itoa(rep.tag_count) +
+            "  chapters=" + strconv.itoa(rep.chapter_count) +
+            "  cover=" + cfmt.bool_str(rep.has_cover) +
+            "  tx3g_cues=" + strconv.itoa(rep.sub_cues) +
+            "  (" + cfmt.format_bytes(rep.output_bytes) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)  ->  " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_extract(args &[]string) int {
+    $opts := tag.default_extract_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--what" && i + 1 < args.len { i += 1 opts.what = strings.to_lower(&args[i]) }
+        else if a == "--acodec" && i + 1 < args.len { i += 1 opts.acodec = strings.to_lower(&args[i]) }
+        else if a == "--abitrate" && i + 1 < args.len { i += 1 opts.abitrate_kbps = dsl.parse_bitrate_kbps(&args[i]) }
+        else if a == "--loudnorm" && i + 1 < args.len { i += 1 opts.loudnorm_lufs = cfmt.parse_f64(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum extract: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := tag.run_extract(&opts) >>> (err) {
+        eprintln("xum extract: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"what\":" + cfmt.json_escape(&rep.what) +
+            ",\"detail\":" + cfmt.json_escape(&rep.detail) +
+            ",\"items\":" + strconv.itoa(rep.items_count) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum extract [" + rep.what + "/" + rep.detail + "]: items=" + strconv.itoa(rep.items_count) +
+            "  (" + cfmt.format_bytes(rep.output_bytes) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)  ->  " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_frames(args &[]string) int {
+    $opts := visual.default_frames_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--keyframes" || a == "-k" { opts.keyframes_only = true }
+        else if (a == "-o" || a == "--output" || a == "--out-dir") && i + 1 < args.len { i += 1 opts.out_dir = args[i] + "" }
+        else if a == "--fps" && i + 1 < args.len { i += 1 opts.fps = cfmt.parse_f64(&args[i]) }
+        else if (a == "--width" || a == "-w") && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.width = strconv.atoi(v) >>> (err) {
+                eprintln("xum frames: invalid --width")
+                << 2
+            }
+        } else if a == "--max-frames" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.max_frames = strconv.atoi(v) >>> (err) {
+                eprintln("xum frames: invalid --max-frames")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum frames: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.out_dir.len == 0 {
+            opts.out_dir = a + ""
+        }
+        i += 1
+    }
+    rep := visual.export_frames(&opts) >>> (err) {
+        eprintln("xum frames: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"out_dir\":" + cfmt.json_escape(&rep.out_dir) +
+            ",\"mode\":" + cfmt.json_escape(&rep.mode) +
+            ",\"width\":" + strconv.itoa(rep.width) +
+            ",\"height\":" + strconv.itoa(rep.height) +
+            ",\"frames_exported\":" + strconv.itoa(rep.frames_exported) +
+            ",\"total_bytes\":" + strconv.itoa(rep.total_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum frames [" + rep.mode + "]: " + strconv.itoa(rep.frames_exported) + " PNGs (" +
+            strconv.itoa(rep.width) + "x" + strconv.itoa(rep.height) + ", " + cfmt.format_bytes(rep.total_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)  ->  " + rep.out_dir)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_sub(args &[]string) int {
+    $opts := subtitle.default_sub_tool_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--clamp-overlap" { opts.clamp_overlap = true }
+        else if a == "--stats" { opts.stats_only = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if (a == "--format" || a == "-f") && i + 1 < args.len { i += 1 opts.format = strings.to_lower(&args[i]) }
+        else if a == "--shift" && i + 1 < args.len { i += 1 opts.shift_sec = cfmt.parse_f64(&args[i]) }
+        else if a == "--scale" && i + 1 < args.len { i += 1 opts.scale = cfmt.parse_f64(&args[i]) }
+        else if a == "--merge-gap" && i + 1 < args.len { i += 1 opts.merge_gap_sec = cfmt.parse_f64(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum sub: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := subtitle.run_sub_tool(&opts) >>> (err) {
+        eprintln("xum sub: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"in_format\":" + cfmt.json_escape(&rep.in_format) +
+            ",\"out_format\":" + cfmt.json_escape(&rep.out_format) +
+            ",\"cues\":" + strconv.itoa(rep.cue_count) +
+            ",\"duration_sec\":" + cfmt.format_f2(rep.duration_sec) +
+            ",\"overlaps_found\":" + strconv.itoa(rep.overlaps_found) +
+            ",\"overlaps_fixed\":" + strconv.itoa(rep.overlaps_fixed) +
+            ",\"avg_cps\":" + cfmt.format_f2(rep.avg_cps) +
+            ",\"max_cps\":" + cfmt.format_f2(rep.max_cps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum sub [" + rep.in_format + " -> " + rep.out_format + "]: " + strconv.itoa(rep.cue_count) +
+            " cues, dur=" + cfmt.format_f2(rep.duration_sec) + "s, overlaps=" + strconv.itoa(rep.overlaps_found) +
+            " (fixed=" + strconv.itoa(rep.overlaps_fixed) + "), CPS avg/max=" + cfmt.format_f2(rep.avg_cps) +
+            "/" + cfmt.format_f2(rep.max_cps) + "  (" + cfmt.format_bytes(rep.output_bytes) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)")
+    }
+    << 0
+}
+
+
+
+pub fn cmd_lutgen(args &[]string) int {
+    $opts := lut.default_lutgen_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--style" && i + 1 < args.len { i += 1 opts.style = strings.to_lower(&args[i]) }
+        else if a == "--title" && i + 1 < args.len { i += 1 opts.title = args[i] + "" }
+        else if a == "--exposure" && i + 1 < args.len { i += 1 opts.exposure = cfmt.parse_f64(&args[i]) }
+        else if a == "--contrast" && i + 1 < args.len { i += 1 opts.contrast = cfmt.parse_f64(&args[i]) }
+        else if a == "--saturation" && i + 1 < args.len { i += 1 opts.saturation = cfmt.parse_f64(&args[i]) }
+        else if a == "--gamma" && i + 1 < args.len { i += 1 opts.gamma = cfmt.parse_f64(&args[i]) }
+        else if a == "--temp" && i + 1 < args.len { i += 1 opts.wb_temp = cfmt.parse_f64(&args[i]) }
+        else if a == "--tint" && i + 1 < args.len { i += 1 opts.wb_tint = cfmt.parse_f64(&args[i]) }
+        else if a == "--lift" && i + 1 < args.len { i += 1 opts.lift = cfmt.parse_f64(&args[i]) }
+        else if a == "--strength" && i + 1 < args.len { i += 1 opts.strength = cfmt.parse_f64(&args[i]) }
+        else if a == "--size" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.size = strconv.atoi(v) >>> (err) {
+                eprintln("xum lutgen: invalid --size")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum lutgen: unknown flag " + a)
+            << 2
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := lut.run_lutgen(&opts) >>> (err) {
+        eprintln("xum lutgen: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"style\":" + cfmt.json_escape(&rep.style) +
+            ",\"size\":" + strconv.itoa(rep.size) +
+            ",\"entries\":" + strconv.itoa(rep.entries) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum lutgen [" + rep.style + ", " + strconv.itoa(rep.size) + "^3 = " +
+            strconv.itoa(rep.entries) + " entries]: " + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms -> " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_split(args &[]string) int {
+    $fs := flag.new_set("split")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("by-scenes", false, "split by detected scenes")
+    fs.define_bool("by-chapters", false, "split by embedded chapters")
+    fs.define_string_alias("output", "o", "", "output directory")
+    fs.alias("out-dir", "output")
+    fs.define_string("prefix", "part", "output file prefix")
+    fs.define_float64("every", 10.0, "chunk duration sec")
+    fs.define_float64("threshold", 0.28, "scene cut threshold")
+    fs.define_float64("min-sec", 0.5, "minimum scene length sec")
+    prc := cfmt.parse_cli_flags($&fs, args, "split")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := split.default_split_options()
+    if fs.get_bool("by-scenes") { opts.mode = "scenes" }
+    if fs.get_bool("by-chapters") { opts.mode = "chapters" }
+    if fs.is_set("output") { opts.out_dir = fs.get_string("output") }
+    if fs.is_set("prefix") { opts.prefix = fs.get_string("prefix") }
+    if fs.is_set("every") {
+        opts.mode = "every"
+        opts.every_sec = fs.get_float64("every")
+    }
+    if fs.is_set("threshold") { opts.scene_threshold = fs.get_float64("threshold") }
+    if fs.is_set("min-sec") { opts.scene_min_sec = fs.get_float64("min-sec") }
+    rest := fs.args()
+    if rest.len >= 1 { opts.input_path = rest[0] + "" }
+    if opts.out_dir.len == 0 && rest.len >= 2 { opts.out_dir = rest[1] + "" }
+    rep := split.run_split(&opts) >>> (err) {
+        eprintln("xum split: " + err.msg())
+        << 1
+    }
+    if as_json {
+        $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"out_dir\":" + cfmt.json_escape(&rep.out_dir) +
+            ",\"mode\":" + cfmt.json_escape(&rep.mode) +
+            ",\"clips_created\":" + strconv.itoa(rep.clips_created) +
+            ",\"total_bytes\":" + strconv.itoa(rep.total_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+            ",\"clips\":["
+        for k in 0:rep.clips.len {
+            c := &rep.clips[k]
+            if k > 0 { j = j + "," }
+            j = j + "{\"index\":" + strconv.itoa(c.index) +
+                ",\"path\":" + cfmt.json_escape(&c.path) +
+                ",\"label\":" + cfmt.json_escape(&c.label) +
+                ",\"start_sec\":" + cfmt.format_f2(c.start_sec) +
+                ",\"end_sec\":" + cfmt.format_f2(c.end_sec) +
+                ",\"bytes\":" + strconv.itoa(c.bytes) + "}"
+        }
+        j = j + "]}"
+        println(j)
+    } else {
+        println("xum split [" + rep.mode + ", zero-copy]: " + strconv.itoa(rep.clips_created) +
+            " Faststart MP4 clips (" + cfmt.format_bytes(rep.total_bytes) + " in " +
+            cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.out_dir)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_fix(args &[]string) int {
+    $opts := fix.default_fix_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--no-tag-bt709" { opts.tag_bt709 = false }
+        else if a == "--tag-bt709" { opts.tag_bt709 = true }
+        else if a == "--strip-sub" { opts.strip_sub = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum fix: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := fix.run_fix(&opts) >>> (err) {
+        eprintln("xum fix: " + err.msg())
+        << 1
+    }
+    if as_json {
+        $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"input_format\":" + cfmt.json_escape(&rep.input_format) +
+            ",\"was_faststart\":" + cfmt.bool_str(rep.was_faststart) +
+            ",\"streams_kept\":" + strconv.itoa(rep.streams_kept) +
+            ",\"samples_repaired\":" + strconv.itoa(rep.samples_repaired) +
+            ",\"samples_dropped\":" + strconv.itoa(rep.samples_dropped) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+            ",\"fixes\":["
+        for k in 0:rep.fixes_applied.len {
+            if k > 0 { j = j + "," }
+            j = j + cfmt.json_escape(&rep.fixes_applied[k])
+        }
+        j = j + "]}"
+        println(j)
+    } else {
+        println("xum fix [zero-copy]: " + strconv.itoa(rep.fixes_applied.len) + " repair(s), " +
+            strconv.itoa(rep.streams_kept) + " streams (" + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.output_path)
+        for k in 0:rep.fixes_applied.len {
+            println("  - " + rep.fixes_applied[k])
+        }
+    }
+    << 0
+}
+
+
+
+pub fn cmd_loop(args &[]string) int {
+    $fs := flag.new_set("loop")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("no-audio", false, "omit audio stream")
+    fs.define_string_alias("output", "o", "", "output file path")
+    fs.define_float64_alias("duration", "d", 0.0, "target loop duration sec")
+    fs.define_int_alias("count", "n", 2, "number of loops")
+    prc := cfmt.parse_cli_flags($&fs, args, "loop")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := loop.default_loop_options()
+    if fs.is_set("no-audio") { opts.no_audio = fs.get_bool("no-audio") }
+    if fs.is_set("output") { opts.output_path = fs.get_string("output") }
+    if fs.is_set("duration") { opts.target_sec = fs.get_float64("duration") }
+    if fs.is_set("count") { opts.count = fs.get_int("count") }
+    rest := fs.args()
+    if rest.len >= 1 { opts.input_path = rest[0] + "" }
+    if opts.output_path.len == 0 && rest.len >= 2 { opts.output_path = rest[1] + "" }
+    rep := loop.run_loop(&opts) >>> (err) {
+        eprintln("xum loop: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"loops\":" + strconv.itoa(rep.loops) +
+            ",\"input_duration_sec\":" + cfmt.format_f2(rep.input_duration_sec) +
+            ",\"output_duration_sec\":" + cfmt.format_f2(rep.output_duration_sec) +
+            ",\"streams\":" + strconv.itoa(rep.streams) +
+            ",\"video_frames\":" + strconv.itoa(rep.video_frames) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum loop [zero-copy, " + strconv.itoa(rep.loops) + "x]: " +
+            cfmt.format_f2(rep.input_duration_sec) + "s -> " + cfmt.format_f2(rep.output_duration_sec) +
+            "s (" + strconv.itoa(rep.video_frames) + "f, " + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_mux(args &[]string) int {
+    $fs := flag.new_set("mux")
+    fs.define_bool("json", false, "emit JSON output")
+    fs.define_bool("shortest", false, "trim to shortest stream")
+    fs.define_string_alias("output", "o", "", "output MP4 path")
+    fs.define_string_alias("audio", "a", "", "external audio path")
+    fs.define_string_alias("sub", "s", "", "external SRT/VTT subtitle path")
+    fs.define_string("sub-lang", "eng", "subtitle ISO language code")
+    fs.define_string("acodec", "aac", "audio codec for raw WAV")
+    fs.define_string("abitrate", "", "audio bitrate")
+    fs.define_int("audio-delay", 0, "audio delay offset ms")
+    prc := cfmt.parse_cli_flags($&fs, args, "mux")
+    if prc == 1 { << 0 }
+    if prc != 0 { << prc }
+
+    as_json := fs.get_bool("json")
+    $opts := mux.default_mux_options()
+    if fs.is_set("shortest") { opts.shortest = fs.get_bool("shortest") }
+    if fs.is_set("output") { opts.output_path = fs.get_string("output") }
+    if fs.is_set("audio") { opts.audio_path = fs.get_string("audio") }
+    if fs.is_set("sub") { opts.sub_path = fs.get_string("sub") }
+    if fs.is_set("sub-lang") {
+        sl := fs.get_string("sub-lang")
+        opts.sub_lang = strings.to_lower(&sl)
+    }
+    if fs.is_set("acodec") {
+        ac := fs.get_string("acodec")
+        opts.acodec = strings.to_lower(&ac)
+    }
+    if fs.is_set("abitrate") {
+        ab := fs.get_string("abitrate")
+        opts.abitrate_kbps = dsl.parse_bitrate_kbps(&ab)
+    }
+    if fs.is_set("audio-delay") { opts.audio_delay_ms = fs.get_int("audio-delay") }
+    rest := fs.args()
+    for k in 0:rest.len {
+        pa := rest[k] + ""
+        if opts.video_path.len == 0 { opts.video_path = pa }
+        else if opts.audio_path.len == 0 { opts.audio_path = pa }
+        else if opts.output_path.len == 0 { opts.output_path = pa }
+    }
+    rep := mux.run_mux(&opts) >>> (err) {
+        eprintln("xum mux: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"video\":" + cfmt.json_escape(&rep.video_path) +
+            ",\"audio\":" + cfmt.json_escape(&rep.audio_path) +
+            ",\"sub\":" + cfmt.json_escape(&rep.sub_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"track_count\":" + strconv.itoa(rep.track_count) +
+            ",\"video_zero_copy\":" + cfmt.bool_str(rep.video_zero_copy) +
+            ",\"audio_zero_copy\":" + cfmt.bool_str(rep.audio_zero_copy) +
+            ",\"has_subtitles\":" + cfmt.bool_str(rep.has_subtitles) +
+            ",\"sub_cues\":" + strconv.itoa(rep.sub_cues) +
+            ",\"audio_delay_ms\":" + strconv.itoa(rep.audio_delay_ms) +
+            ",\"shortest_applied\":" + cfmt.bool_str(rep.shortest_applied) +
+            ",\"duration_sec\":" + cfmt.format_f2(rep.duration_sec) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum mux: " + strconv.itoa(rep.track_count) + " tracks (0-copy video=" +
+            cfmt.bool_str(rep.video_zero_copy) + ", audio=" + cfmt.bool_str(rep.audio_zero_copy) +
+            ", sub_cues=" + strconv.itoa(rep.sub_cues) + ", delay=" + strconv.itoa(rep.audio_delay_ms) +
+            "ms, dur=" + cfmt.format_f2(rep.duration_sec) + "s, " + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.output_path)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_chapterize(args &[]string) int {
+    $opts := chapterize.default_chapterize_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--youtube" && i + 1 < args.len { i += 1 opts.youtube_path = args[i] + "" }
+        else if a == "--mode" && i + 1 < args.len { i += 1 opts.mode = strings.to_lower(&args[i]) }
+        else if a == "--prefix" && i + 1 < args.len { i += 1 opts.prefix = args[i] + "" }
+        else if a == "--min-sec" && i + 1 < args.len { i += 1 opts.min_sec = cfmt.parse_f64(&args[i]) }
+        else if a == "--threshold" && i + 1 < args.len { i += 1 opts.scene_threshold = cfmt.parse_f64(&args[i]) }
+        else if a == "--silence-db" && i + 1 < args.len { i += 1 opts.silence_db = cfmt.parse_f64(&args[i]) }
+        else if a == "--silence-min" && i + 1 < args.len { i += 1 opts.silence_min_sec = cfmt.parse_f64(&args[i]) }
+        else if a == "--interval" && i + 1 < args.len { i += 1 opts.interval_sec = cfmt.parse_f64(&args[i]) }
+        else if a == "--max-chapters" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.max_chapters = strconv.atoi(v) >>> (err) {
+                eprintln("xum chapterize: invalid --max-chapters")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum chapterize: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        }
+        i += 1
+    }
+    rep := chapterize.run_chapterize(&opts) >>> (err) {
+        eprintln("xum chapterize: " + err.msg())
+        << 1
+    }
+    if as_json {
+        $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"youtube_path\":" + cfmt.json_escape(&rep.youtube_path) +
+            ",\"mode\":" + cfmt.json_escape(&rep.mode_used) +
+            ",\"duration_sec\":" + cfmt.format_f2(rep.duration_sec) +
+            ",\"chapter_count\":" + strconv.itoa(rep.chapters.len) +
+            ",\"embedded_mp4\":" + cfmt.bool_str(rep.embedded_mp4) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"youtube_text\":" + cfmt.json_escape(&rep.youtube_text) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+            ",\"chapters\":["
+        for k in 0:rep.chapters.len {
+            if k > 0 { j = j + "," }
+            c := &rep.chapters[k]
+            j = j + "{\"index\":" + strconv.itoa(c.index) +
+                ",\"start_ms\":" + strconv.itoa(c.start_ms) +
+                ",\"timestamp\":" + cfmt.json_escape(&c.timestamp) +
+                ",\"title\":" + cfmt.json_escape(&c.title) + "}"
+        }
+        j = j + "]}"
+        println(j)
+    } else {
+        println("xum chapterize [" + rep.mode_used + "]: " + strconv.itoa(rep.chapters.len) +
+            " chapters (embedded=" + cfmt.bool_str(rep.embedded_mp4) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)")
+        println(rep.youtube_text)
+    }
+    << 0
+}
+
+
+
+pub fn cmd_tracks(args &[]string) int {
+    $opts := tracks.default_tracks_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--list" || a == "-l" { opts.list_only = true }
+        else if a == "--replace-audio" { opts.replace_audio = true }
+        else if a == "--drop-sub" { opts.drop_sub = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--add-audio" && i + 1 < args.len { i += 1 opts.add_audios.push(tracks.parse_track_add_spec(&args[i])) }
+        else if a == "--add-sub" && i + 1 < args.len { i += 1 opts.add_subs.push(tracks.parse_track_add_spec(&args[i])) }
+        else if a == "--acodec" && i + 1 < args.len { i += 1 opts.acodec = strings.to_lower(&args[i]) }
+        else if a == "--abitrate" && i + 1 < args.len { i += 1 opts.abitrate_kbps = dsl.parse_bitrate_kbps(&args[i]) }
+        else if a == "--keep" && i + 1 < args.len {
+            i += 1
+            parts := strings.split(&args[i], ",")
+            for k in 0:parts.len {
+                ps := strings.trim_space(&parts[k])
+                idv := strconv.atoi(ps) >>> (err) {
+                    eprintln("xum tracks: invalid --keep id")
+                    << 2
+                }
+                if idv > 0 { opts.keep_ids.push(idv) }
+            }
+        } else if a == "--set-lang" && i + 1 < args.len {
+            i += 1
+            sp := strings.split(&args[i], ":")
+            if sp.len == 2 {
+                s0 := sp[0] + ""
+                tid := strconv.atoi(s0) >>> (err) {
+                    eprintln("xum tracks: invalid --set-lang")
+                    << 2
+                }
+                ls := sp[1] + ""
+                opts.lang_overrides.push(tracks.LangOverride{track_id: tid, lang: strings.to_lower(&ls)})
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum tracks: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := tracks.run_tracks(&opts) >>> (err) {
+        eprintln("xum tracks: " + err.msg())
+        << 1
+    }
+    if as_json {
+        $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"video_tracks\":" + strconv.itoa(rep.video_tracks) +
+            ",\"audio_tracks\":" + strconv.itoa(rep.audio_tracks) +
+            ",\"subtitle_tracks\":" + strconv.itoa(rep.subtitle_tracks) +
+            ",\"zero_copy_tracks\":" + strconv.itoa(rep.zero_copy_tracks) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+            ",\"tracks\":["
+        for k in 0:rep.tracks.len {
+            if k > 0 { j = j + "," }
+            t := &rep.tracks[k]
+            j = j + "{\"id\":" + strconv.itoa(t.id) +
+                ",\"kind\":" + cfmt.json_escape(&t.kind) +
+                ",\"codec\":" + cfmt.json_escape(&t.codec) +
+                ",\"language\":" + cfmt.json_escape(&t.language) +
+                ",\"samples\":" + strconv.itoa(t.samples) +
+                ",\"duration_sec\":" + cfmt.format_f2(t.duration_sec) + "}"
+        }
+        j = j + "]}"
+        println(j)
+    } else {
+        println("xum tracks: " + strconv.itoa(rep.tracks.len) + " tracks (V=" + strconv.itoa(rep.video_tracks) +
+            " A=" + strconv.itoa(rep.audio_tracks) + " S=" + strconv.itoa(rep.subtitle_tracks) +
+            ", 0-copy=" + strconv.itoa(rep.zero_copy_tracks) + ", " + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)")
+        for k in 0:rep.tracks.len {
+            t := &rep.tracks[k]
+            println("  #" + strconv.itoa(t.id) + " [" + t.kind + "/" + t.codec + "] lang=" + t.language +
+                " samples=" + strconv.itoa(t.samples) + " dur=" + cfmt.format_f2(t.duration_sec) + "s")
+        }
+    }
+    << 0
+}
+
+
+
+pub fn cmd_sub_merge(args &[]string) int {
+    $opts := subtitle.default_sub_merge_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if (a == "--format" || a == "-f") && i + 1 < args.len { i += 1 opts.format = strings.to_lower(&args[i]) }
+        else if a == "--max-chars" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.max_chars = strconv.atoi(v) >>> (err) {
+                eprintln("xum sub-merge: invalid --max-chars")
+                << 2
+            }
+        } else if a == "--tolerance-ms" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.tolerance_ms = strconv.atoi(v) >>> (err) {
+                eprintln("xum sub-merge: invalid --tolerance-ms")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum sub-merge: unknown flag " + a)
+            << 2
+        } else if opts.primary_path.len == 0 {
+            opts.primary_path = a + ""
+        } else if opts.secondary_path.len == 0 {
+            opts.secondary_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    rep := subtitle.run_sub_merge(&opts) >>> (err) {
+        eprintln("xum sub-merge: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"primary\":" + cfmt.json_escape(&rep.primary_path) +
+            ",\"secondary\":" + cfmt.json_escape(&rep.secondary_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"format\":" + cfmt.json_escape(&rep.format) +
+            ",\"total_cues\":" + strconv.itoa(rep.total_cues) +
+            ",\"matched_pairs\":" + strconv.itoa(rep.matched_pairs) +
+            ",\"unmatched_primary\":" + strconv.itoa(rep.unmatched_primary) +
+            ",\"unmatched_secondary\":" + strconv.itoa(rep.unmatched_secondary) +
+            ",\"wrapped_cues\":" + strconv.itoa(rep.wrapped_cues) +
+            ",\"high_cps_cues\":" + strconv.itoa(rep.high_cps_cues) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum sub-merge [" + rep.format + "]: " + strconv.itoa(rep.total_cues) + " cues (" +
+            strconv.itoa(rep.matched_pairs) + " bilingual pairs, wrapped=" + strconv.itoa(rep.wrapped_cues) +
+            ", high_cps=" + strconv.itoa(rep.high_cps_cues) + ", " + cfmt.format_bytes(rep.output_bytes) +
+            " in " + cfmt.format_f2(rep.elapsed_ms) + " ms) -> " + rep.output_path)
+    }
+    << 0
+}
+
+

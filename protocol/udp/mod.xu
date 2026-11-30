@@ -1,0 +1,244 @@
+@"github.com/xulang-org/xum/protocol/udp"
+
+#errors
+#net
+#os
+#os/mmap
+#strconv
+#strings
+#time
+
+// 100% Pure-Xu UDP MPEG-TS Push & Pull Transport (`udp://host:port[?pkt_size=N&timeout=US]`):
+// Uses stdlib `#net` UDPConn/PacketConn sockets with pacing on push and deadline-bounded
+// datagram capture on pull for seamless FFmpeg `-f mpegts udp://...` interoperability.
+
+pub struct UdpTarget {
+    pub host string
+    pub port int
+    pub pkt_size int
+    pub timeout_us int
+}
+
+fn atoi_or_udp(s string, def int) int {
+    << strconv.atoi(s) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn set_udp_rcvbuf_q(c $&net.PacketConn, bytes int) {
+    _ := c.set_read_buffer(bytes) >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+pub fn parse_udp_url(raw_url &string) UdpTarget {
+    $u := strings.trim_space(raw_url)
+    low := strings.to_lower(&u)
+    if strings.has_prefix(&low, "udp://") {
+        u = u[6:u.len] + ""
+    }
+    $q_idx := strings.index_of(&u, "?")
+    $hp := u + ""
+    $qs := ""
+    if q_idx >= 0 {
+        hp = u[0:q_idx] + ""
+        if q_idx + 1 < u.len { qs = u[(q_idx + 1):u.len] + "" }
+    }
+    sl := strings.index_of(&hp, "/")
+    if sl >= 0 { hp = hp[0:sl] + "" }
+
+    $host := "127.0.0.1"
+    $port := 0
+    col := strings.index_of(&hp, ":")
+    if col >= 0 {
+        if col > 0 { host = hp[0:col] + "" }
+        if col + 1 < hp.len {
+            ps := hp[(col + 1):hp.len] + ""
+            port = strconv.atoi(ps) >>> (err) {
+                _ := err.msg()
+                >> errors.new("xum/udp: invalid port in '" + *raw_url + "'")
+            }
+        }
+    } else if hp.len > 0 {
+        port = strconv.atoi(hp) >>> (err) {
+            _ := err.msg()
+            >> errors.new("xum/udp: missing :port in '" + *raw_url + "'")
+        }
+    }
+    if port <= 0 || port > 65535 {
+        >> errors.new("xum/udp: invalid UDP port in '" + *raw_url + "'")
+    }
+    if strings.to_lower(&host) == "localhost" { host = "127.0.0.1" }
+
+    $pkt_sz := 1316
+    $tout_us := 0
+    if qs.len > 0 {
+        parts := strings.split(&qs, "&")
+        for i in 0:parts.len {
+            kv := strings.split(&parts[i], "=")
+            if kv.len == 2 {
+                k := strings.to_lower(&kv[0])
+                v := kv[1] + ""
+                if k == "pkt_size" {
+                    pv := atoi_or_udp(v, 0)
+                    if pv >= 188 && pv <= 65000 { pkt_sz = pv }
+                } else if k == "timeout" {
+                    tv := atoi_or_udp(v, 0)
+                    if tv > 0 { tout_us = tv }
+                }
+            }
+        }
+    }
+    << UdpTarget{host: host, port: port, pkt_size: pkt_sz, timeout_us: tout_us}
+}
+
+fn close_udp_q(c $&net.PacketConn) {
+    _ := c.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn close_file_q(f $&os.File) {
+    _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn close_map_q(m $&mmap.Mapping) {
+    _ := m.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn udp_read_once(conn $&net.PacketConn, deadline_ns int, out_data $&string) bool {
+    _ := conn.set_read_deadline(deadline_ns) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    pkt := conn.read_from(65536) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    *out_data = pkt.data + ""
+    << true
+}
+
+pub fn push_ts_udp(ts_path string, udp_url string, realtime bool) int {
+    t := parse_udp_url(&udp_url) >>>
+    $m := mmap.open(ts_path + "") >>>
+    total := m.len()
+    if total <= 0 {
+        close_map_q($&m)
+        >> errors.new("xum/udp push: empty TS input")
+    }
+    raddr := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(t.port)) >>> (err) {
+        close_map_q($&m)
+        >> err
+    }
+    laddr := net.resolve_udp_addr("udp4", "0.0.0.0:0") >>> (err) {
+        close_map_q($&m)
+        >> err
+    }
+    $conn := net.dial_udp("udp4", laddr, raddr) >>> (err) {
+        close_map_q($&m)
+        >> err
+    }
+
+    $ps := t.pkt_size
+    if ps < 188 || ps > 65000 { ps = 1316 }
+    $off := 0
+    $pkts := 0
+    while off < total {
+        $n := total - off
+        if n > ps { n = ps }
+        chunk := m.string_at(off, n) >>> (err) {
+            close_udp_q($&conn)
+            close_map_q($&m)
+            >> err
+        }
+        _ := conn.write(&chunk) >>> (err) {
+            close_udp_q($&conn)
+            close_map_q($&m)
+            >> err
+        }
+        off += n
+        pkts += 1
+        if realtime {
+            if (pkts & 3) == 0 { time.sleep(2000000) }
+        } else {
+            if (pkts & 63) == 0 { time.sleep(1000000) }
+        }
+    }
+    close_udp_q($&conn)
+    close_map_q($&m)
+    << total
+}
+
+pub fn pull_ts_udp(udp_url string, out_ts_path string, max_dur_sec f64, default_timeout_ms int) int {
+    t := parse_udp_url(&udp_url) >>>
+    $bind_host := t.host + ""
+    if bind_host.len == 0 || bind_host == "0.0.0.0" { bind_host = "127.0.0.1" }
+    laddr := net.resolve_udp_addr("udp4", bind_host + ":" + strconv.itoa(t.port)) >>>
+    $conn := net.listen_udp_config("udp4", laddr, true) >>>
+    set_udp_rcvbuf_q($&conn, 4 * 1024 * 1024)
+
+    $fout := os.create(out_ts_path + "") >>> (err) {
+        close_udp_q($&conn)
+        >> err
+    }
+
+    $init_wait_ns := default_timeout_ms * 1000000
+    if t.timeout_us > 0 { init_wait_ns = t.timeout_us * 1000 }
+    if init_wait_ns < 500000000 { init_wait_ns = 500000000 }
+    $idle_ns := 600000000
+    if t.timeout_us > 0 && t.timeout_us * 1000 < idle_ns {
+        idle_ns = t.timeout_us * 1000
+    }
+    $max_ns := 0
+    if max_dur_sec > 0.0 {
+        max_ns = int(max_dur_sec * 1000000000.0)
+    }
+
+    start_ns := time.now()
+    $first_ns := 0
+    $last_ns := 0
+    $total := 0
+    $pkt_data := ""
+    while true {
+        now := time.now()
+        $dl := start_ns + init_wait_ns
+        if first_ns > 0 {
+            dl = last_ns + idle_ns
+            if max_ns > 0 && first_ns + max_ns < dl {
+                dl = first_ns + max_ns
+            }
+        }
+        if now >= dl { <- }
+        ok := udp_read_once($&conn, dl, $&pkt_data)
+        if !ok { <- }
+        if pkt_data.len > 0 {
+            _ := fout.write(pkt_data + "") >>> (err) {
+                close_file_q($&fout)
+                close_udp_q($&conn)
+                >> err
+            }
+            t_now := time.now()
+            if first_ns == 0 { first_ns = t_now }
+            last_ns = t_now
+            total += pkt_data.len
+            if max_ns > 0 && t_now - first_ns >= max_ns { <- }
+        }
+    }
+
+    close_file_q($&fout)
+    close_udp_q($&conn)
+    if total <= 0 {
+        >> errors.new("xum --ffmpeg udp pull: received 0 bytes from " + udp_url)
+    }
+    << total
+}
