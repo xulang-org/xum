@@ -1,11 +1,11 @@
 PATH := /opt/homebrew/bin:/usr/local/bin:$(PATH)
 export PATH
 
-XU_DEV_ROOT ?= /Users/dmy/work/xulang-org/xu
+XU_DEV_ROOT ?= $(if $(wildcard $(HOME)/.xu/bin/xu),$(HOME)/.xu,/Users/dmy/work/xulang-org/xu)
 XU ?= $(XU_DEV_ROOT)/bin/xu
 XU_ENV := XU_ROOT="$(XU_DEV_ROOT)" XU_STDLIB_ROOT="$(XU_DEV_ROOT)/src"
 
-.PHONY: native build check test bench bench-m1 bench-m2 bench-m3 bench-m4 bench-m5 bench-m6 bench-m7 bench-m8 bench-m9 bench-m10 bench-m11 bench-m12 bench-m13 bench-m14 bench-m15 bench-m16 bench-m17 bench-m18 bench-m19 bench-m20 bench-m21 bench-m22 bench-m23 bench-m24 bench-m25 bench-m26 bench-m27 bench-m28 bench-m29 bench-m30 bench-m31 bench-m32 bench-m33 bench-m34 bench-m35 bench-m36 bench-m37 bench-m38 bench-m39 bench-m40 bench-m41 bench-m42 bench-m43 bench-m44 bench-m45 bench-m46 bench-m47 bench-compat bench-agent bench-linux build-linux build-windows verify-all clean
+.PHONY: native build check test bench bench-m1 bench-m2 bench-m3 bench-m4 bench-m5 bench-m6 bench-m7 bench-m8 bench-m9 bench-m10 bench-m11 bench-m12 bench-m13 bench-m14 bench-m15 bench-m16 bench-m17 bench-m18 bench-m19 bench-m20 bench-m21 bench-m22 bench-m23 bench-m24 bench-m25 bench-m26 bench-m27 bench-m28 bench-m29 bench-m30 bench-m31 bench-m32 bench-m33 bench-m34 bench-m35 bench-m36 bench-m37 bench-m38 bench-m39 bench-m40 bench-m41 bench-m42 bench-m43 bench-m44 bench-m45 bench-m46 bench-m47 bench-compat bench-agent bench-ffmpeg bench-linux build-linux build-windows verify-all clean
 
 native:
 	python3 native/build.py
@@ -168,6 +168,9 @@ bench-compat: build
 
 bench-agent: build
 	python3 bench/run_agent_verify.py
+
+bench-ffmpeg: build
+	python3 bench/run_ffmpeg_benchmark.py --with-ffmpeg --reports-dir bench/reports
 
 bench-linux: build-linux
 	python3 bench/run_linux_arm64_verify.py
