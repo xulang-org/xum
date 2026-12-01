@@ -151,6 +151,10 @@ def cmd_stage(args: argparse.Namespace) -> int:
             p = ROOT / doc
             if p.is_file():
                 shutil.copy2(p, stage_root / doc)
+        cli_doc = ROOT / "docs" / "CLI.md"
+        if cli_doc.is_file():
+            (stage_root / "docs").mkdir(exist_ok=True)
+            shutil.copy2(cli_doc, stage_root / "docs" / "CLI.md")
         bench_md = ROOT / "bench" / "reports" / "ffmpeg_comparison.md"
         if bench_md.is_file():
             shutil.copy2(bench_md, stage_root / "BENCHMARK_VS_FFMPEG.md")
