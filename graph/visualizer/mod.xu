@@ -121,13 +121,254 @@ fn fft_vz(re $&[]f64, im $&[]f64) {
     }
 }
 
+fn clamp_u8_vz(v f64) u8 {
+    $iv := int(v + 0.5)
+    if iv < 0 { iv = 0 } else if iv > 255 { iv = 255 }
+    << u8(iv)
+}
+
+fn vis_put_px(rgb $&[]u8, w int, h int, x int, y int, r u8, g u8, b u8) {
+    if x < 0 || x >= w || y < 0 || y >= h { << }
+    o := (y * w + x) * 3
+    rgb[o] = r
+    rgb[o + 1] = g
+    rgb[o + 2] = b
+}
+
+fn vis_fill_rect(rgb $&[]u8, w int, h int, x0 int, y0 int, x1 int, y1 int, r u8, g u8, b u8) {
+    $xa := x0
+    $xb := x1
+    $ya := y0
+    $yb := y1
+    if xa < 0 { xa = 0 }
+    if ya < 0 { ya = 0 }
+    if xb > w { xb = w }
+    if yb > h { yb = h }
+    for y in ya:yb {
+        row := y * w * 3
+        for x in xa:xb {
+            o := row + x * 3
+            rgb[o] = r
+            rgb[o + 1] = g
+            rgb[o + 2] = b
+        }
+    }
+}
+
+fn vis_draw_seg(rgb $&[]u8, w int, h int, x0 f64, y0 f64, x1 f64, y1 f64, thick int, r u8, g u8, b u8) {
+    dx := x1 - x0
+    dy := y1 - y0
+    steps := int(math.sqrt(dx * dx + dy * dy) + 1.0)
+    $half := thick / 2
+    if half < 0 { half = 0 }
+    for s in 0:(steps + 1) {
+        t := f64(s) / f64(steps)
+        px := int(x0 + dx * t + 0.5)
+        py := int(y0 + dy * t + 0.5)
+        vis_fill_rect(rgb, w, h, px - half, py - half, px + half + 1, py + half + 1, r, g, b)
+    }
+}
+
+fn vis_push_rgb(out $&[]f64, r f64, g f64, b f64) {
+    out.push(r)
+    out.push(g)
+    out.push(b)
+}
+
+fn vis_theme_colors(theme_id int, is_hi bool) []f64 {
+    // Returns [bg_top_r,g,b, bg_bot_r,g,b, lo_r,g,b, hi_r,g,b, pk_r,g,b]
+    _ := is_hi
+    $p := []f64{}
+    p.reserve(15)
+    if theme_id == 1 {
+        vis_push_rgb($&p, 24.0, 10.0, 20.0)
+        vis_push_rgb($&p, 42.0, 14.0, 28.0)
+        vis_push_rgb($&p, 255.0, 165.0, 40.0)
+        vis_push_rgb($&p, 255.0, 60.0, 110.0)
+        vis_push_rgb($&p, 255.0, 235.0, 180.0)
+        << p
+    }
+    if theme_id == 2 {
+        vis_push_rgb($&p, 8.0, 22.0, 18.0)
+        vis_push_rgb($&p, 12.0, 38.0, 28.0)
+        vis_push_rgb($&p, 40.0, 245.0, 165.0)
+        vis_push_rgb($&p, 0.0, 180.0, 220.0)
+        vis_push_rgb($&p, 210.0, 255.0, 230.0)
+        << p
+    }
+    if theme_id == 3 {
+        vis_push_rgb($&p, 16.0, 18.0, 22.0)
+        vis_push_rgb($&p, 28.0, 32.0, 40.0)
+        vis_push_rgb($&p, 220.0, 232.0, 245.0)
+        vis_push_rgb($&p, 90.0, 170.0, 255.0)
+        vis_push_rgb($&p, 255.0, 255.0, 255.0)
+        << p
+    }
+    vis_push_rgb($&p, 10.0, 14.0, 28.0)
+    vis_push_rgb($&p, 18.0, 24.0, 48.0)
+    vis_push_rgb($&p, 0.0, 220.0, 255.0)
+    vis_push_rgb($&p, 255.0, 60.0, 210.0)
+    vis_push_rgb($&p, 240.0, 250.0, 255.0)
+    << p
+}
+
+fn render_vis_frame_rgb24(rgb $&[]u8, w int, h int, style_id int, theme_id int,
+                          smooth &[]f64, peaks &[]f64, wave &[]f64, bass f64, prog f64) {
+    pal := vis_theme_colors(theme_id, false)
+    boost := 1.0 + bass * 0.45
+    stride := w * 3
+
+    // Vertical gradient background
+    for y in 0:h {
+        ty := f64(y) / f64(h)
+        br := clamp_u8_vz((pal[0] * (1.0 - ty) + pal[3] * ty) * boost)
+        bg := clamp_u8_vz((pal[1] * (1.0 - ty) + pal[4] * ty) * boost)
+        bb := clamp_u8_vz((pal[2] * (1.0 - ty) + pal[5] * ty) * boost)
+        row := y * stride
+        for x in 0:w {
+            o := row + x * 3
+            rgb[o] = br
+            rgb[o + 1] = bg
+            rgb[o + 2] = bb
+        }
+    }
+
+    nb := smooth.len
+    if style_id == 1 {
+        // Radial ring spectrum
+        cx := f64(w) * 0.5
+        cy := f64(h) * 0.5
+        $mdim := f64(w)
+        if f64(h) < mdim { mdim = f64(h) }
+        r0 := mdim * (0.20 + 0.04 * bass)
+        max_len := mdim * 0.24
+        rot0 := prog * 0.6
+        twopi := 2.0 * 3.141592653589793
+        $thick := int(mdim / 180.0)
+        if thick < 3 { thick = 3 }
+        for bi in 0:nb {
+            ang := (twopi * f64(bi)) / f64(nb) + rot0
+            ca := math.cos(ang)
+            sa := math.sin(ang)
+            amp := smooth[bi]
+            len := 4.0 + amp * max_len
+            x0 := cx + ca * r0
+            y0 := cy + sa * r0
+            x1 := cx + ca * (r0 + len)
+            y1 := cy + sa * (r0 + len)
+            t := amp
+            cr := clamp_u8_vz(pal[6] * (1.0 - t) + pal[9] * t)
+            cg := clamp_u8_vz(pal[7] * (1.0 - t) + pal[10] * t)
+            cb := clamp_u8_vz(pal[8] * (1.0 - t) + pal[11] * t)
+            vis_draw_seg(rgb, w, h, x0, y0, x1, y1, thick, cr, cg, cb)
+
+            pk_r := r0 + 4.0 + peaks[bi] * max_len
+            px := int(cx + ca * pk_r + 0.5)
+            py := int(cy + sa * pk_r + 0.5)
+            vis_fill_rect(rgb, w, h, px - 2, py - 2, px + 2, py + 2,
+                          clamp_u8_vz(pal[12]), clamp_u8_vz(pal[13]), clamp_u8_vz(pal[14]))
+        }
+        // Subtle inner circle ring
+        for s in 0:96 {
+            a0 := (twopi * f64(s)) / 96.0
+            a1 := (twopi * f64(s + 1)) / 96.0
+            vis_draw_seg(rgb, w, h, cx + math.cos(a0) * r0, cy + math.sin(a0) * r0,
+                         cx + math.cos(a1) * r0, cy + math.sin(a1) * r0, 2,
+                         clamp_u8_vz(pal[6]), clamp_u8_vz(pal[7]), clamp_u8_vz(pal[8]))
+        }
+    } else if style_id == 2 {
+        // Oscilloscope wave + mirrored spectrum accent
+        margin_x := w / 12
+        span_w := w - margin_x * 2
+        y_mid := h / 2
+        amp_scale := f64(h) * (0.30 + 0.08 * bass)
+        nw := wave.len
+        $thick := h / 180
+        if thick < 3 { thick = 3 }
+        for i in 0:(nw - 1) {
+            ip1 := i + 1
+            x0 := f64(margin_x) + (f64(i) * f64(span_w)) / f64(nw - 1)
+            x1 := f64(margin_x) + (f64(ip1) * f64(span_w)) / f64(nw - 1)
+            y0 := f64(y_mid) - wave[i] * amp_scale
+            y1 := f64(y_mid) - wave[ip1] * amp_scale
+            $t := math.abs(wave[i]) * 1.4
+            if t > 1.0 { t = 1.0 }
+            cr := clamp_u8_vz(pal[6] * (1.0 - t) + pal[9] * t)
+            cg := clamp_u8_vz(pal[7] * (1.0 - t) + pal[10] * t)
+            cb := clamp_u8_vz(pal[8] * (1.0 - t) + pal[11] * t)
+            vis_draw_seg(rgb, w, h, x0, y0, x1, y1, thick, cr, cg, cb)
+        }
+        if nb > 0 {
+            bar_step := f64(span_w) / f64(nb)
+            $bw := int(bar_step * 0.6)
+            if bw < 2 { bw = 2 }
+            for bi in 0:nb {
+                bx0 := margin_x + int(f64(bi) * bar_step)
+                bh := int(smooth[bi] * f64(h) * 0.14)
+                vis_fill_rect(rgb, w, h, bx0, h - 10 - bh, bx0 + bw, h - 10,
+                              clamp_u8_vz(pal[6] * 0.6), clamp_u8_vz(pal[7] * 0.6), clamp_u8_vz(pal[8] * 0.6))
+            }
+        }
+    } else {
+        // Vertical 48-band spectrum bars + peak-hold caps
+        margin_x := w / 12
+        span_w := w - margin_x * 2
+        base_y := int(f64(h) * 0.84)
+        max_h := int(f64(h) * 0.68)
+        bar_step := f64(span_w) / f64(nb)
+        $bw := int(bar_step * 0.72)
+        if bw < 2 { bw = 2 }
+        for bi in 0:nb {
+            bx0 := margin_x + int(f64(bi) * bar_step)
+            bx1 := bx0 + bw
+            $bh := int(smooth[bi] * f64(max_h) + 0.5)
+            if bh < 3 { bh = 3 }
+            by0 := base_y - bh
+            $xa := bx0
+            $xb := bx1
+            $ya := by0
+            $yb := base_y
+            if xa < 0 { xa = 0 }
+            if xb > w { xb = w }
+            if ya < 0 { ya = 0 }
+            if yb > h { yb = h }
+            $span_b := yb - ya
+            if span_b < 1 { span_b = 1 }
+            for y in ya:yb {
+                ty := 1.0 - f64(y - ya) / f64(span_b)
+                cr := clamp_u8_vz(pal[6] * (1.0 - ty) + pal[9] * ty)
+                cg := clamp_u8_vz(pal[7] * (1.0 - ty) + pal[10] * ty)
+                cb := clamp_u8_vz(pal[8] * (1.0 - ty) + pal[11] * ty)
+                row := y * stride
+                for x in xa:xb {
+                    o := row + x * 3
+                    rgb[o] = cr
+                    rgb[o + 1] = cg
+                    rgb[o + 2] = cb
+                }
+            }
+            pk_y := base_y - int(peaks[bi] * f64(max_h) + 0.5)
+            vis_fill_rect(rgb, w, h, bx0, pk_y - 3, bx1, pk_y,
+                          clamp_u8_vz(pal[12]), clamp_u8_vz(pal[13]), clamp_u8_vz(pal[14]))
+        }
+    }
+
+    // Bottom progress bar (3px)
+    $pw := int(prog * f64(w) + 0.5)
+    if pw > 0 {
+        vis_fill_rect(rgb, w, h, 0, h - 3, pw, h,
+                      clamp_u8_vz(pal[9]), clamp_u8_vz(pal[10]), clamp_u8_vz(pal[11]))
+    }
+}
+
 pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
     t0 := now_ns()
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum visualizer: requires <input audio/video> and -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum visualizer: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum visualizer: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     dec := loudness.decode_file_audio_f32(opts.input_path + "") >>>
@@ -177,7 +418,11 @@ pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
     if vc_low == "h264" || vc_low == "avc" {
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     } else if vc_low == "prores" {
-        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        if use_apple { dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" }
+        else { dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     }
 
     $total_frames := int(dur_sec * f64(fps) + 0.5)
@@ -228,12 +473,6 @@ pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
     ts := fps * 1000
     dur_tick := 1000
     vdat_path := opts.output_path + ".xum_vzv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $enc := hw.open_vis_encoder(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, f32(0.72), vdat_path + "") >>>
-    title_s := opts.title + ""
-    artist_s := opts.artist + ""
-    if title_s.len > 0 || artist_s.len > 0 {
-        _ := enc.set_hud(&title_s, &artist_s, &theme_name)
-    }
 
     $re := []f64{}
     $im := []f64{}
@@ -248,11 +487,128 @@ pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
     $peak_db := -96.0
     $bass_smooth := 0.0
     $render_err := ""
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
+    $zc_pct := 100.0
 
-    unsafe {
-        b_ptr := ffi.malloc(48 * 4)
-        p_ptr := ffi.malloc(48 * 4)
-        w_ptr := ffi.malloc(64 * 4)
+    if use_apple {
+        $enc := hw.open_vis_encoder(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, f32(0.72), vdat_path + "") >>>
+        title_s := opts.title + ""
+        artist_s := opts.artist + ""
+        if title_s.len > 0 || artist_s.len > 0 {
+            _ := enc.set_hud(&title_s, &artist_s, &theme_name)
+        }
+
+        unsafe {
+            b_ptr := ffi.malloc(48 * 4)
+            p_ptr := ffi.malloc(48 * 4)
+            w_ptr := ffi.malloc(64 * 4)
+            for fi in 0:total_frames {
+                center := (fi * total_audio_frames) / total_frames
+                $start := center - (nfft / 2)
+                if start < 0 { start = 0 }
+                for i in 0:nfft {
+                    idx := start + i
+                    if idx < total_audio_frames {
+                        re[i] = mono[idx] * win[i]
+                    } else {
+                        re[i] = 0.0
+                    }
+                    im[i] = 0.0
+                }
+                fft_vz($&re, $&im)
+
+                $bass_e := 0.0
+                for bi in 0:nbands {
+                    k0 := b_lo[bi]
+                    k1 := b_hi[bi]
+                    $acc := 0.0
+                    $cnt := 0
+                    for k in k0:(k1 + 1) {
+                        mag := math.sqrt(re[k] * re[k] + im[k] * im[k]) / (f64(nfft) * 0.25)
+                        acc = acc + mag
+                        cnt += 1
+                    }
+                    $avg := 0.0
+                    if cnt > 0 { avg = acc / f64(cnt) }
+                    $db := -96.0
+                    if avg > 1e-5 { db = 20.0 * math.log10(avg) }
+                    if db > peak_db { peak_db = db }
+                    $norm := (db + 60.0) / 56.0
+                    if norm < 0.0 { norm = 0.0 }
+                    if norm > 1.0 { norm = 1.0 }
+
+                    if norm > smooth[bi] {
+                        smooth[bi] = smooth[bi] * 0.30 + norm * 0.70
+                    } else {
+                        smooth[bi] = smooth[bi] * 0.80 + norm * 0.20
+                    }
+                    if smooth[bi] > peaks[bi] {
+                        peaks[bi] = smooth[bi]
+                    } else {
+                        peaks[bi] = peaks[bi] - 0.018
+                        if peaks[bi] < smooth[bi] { peaks[bi] = smooth[bi] }
+                    }
+                    if bi < 6 { bass_e = bass_e + smooth[bi] }
+                    ffi.write_f32(b_ptr, bi * 4, f32(smooth[bi]))
+                    ffi.write_f32(p_ptr, bi * 4, f32(peaks[bi]))
+                }
+                bass_e = bass_e / 6.0
+                bass_smooth = bass_smooth * 0.7 + bass_e * 0.3
+
+                for i in 0:64 {
+                    idx := start + (i * nfft) / 64
+                    $wv := 0.0
+                    if idx < total_audio_frames { wv = mono[idx] }
+                    ffi.write_f32(w_ptr, i * 4, f32(wv))
+                }
+
+                prog := f32(f64(fi) / f64(total_frames))
+                enc.render_ptr(style_id, theme_id, b_ptr, p_ptr, w_ptr, f32(bass_smooth), prog, fi * dur_tick, dur_tick) >>> (err) {
+                    render_err = err.msg()
+                    <-
+                }
+            }
+            ffi.free(w_ptr)
+            ffi.free(p_ptr)
+            ffi.free(b_ptr)
+        }
+
+        if render_err.len > 0 {
+            enc.close()
+            rm_q_vz(vdat_path + "")
+            >> errors.new(render_err)
+        }
+
+        enc.finish() >>> (err) {
+            enc.close()
+            rm_q_vz(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        ed = enc.extradata()
+        scnt := enc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: enc.sample_field(i, 0),
+                size: enc.sample_field(i, 1),
+                pts: enc.sample_field(i, 2),
+                dts: enc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: enc.sample_field(i, 5) != 0
+            })
+        }
+        enc.close()
+    } else {
+        // Cross-platform Linux / Windows portable CPU visualizer renderer + encoder
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 4000000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps, 1, br_bps, fps * 2, vdat_path + "") >>>
+        $rgb := make_bytes(w * h * 3)
+        $wave_f := []f64{}
+        wave_f.reserve(64)
+        for i in 0:64 { wave_f.push(0.0) }
+
         for fi in 0:total_frames {
             center := (fi * total_audio_frames) / total_frames
             $start := center - (nfft / 2)
@@ -300,8 +656,6 @@ pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
                     if peaks[bi] < smooth[bi] { peaks[bi] = smooth[bi] }
                 }
                 if bi < 6 { bass_e = bass_e + smooth[bi] }
-                ffi.write_f32(b_ptr, bi * 4, f32(smooth[bi]))
-                ffi.write_f32(p_ptr, bi * 4, f32(peaks[bi]))
             }
             bass_e = bass_e / 6.0
             bass_smooth = bass_smooth * 0.7 + bass_e * 0.3
@@ -310,46 +664,38 @@ pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
                 idx := start + (i * nfft) / 64
                 $wv := 0.0
                 if idx < total_audio_frames { wv = mono[idx] }
-                ffi.write_f32(w_ptr, i * 4, f32(wv))
+                wave_f[i] = wv
             }
 
-            prog := f32(f64(fi) / f64(total_frames))
-            enc.render_ptr(style_id, theme_id, b_ptr, p_ptr, w_ptr, f32(bass_smooth), prog, fi * dur_tick, dur_tick) >>> (err) {
-                render_err = err.msg()
+            prog := f64(fi) / f64(total_frames)
+            render_vis_frame_rgb24($&rgb, w, h, style_id, theme_id, &smooth, &peaks, &wave_f, bass_smooth, prog)
+            if pvenc.feed_rgb24(&rgb, fi * dur_tick, dur_tick) < 0 {
+                render_err = "portable video encoder failed"
                 <-
             }
         }
-        ffi.free(w_ptr)
-        ffi.free(p_ptr)
-        ffi.free(b_ptr)
+        if render_err.len > 0 {
+            pvenc.close()
+            rm_q_vz(vdat_path + "")
+            >> errors.new("xum visualizer: " + render_err)
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
+        zc_pct = 0.0
     }
-
-    if render_err.len > 0 {
-        enc.close()
-        rm_q_vz(vdat_path + "")
-        >> errors.new(render_err)
-    }
-
-    enc.finish() >>> (err) {
-        enc.close()
-        rm_q_vz(vdat_path + "")
-        >> errors.new(err.msg())
-    }
-    ed := enc.extradata()
-    scnt := enc.sample_count()
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: enc.sample_field(i, 0),
-            size: enc.sample_field(i, 1),
-            pts: enc.sample_field(i, 2),
-            dts: enc.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: enc.sample_field(i, 5) != 0
-        })
-    }
-    enc.close()
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO
@@ -422,7 +768,7 @@ pub fn run_visualizer(opts &VisualizerOptions) VisualizerReport {
         height: h,
         fps: fps,
         frames_encoded: total_frames,
-        zero_copy_pct: 100.0,
+        zero_copy_pct: zc_pct,
         duration_sec: dur_sec,
         peak_band_db: peak_db,
         output_bytes: out_bytes,

@@ -456,14 +456,19 @@ static void probe_hw_once(void) {
     {
         static const char *const kAvcodecCands[] = {
         #if XUM_OS_WINDOWS
+            "avcodec-63.dll",
+            "avcodec-62.dll",
             "avcodec-61.dll",
             "avcodec-60.dll",
             "avcodec-59.dll",
+            "avcodec.dll",
         #elif defined(__APPLE__)
             "/opt/homebrew/lib/libavcodec.dylib",
             "/usr/local/lib/libavcodec.dylib",
             "libavcodec.dylib",
         #else
+            "libavcodec.so.63",
+            "libavcodec.so.62",
             "libavcodec.so.61",
             "libavcodec.so.60",
             "libavcodec.so.59",
@@ -2902,7 +2907,7 @@ XUM_EXPORT int64_t xum_port_stdin_to_file(const char *path) {
 #if XUM_OS_WINDOWS
     (void)_setmode(_fileno(stdin), _O_BINARY);
 #endif
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = xum_fopen(path, "wb");
     if (!fp) return -2;
     uint8_t *buf = (uint8_t *)malloc(65536u);
     if (!buf) {
@@ -2932,7 +2937,7 @@ XUM_EXPORT int64_t xum_port_file_to_stdout(const char *path) {
 #if XUM_OS_WINDOWS
     (void)_setmode(_fileno(stdout), _O_BINARY);
 #endif
-    FILE *fp = fopen(path, "rb");
+    FILE *fp = xum_fopen(path, "rb");
     if (!fp) return -2;
     uint8_t *buf = (uint8_t *)malloc(65536u);
     if (!buf) {
@@ -3172,6 +3177,7 @@ XUM_EXPORT int64_t xum_port_ssim_8x8_rows(const uint8_t *ref_y, const uint8_t *d
     for (int64_t by = r0; by < r1; by++) {
         const uint8_t *row_ref = ref_y + (size_t)(by * 8) * stride;
         const uint8_t *row_dist = dist_y + (size_t)(by * 8) * stride;
+        int64_t row_sse = 0;
         double ssim_acc = 0.0;
 
         for (int64_t bx = 0; bx < bx_count; bx++) {
@@ -3241,6 +3247,7 @@ XUM_EXPORT int64_t xum_port_ssim_8x8_rows(const uint8_t *ref_y, const uint8_t *d
                 }
             }
 #endif
+            row_sse += (int64_t)sum_aa + (int64_t)sum_bb - 2LL * (int64_t)sum_ab;
             double sa = (double)sum_a;
             double sb = (double)sum_b;
             double ma = sa * (1.0 / 64.0);
@@ -3253,8 +3260,597 @@ XUM_EXPORT int64_t xum_port_ssim_8x8_rows(const uint8_t *ref_y, const uint8_t *d
             ssim_acc += (den > 0.0) ? (num / den) : 1.0;
         }
 
+        memcpy(row_res_stride16 + (size_t)by * 16u, &row_sse, sizeof(int64_t));
         memcpy(row_res_stride16 + (size_t)by * 16u + 8u, &ssim_acc, sizeof(double));
     }
 
     return (r1 - r0) * bx_count;
+}
+
+// ===================== Portable GIF89a Fast Palette + Quantize + Delta + LZW =====================
+
+typedef struct {
+    int32_t start;
+    int32_t len;
+    int64_t total_cnt;
+    int32_t r0, r1, g0, g1, b0, b1;
+} XumGifBox;
+
+static void xum_gif_box_recompute(XumGifBox *bx, const uint16_t *order,
+                                  const uint8_t *ur, const uint8_t *ug, const uint8_t *ub,
+                                  const uint32_t *uc) {
+    int32_t r0 = 255, r1 = 0, g0 = 255, g1 = 0, b0 = 255, b1 = 0;
+    int64_t tot = 0;
+    for (int32_t i = 0; i < bx->len; i++) {
+        uint16_t id = order[bx->start + i];
+        int32_t r = (int32_t)ur[id];
+        int32_t g = (int32_t)ug[id];
+        int32_t b = (int32_t)ub[id];
+        if (r < r0) r0 = r;
+        if (r > r1) r1 = r;
+        if (g < g0) g0 = g;
+        if (g > g1) g1 = g;
+        if (b < b0) b0 = b;
+        if (b > b1) b1 = b;
+        tot += (int64_t)uc[id];
+    }
+    bx->total_cnt = tot;
+    bx->r0 = r0; bx->r1 = r1;
+    bx->g0 = g0; bx->g1 = g1;
+    bx->b0 = b0; bx->b1 = b1;
+}
+
+static int64_t xum_gif_build_palette(const uint8_t *const *frames,
+                                     int64_t n_frames, int64_t w, int64_t h,
+                                     uint8_t *out_pal768) {
+    if (!frames || n_frames <= 0 || w <= 0 || h <= 0 || !out_pal768) return 0;
+    memset(out_pal768, 0, 768);
+
+    uint32_t *hist = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint8_t *ur = (uint8_t *)malloc(32768u);
+    uint8_t *ug = (uint8_t *)malloc(32768u);
+    uint8_t *ub = (uint8_t *)malloc(32768u);
+    uint32_t *uc = (uint32_t *)malloc(32768u * sizeof(uint32_t));
+    uint16_t *order = (uint16_t *)malloc(32768u * sizeof(uint16_t));
+    uint16_t *tmp = (uint16_t *)malloc(32768u * sizeof(uint16_t));
+    XumGifBox *boxes = (XumGifBox *)calloc(256u, sizeof(XumGifBox));
+    if (!hist || !ur || !ug || !ub || !uc || !order || !tmp || !boxes) {
+        free(hist); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
+        return 0;
+    }
+
+    int64_t px_count = w * h;
+    int64_t step = 1;
+    if (n_frames * px_count > 1200000LL) step = 2;
+    if (n_frames * px_count > 4000000LL) step = 4;
+
+    for (int64_t fi = 0; fi < n_frames; fi++) {
+        const uint8_t *fr = frames[fi];
+        if (!fr) continue;
+        for (int64_t pi = 0; pi < px_count; pi += step) {
+            const uint8_t *p = fr + (size_t)pi * 3u;
+            uint32_t k = (((uint32_t)p[0] >> 3) << 10) | (((uint32_t)p[1] >> 3) << 5) | ((uint32_t)p[2] >> 3);
+            hist[k]++;
+        }
+    }
+
+    int32_t n_unique = 0;
+    for (uint32_t k = 0; k < 32768u; k++) {
+        uint32_t cnt = hist[k];
+        if (cnt > 0u) {
+            ur[n_unique] = (uint8_t)((((k >> 10) & 31u) << 3) | 4u);
+            ug[n_unique] = (uint8_t)((((k >> 5) & 31u) << 3) | 4u);
+            ub[n_unique] = (uint8_t)(((k & 31u) << 3) | 4u);
+            uc[n_unique] = cnt;
+            order[n_unique] = (uint16_t)n_unique;
+            n_unique++;
+        }
+    }
+
+    if (n_unique == 0) {
+        free(hist); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
+        return 1;
+    }
+
+    int32_t n_boxes = 1;
+    boxes[0].start = 0;
+    boxes[0].len = n_unique;
+    xum_gif_box_recompute(&boxes[0], order, ur, ug, ub, uc);
+
+    while (n_boxes < 255) {
+        int32_t best_bi = -1;
+        int64_t best_score = -1;
+        for (int32_t bi = 0; bi < n_boxes; bi++) {
+            const XumGifBox *bx = &boxes[bi];
+            if (bx->len < 2) continue;
+            int32_t sr = bx->r1 - bx->r0;
+            int32_t sg = bx->g1 - bx->g0;
+            int32_t sb = bx->b1 - bx->b0;
+            int32_t sp = sr;
+            if (sg > sp) sp = sg;
+            if (sb > sp) sp = sb;
+            if (sp <= 0) continue;
+            int64_t score = (int64_t)sp * (bx->total_cnt + 16LL);
+            if (score > best_score) {
+                best_score = score;
+                best_bi = bi;
+            }
+        }
+        if (best_bi < 0) break;
+
+        XumGifBox *bx = &boxes[best_bi];
+        int32_t sr = bx->r1 - bx->r0;
+        int32_t sg = bx->g1 - bx->g0;
+        int32_t sb = bx->b1 - bx->b0;
+        const uint8_t *ch = ur;
+        if (sg >= sr && sg >= sb) ch = ug;
+        else if (sb >= sr && sb >= sg) ch = ub;
+
+        int64_t bin_cnt[32];
+        memset(bin_cnt, 0, sizeof(bin_cnt));
+        for (int32_t j = 0; j < bx->len; j++) {
+            uint16_t id = order[bx->start + j];
+            bin_cnt[(ch[id] >> 3) & 31] += (int64_t)uc[id];
+        }
+        int64_t half = bx->total_cnt / 2;
+        int64_t acc = 0;
+        int32_t split_bin = 0;
+        for (int32_t b = 0; b < 32; b++) {
+            acc += bin_cnt[b];
+            if (acc >= half) {
+                split_bin = b;
+                break;
+            }
+        }
+
+        int32_t l_cnt = 0;
+        int32_t r_cnt = 0;
+        for (int32_t j = 0; j < bx->len; j++) {
+            uint16_t id = order[bx->start + j];
+            if (((int32_t)(ch[id] >> 3) & 31) <= split_bin) {
+                tmp[l_cnt++] = id;
+            } else {
+                tmp[bx->len - 1 - r_cnt] = id;
+                r_cnt++;
+            }
+        }
+        if (l_cnt == 0 || r_cnt == 0) {
+            l_cnt = bx->len / 2;
+            r_cnt = bx->len - l_cnt;
+        } else {
+            memcpy(order + bx->start, tmp, (size_t)bx->len * sizeof(uint16_t));
+        }
+
+        int32_t r_start = bx->start + l_cnt;
+        bx->len = l_cnt;
+        xum_gif_box_recompute(bx, order, ur, ug, ub, uc);
+
+        XumGifBox *rbx = &boxes[n_boxes++];
+        rbx->start = r_start;
+        rbx->len = r_cnt;
+        xum_gif_box_recompute(rbx, order, ur, ug, ub, uc);
+    }
+
+    for (int32_t bi = 0; bi < n_boxes; bi++) {
+        const XumGifBox *bx = &boxes[bi];
+        int64_t rs = 0, gs = 0, bs = 0, wt = 0;
+        for (int32_t j = 0; j < bx->len; j++) {
+            uint16_t id = order[bx->start + j];
+            int64_t w0 = (int64_t)uc[id];
+            rs += (int64_t)ur[id] * w0;
+            gs += (int64_t)ug[id] * w0;
+            bs += (int64_t)ub[id] * w0;
+            wt += w0;
+        }
+        if (wt <= 0) wt = 1;
+        int64_t rv = rs / wt; if (rv < 0) rv = 0; if (rv > 255) rv = 255;
+        int64_t gv = gs / wt; if (gv < 0) gv = 0; if (gv > 255) gv = 255;
+        int64_t bv = bs / wt; if (bv < 0) bv = 0; if (bv > 255) bv = 255;
+        out_pal768[(size_t)bi * 3u + 0u] = (uint8_t)rv;
+        out_pal768[(size_t)bi * 3u + 1u] = (uint8_t)gv;
+        out_pal768[(size_t)bi * 3u + 2u] = (uint8_t)bv;
+    }
+
+    free(hist); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
+    return (int64_t)n_boxes;
+}
+
+static inline int32_t xum_gif_nearest_pal(int32_t r, int32_t g, int32_t b,
+                                          const uint8_t *pal768, int32_t n_colors) {
+    int32_t best_i = 0;
+    int32_t best_d = 2000000000;
+    for (int32_t i = 0; i < n_colors; i++) {
+        const uint8_t *p = pal768 + (size_t)i * 3u;
+        int32_t dr = r - (int32_t)p[0];
+        int32_t dg = g - (int32_t)p[1];
+        int32_t db = b - (int32_t)p[2];
+        int32_t d = dr * dr * 2 + dg * dg * 4 + db * db;
+        if (d < best_d) {
+            best_d = d;
+            best_i = i;
+            if (d == 0) return i;
+        }
+    }
+    return best_i;
+}
+
+typedef struct {
+    uint8_t *out;
+    int64_t cap;
+    int64_t pos;
+    int64_t sub_len_pos;
+    int32_t sub_cnt;
+    uint32_t bit_buf;
+    int32_t bit_cnt;
+    int overflow;
+} XumGifLzwOut;
+
+static inline void xum_gif_lzw_byte(XumGifLzwOut *w, uint8_t b) {
+    if (w->overflow) return;
+    if (w->sub_cnt == 255) {
+        w->out[w->sub_len_pos] = 255u;
+        if (w->pos + 2 >= w->cap) { w->overflow = 1; return; }
+        w->sub_len_pos = w->pos++;
+        w->sub_cnt = 0;
+    }
+    if (w->pos >= w->cap) { w->overflow = 1; return; }
+    w->out[w->pos++] = b;
+    w->sub_cnt++;
+}
+
+static inline void xum_gif_lzw_code(XumGifLzwOut *w, uint32_t code, int32_t width) {
+    w->bit_buf |= (code << w->bit_cnt);
+    w->bit_cnt += width;
+    while (w->bit_cnt >= 8) {
+        xum_gif_lzw_byte(w, (uint8_t)(w->bit_buf & 0xFFu));
+        w->bit_buf >>= 8;
+        w->bit_cnt -= 8;
+    }
+}
+
+// Multi-threaded end-to-end GIF89a encoder: parallel 32K LUT build -> parallel frame quantization
+// -> parallel per-frame delta bbox + LZW compression -> single sequential file write.
+
+typedef struct {
+    const uint8_t *pal768;
+    int32_t n_colors;
+    uint8_t *lut32k;
+} XumGifLutCtx;
+
+static void gif_build_lut_range(int64_t s, int64_t e, void *vctx) {
+    XumGifLutCtx *c = (XumGifLutCtx *)vctx;
+    for (int64_t k = s; k < e; k++) {
+        int32_t r = (int32_t)((((uint32_t)k >> 10) & 31u) << 3) | 4;
+        int32_t g = (int32_t)((((uint32_t)k >> 5) & 31u) << 3) | 4;
+        int32_t b = (int32_t)(((uint32_t)k & 31u) << 3) | 4;
+        c->lut32k[k] = (uint8_t)xum_gif_nearest_pal(r, g, b, c->pal768, c->n_colors);
+    }
+}
+
+typedef struct {
+    const uint8_t *const *frames;
+    int64_t w;
+    int64_t h;
+    int64_t dither;
+    const uint8_t *lut32k;
+    uint8_t *idx_all;
+} XumGifQuantCtx;
+
+static void gif_quant_frames_range(int64_t s, int64_t e, void *vctx) {
+    static const int32_t kBayer[16] = {
+        -15,  1, -11,  5,
+          9, -7,  13, -3,
+         -9,  7, -13,  3,
+         15, -1,  11, -5
+    };
+    XumGifQuantCtx *c = (XumGifQuantCtx *)vctx;
+    const size_t px_n = (size_t)c->w * (size_t)c->h;
+    const uint8_t *lut = c->lut32k;
+
+    for (int64_t fi = s; fi < e; fi++) {
+        const uint8_t *rgb = c->frames[fi];
+        uint8_t *dst = c->idx_all + (size_t)fi * px_n;
+        if (!rgb) {
+            memset(dst, 0, px_n);
+            continue;
+        }
+        if (c->dither) {
+            for (int64_t y = 0; y < c->h; y++) {
+                const int32_t *brow = kBayer + ((y & 3) * 4);
+                const uint8_t *srow = rgb + (size_t)y * (size_t)c->w * 3u;
+                uint8_t *drow = dst + (size_t)y * (size_t)c->w;
+                for (int64_t x = 0; x < c->w; x++) {
+                    const uint8_t *px = srow + (size_t)x * 3u;
+                    int32_t d = brow[x & 3];
+                    int32_t rv = (int32_t)px[0] + d; if (rv < 0) rv = 0; else if (rv > 255) rv = 255;
+                    int32_t gv = (int32_t)px[1] + d; if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
+                    int32_t bv = (int32_t)px[2] + d; if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
+                    uint32_t k = (((uint32_t)rv >> 3) << 10) | (((uint32_t)gv >> 3) << 5) | ((uint32_t)bv >> 3);
+                    drow[x] = lut[k];
+                }
+            }
+        } else {
+            for (size_t i = 0; i < px_n; i++) {
+                const uint8_t *px = rgb + i * 3u;
+                uint32_t k = (((uint32_t)px[0] >> 3) << 10) | (((uint32_t)px[1] >> 3) << 5) | ((uint32_t)px[2] >> 3);
+                dst[i] = lut[k];
+            }
+        }
+    }
+}
+
+typedef struct {
+    const uint8_t *idx_all;
+    int64_t w;
+    int64_t h;
+    int64_t delay_cs;
+    uint8_t **chunks;
+    int64_t *chunk_lens;
+} XumGifLzwCtx;
+
+static void gif_lzw_frames_range(int64_t s, int64_t e, void *vctx) {
+    XumGifLzwCtx *c = (XumGifLzwCtx *)vctx;
+    const int64_t w = c->w;
+    const int64_t h = c->h;
+    const size_t px_n = (size_t)w * (size_t)h;
+    const int64_t max_chunk = (int64_t)px_n * 2LL + 4096LL;
+
+    uint32_t *ht_kv = (uint32_t *)malloc(8192u * sizeof(uint32_t));
+    uint16_t *ht_gen = (uint16_t *)calloc(8192u, sizeof(uint16_t));
+    if (!ht_kv || !ht_gen) {
+        free(ht_kv);
+        free(ht_gen);
+        return;
+    }
+    uint16_t cur_gen = 0u;
+
+    for (int64_t fi = s; fi < e; fi++) {
+        const uint8_t *cur = c->idx_all + (size_t)fi * px_n;
+        const uint8_t *prev = (fi > 0) ? (c->idx_all + (size_t)(fi - 1) * px_n) : NULL;
+
+        int64_t min_x = 0, min_y = 0, max_x = w - 1, max_y = h - 1;
+        int64_t use_trans = 0;
+        int identical = 0;
+
+        if (prev) {
+            int64_t fx0 = w, fy0 = h, fx1 = -1, fy1 = -1;
+            for (int64_t y = 0; y < h; y++) {
+                const uint8_t *crow = cur + (size_t)y * (size_t)w;
+                const uint8_t *prow = prev + (size_t)y * (size_t)w;
+                int64_t x = 0;
+                // Skip identical 8-byte spans rapidly
+                while (x + 8 <= w) {
+                    uint64_t va, vb;
+                    memcpy(&va, crow + x, 8);
+                    memcpy(&vb, prow + x, 8);
+                    if (va != vb) break;
+                    x += 8;
+                }
+                if (x >= w) continue;
+                while (x < w && crow[x] == prow[x]) x++;
+                if (x >= w) continue;
+                if (y < fy0) fy0 = y;
+                fy1 = y;
+                if (x < fx0) fx0 = x;
+                int64_t rx = w - 1;
+                while (rx > fx1 && crow[rx] == prow[rx]) rx--;
+                if (rx > fx1) fx1 = rx;
+            }
+            use_trans = 1;
+            if (fx1 < fx0) {
+                min_x = 0; min_y = 0; max_x = 0; max_y = 0;
+                identical = 1;
+            } else {
+                min_x = fx0; min_y = fy0; max_x = fx1; max_y = fy1;
+            }
+        }
+
+        int64_t bw = max_x - min_x + 1;
+        int64_t bh = max_y - min_y + 1;
+        int64_t cap = bw * bh * 2LL + 4096LL;
+        if (cap > max_chunk) cap = max_chunk;
+        uint8_t *buf = (uint8_t *)malloc((size_t)cap);
+        if (!buf) {
+            c->chunks[fi] = NULL;
+            c->chunk_lens[fi] = -1;
+            continue;
+        }
+
+        // 8-byte GCE + 10-byte Image Descriptor
+        buf[0] = 0x21u; buf[1] = 0xF9u; buf[2] = 4u;
+        buf[3] = use_trans ? 0x05u : 0x04u;
+        buf[4] = (uint8_t)(c->delay_cs & 255);
+        buf[5] = (uint8_t)((c->delay_cs >> 8) & 255);
+        buf[6] = 255u; buf[7] = 0u;
+        buf[8] = 0x2Cu;
+        buf[9]  = (uint8_t)(min_x & 255); buf[10] = (uint8_t)((min_x >> 8) & 255);
+        buf[11] = (uint8_t)(min_y & 255); buf[12] = (uint8_t)((min_y >> 8) & 255);
+        buf[13] = (uint8_t)(bw & 255);    buf[14] = (uint8_t)((bw >> 8) & 255);
+        buf[15] = (uint8_t)(bh & 255);    buf[16] = (uint8_t)((bh >> 8) & 255);
+        buf[17] = 0u;
+
+        XumGifLzwOut lw;
+        lw.out = buf + 18;
+        lw.cap = cap - 18;
+        lw.pos = 0;
+        lw.bit_buf = 0;
+        lw.bit_cnt = 0;
+        lw.overflow = 0;
+
+        lw.out[lw.pos++] = 8u;
+        lw.sub_len_pos = lw.pos++;
+        lw.sub_cnt = 0;
+
+        xum_gif_lzw_code(&lw, 256u, 9);
+        if (identical) {
+            xum_gif_lzw_code(&lw, 255u, 9);
+            xum_gif_lzw_code(&lw, 257u, 9);
+        } else {
+            if (cur_gen == 65535u) {
+                memset(ht_gen, 0, 8192u * sizeof(uint16_t));
+                cur_gen = 1u;
+            } else {
+                cur_gen++;
+            }
+            uint32_t next_code = 258u;
+            int32_t code_bits = 9;
+            uint32_t code_limit = 512u;
+            const uint32_t mask = 8191u;
+            int have_prefix = 0;
+            uint32_t prefix = 0u;
+
+            for (int64_t y = min_y; y <= max_y; y++) {
+                const uint8_t *crow = cur + (size_t)y * (size_t)w;
+                const uint8_t *prow = use_trans ? (prev + (size_t)y * (size_t)w) : NULL;
+                for (int64_t x = min_x; x <= max_x; x++) {
+                    uint32_t sym = (uint32_t)crow[x];
+                    if (prow && sym == (uint32_t)prow[x]) sym = 255u;
+                    if (!have_prefix) {
+                        prefix = sym;
+                        have_prefix = 1;
+                        continue;
+                    }
+                    uint32_t key = (prefix << 8) | sym;
+                    uint32_t slot = ((key * 2654435761u) >> 19) & mask;
+                    int32_t found = -1;
+                    while (ht_gen[slot] == cur_gen) {
+                        uint32_t kv = ht_kv[slot];
+                        if ((kv >> 12) == key) {
+                            found = (int32_t)(kv & 0xFFFu);
+                            break;
+                        }
+                        slot = (slot + 1u) & mask;
+                    }
+                    if (found >= 0) {
+                        prefix = (uint32_t)found;
+                    } else {
+                        xum_gif_lzw_code(&lw, prefix, code_bits);
+                        if (next_code < 4096u) {
+                            ht_kv[slot] = (key << 12) | next_code;
+                            ht_gen[slot] = cur_gen;
+                            if (next_code == code_limit && code_bits < 12) {
+                                code_bits++;
+                                code_limit <<= 1;
+                            }
+                            next_code++;
+                        } else {
+                            xum_gif_lzw_code(&lw, 256u, code_bits);
+                            if (cur_gen == 65535u) {
+                                memset(ht_gen, 0, 8192u * sizeof(uint16_t));
+                                cur_gen = 1u;
+                            } else {
+                                cur_gen++;
+                            }
+                            next_code = 258u;
+                            code_bits = 9;
+                            code_limit = 512u;
+                        }
+                        prefix = sym;
+                    }
+                }
+            }
+            if (have_prefix) xum_gif_lzw_code(&lw, prefix, code_bits);
+            xum_gif_lzw_code(&lw, 257u, code_bits);
+        }
+
+        if (lw.bit_cnt > 0) {
+            xum_gif_lzw_byte(&lw, (uint8_t)(lw.bit_buf & 0xFFu));
+        }
+        if (lw.overflow || lw.pos >= lw.cap) {
+            free(buf);
+            c->chunks[fi] = NULL;
+            c->chunk_lens[fi] = -1;
+            continue;
+        }
+        if (lw.sub_cnt > 0) {
+            lw.out[lw.sub_len_pos] = (uint8_t)lw.sub_cnt;
+        } else {
+            lw.pos = lw.sub_len_pos;
+        }
+        if (lw.pos >= lw.cap) {
+            free(buf);
+            c->chunks[fi] = NULL;
+            c->chunk_lens[fi] = -1;
+            continue;
+        }
+        lw.out[lw.pos++] = 0u;
+        c->chunks[fi] = buf;
+        c->chunk_lens[fi] = 18LL + lw.pos;
+    }
+
+    free(ht_kv);
+    free(ht_gen);
+}
+
+XUM_EXPORT int64_t xum_port_gif_save_frames_mt(const char *out_path,
+                                               const uint8_t *const *frames,
+                                               int64_t n_frames, int64_t w, int64_t h,
+                                               int64_t delay_cs, int64_t dither,
+                                               int64_t *out_pal_colors) {
+    if (!out_path || !frames || n_frames <= 0 || w <= 0 || h <= 0) return -1;
+    uint8_t pal768[768];
+    int64_t nc = xum_gif_build_palette(frames, n_frames, w, h, pal768);
+    if (nc <= 0) return -2;
+    if (out_pal_colors) *out_pal_colors = nc;
+
+    uint8_t *lut32k = (uint8_t *)malloc(32768u);
+    uint8_t *idx_all = (uint8_t *)malloc((size_t)n_frames * (size_t)w * (size_t)h);
+    uint8_t **chunks = (uint8_t **)calloc((size_t)n_frames, sizeof(uint8_t *));
+    int64_t *chunk_lens = (int64_t *)calloc((size_t)n_frames, sizeof(int64_t));
+    if (!lut32k || !idx_all || !chunks || !chunk_lens) {
+        free(lut32k); free(idx_all); free(chunks); free(chunk_lens);
+        return -3;
+    }
+
+    XumGifLutCtx lctx = { pal768, (int32_t)nc, lut32k };
+    xum_port_parallel_for(32768, 512, gif_build_lut_range, &lctx);
+
+    XumGifQuantCtx qctx = { frames, w, h, dither, lut32k, idx_all };
+    xum_port_parallel_for(n_frames, 2, gif_quant_frames_range, &qctx);
+
+    XumGifLzwCtx zctx = { idx_all, w, h, delay_cs, chunks, chunk_lens };
+    xum_port_parallel_for(n_frames, 2, gif_lzw_frames_range, &zctx);
+
+    int64_t total_written = -1;
+    FILE *fp = xum_fopen(out_path, "wb");
+    if (fp) {
+        uint8_t hdr[13 + 768 + 19];
+        hdr[0] = 'G'; hdr[1] = 'I'; hdr[2] = 'F'; hdr[3] = '8'; hdr[4] = '9'; hdr[5] = 'a';
+        hdr[6] = (uint8_t)(w & 255); hdr[7] = (uint8_t)((w >> 8) & 255);
+        hdr[8] = (uint8_t)(h & 255); hdr[9] = (uint8_t)((h >> 8) & 255);
+        hdr[10] = 0xF7u; hdr[11] = 0u; hdr[12] = 0u;
+        memcpy(hdr + 13, pal768, 768);
+        static const uint8_t kNetscape[19] = {
+            0x21u, 0xFFu, 11u, 'N','E','T','S','C','A','P','E','2','.','0',
+            3u, 1u, 0u, 0u, 0u
+        };
+        memcpy(hdr + 13 + 768, kNetscape, 19);
+
+        int ok = (fwrite(hdr, 1, sizeof(hdr), fp) == sizeof(hdr));
+        int64_t tot = (int64_t)sizeof(hdr);
+        for (int64_t fi = 0; fi < n_frames && ok; fi++) {
+            if (!chunks[fi] || chunk_lens[fi] <= 0) {
+                ok = 0;
+                break;
+            }
+            if (fwrite(chunks[fi], 1, (size_t)chunk_lens[fi], fp) != (size_t)chunk_lens[fi]) {
+                ok = 0;
+                break;
+            }
+            tot += chunk_lens[fi];
+        }
+        uint8_t trailer = 0x3Bu;
+        if (ok && fwrite(&trailer, 1, 1, fp) == 1) {
+            tot += 1;
+            total_written = tot;
+        }
+        if (fclose(fp) != 0) total_written = -4;
+    }
+
+    for (int64_t fi = 0; fi < n_frames; fi++) free(chunks[fi]);
+    free(chunk_lens);
+    free(chunks);
+    free(idx_all);
+    free(lut32k);
+    return total_written;
 }

@@ -569,7 +569,7 @@ XUM_EXPORT int64_t xum_onnx_inspect_model(const char *model_path, char *out_json
     xum_call_once(&g_ort_once, load_onnx_once);
     if (!model_path || !model_path[0] || !out_json || cap <= 1) return -1;
 
-    FILE *fp = fopen(model_path, "rb");
+    FILE *fp = xum_fopen(model_path, "rb");
     if (!fp) return -2;
 
     if (xum_fseek64(fp, 0, SEEK_END) != 0) {
@@ -978,7 +978,7 @@ XUM_EXPORT void *xum_onnx_session_create(const char *model_path, const char *pro
         return NULL;
     }
 
-    FILE *fp = fopen(model_path, "rb");
+    FILE *fp = xum_fopen(model_path, "rb");
     if (!fp) {
         onnx_set_err(err_buf, err_cap, "failed to open model file");
         free(s);

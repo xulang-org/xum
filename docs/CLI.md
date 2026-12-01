@@ -1,4 +1,4 @@
-# `xum` CLI Help & User Guide (`v0.1.0`)
+# `xum` CLI Help & User Guide (`v0.2.0`)
 
 `xum` is a GPU-first, zero-GC, AOT-compiled multimedia & AI engine written in [Xu](https://xulang.org) with native cross-platform bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
@@ -15,13 +15,19 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 Install a specific version or custom directory:
 
 ```sh
-XUM_VERSION=v0.1.0 XUM_BIN_DIR="$HOME/.local/bin" \
-  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.1.0/install.sh | sh
+XUM_VERSION=v0.2.0 XUM_BIN_DIR="$HOME/.local/bin" \
+  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.2.0/install.sh | sh
 ```
 
-### Windows (`x64`)
+### Windows (`x64`, PowerShell One-Line Installer)
 
-1. Download `xum-v0.1.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
+```powershell
+irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
+```
+
+Or manually:
+
+1. Download `xum-v0.2.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
 2. Extract the archive keeping `xum.exe` and the `native\` directory together.
 3. Add the extracted directory to your `PATH`, then run `xum.exe --version`.
 
@@ -110,6 +116,7 @@ xum run input.mp4 -o master.mov --vcodec prores
 xum run input.mp4 -o graded.mp4 --lut film.cube --overlay logo.png --burn-sub subs.srt
 
 # Cross-platform Portable CPU/SIMD backend (macOS / Linux / Windows)
+# Note: run/fx/slideshow/compare/colormatch/stabilize/visualizer/scenes/gif/quality all run cross-platform across macOS, Linux, and Windows!
 xum run input.mp4 -o out.mp4 --backend portable --resize 1280x720 --contrast 1.15 --vcodec h264
 
 # 76 VFX & 66 creative presets

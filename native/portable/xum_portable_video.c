@@ -116,6 +116,7 @@ typedef int (*fn_av_frame_get_buffer)(void *frame, int align);
 typedef int (*fn_av_frame_make_writable)(void *frame);
 typedef int (*fn_av_opt_set)(void *obj, const char *name, const char *val, int search_flags);
 typedef int (*fn_av_opt_set_int)(void *obj, const char *name, int64_t val, int search_flags);
+typedef int (*fn_av_get_pix_fmt)(const char *name);
 
 typedef const void *(*fn_avcodec_find_by_name)(const char *name);
 typedef void *(*fn_avcodec_alloc_context3)(const void *codec);
@@ -149,6 +150,9 @@ typedef struct {
     fn_av_frame_make_writable av_frame_make_writable;
     fn_av_opt_set av_opt_set;
     fn_av_opt_set_int av_opt_set_int;
+    fn_av_get_pix_fmt av_get_pix_fmt;
+    int32_t fmt_yuv420p10le;
+    int32_t fmt_p010le;
 
     fn_avcodec_find_by_name find_decoder_by_name;
     fn_avcodec_find_by_name find_encoder_by_name;
@@ -259,6 +263,7 @@ static void load_av_video_once(void) {
     XUM_LOAD_SYM(g_av.av_frame_make_writable, avu, "av_frame_make_writable");
     XUM_LOAD_SYM(g_av.av_opt_set, avu, "av_opt_set");
     XUM_LOAD_SYM(g_av.av_opt_set_int, avu, "av_opt_set_int");
+    XUM_LOAD_SYM(g_av.av_get_pix_fmt, avu, "av_get_pix_fmt");
 
     XUM_LOAD_SYM(g_av.find_decoder_by_name, avc, "avcodec_find_decoder_by_name");
     XUM_LOAD_SYM(g_av.find_encoder_by_name, avc, "avcodec_find_encoder_by_name");
@@ -292,6 +297,8 @@ static void load_av_video_once(void) {
         g_av.avutil_dl = avu;
         g_av.avcodec_dl = avc;
         g_av.av_log_set_level(XUM_AV_LOG_ERROR);
+        g_av.fmt_yuv420p10le = g_av.av_get_pix_fmt ? (int32_t)g_av.av_get_pix_fmt("yuv420p10le") : 62;
+        g_av.fmt_p010le = g_av.av_get_pix_fmt ? (int32_t)g_av.av_get_pix_fmt("p010le") : 158;
         g_av.loaded = 1;
     } else {
         xum_dl_close(avc);
@@ -312,10 +319,10 @@ XUM_EXPORT int64_t xum_port_video_codec_caps(void) {
     if (!g_av.loaded) return 0;
 
     static const char *const kH264HwEncs[] = {
-        "h264_videotoolbox", "h264_nvenc", "h264_vaapi", "h264_qsv", "h264_mf", NULL
+        "h264_videotoolbox", "h264_nvenc", "h264_vaapi", "h264_qsv", "h264_amf", "h264_mf", "h264_v4l2m2m", NULL
     };
     static const char *const kHevcHwEncs[] = {
-        "hevc_videotoolbox", "hevc_nvenc", "hevc_vaapi", "hevc_qsv", "hevc_mf", NULL
+        "hevc_videotoolbox", "hevc_nvenc", "hevc_vaapi", "hevc_qsv", "hevc_amf", "hevc_mf", "hevc_v4l2m2m", NULL
     };
 
     int64_t caps = 0;
@@ -536,7 +543,103 @@ typedef struct {
     int has_min_pts;
     int64_t min_pts;
     int y_only;
+    int fps_filter;
+    int64_t skip_lead;
+    int64_t dec_idx;
+    double inv_src_fps;
+    double dt_target;
+    double next_keep_t;
 } XumPvDecoder;
+
+static void pvdec_yuv_scale_to_rgb24(const uint8_t *p0, int32_t ls0,
+                                     const uint8_t *p1, int32_t ls1,
+                                     const uint8_t *p2, int32_t ls2,
+                                     int is_nv12, int full_range,
+                                     int32_t fw, int32_t fh,
+                                     int32_t tw, int32_t th,
+                                     uint8_t *dst_rgb) {
+    const int32_t y_mul = full_range ? 16384 : 19077;
+    const int32_t y_sub = full_range ? 0 : 16;
+    const int32_t k_rv  = full_range ? 22970 : 26149;
+    const int32_t k_gu  = full_range ? -5638 : -6419;
+    const int32_t k_gv  = full_range ? -11700 : -13320;
+    const int32_t k_bu  = full_range ? 29032 : 33050;
+
+    int32_t *x0_tbl = (int32_t *)malloc((size_t)tw * sizeof(int32_t));
+    int32_t *x1_tbl = (int32_t *)malloc((size_t)tw * sizeof(int32_t));
+    int32_t *fx_tbl = (int32_t *)malloc((size_t)tw * sizeof(int32_t));
+    int32_t *cx_tbl = (int32_t *)malloc((size_t)tw * sizeof(int32_t));
+    if (!x0_tbl || !x1_tbl || !fx_tbl || !cx_tbl) {
+        free(x0_tbl); free(x1_tbl); free(fx_tbl); free(cx_tbl);
+        return;
+    }
+
+    const double sx_step = (double)fw / (double)tw;
+    const double sy_step = (double)fh / (double)th;
+    const int32_t cw_max = (fw > 1) ? ((fw - 1) >> 1) : 0;
+    const int32_t ch_max = (fh > 1) ? ((fh - 1) >> 1) : 0;
+
+    for (int32_t dx = 0; dx < tw; dx++) {
+        double src_x = ((double)dx + 0.5) * sx_step - 0.5;
+        if (src_x < 0.0) src_x = 0.0;
+        if (src_x > (double)(fw - 1)) src_x = (double)(fw - 1);
+        int32_t x0 = (int32_t)src_x;
+        int32_t x1 = (x0 + 1 < fw) ? (x0 + 1) : x0;
+        int32_t fx = (int32_t)((src_x - (double)x0) * 256.0 + 0.5);
+        int32_t cx = x0 >> 1;
+        if (cx > cw_max) cx = cw_max;
+        x0_tbl[dx] = x0;
+        x1_tbl[dx] = x1;
+        fx_tbl[dx] = fx;
+        cx_tbl[dx] = cx;
+    }
+
+    for (int32_t dy = 0; dy < th; dy++) {
+        double src_y = ((double)dy + 0.5) * sy_step - 0.5;
+        if (src_y < 0.0) src_y = 0.0;
+        if (src_y > (double)(fh - 1)) src_y = (double)(fh - 1);
+        int32_t y0 = (int32_t)src_y;
+        int32_t y1 = (y0 + 1 < fh) ? (y0 + 1) : y0;
+        int32_t fy = (int32_t)((src_y - (double)y0) * 256.0 + 0.5);
+        int32_t ify = 256 - fy;
+        int32_t cy = y0 >> 1;
+        if (cy > ch_max) cy = ch_max;
+
+        const uint8_t *yr0 = p0 + (ptrdiff_t)y0 * (ptrdiff_t)ls0;
+        const uint8_t *yr1 = p0 + (ptrdiff_t)y1 * (ptrdiff_t)ls0;
+        const uint8_t *ur = p1 + (ptrdiff_t)cy * (ptrdiff_t)ls1;
+        const uint8_t *vr = is_nv12 ? NULL : (p2 + (ptrdiff_t)cy * (ptrdiff_t)ls2);
+        uint8_t *out = dst_rgb + (size_t)dy * (size_t)tw * 3u;
+
+        for (int32_t dx = 0; dx < tw; dx++) {
+            int32_t x0 = x0_tbl[dx];
+            int32_t x1 = x1_tbl[dx];
+            int32_t fx = fx_tbl[dx];
+            int32_t ifx = 256 - fx;
+            int32_t y_top = (int32_t)yr0[x0] * ifx + (int32_t)yr0[x1] * fx;
+            int32_t y_bot = (int32_t)yr1[x0] * ifx + (int32_t)yr1[x1] * fx;
+            int32_t y_val = (y_top * ify + y_bot * fy + 32768) >> 16;
+
+            int32_t cx = cx_tbl[dx];
+            int32_t cb, cr;
+            if (is_nv12) {
+                cb = (int32_t)ur[(size_t)cx * 2u] - 128;
+                cr = (int32_t)ur[(size_t)cx * 2u + 1u] - 128;
+            } else {
+                cb = (int32_t)ur[cx] - 128;
+                cr = (int32_t)vr[cx] - 128;
+            }
+
+            int32_t yv = y_mul * (y_val - y_sub) + 8192;
+            uint8_t *px = out + (size_t)dx * 3u;
+            px[0] = mjpeg_clamp_u8((yv + k_rv * cr) >> 14);
+            px[1] = mjpeg_clamp_u8((yv + k_gu * cb + k_gv * cr) >> 14);
+            px[2] = mjpeg_clamp_u8((yv + k_bu * cb) >> 14);
+        }
+    }
+
+    free(x0_tbl); free(x1_tbl); free(fx_tbl); free(cx_tbl);
+}
 
 static uint8_t *pvdec_alloc_buf(XumPvDecoder *d, size_t need) {
     if (d->buf_cap != need) {
@@ -550,6 +653,89 @@ static uint8_t *pvdec_alloc_buf(XumPvDecoder *d, size_t need) {
     return (uint8_t *)malloc(need);
 }
 
+static inline int pv_is_10bit_fmt(int32_t fmt) {
+    return (g_av.fmt_yuv420p10le >= 0 && fmt == g_av.fmt_yuv420p10le) ||
+           (g_av.fmt_p010le >= 0 && fmt == g_av.fmt_p010le);
+}
+
+static int pv_downconvert_10bit_to_yuv420p8(int32_t fmt, int y_only,
+                                            const uint8_t *p0, int32_t ls0,
+                                            const uint8_t *p1, int32_t ls1,
+                                            const uint8_t *p2, int32_t ls2,
+                                            int32_t fw, int32_t fh,
+                                            uint8_t **buf_slot, size_t *cap_slot,
+                                            const uint8_t **out_y, int32_t *out_ls0,
+                                            const uint8_t **out_u, int32_t *out_ls1,
+                                            const uint8_t **out_v, int32_t *out_ls2) {
+    int is_p010 = (g_av.fmt_p010le >= 0 && fmt == g_av.fmt_p010le);
+    if (!p0) return 0;
+    if (!y_only) {
+        if (is_p010 && !p1) return 0;
+        if (!is_p010 && (!p1 || !p2)) return 0;
+    }
+    int32_t cfw = (fw + 1) >> 1;
+    int32_t cfh = (fh + 1) >> 1;
+    size_t y_bytes = (size_t)fw * (size_t)fh;
+    size_t c_bytes = (size_t)cfw * (size_t)cfh;
+    size_t need = y_only ? y_bytes : (y_bytes + 2u * c_bytes);
+    if (need > *cap_slot) {
+        uint8_t *nb = (uint8_t *)realloc(*buf_slot, need);
+        if (!nb) return 0;
+        *buf_slot = nb;
+        *cap_slot = need;
+    }
+    uint8_t *y8 = *buf_slot;
+    if (is_p010) {
+        for (int32_t y = 0; y < fh; y++) {
+            const uint16_t *sr = (const uint16_t *)(p0 + (ptrdiff_t)y * (ptrdiff_t)ls0);
+            uint8_t *dr = y8 + (size_t)y * (size_t)fw;
+            for (int32_t x = 0; x < fw; x++) dr[x] = (uint8_t)(sr[x] >> 8);
+        }
+    } else {
+        for (int32_t y = 0; y < fh; y++) {
+            const uint16_t *sr = (const uint16_t *)(p0 + (ptrdiff_t)y * (ptrdiff_t)ls0);
+            uint8_t *dr = y8 + (size_t)y * (size_t)fw;
+            for (int32_t x = 0; x < fw; x++) {
+                uint32_t v = ((uint32_t)sr[x] + 2u) >> 2;
+                dr[x] = (uint8_t)(v > 255u ? 255u : v);
+            }
+        }
+    }
+    *out_y = y8;
+    *out_ls0 = fw;
+    if (!y_only) {
+        uint8_t *u8 = y8 + y_bytes;
+        uint8_t *v8 = u8 + c_bytes;
+        if (is_p010) {
+            for (int32_t y = 0; y < cfh; y++) {
+                const uint16_t *sr = (const uint16_t *)(p1 + (ptrdiff_t)y * (ptrdiff_t)ls1);
+                uint8_t *du = u8 + (size_t)y * (size_t)cfw;
+                uint8_t *dv = v8 + (size_t)y * (size_t)cfw;
+                for (int32_t x = 0; x < cfw; x++) {
+                    du[x] = (uint8_t)(sr[(size_t)x * 2u] >> 8);
+                    dv[x] = (uint8_t)(sr[(size_t)x * 2u + 1u] >> 8);
+                }
+            }
+        } else {
+            for (int32_t y = 0; y < cfh; y++) {
+                const uint16_t *su = (const uint16_t *)(p1 + (ptrdiff_t)y * (ptrdiff_t)ls1);
+                const uint16_t *sv = (const uint16_t *)(p2 + (ptrdiff_t)y * (ptrdiff_t)ls2);
+                uint8_t *du = u8 + (size_t)y * (size_t)cfw;
+                uint8_t *dv = v8 + (size_t)y * (size_t)cfw;
+                for (int32_t x = 0; x < cfw; x++) {
+                    uint32_t vu = ((uint32_t)su[x] + 2u) >> 2;
+                    uint32_t vv = ((uint32_t)sv[x] + 2u) >> 2;
+                    du[x] = (uint8_t)(vu > 255u ? 255u : vu);
+                    dv[x] = (uint8_t)(vv > 255u ? 255u : vv);
+                }
+            }
+        }
+        *out_u = u8; *out_ls1 = cfw;
+        *out_v = v8; *out_ls2 = cfw;
+    }
+    return 1;
+}
+
 static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
     int32_t fw = rd_i32(frame, OFF_FRAME_WIDTH);
     int32_t fh = rd_i32(frame, OFF_FRAME_HEIGHT);
@@ -557,6 +743,13 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
     int64_t fpts = rd_i64(frame, OFF_FRAME_PTS);
     if (fw <= 0 || fh <= 0) return;
     if (d->has_min_pts && fpts != INT64_MIN && fpts < d->min_pts) return;
+    if (d->fps_filter) {
+        int64_t idx = d->dec_idx++;
+        if (idx < d->skip_lead) return;
+        double t_rel = (double)(idx - d->skip_lead) * d->inv_src_fps;
+        if (t_rel + 0.0005 < d->next_keep_t) return;
+        d->next_keep_t += d->dt_target;
+    }
 
     int32_t tw = (d->out_w > 0) ? d->out_w : fw;
     int32_t th = (d->out_h > 0) ? d->out_h : fh;
@@ -567,6 +760,15 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
     int32_t ls0 = rd_i32(frame, OFF_FRAME_LINESIZE + 0);
     int32_t ls1 = rd_i32(frame, OFF_FRAME_LINESIZE + 4);
     int32_t ls2 = rd_i32(frame, OFF_FRAME_LINESIZE + 8);
+
+    if (pv_is_10bit_fmt(fmt)) {
+        if (!pv_downconvert_10bit_to_yuv420p8(fmt, d->y_only, p0, ls0, p1, ls1, p2, ls2, fw, fh,
+                                              &d->scratch_rgb, &d->scratch_cap,
+                                              &p0, &ls0, &p1, &ls1, &p2, &ls2)) {
+            return;
+        }
+        fmt = XUM_AV_PIX_FMT_YUV420P;
+    }
 
     uint8_t *dst_rgb = NULL;
     if (d->y_only) {
@@ -584,54 +786,60 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
                     memcpy(dst_rgb + (size_t)ry * (size_t)tw, p0 + (ptrdiff_t)ry * (ptrdiff_t)ls0, (size_t)tw);
                 }
             }
+        } else if (tw <= 256 && th <= 256 && tw < fw && th < fh) {
+            uint32_t sx_tbl[256];
+            for (int32_t dx = 0; dx < tw; dx++) {
+                sx_tbl[dx] = (uint32_t)(((size_t)dx * (size_t)fw) / (size_t)tw);
+            }
+            for (int32_t dy = 0; dy < th; dy++) {
+                size_t sy = ((size_t)dy * (size_t)fh) / (size_t)th;
+                const uint8_t *yrow = p0 + (ptrdiff_t)sy * (ptrdiff_t)ls0;
+                uint8_t *out = dst_rgb + (size_t)dy * (size_t)tw;
+                for (int32_t dx = 0; dx < tw; dx++) {
+                    out[dx] = yrow[sx_tbl[dx]];
+                }
+            }
         } else {
             xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, 0, 0, fw, fh, dst_rgb, tw, th, tw);
         }
     } else {
-        size_t src_bytes = (size_t)fw * (size_t)fh * 3u;
         size_t dst_bytes = (size_t)tw * (size_t)th * 3u;
 
         dst_rgb = pvdec_alloc_buf(d, dst_bytes);
         if (!dst_rgb) return;
 
-        uint8_t *conv_target = dst_rgb;
         int need_resize = (fw != tw || fh != th);
-        if (need_resize) {
-            if (src_bytes > d->scratch_cap) {
-                uint8_t *ns = (uint8_t *)realloc(d->scratch_rgb, src_bytes);
-                if (!ns) {
-                    free(dst_rgb);
-                    return;
-                }
-                d->scratch_rgb = ns;
-                d->scratch_cap = src_bytes;
-            }
-            conv_target = d->scratch_rgb;
-        }
-
         int ok = 0;
-        if (fmt == XUM_AV_PIX_FMT_NV12) {
-            if (p0 && p1 && xum_port_nv12_to_rgb24(p0, ls0, p1, ls1, fw, fh, conv_target) == 0) {
-                ok = 1;
+        if (need_resize) {
+            if (fmt == XUM_AV_PIX_FMT_NV12) {
+                if (p0 && p1) {
+                    pvdec_yuv_scale_to_rgb24(p0, ls0, p1, ls1, NULL, 0, 1, 0, fw, fh, tw, th, dst_rgb);
+                    ok = 1;
+                }
+            } else if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
+                if (p0 && p1 && p2) {
+                    pvdec_yuv_scale_to_rgb24(p0, ls0, p1, ls1, p2, ls2, 0,
+                                             (fmt == XUM_AV_PIX_FMT_YUVJ420P), fw, fh, tw, th, dst_rgb);
+                    ok = 1;
+                }
             }
-        } else if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
-            if (p0 && p1 && p2) {
-                xum_port_yuv420p_to_rgb24_mt(p0, ls0, p1, ls1, p2, ls2, fw, fh,
-                                             (fmt == XUM_AV_PIX_FMT_YUVJ420P), conv_target);
-                ok = 1;
+        } else {
+            if (fmt == XUM_AV_PIX_FMT_NV12) {
+                if (p0 && p1 && xum_port_nv12_to_rgb24(p0, ls0, p1, ls1, fw, fh, dst_rgb) == 0) {
+                    ok = 1;
+                }
+            } else if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
+                if (p0 && p1 && p2) {
+                    xum_port_yuv420p_to_rgb24_mt(p0, ls0, p1, ls1, p2, ls2, fw, fh,
+                                                 (fmt == XUM_AV_PIX_FMT_YUVJ420P), dst_rgb);
+                    ok = 1;
+                }
             }
         }
 
         if (!ok) {
             free(dst_rgb);
             return;
-        }
-
-        if (need_resize) {
-            if (xum_port_rgb24_resize(conv_target, fw, fh, dst_rgb, tw, th) != 0) {
-                free(dst_rgb);
-                return;
-            }
         }
     }
 
@@ -736,7 +944,15 @@ static void *pvdec_create_internal(int64_t codec_id, int64_t src_w, int64_t src_
         return NULL;
     }
 
-    (void)g_av.av_opt_set_int(ctx, "threads", 2, 0);
+    int is_tiny_y = (y_only && out_w > 0 && out_h > 0 && out_w <= 128 && out_h <= 128);
+    int dec_threads = 2;
+    if (!is_tiny_y) {
+        int cpus = xum_cpu_count();
+        if (cpus >= 8) dec_threads = 6;
+        else if (cpus >= 4) dec_threads = 4;
+        else dec_threads = (cpus > 0) ? cpus : 2;
+    }
+    (void)g_av.av_opt_set_int(ctx, "threads", dec_threads, 0);
 
     if (av_open2_locked(ctx, codec, NULL) < 0) {
         av_free_context_locked(&ctx);
@@ -874,6 +1090,18 @@ XUM_EXPORT int64_t xum_pvdec_set_min_pts(void *handle, int64_t min_pts) {
     if (!d) return 0;
     d->has_min_pts = 1;
     d->min_pts = min_pts;
+    return 1;
+}
+
+XUM_EXPORT int64_t xum_pvdec_set_fps_filter(void *handle, int64_t skip_lead, double src_fps, double dst_fps) {
+    XumPvDecoder *d = (XumPvDecoder *)handle;
+    if (!d || src_fps <= 0.05 || dst_fps <= 0.05) return 0;
+    d->fps_filter = 1;
+    d->skip_lead = (skip_lead > 0) ? skip_lead : 0;
+    d->dec_idx = 0;
+    d->inv_src_fps = 1.0 / src_fps;
+    d->dt_target = 1.0 / dst_fps;
+    d->next_keep_t = 0.0;
     return 1;
 }
 
@@ -1413,18 +1641,18 @@ static void *pv_open_encoder_ctx(int64_t codec_id, int64_t w, int64_t h,
         #if defined(__APPLE__)
             "h264_videotoolbox", NULL
         #elif XUM_OS_WINDOWS
-            "h264_nvenc", "h264_qsv", "h264_mf", NULL
+            "h264_nvenc", "h264_amf", "h264_qsv", "h264_mf", NULL
         #else
-            "h264_nvenc", "h264_qsv", "h264_v4l2m2m", NULL
+            "h264_nvenc", "h264_amf", "h264_qsv", "h264_v4l2m2m", NULL
         #endif
         };
         static const char *const kHevcHw[] = {
         #if defined(__APPLE__)
             "hevc_videotoolbox", NULL
         #elif XUM_OS_WINDOWS
-            "hevc_nvenc", "hevc_qsv", "hevc_mf", NULL
+            "hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_mf", NULL
         #else
-            "hevc_nvenc", "hevc_qsv", NULL
+            "hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_v4l2m2m", NULL
         #endif
         };
         const char *const *cands = (codec_id == XUM_VCODEC_H264) ? kH264Hw : kHevcHw;
@@ -1575,7 +1803,7 @@ XUM_EXPORT void *xum_pvenc_create(int64_t codec_id, int64_t w, int64_t h,
 
     FILE *fp = NULL;
     if (vdat_path && vdat_path[0] != '\0') {
-        fp = fopen(vdat_path, "wb");
+        fp = xum_fopen(vdat_path, "wb");
         if (!fp) return NULL;
         (void)setvbuf(fp, NULL, _IOFBF, 1024u * 1024u);
     }
@@ -1761,6 +1989,8 @@ typedef struct {
     size_t   uv_u_cap;
     uint8_t *uv_v;
     size_t   uv_v_cap;
+    uint8_t *yuv10_buf;
+    size_t   yuv10_cap;
     int64_t  decoded_frames;
     int64_t  direct_yuv_frames;
     int64_t  graded_frames;
@@ -1954,6 +2184,15 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     int32_t ls0 = rd_i32(p->dec_frame, OFF_FRAME_LINESIZE + 0);
     int32_t ls1 = rd_i32(p->dec_frame, OFF_FRAME_LINESIZE + 4);
     int32_t ls2 = rd_i32(p->dec_frame, OFF_FRAME_LINESIZE + 8);
+
+    if (pv_is_10bit_fmt(fmt)) {
+        if (!pv_downconvert_10bit_to_yuv420p8(fmt, 0, p0, ls0, p1, ls1, p2, ls2, fw, fh,
+                                              &p->yuv10_buf, &p->yuv10_cap,
+                                              &p0, &ls0, &p1, &ls1, &p2, &ls2)) {
+            return;
+        }
+        fmt = XUM_AV_PIX_FMT_YUV420P;
+    }
 
     if (fmt != XUM_AV_PIX_FMT_NV12 &&
         fmt != XUM_AV_PIX_FMT_YUV420P &&
@@ -2272,7 +2511,7 @@ XUM_EXPORT void *xum_pvpipe_create_ex(const XumPvPipeConfig *cfg,
 
     FILE *fp = NULL;
     if (vdat_path && vdat_path[0] != '\0') {
-        fp = fopen(vdat_path, "wb");
+        fp = xum_fopen(vdat_path, "wb");
         if (!fp) return NULL;
         (void)setvbuf(fp, NULL, _IOFBF, 1024u * 1024u);
     }
@@ -2545,6 +2784,7 @@ XUM_EXPORT void xum_pvpipe_destroy(void *handle) {
     free(p->rgb_spatial);
     free(p->uv_u);
     free(p->uv_v);
+    free(p->yuv10_buf);
     free(p->extradata);
     free(p->samples);
     free(p->in_timings);

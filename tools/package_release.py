@@ -228,6 +228,10 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         shutil.copy2(install_sh, dst_sh)
         dst_sh.chmod(0o755)
 
+    install_ps1 = ROOT / "scripts" / "install.ps1"
+    if install_ps1.is_file():
+        shutil.copy2(install_ps1, out_dir / "install.ps1")
+
     # Generate SHA256SUMS for all release payloads
     payload_files = sorted(
         p for p in out_dir.iterdir()
@@ -250,10 +254,16 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         notes += [bench_excerpt, ""]
 
     notes += [
-        "### Quick Install (macOS / Linux)",
+        "### Quick Install",
         "",
+        "**macOS / Linux:**",
         "```sh",
         f"curl -fsSL https://github.com/xulang-org/xum/releases/download/{tag}/install.sh | sh",
+        "```",
+        "",
+        "**Windows (PowerShell):**",
+        "```powershell",
+        f"irm https://github.com/xulang-org/xum/releases/download/{tag}/install.ps1 | iex",
         "```",
         "",
         "### Release Assets",

@@ -2,6 +2,25 @@
 
 All notable changes to `xum` are documented in this file.
 
+## [0.2.0] - 2026-12-01
+
+### Highlights
+- **100% ≥ 1.00× Efficiency Across All Comparable Benchmarks vs `FFmpeg 9.0.1` (`30/30` Native, `24/24` Pure Portable)**:
+  - Overall geometric-mean efficiency improves from **2.87× → 3.05×** vs `FFmpeg 9.0.1` (`v0.2.0` vs `v0.1.0` = **1.15×** across 34 workloads), and **3.96×** geomean in pure Portable mode (`XUM_FORCE_PORTABLE=1`, `24/24 ≥ 1.00×`).
+  - **`xum gif` (`214.40 ms → 42.20 ms`, `4.21×` vs FFmpeg / `5.08×` vs `v0.1.0`)**: Multi-threaded C11 Median-Cut palette, parallel 32K LUT build, parallel Bayer dithering, and parallel frame-delta LZW compression (`xum_port_gif_save_frames_mt`) plus faster pure-Xu GIF fallback.
+  - **`xum scenes` (`126.00 ms → 41.20 ms`, `4369.1 fps`, `2.08×` vs FFmpeg / `3.06×` vs `v0.1.0`)**: Split `apple_vt_available()` to skip 39 ms Metal device cold-start on decode-only paths, and added direct point-sampled portable tiny-luma decode.
+  - **`xum quality` (`403.24 ms → 239.03 ms`, `1004.0 fps`, `1.59×` vs FFmpeg / `1.69×` vs `v0.1.0`)**: Fused SSE computation into NEON/SSE2 `xum_port_ssim_8x8_rows` and scaled full-res `y_only` decode threads cleanly (`1.53×` in forced Portable mode too).
+  - Eliminated 1-pass redundant full-res RGB24 buffer in `pvdec_yuv_scale_to_rgb24` and added `--fps` skip filter inside `pvdec`.
+- **Full 3-OS Command Parity (macOS + Linux + Windows)**:
+  - Added cross-platform Portable fallbacks to **`slideshow`**, **`compare`** (`wipe`/`split`/`sbs`), **`colormatch`** (trilinear 3D LUT pass), **`stabilize`** (2-pass `160x90` luma + zoom/pan/roll warp), and **`visualizer`** (`bars`/`ring`/`wave` × 4 themes), eliminating the final macOS-only command restrictions.
+  - Added **10-bit HDR (`yuv420p10le` / `p010le`)** portable decode downconversion so 10-bit HEVC/H.264 inputs work out-of-the-box on Linux & Windows.
+- **Windows & Linux Runtime Hardening**:
+  - Added Windows UTF-8 path support (`_wfopen` via `xum_utf8_to_wide` and `LoadLibraryW` across C11 bridges), guarded `mmap.advise_sequential()` on Windows, added FFmpeg 8/9 (`avcodec-62/63`) and distro library paths (`libturbojpeg`, `libz`), and added AMD AMF (`h264_amf`/`hevc_amf`) + Linux `hevc_v4l2m2m` HW encoder candidates.
+- **Cross-Platform Installer, Real E2E CI & Benchmark Workflow**:
+  - Added Windows PowerShell one-line installer [`scripts/install.ps1`](scripts/install.ps1).
+  - Upgraded CI (`.github/workflows/ci.yml`) to install FFmpeg shared runtime libs across Linux/Windows/macOS and run the **26-check** real media E2E verification suite (`tools/ci_e2e_smoke.py`) on every platform.
+  - Added manual cross-platform `.github/workflows/benchmark.yml` workflow (`macos-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`) and Windows/Linux support to `bench/run_ffmpeg_benchmark.py`.
+
 ## [0.1.0] - 2026-12-01
 
 ### Highlights

@@ -7,8 +7,11 @@
 #os/mmap
 #strconv
 #strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
 media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
 ir #"github.com/xulang-org/xum/graph/ir"
 scheduler #"github.com/xulang-org/xum/graph/scheduler"
 overlay #"github.com/xulang-org/xum/gpu_filter/overlay"
@@ -365,6 +368,76 @@ fn analyze_video_lab(path string, max_frames int) LabStats {
     }
 }
 
+fn clamp_u8_cm(v f64) u8 {
+    $iv := int(v * 255.0 + 0.5)
+    if iv < 0 { iv = 0 } else if iv > 255 { iv = 255 }
+    << u8(iv)
+}
+
+fn apply_lut3d_rgb24(rgb $&[]u8, lut &[]f32, lsize int) {
+    if lsize < 2 || lut.len < lsize * lsize * lsize * 4 { << }
+    npix := rgb.len / 3
+    if npix <= 0 { << }
+    sz := lsize
+    sz2 := sz * sz
+    max_i := sz - 1
+    scale := f64(max_i) / 255.0
+    for p in 0:npix {
+        o := p * 3
+        fr := f64(int(rgb[o] & 255)) * scale
+        fg := f64(int(rgb[o + 1] & 255)) * scale
+        fb := f64(int(rgb[o + 2] & 255)) * scale
+        $r0 := int(fr)
+        $g0 := int(fg)
+        $b0 := int(fb)
+        if r0 < 0 { r0 = 0 } else if r0 > max_i { r0 = max_i }
+        if g0 < 0 { g0 = 0 } else if g0 > max_i { g0 = max_i }
+        if b0 < 0 { b0 = 0 } else if b0 > max_i { b0 = max_i }
+        $r1 := r0 + 1
+        if r1 > max_i { r1 = max_i }
+        $g1 := g0 + 1
+        if g1 > max_i { g1 = max_i }
+        $b1 := b0 + 1
+        if b1 > max_i { b1 = max_i }
+        dr := fr - f64(r0)
+        dg := fg - f64(g0)
+        db := fb - f64(b0)
+        idr := 1.0 - dr
+        idg := 1.0 - dg
+        idb := 1.0 - db
+
+        i000 := (b0 * sz2 + g0 * sz + r0) * 4
+        i100 := (b0 * sz2 + g0 * sz + r1) * 4
+        i010 := (b0 * sz2 + g1 * sz + r0) * 4
+        i110 := (b0 * sz2 + g1 * sz + r1) * 4
+        i001 := (b1 * sz2 + g0 * sz + r0) * 4
+        i101 := (b1 * sz2 + g0 * sz + r1) * 4
+        i011 := (b1 * sz2 + g1 * sz + r0) * 4
+        i111 := (b1 * sz2 + g1 * sz + r1) * 4
+
+        w000 := idr * idg * idb
+        w100 := dr * idg * idb
+        w010 := idr * dg * idb
+        w110 := dr * dg * idb
+        w001 := idr * idg * db
+        w101 := dr * idg * db
+        w011 := idr * dg * db
+        w111 := dr * dg * db
+
+        for c in 0:3 {
+            val := f64(lut[i000 + c]) * w000 +
+                f64(lut[i100 + c]) * w100 +
+                f64(lut[i010 + c]) * w010 +
+                f64(lut[i110 + c]) * w110 +
+                f64(lut[i001 + c]) * w001 +
+                f64(lut[i101 + c]) * w101 +
+                f64(lut[i011 + c]) * w011 +
+                f64(lut[i111 + c]) * w111
+            rgb[o + c] = clamp_u8_cm(val)
+        }
+    }
+}
+
 pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
     t0 := now_ns()
     if opts.input_path.len == 0 || opts.ref_path.len == 0 {
@@ -373,8 +446,9 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
     if opts.output_path.len == 0 && opts.export_lut.len == 0 {
         >> errors.new("xum colormatch: specify -o <output.mp4> and/or --export-lut <match.cube>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum colormatch: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum colormatch: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $n_samp := opts.sample_frames
@@ -422,14 +496,179 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
     spec.copy_audio = opts.copy_audio
 
     if opts.output_path.len > 0 {
-        rep := scheduler.run_transcode(&spec) >>> (err) {
-            >> errors.new("xum colormatch: GPU 3D LUT pass failed: " + err.msg())
-        }
+        if use_apple {
+            rep := scheduler.run_transcode(&spec) >>> (err) {
+                >> errors.new("xum colormatch: GPU 3D LUT pass failed: " + err.msg())
+            }
 
-        zc_pct = rep.zero_copy_pct
-        f_enc = rep.frames_encoded
-        out_bytes = rep.output_bytes
-        efps = rep.fps
+            zc_pct = rep.zero_copy_pct
+            f_enc = rep.frames_encoded
+            out_bytes = rep.output_bytes
+            efps = rep.fps
+        } else {
+            // Cross-platform Linux / Windows portable trilinear 3D LUT grading + encode
+            $m := mmap.open(opts.input_path + "") >>>
+            info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+                close_m_cm($&m)
+                >> errors.new(err.msg())
+            }
+            $vidx := -1
+            $aidx := -1
+            for i in 0:info.streams.len {
+                if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+                if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
+            }
+            if vidx < 0 {
+                close_m_cm($&m)
+                >> errors.new("xum colormatch: no video stream found in " + opts.input_path)
+            }
+            vs := &info.streams[vidx]
+            w := vs.width
+            h := vs.height
+            if w <= 0 || h <= 0 {
+                close_m_cm($&m)
+                >> errors.new("xum colormatch: invalid video dimensions")
+            }
+            $fps_val := vs.fps.to_f64()
+            if fps_val <= 0.5 || fps_val > 240.0 { fps_val = 30.0 }
+            $fps_i := int(fps_val + 0.5)
+            if fps_i <= 0 { fps_i = 30 }
+
+            vc_low := strings.to_lower(&opts.vcodec)
+            $dst_codec := media.CODEC_HEVC
+            $ctag := "hvc1"
+            $ebox := "hvcC"
+            if vc_low == "h264" || vc_low == "avc" || vc_low == "prores" {
+                dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+            }
+            if dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+                dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+            }
+
+            $br_bps := opts.bitrate_kbps * 1000
+            if br_bps <= 0 { br_bps = 4000000 }
+            out_ts := fps_i * 1000
+            dur_tick := 1000
+            vdat_path := opts.output_path + ".xum_cmv_" + strconv.itoa(os.getpid()) + ".tmp"
+
+            $dec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+                close_m_cm($&m)
+                >> errors.new(err.msg())
+            }
+            $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+                dec.close()
+                close_m_cm($&m)
+                >> errors.new(err.msg())
+            }
+
+            $frame_rgb := make_bytes(w * h * 3)
+            $pop_pts := 0
+            $pts := 0
+            $loop_err := ""
+            unsafe {
+                base := m.raw_ptr()
+                $fed := 0
+                $flushed := false
+                while true {
+                    while dec.ready() == 0 && (fed < vs.samples.len || !flushed) {
+                        if fed < vs.samples.len {
+                            ent := vs.samples[fed]
+                            fed += 1
+                            if ent.size > 0 {
+                                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                            }
+                        } else {
+                            flushed = true
+                            _ := dec.flush()
+                        }
+                    }
+                    got := dec.pop_rgb24($&frame_rgb, $&pop_pts)
+                    if got <= 0 { <- }
+                    apply_lut3d_rgb24($&frame_rgb, &spec.lut_rgba32f, lsize)
+                    if pvenc.feed_rgb24(&frame_rgb, pts, dur_tick) < 0 {
+                        loop_err = "portable encoder failed"
+                        <-
+                    }
+                    pts += dur_tick
+                    f_enc += 1
+                }
+            }
+            if loop_err.len > 0 {
+                pvenc.close()
+                dec.close()
+                rm_q_cm(vdat_path + "")
+                close_m_cm($&m)
+                >> errors.new("xum colormatch: " + loop_err)
+            }
+            _ := pvenc.flush()
+            ed := pvenc.extradata()
+            scnt := pvenc.sample_count()
+            $vsamps := []media.SampleEntry{}
+            vsamps.reserve(scnt)
+            for i in 0:scnt {
+                vsamps.push(media.SampleEntry{
+                    offset: pvenc.sample_field(i, 0),
+                    size: pvenc.sample_field(i, 1),
+                    pts: pvenc.sample_field(i, 2),
+                    dts: pvenc.sample_field(i, 3),
+                    duration: dur_tick,
+                    is_key: pvenc.sample_field(i, 5) != 0
+                })
+            }
+            pvenc.close()
+            dec.close()
+
+            $vstream := media.empty_stream(1)
+            vstream.kind = media.TRACK_VIDEO
+            vstream.codec = dst_codec
+            vstream.codec_tag = ctag
+            vstream.extradata_box = ebox
+            vstream.timebase = rational.make(1, out_ts)
+            vstream.width = w
+            vstream.height = h
+            vstream.color = color.bt709()
+            vstream.extradata = ed
+            vstream.samples = vsamps
+            media.analyze_stream_stats($&vstream)
+
+            $out_streams := []media.StreamInfo{}
+            $srcs := []int{}
+            out_streams.push(vstream)
+            srcs.push(0)
+            $aud_copied := false
+            if opts.copy_audio && aidx >= 0 {
+                out_streams.push(media.clone_stream(&info.streams[aidx]))
+                srcs.push(1)
+                aud_copied = true
+            }
+
+            $vmap := mmap.open(vdat_path + "") >>> (err) {
+                rm_q_cm(vdat_path + "")
+                close_m_cm($&m)
+                >> errors.new(err.msg())
+            }
+            if aud_copied {
+                out_bytes = mp4.write_faststart_dual(&vmap, &m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+                    close_m_cm($&vmap)
+                    rm_q_cm(vdat_path + "")
+                    close_m_cm($&m)
+                    >> errors.new(err.msg())
+                }
+            } else {
+                out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+                    close_m_cm($&vmap)
+                    rm_q_cm(vdat_path + "")
+                    close_m_cm($&m)
+                    >> errors.new(err.msg())
+                }
+            }
+            close_m_cm($&vmap)
+            rm_q_cm(vdat_path + "")
+            close_m_cm($&m)
+            zc_pct = 0.0
+            el_cm := f64(now_ns() - t0) / 1000000.0
+            if el_cm > 0.1 { efps = f64(f_enc) / (el_cm / 1000.0) }
+        }
 
         after_stats = analyze_video_lab(opts.output_path + "", 2) >>> (err) {
             << ColorMatchReport{

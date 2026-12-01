@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 
 #if defined(_WIN32) || defined(_WIN64)
@@ -25,9 +26,38 @@
   #define XUM_EXPORT __declspec(dllexport)
   #define XUM_INTERNAL
 
+  static inline wchar_t *xum_utf8_to_wide(const char *s) {
+      if (!s) return NULL;
+      int n = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+      if (n <= 0) return NULL;
+      wchar_t *w = (wchar_t *)malloc((size_t)n * sizeof(wchar_t));
+      if (!w) return NULL;
+      if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, n) <= 0) {
+          free(w);
+          return NULL;
+      }
+      return w;
+  }
+
+  static inline FILE *xum_fopen(const char *path, const char *mode) {
+      if (!path || !path[0] || !mode || !mode[0]) return NULL;
+      wchar_t *wp = xum_utf8_to_wide(path);
+      wchar_t *wm = xum_utf8_to_wide(mode);
+      FILE *fp = (wp && wm) ? _wfopen(wp, wm) : NULL;
+      free(wp);
+      free(wm);
+      return fp;
+  }
+
   typedef HMODULE xum_dl_t;
   static inline xum_dl_t xum_dl_open(const char *path) {
       if (!path || !path[0]) return NULL;
+      wchar_t *wp = xum_utf8_to_wide(path);
+      if (wp) {
+          HMODULE h = LoadLibraryW(wp);
+          free(wp);
+          if (h) return h;
+      }
       return LoadLibraryA(path);
   }
   static inline void *xum_dl_sym(xum_dl_t h, const char *sym) {
@@ -112,6 +142,11 @@
   #define XUM_OS_WINDOWS 0
   #define XUM_EXPORT __attribute__((visibility("default")))
   #define XUM_INTERNAL __attribute__((visibility("hidden")))
+
+  static inline FILE *xum_fopen(const char *path, const char *mode) {
+      if (!path || !path[0] || !mode || !mode[0]) return NULL;
+      return fopen(path, mode);
+  }
 
   typedef void *xum_dl_t;
   static inline xum_dl_t xum_dl_open(const char *path) {

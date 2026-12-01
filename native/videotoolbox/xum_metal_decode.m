@@ -523,7 +523,9 @@ static void qdec_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
     size_t w = CVPixelBufferGetWidthOfPlane(pb, 0);
     size_t h = CVPixelBufferGetHeightOfPlane(pb, 0);
     size_t need = (d->is_rgb24 == 2) ? ((size_t)d->rgb_w * (size_t)d->rgb_h * 4)
-                : d->is_rgb24 ? ((size_t)d->rgb_w * (size_t)d->rgb_h * 3) : (w * h);
+                : (d->is_rgb24 == 1) ? ((size_t)d->rgb_w * (size_t)d->rgb_h * 3)
+                : (d->is_rgb24 == 3) ? ((size_t)d->rgb_w * (size_t)d->rgb_h)
+                : (w * h);
 
     pthread_mutex_lock(&d->lock);
     uint8_t *copy = NULL;
@@ -537,7 +539,7 @@ static void qdec_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
     }
 
     int fast_rgb_done = 0;
-    if (copy && d->is_rgb24 && ((int)w != d->rgb_w || (int)h != d->rgb_h)) {
+    if (copy && (d->is_rgb24 == 1 || d->is_rgb24 == 2) && ((int)w != d->rgb_w || (int)h != d->rgb_h)) {
         int px_stride = (d->is_rgb24 == 2) ? 4 : 3;
         fast_rgb_done = vt_transfer_pb_to_rgb(&d->rgb_xfer, &d->rgb_pb, &d->rgb_pb_w, &d->rgb_pb_h, &d->rgb_pb_fmt,
                                               pb, d->rgb_w, d->rgb_h, px_stride, copy);
@@ -551,7 +553,40 @@ static void qdec_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
             OSType pfmt = CVPixelBufferGetPixelFormatType(pb);
             BOOL is10 = (pfmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange ||
                          pfmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
-            if (d->is_rgb24) {
+            if (d->is_rgb24 == 3) {
+                int dw = d->rgb_w, dh = d->rgb_h;
+                if (w > 0 && h > 0 && dw > 0 && dh > 0) {
+                    enum { QDEC_TINY_STACK = 4096 };
+                    uint32_t sx_stack[QDEC_TINY_STACK];
+                    uint32_t *sx_tbl = sx_stack;
+                    int heap_sx = 0;
+                    if (dw > QDEC_TINY_STACK) {
+                        sx_tbl = (uint32_t *)malloc((size_t)dw * sizeof(uint32_t));
+                        heap_sx = 1;
+                    }
+                    if (sx_tbl) {
+                        for (int dx = 0; dx < dw; dx++) {
+                            sx_tbl[dx] = (uint32_t)(((size_t)dx * w) / (size_t)dw);
+                        }
+                        for (int dy = 0; dy < dh; dy++) {
+                            size_t sy = ((size_t)dy * h) / (size_t)dh;
+                            const uint8_t *yrow = src + sy * stride;
+                            uint8_t *out = copy + (size_t)dy * (size_t)dw;
+                            if (is10) {
+                                const uint16_t *y16 = (const uint16_t *)yrow;
+                                for (int dx = 0; dx < dw; dx++) {
+                                    out[dx] = (uint8_t)(y16[sx_tbl[dx]] >> 8);
+                                }
+                            } else {
+                                for (int dx = 0; dx < dw; dx++) {
+                                    out[dx] = yrow[sx_tbl[dx]];
+                                }
+                            }
+                        }
+                        if (heap_sx) free(sx_tbl);
+                    }
+                }
+            } else if (d->is_rgb24) {
                 size_t uv_str = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
                 const uint8_t *uv_p = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(pb, 1);
                 int dw = d->rgb_w, dh = d->rgb_h;
@@ -751,6 +786,19 @@ void *xum_dec_create_rgba(int64_t codec, int64_t w, int64_t h,
     d->rgb_w = (int32_t)dst_w;
     d->rgb_h = (int32_t)dst_h;
     d->buf_cap = (size_t)dst_w * (size_t)dst_h * 4;
+    return (void *)d;
+}
+
+void *xum_dec_create_luma_tiny(int64_t codec, int64_t w, int64_t h,
+                               const uint8_t *extradata, int64_t extra_len, int64_t has_bframes,
+                               int64_t dst_w, int64_t dst_h) {
+    if (dst_w <= 0 || dst_h <= 0 || codec == XUM_CODEC_AV1) return NULL;
+    XumAppleDecoder *d = (XumAppleDecoder *)xum_dec_create(codec, w, h, extradata, extra_len, has_bframes);
+    if (!d) return NULL;
+    d->is_rgb24 = 3;
+    d->rgb_w = (int32_t)dst_w;
+    d->rgb_h = (int32_t)dst_h;
+    d->buf_cap = (size_t)dst_w * (size_t)dst_h;
     return (void *)d;
 }
 

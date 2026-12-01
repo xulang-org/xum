@@ -6,6 +6,7 @@
 #os/mmap
 #strconv
 media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
 detect #"github.com/xulang-org/xum/format/detect"
 hw #"github.com/xulang-org/xum/codec/hw"
 
@@ -67,6 +68,23 @@ fn clamp_u8(v int) int {
 }
 
 fn close_m_quiet(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn close_f_quiet(f $&os.File) { f.close() >>> (err) { << } }
+
+fn open_gif_decoder(vs &media.StreamInfo, dw int, dh int) hw.AppleDecoder {
+    if vs.color.bit_depth <= 8 && hw.portable_video_available() {
+        $pdec := hw.open_portable_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
+            _ := err
+            << hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>>
+        }
+        << pdec
+    }
+    << hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>>
+}
+
+unsafe fn write_fd_err(fd int, ptr c_ptr, count int) string {
+    _ := platform.write_raw_fd(fd, ptr, count) >>> (err) { << err.msg() }
+    << ""
+}
 
 fn build_box(indices []int, ur &[]int, ug &[]int, ub &[]int, uc &[]int) ColorBox {
     $r0 := 255
@@ -222,33 +240,8 @@ fn build_median_cut_palette(frames &[][]u8, w int, h int) []u8 {
             left = l2
             right = r2
         }
-        $next_boxes := []ColorBox{}
-        next_boxes.reserve(boxes.len + 1)
-        for bi in 0:boxes.len {
-            if bi == best_bi {
-                $lc := []int{}
-                lc.reserve(left.len)
-                for k in 0:left.len { lc.push(left[k]) }
-                $rc := []int{}
-                rc.reserve(right.len)
-                for k in 0:right.len { rc.push(right[k]) }
-                next_boxes.push(build_box(lc, &ur, &ug, &ub, &uc))
-                next_boxes.push(build_box(rc, &ur, &ug, &ub, &uc))
-            } else {
-                // Clone entries
-                $ec := []int{}
-                ec.reserve(boxes[bi].entries.len)
-                for k in 0:boxes[bi].entries.len { ec.push(boxes[bi].entries[k]) }
-                next_boxes.push(ColorBox{
-                    entries: ec,
-                    total_cnt: boxes[bi].total_cnt,
-                    r_min: boxes[bi].r_min, r_max: boxes[bi].r_max,
-                    g_min: boxes[bi].g_min, g_max: boxes[bi].g_max,
-                    b_min: boxes[bi].b_min, b_max: boxes[bi].b_max
-                })
-            }
-        }
-        boxes = next_boxes
+        boxes[best_bi] = build_box(left, &ur, &ug, &ub, &uc)
+        boxes.push(build_box(right, &ur, &ug, &ub, &uc))
     }
 
     // Emit weighted centroid of each box into 256-entry RGB palette (index 255 = transparent sentinel)
@@ -496,11 +489,13 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     g_start := find_key_before(vs, si)
     skip_lead := si - g_start
 
-    // Hardware-decode directly into downscaled RGB24 frames via VideoToolbox!
-    $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
+    // For 8-bit video with portable libavcodec available, use 1-pass direct YUV->scaled RGB24
+    // with pre-conversion FPS decimation (avoids converting dropped frames & 24RGB VT SW fallback).
+    $dec := open_gif_decoder(vs, dw, dh) >>> (err) {
         close_m_quiet($&m)
         >> errors.new(err.msg())
     }
+    hw_filtered := dec.set_fps_filter(skip_lead, eff_src_fps, target_fps)
 
     frame_bytes := dw * dh * 3
     $frames := [][]u8{}
@@ -510,54 +505,67 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
 
     unsafe {
         base_ptr := m.raw_ptr()
-        tmp_rgb := ffi.malloc(frame_bytes)
+        $tmp_rgb := ffi.null()
+        if !hw_filtered { tmp_rgb = ffi.malloc(frame_bytes) }
         for j in g_start:ei {
             ent := vs.samples[j]
             if ent.size > 0 {
                 _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
             }
             while dec.ready() {
-                got := dec.pop_y_into(tmp_rgb, frame_bytes)
-                if got == frame_bytes {
-                    if dec_idx >= skip_lead {
-                        t_rel := f64(dec_idx - skip_lead) / eff_src_fps
-                        if t_rel + 0.0005 >= next_keep_t {
-                            $fr := []u8{}
-                            fr.reserve(frame_bytes)
-                            for b in 0:frame_bytes { fr.push(ffi.read_u8(tmp_rgb, b)) }
-                            frames.push(fr)
-                            next_keep_t = next_keep_t + dt_target
+                if hw_filtered {
+                    $fr := make_bytes(frame_bytes)
+                    got := dec.pop_y_into(ffi.bytes_mut_ptr($&fr), frame_bytes)
+                    if got != frame_bytes { <- }
+                    frames.push(fr)
+                } else {
+                    got := dec.pop_y_into(tmp_rgb, frame_bytes)
+                    if got == frame_bytes {
+                        if dec_idx >= skip_lead {
+                            t_rel := f64(dec_idx - skip_lead) / eff_src_fps
+                            if t_rel + 0.0005 >= next_keep_t {
+                                $fr := make_bytes(frame_bytes)
+                                ffi.memcpy(ffi.bytes_mut_ptr($&fr), tmp_rgb, frame_bytes)
+                                frames.push(fr)
+                                next_keep_t = next_keep_t + dt_target
+                            }
                         }
+                        dec_idx += 1
                     }
-                    dec_idx += 1
                 }
             }
         }
         _ := dec.flush() >>> (err) {
-            ffi.free(tmp_rgb)
+            if !ffi.is_null(tmp_rgb) { ffi.free(tmp_rgb) }
             dec.close()
             close_m_quiet($&m)
             >> errors.new(err.msg())
         }
         while dec.ready() {
-            got := dec.pop_y_into(tmp_rgb, frame_bytes)
-            if got == frame_bytes {
-                if dec_idx >= skip_lead {
-                    t_rel := f64(dec_idx - skip_lead) / eff_src_fps
-                    if t_rel + 0.0005 >= next_keep_t {
-                        $fr := []u8{}
-                        fr.reserve(frame_bytes)
-                        for b in 0:frame_bytes { fr.push(ffi.read_u8(tmp_rgb, b)) }
-                        frames.push(fr)
-                        next_keep_t = next_keep_t + dt_target
-                    }
-                }
-                dec_idx += 1
+            if hw_filtered {
+                $fr := make_bytes(frame_bytes)
+                got := dec.pop_y_into(ffi.bytes_mut_ptr($&fr), frame_bytes)
+                if got != frame_bytes { <- }
+                frames.push(fr)
             } else {
-                <-
+                got := dec.pop_y_into(tmp_rgb, frame_bytes)
+                if got == frame_bytes {
+                    if dec_idx >= skip_lead {
+                        t_rel := f64(dec_idx - skip_lead) / eff_src_fps
+                        if t_rel + 0.0005 >= next_keep_t {
+                            $fr := make_bytes(frame_bytes)
+                            ffi.memcpy(ffi.bytes_mut_ptr($&fr), tmp_rgb, frame_bytes)
+                            frames.push(fr)
+                            next_keep_t = next_keep_t + dt_target
+                        }
+                    }
+                    dec_idx += 1
+                } else {
+                    <-
+                }
             }
         }
-        ffi.free(tmp_rgb)
+        if !ffi.is_null(tmp_rgb) { ffi.free(tmp_rgb) }
     }
     dec.close()
     close_m_quiet($&m)
@@ -566,7 +574,44 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
         >> errors.new("xum gif: decoded 0 video frames")
     }
 
-    // Build optimal 255-color global Median-Cut palette (+ index 255 = transparent delta sentinel)
+    $delay_cs := int((100.0 / target_fps) + 0.5)
+    if delay_cs < 2 { delay_cs = 2 }
+
+    // Fast cross-platform multi-threaded C11 GIF89a kernel (palette + parallel LUT/quant/delta/LZW)
+    if hw.portable_available() {
+        $total_bytes := -1
+        $pal_colors := 255
+        $dither_i := 0
+        if opts.dither { dither_i = 1 }
+        unsafe {
+            ptrs := ffi.malloc(frames.len * 8)
+            pc_out := ffi.calloc(8)
+            for i in 0:frames.len {
+                ffi.write_ptr(ptrs, i * 8, ffi.bytes_ptr(&frames[i]))
+            }
+            total_bytes = hw.portable_gif_save_frames_mt(opts.output_path + "", ptrs, frames.len, dw, dh, delay_cs, dither_i, pc_out)
+            nc := ffi.read_i64(pc_out, 0)
+            if nc > 0 { pal_colors = nc }
+            ffi.free(pc_out)
+            ffi.free(ptrs)
+        }
+        if total_bytes <= 0 { >> errors.new("xum gif: multi-threaded GIF89a encode failed") }
+
+        elapsed_ms := f64(now_ns() - t0) / 1000000.0
+        << GifReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            width: dw,
+            height: dh,
+            frames: frames.len,
+            fps: target_fps,
+            palette_colors: pal_colors,
+            output_bytes: total_bytes,
+            elapsed_ms: elapsed_ms
+        }
+    }
+
+    // Pure-Xu fallback: optimal 255-color global Median-Cut palette (+ index 255 = transparent delta sentinel)
     pal := build_median_cut_palette(&frames, dw, dh)
     n_pal_colors := 255
 
@@ -617,9 +662,6 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     gif.push(u8(67)) gif.push(u8(65)) gif.push(u8(80)) gif.push(u8(69))
     gif.push(u8(50)) gif.push(u8(46)) gif.push(u8(48))
     gif.push(u8(3)) gif.push(u8(1)) gif.push(u8(0)) gif.push(u8(0)) gif.push(u8(0))
-
-    $delay_cs := int((100.0 / target_fps) + 0.5)
-    if delay_cs < 2 { delay_cs = 2 }
 
     $prev_idx := []u8{}
     for fi in 0:frames.len {
@@ -725,9 +767,13 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     // GIF Trailer ';'
     gif.push(u8(0x3B))
 
-    $out_str := make_string(gif.len)
-    for b in 0:gif.len { out_str[b] = int(gif[b]) }
-    os.write(opts.output_path + "", out_str + "") >>>
+    $out_f := os.create(opts.output_path + "") >>>
+    $werr := ""
+    unsafe {
+        werr = write_fd_err(out_f.descriptor(), ffi.bytes_ptr(&gif), gif.len)
+    }
+    close_f_quiet($&out_f)
+    if werr.len > 0 { >> errors.new(werr) }
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     << GifReport{

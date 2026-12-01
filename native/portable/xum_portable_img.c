@@ -80,6 +80,7 @@ static void load_z_once(void) {
     static const char *const kZlibCands[] = {
     #if XUM_OS_WINDOWS
         "zlib1.dll",
+        "libz-1.dll",
         "libz.dll",
         "zlib.dll",
         "zlibwapi.dll",
@@ -153,6 +154,8 @@ static void load_tj_once(void) {
     static const char *const kTjCands[] = {
     #if XUM_OS_WINDOWS
         "turbojpeg.dll",
+        "libturbojpeg-0.dll",
+        "turbojpeg-0.dll",
         "libturbojpeg.dll",
     #elif defined(__APPLE__)
         "/opt/homebrew/lib/libturbojpeg.0.dylib",
@@ -162,6 +165,8 @@ static void load_tj_once(void) {
     #else
         "libturbojpeg.so.0",
         "libturbojpeg.so",
+        "/usr/lib/x86_64-linux-gnu/libturbojpeg.so.0",
+        "/usr/lib/aarch64-linux-gnu/libturbojpeg.so.0",
     #endif
         NULL
     };
@@ -910,7 +915,7 @@ XUM_EXPORT int64_t xum_port_img_encode_png(const uint8_t *pixels, int64_t w, int
 }
 
 static int64_t write_file_all(const char *path, const uint8_t *buf, size_t len) {
-    FILE *fp = fopen(path, "wb");
+    FILE *fp = xum_fopen(path, "wb");
     if (!fp) return -8;
     size_t written = fwrite(buf, 1u, len, fp);
     int close_rc = fclose(fp);

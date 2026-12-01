@@ -469,13 +469,83 @@ fn rms_jitter(xs &[]f64, ys &[]f64) f64 {
     << math.sqrt(sum / f64(xs.len - 1))
 }
 
+fn warp_stab_rgb24(src &[]u8, w int, h int, zoom f64, ox f64, oy f64, rot f64) []u8 {
+    if math.abs(rot) < 0.0005 {
+        $cw := int(f64(w) / zoom + 0.5)
+        $ch := int(f64(h) / zoom + 0.5)
+        if (cw & 1) == 1 { cw += 1 }
+        if (ch & 1) == 1 { ch += 1 }
+        if cw < 2 { cw = 2 }
+        if ch < 2 { ch = 2 }
+        if cw > w { cw = w }
+        if ch > h { ch = h }
+        $cx := (w - cw) / 2 + int(ox + 0.5)
+        $cy := (h - ch) / 2 + int(oy + 0.5)
+        if cx < 0 { cx = 0 }
+        if cy < 0 { cy = 0 }
+        if cx + cw > w { cx = w - cw }
+        if cy + ch > h { cy = h - ch }
+        out := hw.portable_rgb24_crop_scale(src, w, h, cx, cy, cw, ch, w, h)
+        if out.len == w * h * 3 { << out }
+    }
+
+    $dst := make_bytes(w * h * 3)
+    cx_f := f64(w) * 0.5
+    cy_f := f64(h) * 0.5
+    inv_z := 1.0 / zoom
+    cos_r := math.cos(0.0 - rot)
+    sin_r := math.sin(0.0 - rot)
+    max_x := w - 2
+    max_y := h - 2
+    stride := w * 3
+    for y in 0:h {
+        dy := f64(y) - cy_f
+        row_off := y * stride
+        for x in 0:w {
+            dx := f64(x) - cx_f
+            sx_r := (dx * cos_r - dy * sin_r) * inv_z + cx_f + ox
+            sy_r := (dx * sin_r + dy * cos_r) * inv_z + cy_f + oy
+            $sx0 := int(sx_r)
+            $sy0 := int(sy_r)
+            $fx := sx_r - f64(sx0)
+            $fy := sy_r - f64(sy0)
+            if sx0 < 0 { sx0 = 0 fx = 0.0 }
+            if sx0 > max_x { sx0 = max_x fx = 1.0 }
+            if sy0 < 0 { sy0 = 0 fy = 0.0 }
+            if sy0 > max_y { sy0 = max_y fy = 1.0 }
+            if fx < 0.0 { fx = 0.0 } else if fx > 1.0 { fx = 1.0 }
+            if fy < 0.0 { fy = 0.0 } else if fy > 1.0 { fy = 1.0 }
+            p00 := sy0 * stride + sx0 * 3
+            p10 := p00 + 3
+            p01 := p00 + stride
+            p11 := p01 + 3
+            w00 := (1.0 - fx) * (1.0 - fy)
+            w10 := fx * (1.0 - fy)
+            w01 := (1.0 - fx) * fy
+            w11 := fx * fy
+            doff := row_off + x * 3
+            for c in 0:3 {
+                v := f64(int(src[p00 + c])) * w00 +
+                    f64(int(src[p10 + c])) * w10 +
+                    f64(int(src[p01 + c])) * w01 +
+                    f64(int(src[p11 + c])) * w11
+                $vi := int(v + 0.5)
+                if vi < 0 { vi = 0 } else if vi > 255 { vi = 255 }
+                dst[doff + c] = u8(vi)
+            }
+        }
+    }
+    << dst
+}
+
 pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
     t0 := now_ns()
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum stabilize: requires <input> and -o <output>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum stabilize: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum stabilize: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $m := mmap.open(opts.input_path + "") >>>
@@ -501,16 +571,12 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
     $src_ts := 90000
     if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
 
-    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when input is HDR!
-    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when input is HDR (Apple Metal/VT)
+    $is_hdr := use_apple && (vs.color.is_hdr() || vs.color.bit_depth >= 10)
     $src_codec_p := vs.codec
     if is_hdr { src_codec_p = vs.codec | 256 }
 
-    // ============== Pass 1: 100% Zero-Copy Metal GPU 160x90 3-DoF (X/Y + Roll) Trajectory Estimation ==============
-    $mp1 := hw.open_motion_analyzer(src_codec_p, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_m_st($&m)
-        >> errors.new(err.msg())
-    }
+    // ============== Pass 1: 160x90 3-DoF (X/Y + Roll) Trajectory Estimation ==============
     $prev_f := []u8{}
     $curr_f := []u8{}
     prev_f.reserve(FLOW_N) curr_f.reserve(FLOW_N)
@@ -526,50 +592,99 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
     $cr := 0.0
     $fcount := 0
 
-    unsafe {
-        base := m.raw_ptr()
-        $fed := 0
-        $flushed := false
-        for p in 0:6 {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+    if use_apple {
+        $mp1 := hw.open_motion_analyzer(src_codec_p, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
+            close_m_st($&m)
+            >> errors.new(err.msg())
+        }
+        unsafe {
+            base := m.raw_ptr()
+            $fed := 0
+            $flushed := false
+            for p in 0:6 {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    }
                 }
             }
-        }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := mp1.flush_dec()
                 }
-            } else if !flushed {
-                flushed = true
-                _ := mp1.flush_dec()
+                got := mp1.pop_luma160($&curr_f)
+                if got < FLOW_N { <- }
+                if fcount == 0 {
+                    traj_x.push(0.0)
+                    traj_y.push(0.0)
+                    traj_r.push(0.0)
+                } else {
+                    sh := estimate_3dof_flow(&prev_f, &curr_f, 12, scale_x, scale_y)
+                    cx = cx + sh[0] * scale_x
+                    cy = cy + sh[1] * scale_y
+                    cr = cr + sh[2]
+                    traj_x.push(cx)
+                    traj_y.push(cy)
+                    traj_r.push(cr)
+                }
+                for k in 0:FLOW_N { prev_f[k] = curr_f[k] }
+                fcount += 1
             }
-            got := mp1.pop_luma160($&curr_f)
-            if got < FLOW_N { <- }
-            if fcount == 0 {
-                traj_x.push(0.0)
-                traj_y.push(0.0)
-                traj_r.push(0.0)
-            } else {
-                sh := estimate_3dof_flow(&prev_f, &curr_f, 12, scale_x, scale_y)
-                cx = cx + sh[0] * scale_x
-                cy = cy + sh[1] * scale_y
-                cr = cr + sh[2]
-                traj_x.push(cx)
-                traj_y.push(cy)
-                traj_r.push(cr)
-            }
-            for k in 0:FLOW_N { prev_f[k] = curr_f[k] }
-            fcount += 1
         }
+        mp1.close()
+    } else {
+        $dec1 := hw.open_portable_decoder_luma_tiny(vs.codec, w, h, &vs.extradata, FLOW_W, FLOW_H) >>> (err) {
+            close_m_st($&m)
+            >> errors.new(err.msg())
+        }
+        unsafe {
+            base := m.raw_ptr()
+            dst1 := ffi.bytes_mut_ptr($&curr_f)
+            $fed := 0
+            $flushed := false
+            while true {
+                while !dec1.ready() && (fed < vs.samples.len || !flushed) {
+                    if fed < vs.samples.len {
+                        ent := vs.samples[fed]
+                        fed += 1
+                        if ent.size > 0 {
+                            _ := dec1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                        }
+                    } else {
+                        flushed = true
+                        _ := dec1.flush()
+                    }
+                }
+                got := dec1.pop_y_into(dst1, FLOW_N)
+                if got < FLOW_N { <- }
+                if fcount == 0 {
+                    traj_x.push(0.0)
+                    traj_y.push(0.0)
+                    traj_r.push(0.0)
+                } else {
+                    sh := estimate_3dof_flow(&prev_f, &curr_f, 12, scale_x, scale_y)
+                    cx = cx + sh[0] * scale_x
+                    cy = cy + sh[1] * scale_y
+                    cr = cr + sh[2]
+                    traj_x.push(cx)
+                    traj_y.push(cy)
+                    traj_r.push(cr)
+                }
+                for k in 0:FLOW_N { prev_f[k] = curr_f[k] }
+                fcount += 1
+            }
+        }
+        dec1.close()
     }
-    mp1.close()
 
     if fcount == 0 {
         close_m_st($&m)
@@ -636,7 +751,7 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
         if roll_red < 0.0 { roll_red = 0.0 }
     }
 
-    // ============== Pass 2: 100% Zero-Copy Metal GPU 3-DoF Zoom+Pan+Roll Compensation -> VideoToolbox Encode ==============
+    // ============== Pass 2: 3-DoF Zoom+Pan+Roll Compensation -> Encode ==============
     vc_low := strings.to_lower(&opts.vcodec)
     $dst_codec := media.CODEC_HEVC
     $ctag := "hvc1"
@@ -645,7 +760,14 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
     if !is_hdr && (vc_low == "h264" || vc_low == "avc") {
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
     } else if vc_low == "prores" {
-        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+        if use_apple {
+            dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+        } else {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+        }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
     }
     $dst_codec_p := dst_codec
     $out_col := color.bt709()
@@ -665,84 +787,155 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
     out_ts := fps_i * 1000
     dur_tick := 1000
     vdat_path := opts.output_path + ".xum_stabv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
-                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-        close_m_st($&m)
-        >> errors.new(err.msg())
-    }
-
     $pts := 0
     $out_f := 0
-    $loop_err := ""
-
-    unsafe {
-        base := m.raw_ptr()
-        $fed := 0
-        $flushed := false
-        for p in 0:6 {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            }
-        }
-        while out_f < fcount {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := mp.flush_dec()
-            }
-            if !mp.advance() { <- }
-            pan_x := corr_px_x[out_f] / f64(w)
-            pan_y := corr_px_y[out_f] / f64(h)
-            mp.render(4, corr_rot[out_f], zoom, pan_x, pan_y, 0.0, pts, dur_tick) >>> (err) {
-                loop_err = err.msg()
-                <-
-            }
-            pts += dur_tick
-            out_f += 1
-        }
-    }
-
-    if loop_err.len > 0 {
-        mp.close()
-        rm_q_st(vdat_path + "")
-        close_m_st($&m)
-        >> errors.new("xum stabilize: " + loop_err)
-    }
-    mp.finish() >>> (err) {
-        mp.close()
-        rm_q_st(vdat_path + "")
-        close_m_st($&m)
-        >> errors.new(err.msg())
-    }
-
-    ed := mp.extradata()
-    scnt := mp.sample_count()
-    fc := mp.stat(0)
-    zc := mp.stat(1)
+    $ed := []u8{}
     $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: mp.sample_field(i, 0),
-            size: mp.sample_field(i, 1),
-            pts: mp.sample_field(i, 2),
-            dts: mp.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: mp.sample_field(i, 5) != 0
-        })
-    }
-    mp.close()
     $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+
+    if use_apple {
+        $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
+                                   out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+            close_m_st($&m)
+            >> errors.new(err.msg())
+        }
+
+        $loop_err := ""
+        unsafe {
+            base := m.raw_ptr()
+            $fed := 0
+            $flushed := false
+            for p in 0:6 {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    }
+                }
+            }
+            while out_f < fcount {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := mp.flush_dec()
+                }
+                if !mp.advance() { <- }
+                pan_x := corr_px_x[out_f] / f64(w)
+                pan_y := corr_px_y[out_f] / f64(h)
+                mp.render(4, corr_rot[out_f], zoom, pan_x, pan_y, 0.0, pts, dur_tick) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                pts += dur_tick
+                out_f += 1
+            }
+        }
+
+        if loop_err.len > 0 {
+            mp.close()
+            rm_q_st(vdat_path + "")
+            close_m_st($&m)
+            >> errors.new("xum stabilize: " + loop_err)
+        }
+        mp.finish() >>> (err) {
+            mp.close()
+            rm_q_st(vdat_path + "")
+            close_m_st($&m)
+            >> errors.new(err.msg())
+        }
+
+        ed = mp.extradata()
+        scnt := mp.sample_count()
+        fc := mp.stat(0)
+        zc := mp.stat(1)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: mp.sample_field(i, 0),
+                size: mp.sample_field(i, 1),
+                pts: mp.sample_field(i, 2),
+                dts: mp.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: mp.sample_field(i, 5) != 0
+            })
+        }
+        mp.close()
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $dec2 := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+            close_m_st($&m)
+            >> errors.new(err.msg())
+        }
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 4000000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+            dec2.close()
+            close_m_st($&m)
+            >> errors.new(err.msg())
+        }
+
+        $frame_rgb := make_bytes(w * h * 3)
+        $pop_pts := 0
+        $loop_err := ""
+        unsafe {
+            base := m.raw_ptr()
+            $fed := 0
+            $flushed := false
+            while out_f < fcount {
+                while dec2.ready() == 0 && (fed < vs.samples.len || !flushed) {
+                    if fed < vs.samples.len {
+                        ent := vs.samples[fed]
+                        fed += 1
+                        if ent.size > 0 {
+                            _ := dec2.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                        }
+                    } else {
+                        flushed = true
+                        _ := dec2.flush()
+                    }
+                }
+                got := dec2.pop_rgb24($&frame_rgb, $&pop_pts)
+                if got <= 0 { <- }
+                warped := warp_stab_rgb24(&frame_rgb, w, h, zoom, corr_px_x[out_f], corr_px_y[out_f], corr_rot[out_f])
+                if pvenc.feed_rgb24(&warped, pts, dur_tick) < 0 {
+                    loop_err = "portable video encoder failed"
+                    <-
+                }
+                pts += dur_tick
+                out_f += 1
+            }
+        }
+        if loop_err.len > 0 {
+            pvenc.close()
+            dec2.close()
+            rm_q_st(vdat_path + "")
+            close_m_st($&m)
+            >> errors.new("xum stabilize: " + loop_err)
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
+        dec2.close()
+        zc_pct = 0.0
+    }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

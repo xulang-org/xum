@@ -55,6 +55,7 @@ struct SceneChunkJob {
     vidx int
     start_sample int
     end_sample int
+    prefer_port bool
 }
 
 struct SceneChunkOut {
@@ -87,6 +88,14 @@ unsafe fn sample_hist_and_tiny(y_ptr c_ptr, w int, h int, hist $&[]int, tiny $&[
     << cnt
 }
 
+fn hist_from_tiny(tiny &[]u8, hist $&[]int) {
+    for i in 0:64 { hist[i] = 0 }
+    for i in 0:TINY_N {
+        b := int(tiny[i]) >> 2
+        hist[b] = hist[b] + 1
+    }
+}
+
 fn score_tiny_hist(hist_a &[]int, hist_b &[]int, tiny_a &[]u8, tiny_b &[]u8) f64 {
     if hist_a.len < 64 || hist_b.len < 64 || tiny_a.len < TINY_N || tiny_b.len < TINY_N {
         << 0.0
@@ -115,27 +124,17 @@ fn empty_chunk_err(id int, msg string) SceneChunkOut {
     }
 }
 
-fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
-    $m := mmap.open(job.path + "") >>> (err) { << empty_chunk_err(job.id, err.msg()) }
-    info := detect.probe_mapping(&m, job.path + "") >>> (err) {
-        close_map_quiet($&m)
-        << empty_chunk_err(job.id, err.msg())
-    }
-    vidx := job.vidx
-    vs := &info.streams[vidx]
+fn run_scene_chunk_with_dec(job_id int, m &mmap.Mapping, vs &media.StreamInfo,
+                            start_sample int, end_sample int,
+                            dec &hw.AppleDecoder, use_tiny bool) SceneChunkOut {
     w := vs.width
     h := vs.height
     y_sz := w * h
     $ts := vs.timebase.den
     if ts <= 0 { ts = 90000 }
 
-    $dec := hw.open_apple_decoder(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_quiet($&m)
-        << empty_chunk_err(job.id, err.msg())
-    }
-
     $scores := []f64{}
-    scores.reserve(job.end_sample - job.start_sample + 4)
+    scores.reserve(end_sample - start_sample + 4)
     $first_hist := []int{}
     $last_hist := []int{}
     $cur_hist := []int{}
@@ -152,14 +151,15 @@ fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
     $loop_err := ""
 
     unsafe {
-        ybuf := ffi.malloc(y_sz)
+        $ybuf := ffi.null()
+        if !use_tiny { ybuf = ffi.malloc(y_sz) }
         base := m.raw_ptr()
-        $fed := job.start_sample
+        $fed := start_sample
         $flushed := false
 
         // Prime 10 frames ahead so VideoToolbox ASIC stays saturated
         for p in 0:10 {
-            if fed < job.end_sample {
+            if fed < end_sample {
                 ent := vs.samples[fed]
                 fed += 1
                 if ent.size > 0 {
@@ -170,13 +170,13 @@ fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
                 }
             }
         }
-        if fed >= job.end_sample && !flushed && loop_err.len == 0 {
+        if fed >= end_sample && !flushed && loop_err.len == 0 {
             flushed = true
-            loop_err = flush_dec_err(&dec)
+            loop_err = flush_dec_err(dec)
         }
 
         while loop_err.len == 0 {
-            if fed < job.end_sample {
+            if fed < end_sample {
                 ent := vs.samples[fed]
                 fed += 1
                 if ent.size > 0 {
@@ -187,15 +187,21 @@ fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
                 }
             } else if !flushed {
                 flushed = true
-                loop_err = flush_dec_err(&dec)
+                loop_err = flush_dec_err(dec)
                 if loop_err.len > 0 { <- }
             }
 
-            if !dec.ready() && !flushed && fed < job.end_sample { -> }
-            got := dec.pop_y_into(ybuf, y_sz)
-            if got < y_sz { <- }
+            if !dec.ready() && !flushed && fed < end_sample { -> }
+            if use_tiny {
+                got := dec.pop_y_into(ffi.bytes_mut_ptr($&cur_tiny), TINY_N)
+                if got < TINY_N { <- }
+                hist_from_tiny(&cur_tiny, $&cur_hist)
+            } else {
+                got := dec.pop_y_into(ybuf, y_sz)
+                if got < y_sz { <- }
+                _ := sample_hist_and_tiny(ybuf, w, h, $&cur_hist, $&cur_tiny)
+            }
 
-            _ := sample_hist_and_tiny(ybuf, w, h, $&cur_hist, $&cur_tiny)
             cur_sp := span.from_bytes(&cur_tiny)
             if frames == 0 {
                 scores.push(0.0)
@@ -209,21 +215,74 @@ fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
             _ := span.from_bytes_mut($&prev_tiny).copy_from(&cur_sp)
             frames += 1
         }
-        ffi.free(ybuf)
+        if !ffi.is_null(ybuf) { ffi.free(ybuf) }
     }
 
-    dec.close()
-    close_map_quiet($&m)
-    if loop_err.len > 0 { << empty_chunk_err(job.id, loop_err) }
+    if loop_err.len > 0 { << empty_chunk_err(job_id, loop_err) }
     for b in 0:64 { last_hist[b] = prev_hist[b] }
     prev_sp := span.from_bytes(&prev_tiny)
     _ := span.from_bytes_mut($&last_tiny).copy_from(&prev_sp)
 
     << SceneChunkOut{
-        id: job.id, ok: true, err_msg: "", frames: frames,
+        id: job_id, ok: true, err_msg: "", frames: frames,
         scores: scores, first_hist: first_hist, last_hist: last_hist,
         first_tiny: first_tiny, last_tiny: last_tiny
     }
+}
+
+fn run_scene_chunk_full(job_id int, m &mmap.Mapping, vs &media.StreamInfo,
+                        start_sample int, end_sample int) SceneChunkOut {
+    $dec := hw.open_apple_decoder(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
+        << empty_chunk_err(job_id, err.msg())
+    }
+    res := run_scene_chunk_with_dec(job_id, m, vs, start_sample, end_sample, &dec, false)
+    dec.close()
+    << res
+}
+
+fn run_scene_chunk_mapped(job_id int, m &mmap.Mapping, vs &media.StreamInfo,
+                          start_sample int, end_sample int, prefer_port bool) SceneChunkOut {
+    if prefer_port && vs.color.bit_depth <= 8 && vs.codec != media.CODEC_AV1 {
+        $pdec := hw.open_portable_decoder_luma_tiny(vs.codec, vs.width, vs.height, &vs.extradata, TINY_W, TINY_H) >>> (err) {
+            _ := err
+            << run_scene_chunk_mapped(job_id, m, vs, start_sample, end_sample, false)
+        }
+        res := run_scene_chunk_with_dec(job_id, m, vs, start_sample, end_sample, &pdec, true)
+        pdec.close()
+        << res
+    }
+    if vs.codec != media.CODEC_AV1 && hw.apple_vt_available() {
+        $dec := hw.open_apple_decoder_luma_tiny(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, TINY_W, TINY_H) >>> (err) {
+            _ := err
+            << run_scene_chunk_full(job_id, m, vs, start_sample, end_sample)
+        }
+        res := run_scene_chunk_with_dec(job_id, m, vs, start_sample, end_sample, &dec, true)
+        dec.close()
+        << res
+    }
+    if vs.color.bit_depth <= 8 && hw.portable_video_available() {
+        $pdec := hw.open_portable_decoder_luma_tiny(vs.codec, vs.width, vs.height, &vs.extradata, TINY_W, TINY_H) >>> (err) {
+            _ := err
+            << run_scene_chunk_full(job_id, m, vs, start_sample, end_sample)
+        }
+        res := run_scene_chunk_with_dec(job_id, m, vs, start_sample, end_sample, &pdec, true)
+        pdec.close()
+        << res
+    }
+    << run_scene_chunk_full(job_id, m, vs, start_sample, end_sample)
+}
+
+fn run_scene_chunk(job &SceneChunkJob) SceneChunkOut {
+    $m := mmap.open(job.path + "") >>> (err) { << empty_chunk_err(job.id, err.msg()) }
+    info := detect.probe_mapping(&m, job.path + "") >>> (err) {
+        close_map_quiet($&m)
+        << empty_chunk_err(job.id, err.msg())
+    }
+    vidx := job.vidx
+    vs := &info.streams[vidx]
+    res := run_scene_chunk_mapped(job.id, &m, vs, job.start_sample, job.end_sample, job.prefer_port)
+    close_map_quiet($&m)
+    << res
 }
 
 fn scene_worker_task(job SceneChunkJob, done chan SceneChunkOut) {
@@ -281,10 +340,6 @@ pub fn detect_scenes(input_path string, threshold f64, min_sec f64, threads int,
     if thresh <= 0.0 { thresh = 0.28 }
     $msec := min_sec
     if msec < 0.0 { msec = 0.5 }
-    if !hw.apple_available() && !hw.portable_video_available() {
-        >> errors.new("xum scenes: no video decoder available")
-    }
-
     $m := mmap.open(input_path + "") >>>
     info := detect.probe_mapping(&m, input_path + "") >>> (err) {
         close_map_quiet($&m)
@@ -302,11 +357,21 @@ pub fn detect_scenes(input_path string, threshold f64, min_sec f64, threads int,
         close_map_quiet($&m)
         >> errors.new("xum scenes: invalid video dimensions")
     }
+
+    // For 8-bit <=1080p clips, multi-core portable CPU tiny-luma decode avoids
+    // Apple VideoToolbox XPC session cold-start latency (~40ms) while sampling only 64x36 pixels.
+    $use_port := (vs.color.bit_depth <= 8 && vs.codec != media.CODEC_AV1 &&
+                  (w * h) <= 2073600 && hw.portable_video_available())
+    if !use_port && !hw.apple_vt_available() && !hw.portable_video_available() {
+        close_map_quiet($&m)
+        >> errors.new("xum scenes: no video decoder available")
+    }
+
     $fps_src := 30.0
     if vs.fps.is_valid() && vs.fps.to_f64() > 0.5 { fps_src = vs.fps.to_f64() }
     min_gap_frames := int(msec * fps_src)
 
-    // Partition video on IDR keyframe boundaries into up to 4 concurrent M:N HW decode workers
+    // Partition video on IDR keyframe boundaries into up to 4 concurrent M:N decode workers
     $keys := []int{}
     for i in 0:vs.samples.len {
         if vs.samples[i].is_key { keys.push(i) }
@@ -320,7 +385,18 @@ pub fn detect_scenes(input_path string, threshold f64, min_sec f64, threads int,
     $workers := threads
     if workers <= 0 {
         nc := pool.cpu_count()
-        if nc >= 8 { workers = 4 } else if nc >= 4 { workers = 2 } else { workers = 1 }
+        if !use_port && hw.apple_vt_available() && vs.codec != media.CODEC_AV1 {
+            // Avoid multi-session VideoToolbox XPC startup overhead on short/medium clips
+            if vs.samples.len <= 420 && (w * h) <= 2073600 {
+                workers = 1
+            } else if vs.samples.len <= 900 && (w * h) <= 2073600 {
+                if nc >= 4 { workers = 2 } else { workers = 1 }
+            } else {
+                if nc >= 8 { workers = 4 } else if nc >= 4 { workers = 2 } else { workers = 1 }
+            }
+        } else {
+            if nc >= 8 { workers = 4 } else if nc >= 4 { workers = 2 } else { workers = 1 }
+        }
     }
     if workers > 4 { workers = 4 }
     if workers > keys.len { workers = keys.len }
@@ -336,7 +412,7 @@ pub fn detect_scenes(input_path string, threshold f64, min_sec f64, threads int,
         $s1 := vs.samples.len
         if next_gi < keys.len { s1 = keys[next_gi] }
         if s1 > s0 {
-            jobs.push(SceneChunkJob{id: cid, path: input_path + "", vidx: vidx, start_sample: s0, end_sample: s1})
+            jobs.push(SceneChunkJob{id: cid, path: input_path + "", vidx: vidx, start_sample: s0, end_sample: s1, prefer_port: use_port})
             cid += 1
         }
         gi = next_gi
@@ -345,14 +421,15 @@ pub fn detect_scenes(input_path string, threshold f64, min_sec f64, threads int,
     $results := []SceneChunkOut{}
 
     if jobs.len == 1 {
-        results.push(run_scene_chunk(&jobs[0]))
+        results.push(run_scene_chunk_mapped(jobs[0].id, &m, vs, jobs[0].start_sample, jobs[0].end_sample, use_port))
     } else {
         procs := pool.set_max_procs(jobs.len)
         done := chan SceneChunkOut{cap: jobs.len}
         for i in 0:jobs.len {
             jb := SceneChunkJob{
                 id: jobs[i].id, path: jobs[i].path + "", vidx: jobs[i].vidx,
-                start_sample: jobs[i].start_sample, end_sample: jobs[i].end_sample
+                start_sample: jobs[i].start_sample, end_sample: jobs[i].end_sample,
+                prefer_port: jobs[i].prefer_port
             }
             xu scene_worker_task(jb, done)
         }

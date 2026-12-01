@@ -1079,6 +1079,12 @@ static void pipe_cleanup_partial(XumApplePipe *p) {
     free(p);
 }
 
+int64_t xum_apple_vt_enabled(void) {
+    const char *force_port = getenv("XUM_FORCE_PORTABLE");
+    if (force_port && force_port[0] == '1') return 0;
+    return 1;
+}
+
 int64_t xum_apple_available(void) {
     const char *force_port = getenv("XUM_FORCE_PORTABLE");
     if (force_port && force_port[0] == '1') return 0;

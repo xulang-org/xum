@@ -160,13 +160,23 @@ def detect_host_env() -> dict[str, Any]:
         p, _ = run_cmd(["sysctl", "-n", "machdep.cpu.brand_string"], check=False)
         if p.returncode == 0 and p.stdout.strip():
             cpu_brand = p.stdout.strip()
+    elif platform.system() == "Linux":
+        cpuinfo = Path("/proc/cpuinfo")
+        if cpuinfo.is_file():
+            for ln in cpuinfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.lower().startswith("model name") and ":" in ln:
+                    cpu_brand = ln.split(":", 1)[1].strip()
+                    break
+    elif platform.system() == "Windows":
+        cpu_brand = os.environ.get("PROCESSOR_IDENTIFIER") or cpu_brand
     ff_p, _ = run_cmd([FFMPEG, "-version"], check=False)
     ff_line = ff_p.stdout.splitlines()[0].strip() if ff_p.stdout else "unknown"
     ff_ver_m = re.search(r"ffmpeg version\s+([^\s]+)", ff_line)
     ff_ver = ff_ver_m.group(1) if ff_ver_m else ff_line
 
     xu_ver = "unknown"
-    xu_bin = shutil.which("xu") or str(Path.home() / ".xu" / "bin" / "xu")
+    xu_exe = "xu.exe" if os.name == "nt" else "xu"
+    xu_bin = shutil.which(xu_exe) or str(Path.home() / ".xu" / "bin" / xu_exe)
     if Path(xu_bin).is_file():
         xp, _ = run_cmd([xu_bin, "--version"], check=False)
         xm = re.search(r"Xu Compiler Toolchain\s+(v[^\s]+)", xp.stdout + xp.stderr)
@@ -209,7 +219,7 @@ def detect_xum_meta(bin_path: Path, label: str, commit_hint: str = "") -> dict[s
     }
 
 
-def generate_fixtures(td: Path) -> dict[str, Path]:
+def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
     print("=== Generating deterministic FFmpeg benchmark fixtures ===")
     fx: dict[str, Path] = {}
 
@@ -247,19 +257,22 @@ def generate_fixtures(td: Path) -> dict[str, Path]:
     ])
     fx["enc_1080p60"] = enc_1080p60
 
-    # 3. 4K60 3s (180 frames) 10-bit HEVC HDR10 (BT.2020/PQ) + AAC fixture
+    # 3. 4K60 3s (180 frames) 10-bit HEVC HDR10 (BT.2020/PQ) + AAC fixture (macOS Apple Metal/VT only)
     src_4k_hdr = td / "src_4k60_hdr10_3s.mp4"
-    run_cmd([
-        FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=60:duration=3",
-        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
-        "-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le",
-        "-b:v", "28M", "-g", "60", "-tag:v", "hvc1",
-        "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
-        "-c:a", "aac", "-ac", "2", "-b:a", "128k",
-        "-movflags", "+faststart", str(src_4k_hdr),
-    ])
-    fx["src_4k_hdr"] = src_4k_hdr
+    if include_hdr4k and platform.system() == "Darwin":
+        run_cmd([
+            FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "lavfi", "-i", "testsrc2=size=3840x2160:rate=60:duration=3",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3",
+            "-c:v", "hevc_videotoolbox", "-profile:v", "main10", "-pix_fmt", "p010le",
+            "-b:v", "28M", "-g", "60", "-tag:v", "hvc1",
+            "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+            "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+            "-movflags", "+faststart", str(src_4k_hdr),
+        ])
+        fx["src_4k_hdr"] = src_4k_hdr
+    else:
+        fx["src_4k_hdr"] = src_1080p60
 
     # 4. 3x 720p30 2s clips + green-screen clip + 3-scene concatenated clip
     clips = []
@@ -282,7 +295,7 @@ def generate_fixtures(td: Path) -> dict[str, Path]:
     fx["clip_a"], fx["clip_b"], fx["clip_c"] = clips
 
     concat_list = td / "concat_list.txt"
-    concat_list.write_text("".join(f"file '{c}'\n" for c in clips), encoding="utf-8")
+    concat_list.write_text("".join(f"file '{c.as_posix()}'\n" for c in clips), encoding="utf-8")
     fx["concat_list"] = concat_list
 
     scenes_mp4 = td / "scenes_3cut.mp4"
@@ -331,20 +344,26 @@ def generate_fixtures(td: Path) -> dict[str, Path]:
     ])
     fx["audio_mp4"] = audio_mp4
 
+    hdr_mib = fx["src_4k_hdr"].stat().st_size / 1048576
     print(
         f"  Fixtures ready: src_30m={src_30m.stat().st_size / 1048576:.2f} MiB, "
         f"src_1080p60={src_1080p60.stat().st_size / 1048576:.2f} MiB, "
-        f"src_4k_hdr={src_4k_hdr.stat().st_size / 1048576:.2f} MiB"
+        f"src_4k_hdr={hdr_mib:.2f} MiB"
     )
     return fx
 
 
-def build_workloads(fx: dict[str, Path], work_dir: Path, xum_bin: str | None) -> list[dict[str, Any]]:
+def build_workloads(
+    fx: dict[str, Path],
+    work_dir: Path,
+    xum_bin: str | None,
+    apple_metal_vt: bool = True,
+) -> list[dict[str, Any]]:
     x = xum_bin or "xum"
     src_30m_mib = round(fx["src_30m"].stat().st_size / (1024.0 * 1024.0), 2)
 
     # All workloads share the exact same schema so FFmpeg and every xum version align 1:1
-    return [
+    all_workloads = [
         # --- Category 1: Inspection & Hashing ---
         {
             "id": "probe_mp4",
@@ -871,6 +890,17 @@ def build_workloads(fx: dict[str, Path], work_dir: Path, xum_bin: str | None) ->
             "verify": "watch_sheet",
         },
     ]
+    if apple_metal_vt:
+        return all_workloads
+    apple_only_ids = {
+        "hdr4k_to_1080p_fx",
+        "hdr4k_to_1080p_scale",
+        "rotate_blur_tc",
+        "prores_422",
+        "abr_cmaf_hls",
+        "chromakey_compose",
+    }
+    return [w for w in all_workloads if w["id"] not in apple_only_ids]
 
 
 def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str, Any] | None) -> str:
@@ -949,11 +979,11 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
     return "OK"
 
 
-def benchmark_ffmpeg(fx: dict[str, Path], td: Path) -> dict[str, dict[str, Any]]:
+def benchmark_ffmpeg(fx: dict[str, Path], td: Path, apple_metal_vt: bool = True) -> dict[str, dict[str, Any]]:
     print("\n=== Benchmarking FFmpeg / ffprobe reference baseline ===")
     ff_work = td / "work_ffmpeg"
     ff_work.mkdir(parents=True, exist_ok=True)
-    workloads = build_workloads(fx, ff_work, xum_bin=None)
+    workloads = build_workloads(fx, ff_work, xum_bin=None, apple_metal_vt=apple_metal_vt)
     results: dict[str, dict[str, Any]] = {}
     for wl in workloads:
         wid = wl["id"]
@@ -1020,12 +1050,14 @@ def benchmark_xum_binary(
     td: Path,
     ff_results: dict[str, dict[str, Any]],
     host_env: dict[str, Any],
+    apple_metal_vt: bool = True,
 ) -> dict[str, Any]:
     print(f"\n=== Benchmarking xum [{label}] ({bin_path}) ===")
     xum_work = td / f"work_{re.sub(r'[^A-Za-z0-9_.-]', '_', label)}"
     xum_work.mkdir(parents=True, exist_ok=True)
     meta = detect_xum_meta(bin_path, label, commit_hint)
-    workloads = build_workloads(fx, xum_work, xum_bin=str(bin_path))
+    use_apple = apple_metal_vt and meta.get("apple_metal_vt", False)
+    workloads = build_workloads(fx, xum_work, xum_bin=str(bin_path), apple_metal_vt=use_apple)
 
     # Keep FFmpeg output path reference for framemd5 comparison on remux_mp4
     ff_remux_mp4 = td / "work_ffmpeg" / "remux_ff.mp4"
@@ -1362,6 +1394,7 @@ def main() -> int:
         help="xum binary to benchmark in `label=path[@commit]` format (repeatable)",
     )
     parser.add_argument("--with-ffmpeg", action="store_true", help="Also benchmark local FFmpeg/ffprobe on the same fixtures")
+    parser.add_argument("--portable-only", action="store_true", help="Run cross-platform portable suite only (skip Apple Metal/VT GPU workloads)")
     parser.add_argument("--reports-dir", type=Path, default=ROOT / "bench" / "reports", help="Directory to save JSON & Markdown reports")
     parser.add_argument("--compare", nargs="+", type=Path, help="Generate comparison Markdown from existing JSON snapshot files")
     parser.add_argument("--md-out", type=Path, help="Output Markdown path (default: <reports-dir>/ffmpeg_comparison.md)")
@@ -1377,7 +1410,7 @@ def main() -> int:
         return 0
 
     if not args.binary:
-        default_bin = ROOT / "xum"
+        default_bin = ROOT / ("xum.exe" if os.name == "nt" else "xum")
         if not default_bin.is_file():
             raise SystemExit(f"Missing binary {default_bin}; pass --binary label=path or run `make build`")
         ver_out = subprocess.check_output([str(default_bin), "--version"], text=True).strip()
@@ -1393,15 +1426,22 @@ def main() -> int:
 
     args.reports_dir.mkdir(parents=True, exist_ok=True)
     host_env = detect_host_env()
+    apple_metal_vt = (
+        platform.system() == "Darwin"
+        and not args.portable_only
+        and os.environ.get("XUM_FORCE_PORTABLE") != "1"
+    )
 
     with tempfile.TemporaryDirectory(prefix="xum-ffmpeg-bench-") as tmp_s:
         td = Path(tmp_s)
-        fx = generate_fixtures(td)
-        ff_results = benchmark_ffmpeg(fx, td) if args.with_ffmpeg else {}
+        fx = generate_fixtures(td, include_hdr4k=apple_metal_vt)
+        ff_results = benchmark_ffmpeg(fx, td, apple_metal_vt=apple_metal_vt) if args.with_ffmpeg else {}
 
         snapshots: list[dict[str, Any]] = []
         for label, bpath, commit_hint in binaries:
-            snap = benchmark_xum_binary(label, bpath, commit_hint, fx, td, ff_results, host_env)
+            snap = benchmark_xum_binary(
+                label, bpath, commit_hint, fx, td, ff_results, host_env, apple_metal_vt=apple_metal_vt
+            )
             snapshots.append(snap)
             safe_label = re.sub(r"[^A-Za-z0-9_.-]", "_", label)
             out_json = args.reports_dir / f"ffmpeg_bench_{safe_label}.json"

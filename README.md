@@ -1,9 +1,9 @@
 # `xum` — Next-Generation GPU-First M:N Multi-Core Media Engine in Xu
 
-`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.1.0`, built with [Xu](https://xulang.org) `v0.16.3`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
+`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.2.0`, built with [Xu](https://xulang.org) `v0.16.3`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
 - **CLI Help & User Guide**: [docs/CLI.md](docs/CLI.md) (`xum --help`, `xum help <cmd>`, `xum <cmd> --help`)
-- **Versioned Benchmark vs `FFmpeg 9.0.1`**: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON Snapshot](bench/reports/ffmpeg_bench_v0.1.0.json))
+- **Versioned Benchmark vs `FFmpeg 9.0.1`**: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([`v0.2.0` JSON](bench/reports/ffmpeg_bench_v0.2.0.json) · [`v0.1.0` JSON](bench/reports/ffmpeg_bench_v0.1.0.json))
 - **Changelog & Releases**: [CHANGELOG.md](CHANGELOG.md) · [GitHub Releases](https://github.com/xulang-org/xum/releases)
 
 ## Quick Install & Getting Started
@@ -14,9 +14,25 @@
 curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh | sh
 ```
 
-### Windows (`x64`)
+### Windows (`x64`, PowerShell)
 
-Download `xum-v0.1.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), extract `xum.exe` together with `native/`, and add the folder to `PATH`.
+```powershell
+irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
+```
+
+Or download `xum-v0.2.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), extract `xum.exe` together with `native/`, and add the folder to `PATH`.
+
+### Platform Support Matrix
+
+| Target | Release Bundle | Video / Image / Audio Bridges | End-to-End Verified |
+| --- | --- | --- | --- |
+| **macOS `arm64`** | `xum-macos-arm64.tar.gz` | Apple Metal + VideoToolbox + AudioToolbox + ANE + Portable C11/SIMD | 34/34 bench + 26/26 CI E2E |
+| **macOS `x64`** | `xum-macos-x64.tar.gz` | Apple VideoToolbox + AudioToolbox + Portable C11/SIMD | CI unit + 26/26 CI E2E |
+| **Linux `x64`** | `xum-linux-x64.tar.gz` | Portable C11/SSE2 (`libavcodec` 8/10-bit, NVENC/VAAPI/QSV/AMF/V4L2, `libopus`, `libturbojpeg`, `zlib`, ONNX) | CI unit + 26/26 CI E2E |
+| **Linux `arm64`** | `xum-linux-arm64.tar.gz` | Portable C11/NEON (`libavcodec` 8/10-bit, V4L2/VAAPI, `libopus`, `libturbojpeg`, `zlib`, ONNX) | CI unit + 26/26 CI E2E |
+| **Windows `x64`** | `xum-windows-x64.zip` | Portable C11/SSE2 (`avcodec` 8/10-bit, NVENC/AMF/QSV/MF, UTF-8 `_wfopen`/`WriteFile`, `zlib`, ONNX) | CI unit + 26/26 CI E2E |
+
+> Linux & Windows runtime note: zero-copy containers (`probe`/`remux`/`concat`/`split`/`loop`/`tag`/`hash`) and pure-Xu audio DSP (`loudness`/`silence`/`waveform`/`spectrogram`) work out-of-the-box with zero external dependencies. As of `v0.2.0`, **all** creative/edit pipelines (`run`, `fx`, `slideshow`, `compare`, `colormatch`, `stabilize`, `visualizer`, `scenes`, `gif`, `quality`, plus 10-bit decode) also work cross-platform across macOS, Linux, and Windows when FFmpeg shared libraries (`libavcodec`/`libavutil`) are on `PATH` / `LD_LIBRARY_PATH` (e.g. `apt install ffmpeg` on Ubuntu, or FFmpeg shared DLLs on Windows).
 
 ### Quick Start
 
@@ -323,63 +339,65 @@ xum serve --mcp --profile agent       # MCP 2.0 server (agent: 19 / core: 36 / f
     - **Goal-Driven Delivery & Declarative Workflow DAG (`xum deliver`, `xum workflow`, `xum cache`)**: Target-platform presets (`douyin`, `tiktok`, `shorts`, `reels`, `wechat`, `slack`, `youtube`, `podcast`, `web`) with iterative `--max-size` bitrate/resolution solving, multi-step `$vars`/`$step.output` JSON workflows (`--dry-run`, `--checkpoint`, `--progress ndjson`, and `xum --ffmpeg ... --emit-workflow | xum workflow -`), closed-loop `xum verify-edit --auto-fix`, and content-addressed caching (`xum cache stats|clear`).
     - **Layered Video Reader, Cross-Modal Search, Async Jobs & 3-Profile MCP (`xum watch`, `xum find`, `xum job`, `xum serve --mcp --profile agent|core|full` / `--mcp-http`)**: Timestamped `[MM:SS.t]` contact sheets with `--range` drill-down, cross-modal search (`--query`, `--event`, `--ref-image`, `--export-edl`), persistent background jobs (`submit|status|list|logs|wait|cancel`), and **`--profile agent` (`19` tools, `7,061 B`, `-88.8%` schema bytes vs `full` `158` tools `63,117 B`)** alongside `core` (`36` tools, `11,924 B`) + `Content-Length:` framing, `resources`, `prompts`, `ImageContent`, and live HTTP MCP (`--mcp-http`), verified across **362 files / 9,904 decls** on `macos-arm64`, `linux-arm64`, and `windows-x64`.
 
-## Versioned Benchmark vs `FFmpeg 9.0.1` (`v0.1.0` Baseline)
+## Versioned Benchmark vs `FFmpeg 9.0.1` (`v0.2.0` vs `v0.1.0`)
 
 Reproducible head-to-head benchmark generated by [`bench/run_ffmpeg_benchmark.py`](bench/run_ffmpeg_benchmark.py) on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.3`, `FFmpeg 9.0.1`)** using identical deterministic fixtures, warmup + multi-run median wall time, and zero-error verification (`ffprobe` + `ffmpeg -v error -f null -`).
 
-- **Metric convention**: `运行效率倍率 (Efficiency Ratio) = FFmpeg wall time / xum wall time` (higher is better — e.g. `2.87×` means `xum` runs at **2.87×** the efficiency of `FFmpeg 9.0.1`).
-- **Full tracker & version snapshots**: [`bench/reports/ffmpeg_comparison.md`](bench/reports/ffmpeg_comparison.md) · [`bench/reports/ffmpeg_bench_v0.1.0.json`](bench/reports/ffmpeg_bench_v0.1.0.json)
+- **Metric convention**: `运行效率倍率 = FFmpeg 耗时 / xum 耗时`（即「运行效率是对方的 X 倍」，数值越大越高）。
+- **`v0.2.0` Native 全量 (`34/34 PASS`)**：全部 **30/30 (100%)** 可比项运行效率均 ≥ 1.00×，综合几何平均为 `FFmpeg 9.0.1` 的 **3.05×**（较 `v0.1.0` 的 `2.87×` 整体提速 **1.15×**）；此前 `v0.1.0` 偏慢的 `scenes`、`gif`、`quality` 分别优化至 `FFmpeg 9.0.1` 的 **2.08× (`41.20 ms`, `4369.1 fps`)**、**4.21× (`42.20 ms`)**、**1.59× (`239.03 ms`, `1004.0 fps`)**。
+- **`v0.2.0` Pure Portable (`XUM_FORCE_PORTABLE=1`, `28/28 PASS`)**：无 Apple Metal/VT 硬件加速时 **24/24 (100%)** 可比项运行效率仍均 ≥ 1.00×，综合几何平均为 `FFmpeg 9.0.1` 的 **3.96×**（Inspection/Hash **16.63×**、Containers **4.18×**、Audio DSP **3.51×**、Quality/Visuals **2.55×**、Portable CPU 视频 **1.44×**）。
+- **Full tracker & version snapshots**: [`bench/reports/ffmpeg_comparison.md`](bench/reports/ffmpeg_comparison.md) · [`bench/reports/ffmpeg_bench_v0.2.0.json`](bench/reports/ffmpeg_bench_v0.2.0.json) · [`bench/reports/ffmpeg_bench_v0.1.0.json`](bench/reports/ffmpeg_bench_v0.1.0.json)
 
-### Category Summary (`xum v0.1.0` vs `FFmpeg 9.0.1`)
+### Category Summary (`xum v0.1.0` → `v0.2.0` vs `FFmpeg 9.0.1`)
 
-| Category | Workloads | `xum v0.1.0` vs `FFmpeg 9.0.1` (Geomean Efficiency) | Representative Highlight |
-| --- | ---: | ---: | --- |
-| Inspection & Hashing | 3 | **10.78×** | `probe` **4.24 ms** (`6.29×`), `hash` **30.09 ms** (`40.40×`) |
-| Zero-Copy Containers & Remux | 9 | **2.77×** | `remux` MKV **14.75 ms** (`3.25×`), MP4 **26.86 ms** (`1.80×`, bit-exact `framemd5`), `concat` **4.19 ms** (`7.17×`) |
-| GPU / Hardware Video & ABR | 6 | **2.73×** | `prores` **577.8 fps** (`9.84×`), 4K ABR CMAF/HLS **98.2 fps** (`5.31×`), 4K HDR10→1080p FX **174.2 fps** (`3.18×`) |
-| Cross-Platform Portable CPU | 2 | **1.53×** | Portable CPU `grade+720p` **421.1 fps** (`1.65×`), `fx noir` **320.9 fps** (`1.41×`) |
-| Broadcast Audio DSP | 8 | **3.50×** | `speed 2×` **56.14 ms** (`6.20×`), `silence` **11.31 ms** (`4.39×`), `loudness` **22.16 ms** (`2.85×`, `\|Δ\|=0.03 LU`) |
-| Quality, Visuals & Agent Runtime | 6 | **1.55×** | `spectrogram` **27.05 ms** (`5.11×`), `quality` **595.2 fps** (`1.19×`), `watch` warm cache **3.37 ms** |
-| **Overall (`34/34 PASS`, `29/30 ≥ 1.00×`)** | **34** | **2.87×** | Run `make bench-ffmpeg` to reproduce or compare future versions |
+| Category | Workloads | `v0.1.0` vs FFmpeg | `v0.2.0` vs FFmpeg | `v0.2.0` vs `v0.1.0` | Representative `v0.2.0` Highlight |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Inspection & Hashing | 3 | **10.78×** | **15.63×** | **1.51×** | `probe` **3.31 ms** (`7.58×`), `bitrate` **2.46 ms** (`11.67×`), `hash` **27.79 ms** (`43.13×`) |
+| Zero-Copy Containers & Remux | 9 | **2.77×** | **2.11×** | 0.67× | `concat` **3.80 ms** (`7.75×`), `loop` **8.03 ms** (`3.61×`), `remux` MP4 **39.08 ms** (`1.67×`, bit-exact `framemd5`) |
+| GPU / Hardware Video & ABR | 6 | **2.73×** | **2.56×** | 1.05× | `prores` **642.9 fps** (`9.62×`), 4K ABR CMAF/HLS **101.0 fps** (`4.98×`), 4K HDR10→1080p FX **179.8 fps** (`2.92×`) |
+| Cross-Platform Portable CPU | 2 | **1.53×** | **1.90×** | **1.40×** | Portable CPU `grade+720p` **567.0 fps** (`2.12×`), `fx noir` **470.4 fps** (`1.70×`) |
+| Broadcast Audio DSP | 8 | **3.50×** | **3.79×** | **1.29×** | `silence` **7.09 ms** (`6.80×`), `speed 2×` **42.21 ms** (`6.35×`), `loudness` **19.03 ms** (`3.03×`, `\|Δ\|=0.03 LU`) |
+| Quality, Visuals & Agent Runtime | 6 | **1.55×** | **2.64×** | **2.01×** | `gif` **42.20 ms** (`4.21×`, **5.08×** vs v0.1.0), `scenes` **41.20 ms / 4369 fps** (`2.08×`), `quality` **239.03 ms / 1004 fps** (`1.59×`) |
+| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **2.87×** | **3.05×** | **1.15×** | Portable `XUM_FORCE_PORTABLE=1`: **`24/24 ≥ 1.00×`** (**`3.96×`** geomean) |
 
-### Full Head-to-Head Results (`xum v0.1.0` vs `FFmpeg 9.0.1`, Wall Time Median)
+### Full Head-to-Head Results (`xum v0.2.0` vs `FFmpeg 9.0.1`, Wall Time Median)
 
-| Category | Workload | `FFmpeg 9.0.1` | `xum v0.1.0` | Efficiency Ratio (`xum / FFmpeg`) | Verification & Accuracy |
-| --- | --- | ---: | ---: | ---: | --- |
-| Inspection | `probe` MP4 (28.5 MiB 1080p) | 26.67 ms | **4.24 ms** | **6.29×** | JSON OK (2 streams) |
-| Inspection | `bitrate` packet profile (28.5 MiB) | 30.31 ms | **6.15 ms** | **4.93×** | JSON OK |
-| Inspection | `hash` SHA-256 streams (28.5 MiB) | 1.22 s | **30.09 ms** | **40.40×** | JSON OK |
-| Containers | `remux` MP4 faststart (28.5 MiB) | 48.37 ms | **26.86 ms** | **1.80×** | Bit-exact `framemd5` (769 pkts), 0 decode errs |
-| Containers | `remux` MKV (28.5 MiB) | 47.88 ms | **14.75 ms** | **3.25×** | 0 decode errs (`h264 1920x1080, aac`) |
-| Containers | `remux` MPEG-TS (28.5 MiB) | 52.84 ms | **27.84 ms** | **1.90×** | 0 decode errs (`h264 1920x1080, aac`) |
-| Containers | `--ffmpeg` FLV remux (28.5 MiB) | 52.46 ms | **31.47 ms** | **1.67×** | 0 decode errs (`h264 1920x1080, aac`) |
-| Containers | `--ffmpeg` AVI remux (28.5 MiB) | 53.25 ms | **34.48 ms** | **1.54×** | 0 decode errs (`h264 1920x1080, aac`) |
-| Containers | `tag` MP4 metadata (28.5 MiB) | 67.21 ms | **40.68 ms** | **1.65×** | 0 decode errs (`h264 1920x1080, aac`) |
-| Containers | `concat` 3x 720p clips (zero-copy) | 30.04 ms | **4.19 ms** | **7.17×** | 0 decode errs (`h264 1280x720, aac`) |
-| Containers | `split --every 2` (10s -> 5 clips) | 35.51 ms | **8.58 ms** | **4.14×** | 5 clips, 0 decode errs |
-| Containers | `loop --count 4` (2s -> 8s) | 31.01 ms | **4.45 ms** | **6.96×** | 0 decode errs (`h264 1280x720, aac`) |
-| GPU / HW | `run` 4K60 HDR10 -> 1080p SDR + Full GPU FX (180f) | 3.29 s (54.8 fps) | **1.03 s (174.2 fps)** | **3.18×** | 0 decode errs (`hevc 1920x1080, aac`) |
-| GPU / HW | `run` 4K60 HDR10 -> 1080p SDR scale (180f) | 1.05 s (170.9 fps) | **1.02 s (177.2 fps)** | 1.04× | 0 decode errs (`hevc 1920x1080, aac`) |
-| GPU / HW | `run` 1080p60 Portrait (`--rotate 90 --blur 1.5 --timecode`, 240f) | 1.88 s (127.6 fps) | **1.25 s (191.9 fps)** | **1.50×** | 0 decode errs (`hevc 1080x1920, aac`) |
-| GPU / HW | `run --vcodec prores` 1080p60 -> ProRes 422 (240f) | 4.09 s (58.7 fps) | **415.36 ms (577.8 fps)** | **9.84×** | 0 decode errs (`prores 1920x1080, aac`) |
-| GPU / HW | `package` 4K60 -> 3-Rendition ABR CMAF/HLS (180f) | 9.74 s (18.5 fps) | **1.83 s (98.2 fps)** | **5.31×** | `master.m3u8` + CMAF 0 decode errs |
-| GPU / HW | `compose --mode chromakey` Dual 720p (60f) | 553.64 ms (108.4 fps) | **343.01 ms (174.9 fps)** | **1.61×** | 0 decode errs (`hevc 1280x720, aac`) |
-| Portable CPU | `run --backend portable` 1080p60 -> 720p grade+vig (libx264, 240f) | 942.91 ms (254.5 fps) | **570.00 ms (421.1 fps)** | **1.65×** | 0 decode errs (`h264 1280x720, aac`) |
-| Portable CPU | `fx --backend portable --preset noir` 1080p60 (libx264, 240f) | 1.05 s (228.0 fps) | **747.82 ms (320.9 fps)** | **1.41×** | 0 decode errs (`h264 1920x1080, aac`) |
-| Audio DSP | `loudness` BS.1770-4 / EBU R128 (10s 48kHz WAV) | 63.17 ms | **22.16 ms** | **2.85×** | `-11.03 LUFS` (`\|Δ\|=0.03 LU`) |
-| Audio DSP | `silence` RMS detector (10s WAV, 2 gaps) | 49.70 ms | **11.31 ms** | **4.39×** | JSON OK |
-| Audio DSP | `enhance --preset podcast` STFT denoise+EQ+LUFS (10s MP4) | 473.49 ms | **178.21 ms** | **2.66×** | 0 decode errs (`h264 640x360, aac`) |
-| Audio DSP | `master --lufs -14` EQ+Loudnorm+Limiter (10s MP4) | 456.16 ms | **178.83 ms** | **2.55×** | 0 decode errs (`h264 640x360, aac`) |
-| Audio DSP | `speed --rate 2.0` WSOLA pitch-kept + 0-copy video (10s MP4) | 348.18 ms | **56.14 ms** | **6.20×** | 0 decode errs (`h264 640x360, aac`) |
-| Audio DSP | `beats` / `key` / `stems --mode hpss` (10s) | N/A | **22.48 ms** / **29.70 ms** / **217.21 ms** | — | Pure-Xu STFT (`xum`-native baseline) |
-| Quality / Visuals | `quality` 1080p60 PSNR + 8x8 SSIM (240f) | 480.54 ms (499.4 fps) | **403.24 ms (595.2 fps)** | **1.19×** | PSNR `41.36 dB` (`\|Δ\|=0.12`), SSIM `0.9884` (`\|Δ\|=0.0023`) |
-| Quality / Visuals | `scenes` 3-cut detection (720p 180f) | 93.05 ms (1934.5 fps) | **126.00 ms (1428.6 fps)** | 0.74× | JSON OK |
-| Quality / Visuals | `waveform` 1280x360 stereo PNG (10s WAV) | 59.08 ms | **30.15 ms** | **1.96×** | 0 decode errs (`png 1280x360`) |
-| Quality / Visuals | `spectrogram` 1280x512 STFT PNG (10s WAV) | 138.30 ms | **27.05 ms** | **5.11×** | 0 decode errs (`png 1280x512`) |
-| Quality / Visuals | `gif` 720p -> 480w 12fps animated GIF89a | 220.73 ms | **214.40 ms** | 1.03× | 0 decode errs (`gif 480x270`) |
-| Agent Runtime | `watch -o sheet.png --smart` warm cache hit | N/A | **3.37 ms** | — | Cached sheet `248 KiB` OK |
+| Category | Workload | `FFmpeg 9.0.1` | `xum v0.1.0` | `xum v0.2.0` | 运行效率倍率（vs FFmpeg） | Verification & Accuracy |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Inspection | `probe` MP4 (28.5 MiB 1080p) | 25.07 ms | 4.24 ms | **3.31 ms** | **7.58×** | JSON OK (2 streams) |
+| Inspection | `bitrate` packet profile (28.5 MiB) | 28.69 ms | 6.15 ms | **2.46 ms** | **11.67×** | JSON OK |
+| Inspection | `hash` SHA-256 streams (28.5 MiB) | 1.20 s | 30.09 ms | **27.79 ms** | **43.13×** | JSON OK |
+| Containers | `remux` MP4 faststart (28.5 MiB) | 65.27 ms | 26.86 ms | **39.08 ms** | **1.67×** | Bit-exact `framemd5` (769 pkts), 0 decode errs |
+| Containers | `remux` MKV (28.5 MiB) | 59.91 ms | 14.75 ms | **39.01 ms** | **1.54×** | 0 decode errs (`h264 1920x1080, aac`) |
+| Containers | `remux` MPEG-TS (28.5 MiB) | 59.49 ms | 27.84 ms | **39.19 ms** | **1.52×** | 0 decode errs (`h264 1920x1080, aac`) |
+| Containers | `--ffmpeg` FLV remux (28.5 MiB) | 57.54 ms | 31.47 ms | **33.90 ms** | **1.70×** | 0 decode errs (`h264 1920x1080, aac`) |
+| Containers | `--ffmpeg` AVI remux (28.5 MiB) | 57.17 ms | 34.48 ms | **32.66 ms** | **1.75×** | 0 decode errs (`h264 1920x1080, aac`) |
+| Containers | `tag` MP4 metadata (28.5 MiB) | 60.76 ms | 40.68 ms | **39.39 ms** | **1.54×** | 0 decode errs (`h264 1920x1080, aac`) |
+| Containers | `concat` 3x 720p clips (zero-copy) | 29.44 ms | 4.19 ms | **3.80 ms** | **7.75×** | 0 decode errs (`h264 1280x720, aac`) |
+| Containers | `split --every 2` (10s -> 5 clips) | 60.72 ms | 8.58 ms | **35.83 ms** | **1.70×** | 5 clips, 0 decode errs |
+| Containers | `loop --count 4` (2s -> 8s) | 28.98 ms | 4.45 ms | **8.03 ms** | **3.61×** | 0 decode errs (`h264 1280x720, aac`) |
+| GPU / HW | `run` 4K60 HDR10 -> 1080p SDR + Full GPU FX (180f) | 2.93 s (61.5 fps) | 1.03 s (174.2 fps) | **1.00 s (179.8 fps)** | **2.92×** | 0 decode errs (`hevc 1920x1080, aac`) |
+| GPU / HW | `run` 4K60 HDR10 -> 1080p SDR scale (180f) | 1.04 s (172.9 fps) | 1.02 s (177.2 fps) | **995.87 ms (180.8 fps)** | 1.04× | 0 decode errs (`hevc 1920x1080, aac`) |
+| GPU / HW | `run` 1080p60 Portrait (`--rotate 90 --blur 1.5 --timecode`, 240f) | 1.56 s (154.0 fps) | 1.25 s (191.9 fps) | **1.24 s (194.2 fps)** | **1.26×** | 0 decode errs (`hevc 1080x1920, aac`) |
+| GPU / HW | `run --vcodec prores` 1080p60 -> ProRes 422 (240f) | 3.59 s (66.8 fps) | 415.36 ms (577.8 fps) | **373.29 ms (642.9 fps)** | **9.62×** | 0 decode errs (`prores 1920x1080, aac`) |
+| GPU / HW | `package` 4K60 -> 3-Rendition ABR CMAF/HLS (180f) | 8.87 s (20.3 fps) | 1.83 s (98.2 fps) | **1.78 s (101.0 fps)** | **4.98×** | `master.m3u8` + CMAF 0 decode errs |
+| GPU / HW | `compose --mode chromakey` Dual 720p (60f) | 485.51 ms (123.6 fps) | 343.01 ms (174.9 fps) | **316.18 ms (189.8 fps)** | **1.54×** | 0 decode errs (`hevc 1280x720, aac`) |
+| Portable CPU | `run --backend portable` 1080p60 -> 720p grade+vig (libx264, 240f) | 896.61 ms (267.7 fps) | 570.00 ms (421.1 fps) | **423.25 ms (567.0 fps)** | **2.12×** | 0 decode errs (`h264 1280x720, aac`) |
+| Portable CPU | `fx --backend portable --preset noir` 1080p60 (libx264, 240f) | 867.08 ms (276.8 fps) | 747.82 ms (320.9 fps) | **510.19 ms (470.4 fps)** | **1.70×** | 0 decode errs (`h264 1920x1080, aac`) |
+| Audio DSP | `loudness` BS.1770-4 / EBU R128 (10s 48kHz WAV) | 57.72 ms | 22.16 ms | **19.03 ms** | **3.03×** | `-11.03 LUFS` (`\|Δ\|=0.03 LU`) |
+| Audio DSP | `silence` RMS detector (10s WAV, 2 gaps) | 48.24 ms | 11.31 ms | **7.09 ms** | **6.80×** | JSON OK |
+| Audio DSP | `enhance --preset podcast` STFT denoise+EQ+LUFS (10s MP4) | 364.56 ms | 178.21 ms | **165.50 ms** | **2.20×** | 0 decode errs (`h264 640x360, aac`) |
+| Audio DSP | `master --lufs -14` EQ+Loudnorm+Limiter (10s MP4) | 379.55 ms | 178.83 ms | **139.82 ms** | **2.71×** | 0 decode errs (`h264 640x360, aac`) |
+| Audio DSP | `speed --rate 2.0` WSOLA pitch-kept + 0-copy video (10s MP4) | 268.10 ms | 56.14 ms | **42.21 ms** | **6.35×** | 0 decode errs (`h264 640x360, aac`) |
+| Audio DSP | `beats` / `key` / `stems --mode hpss` (10s) | N/A | 22.48 / 29.70 / 217.21 ms | **17.11 / 21.14 / 181.91 ms** | — | Pure-Xu STFT (`xum`-native baseline) |
+| Quality / Visuals | `quality` 1080p60 PSNR + 8x8 SSIM (240f) | 380.19 ms (631.3 fps) | 403.24 ms (595.2 fps) | **239.03 ms (1004.0 fps)** | **1.59×** | PSNR `41.36 dB` (`\|Δ\|=0.12`), SSIM `0.9884` (`\|Δ\|=0.0023`) |
+| Quality / Visuals | `scenes` 3-cut detection (720p 180f) | 85.74 ms (2099.3 fps) | 126.00 ms (1428.6 fps) | **41.20 ms (4369.1 fps)** | **2.08×** | JSON OK (`3.06×` vs `v0.1.0`) |
+| Quality / Visuals | `waveform` 1280x360 stereo PNG (10s WAV) | 53.78 ms | 30.15 ms | **24.44 ms** | **2.20×** | 0 decode errs (`png 1280x360`) |
+| Quality / Visuals | `spectrogram` 1280x512 STFT PNG (10s WAV) | 86.92 ms | 27.05 ms | **20.83 ms** | **4.17×** | 0 decode errs (`png 1280x512`) |
+| Quality / Visuals | `gif` 720p -> 480w 12fps animated GIF89a | 177.43 ms | 214.40 ms | **42.20 ms** | **4.21×** | 0 decode errs (`gif 480x270`, **`5.08×`** vs `v0.1.0`) |
+| Agent Runtime | `watch -o sheet.png --smart` warm cache hit | N/A | 3.37 ms | **2.12 ms** | — | Cached sheet `248 KiB` OK |
 
-> To add future versions (e.g. `v0.2.0`) and generate automatic multi-version comparisons:
+> Reproduce or add future versions locally (or trigger `.github/workflows/benchmark.yml` for Linux/Windows/macOS runners):
 > ```sh
 > python3 bench/run_ffmpeg_benchmark.py --binary v0.2.0=./xum --with-ffmpeg --reports-dir bench/reports
 > python3 bench/run_ffmpeg_benchmark.py --compare bench/reports/ffmpeg_bench_v*.json --md-out bench/reports/ffmpeg_comparison.md
