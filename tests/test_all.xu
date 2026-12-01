@@ -58,6 +58,9 @@ grid #"github.com/xulang-org/xum/graph/grid"
 slate #"github.com/xulang-org/xum/graph/slate"
 timelapse #"github.com/xulang-org/xum/graph/timelapse"
 mp4 #"github.com/xulang-org/xum/format/mp4"
+tag #"github.com/xulang-org/xum/format/tag"
+glayout #"github.com/xulang-org/xum/graph/layout"
+cmd_agent #"github.com/xulang-org/xum/cli/cmd_agent"
 speed #"github.com/xulang-org/xum/format/speed"
 stabilize #"github.com/xulang-org/xum/graph/stabilize"
 generate #"github.com/xulang-org/xum/graph/generate"
@@ -2451,6 +2454,318 @@ fn test_hotpath_sha256_and_simd_ssim() {
     assert(fm_near.psnr > 40.0 && fm_near.ssim > 0.98 && fm_near.ssim < 1.0)
 }
 
+fn assert_png_magic_m47(path string) int {
+    raw := os.read(path + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        << 0
+    }
+    assert(raw.len > 128)
+    assert((raw[0] & 255) == 137 && (raw[1] & 255) == 80 && (raw[2] & 255) == 78 && (raw[3] & 255) == 71)
+    << raw.len
+}
+
+fn test_m47_portable_vfx_watch_cache_and_muxers() {
+    // 0. STFT LUT + stereo-packed Wiener denoiser noise-floor reduction check
+    sr := 48000
+    dur_f := sr * 2
+    $noisy := []f32{}
+    noisy.reserve(dur_f * 2)
+    $rng := 1357911
+    for i in 0:dur_f {
+        t := f64(i) / f64(sr)
+        rng = (rng * 1664525 + 1013904223) & 2147483647
+        h_v := (f64(rng & 65535) / 32768.0 - 1.0) * 0.03
+        $sig := 0.0
+        if i >= sr / 3 && i < (sr * 5) / 3 {
+            sig = 0.22 * math.sin(6.283185307179586 * 440.0 * t) +
+                  0.16 * math.sin(6.283185307179586 * 554.365 * t) +
+                  0.16 * math.sin(6.283185307179586 * 659.255 * t)
+        }
+        noisy.push(f32(sig + h_v))
+        rng = (rng * 1664525 + 1013904223) & 2147483647
+        h_v2 := (f64(rng & 65535) / 32768.0 - 1.0) * 0.03
+        noisy.push(f32(sig * 0.9 + h_v2))
+    }
+    nf_before := enhance.estimate_noise_floor_db(&noisy, sr, 2)
+    enhance.spectral_denoise_inplace($&noisy, sr, 2, 0.80)
+    nf_after := enhance.estimate_noise_floor_db(&noisy, sr, 2)
+    assert(nf_after < nf_before - 3.0)
+
+    if !hw.apple_available() && !hw.portable_video_available() {
+        <<
+    }
+
+    m47_dir := platform.join_path(platform.temp_dir(), "xum_m47_test_" + strconv.itoa(os.getpid()))
+    os.mkdir_all(m47_dir + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+
+    clip_a := platform.join_path(m47_dir + "", "clip_a.mp4")
+    clip_b := platform.join_path(m47_dir + "", "clip_b.mp4")
+    clip_c := platform.join_path(m47_dir + "", "clip_c.mp4")
+
+    // 1. VFX #1: `slate` (also serves as H.264+AAC fixture A)
+    $sl_opts := slate.default_slate_options()
+    sl_opts.output_path = clip_a + ""
+    sl_opts.seconds = 2
+    sl_opts.width = 320
+    sl_opts.height = 180
+    sl_opts.fps = 15
+    sl_opts.vcodec = "h264"
+    sl_opts.title = "XUM M47"
+    sl_opts.client = "REGRESSION"
+    sl_rep := slate.run_slate(&sl_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(sl_rep.frames_encoded == 30 && sl_rep.output_bytes > 1024)
+
+    $g_opts := generate.default_generate_options()
+    g_opts.output_path = clip_b + ""
+    g_opts.pattern = "bars"
+    g_opts.width = 320
+    g_opts.height = 180
+    g_opts.fps = 15
+    g_opts.duration_sec = 2.0
+    g_opts.vcodec = "h264"
+    _ := generate.run_generate(&g_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    g_opts.output_path = clip_c + ""
+    g_opts.pattern = "gradient"
+    _ := generate.run_generate(&g_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+
+    // 2. Five-Container Zero-Copy Streaming Muxers (`MP4`, `MKV`, `MPEG-TS`, `FLV`, `AVI`) + `tag`
+    exts := ["mp4", "mkv", "ts", "flv", "avi"]
+    for ei in 0:exts.len {
+        ext := exts[ei] + ""
+        out_c := platform.join_path(m47_dir + "", "remux_out." + ext)
+        rmx := detect.remux_file(&detect.RemuxOptions{
+            input_path: clip_a + "",
+            output_path: out_c + "",
+            output_format: ext + "",
+            no_video: false,
+            no_audio: false,
+            no_sub: false,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }) >>> (err) {
+            _ := err.msg()
+            helper_rm_all_quiet(m47_dir + "")
+            assert(false)
+            <<
+        }
+        assert(rmx.output_bytes > 512 && rmx.streams_copied >= 2)
+        p_info := detect.probe_file(out_c + "") >>> (err) {
+            _ := err.msg()
+            helper_rm_all_quiet(m47_dir + "")
+            assert(false)
+            <<
+        }
+        assert(p_info.streams.len >= 2)
+    }
+
+    tagged_p := platform.join_path(m47_dir + "", "tagged.mp4")
+    $tg_opts := tag.default_tag_options()
+    tg_opts.input_path = clip_a + ""
+    tg_opts.output_path = tagged_p + ""
+    tg_opts.tags.push(media.TagEntry{key: "title", value: "M47 ZeroClone"})
+    tg_rep := tag.run_tag(&tg_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(tg_rep.output_bytes > 512)
+    tg_info := detect.probe_file(tagged_p + "") >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(tg_info.streams.len >= 2)
+
+    // 3. Headless Visual Preview (`scopes`, `filmstrip`) + `watch -o <sheet.png> --cache-dir`
+    scopes_png := platform.join_path(m47_dir + "", "scopes.png")
+    $sc_opts := visual.default_scopes_options()
+    sc_opts.input_path = clip_a + ""
+    sc_opts.output_path = scopes_png + ""
+    sc_rep := visual.generate_scopes(&sc_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(sc_rep.output_bytes > 512)
+    _ := assert_png_magic_m47(scopes_png + "")
+
+    strip_png := platform.join_path(m47_dir + "", "filmstrip.png")
+    $fs_opts := visual.default_filmstrip_options()
+    fs_opts.input_path = clip_a + ""
+    fs_opts.output_path = strip_png + ""
+    fs_opts.frames = 4
+    fs_opts.tile_w = 120
+    fs_rep := visual.run_filmstrip(&fs_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(fs_rep.output_bytes > 512)
+    _ := assert_png_magic_m47(strip_png + "")
+
+    wcache_dir := platform.join_path(m47_dir + "", "watch_cache")
+    sheet1 := platform.join_path(m47_dir + "", "sheet_cold.png")
+    sheet2 := platform.join_path(m47_dir + "", "sheet_warm.png")
+    w_args1 := ["xum", "watch", clip_a + "", "-o", sheet1 + "", "--smart", "--cols", "2", "--rows", "2", "--tile-w", "120", "--cache-dir", wcache_dir + ""]
+    assert(cmd_agent.cmd_watch(&w_args1) == 0)
+    sz1 := assert_png_magic_m47(sheet1 + "")
+    t_hit0 := now_ns()
+    w_args2 := ["xum", "watch", clip_a + "", "-o", sheet2 + "", "--smart", "--cols", "2", "--rows", "2", "--tile-w", "120", "--cache-dir", wcache_dir + ""]
+    assert(cmd_agent.cmd_watch(&w_args2) == 0)
+    hit_ms := f64(now_ns() - t_hit0) / 1000000.0
+    sz2 := assert_png_magic_m47(sheet2 + "")
+    assert(sz2 == sz1 && hit_ms < 50.0)
+
+    // 4. Remaining 7 Headless/Portable VFX Modules (`animate`, `fps`, `timelapse`, `banner`, `captions`, `grid`, `layout` x3)
+    anim_out := platform.join_path(m47_dir + "", "vfx_anim.mp4")
+    $an_opts := animate.default_animate_options()
+    an_opts.input_path = clip_a + ""
+    an_opts.output_path = anim_out + ""
+    an_opts.preset = "zoom-in"
+    an_opts.fade_in_sec = 0.2
+    an_opts.vcodec = "h264"
+    an_rep := animate.run_animate(&an_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(an_rep.frames_encoded > 0 && an_rep.output_bytes > 512)
+
+    fps_out := platform.join_path(m47_dir + "", "vfx_fps.mp4")
+    $fp_opts := fps.default_fps_options()
+    fp_opts.input_path = clip_a + ""
+    fp_opts.output_path = fps_out + ""
+    fp_opts.target_fps = 30
+    fp_opts.mode = "blend"
+    fp_opts.vcodec = "h264"
+    fp_rep := fps.run_fps(&fp_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(fp_rep.dst_frames >= 50 && fp_rep.output_bytes > 512)
+
+    tlp_out := platform.join_path(m47_dir + "", "vfx_tlp.mp4")
+    $tl_opts := timelapse.default_timelapse_options()
+    tl_opts.input_path = clip_a + ""
+    tl_opts.output_path = tlp_out + ""
+    tl_opts.speed = 2.0
+    tl_opts.target_fps = 15
+    tl_opts.trails = 2
+    tl_opts.vcodec = "h264"
+    tl_rep := timelapse.run_timelapse(&tl_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(tl_rep.dst_frames > 0 && tl_rep.output_bytes > 256)
+
+    ban_out := platform.join_path(m47_dir + "", "vfx_banner.mp4")
+    $bn_opts := banner.default_banner_options()
+    bn_opts.input_path = clip_a + ""
+    bn_opts.output_path = ban_out + ""
+    bn_opts.title = "XUM M47"
+    bn_opts.subtitle = "HEADLESS"
+    bn_opts.vcodec = "h264"
+    bn_rep := banner.run_banner(&bn_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(bn_rep.frames_encoded > 0 && bn_rep.banner_frames > 0 && bn_rep.output_bytes > 512)
+
+    srt_p := platform.join_path(m47_dir + "", "cap.srt")
+    os.write(srt_p + "", "1\n00:00:00,100 --> 00:00:01,800\nHello Portable Karaoke\n") >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    cap_out := platform.join_path(m47_dir + "", "vfx_cap.mp4")
+    $cp_opts := captions.default_captions_options()
+    cp_opts.input_path = clip_a + ""
+    cp_opts.subtitle_path = srt_p + ""
+    cp_opts.output_path = cap_out + ""
+    cp_opts.vcodec = "h264"
+    cp_rep := captions.run_captions(&cp_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(cp_rep.frames_encoded > 0 && cp_rep.captioned_frames > 0 && cp_rep.output_bytes > 512)
+
+    grid_out := platform.join_path(m47_dir + "", "vfx_grid.mp4")
+    $gr_opts := grid.default_grid_options()
+    gr_opts.inputs = [clip_a + "", clip_b + ""]
+    gr_opts.output_path = grid_out + ""
+    gr_opts.width = 320
+    gr_opts.height = 180
+    gr_opts.vcodec = "h264"
+    gr_rep := grid.run_grid(&gr_opts) >>> (err) {
+        _ := err.msg()
+        helper_rm_all_quiet(m47_dir + "")
+        assert(false)
+        <<
+    }
+    assert(gr_rep.frames_encoded > 0 && gr_rep.audio_zero_copy && gr_rep.output_bytes > 512)
+
+    tpls := ["dual-card", "streamer", "triptych"]
+    for ti in 0:tpls.len {
+        tpl := tpls[ti] + ""
+        ly_out := platform.join_path(m47_dir + "", "vfx_ly_" + tpl + ".mp4")
+        $ly_opts := glayout.default_layout_options()
+        if tpl == "triptych" {
+            ly_opts.inputs = [clip_a + "", clip_b + "", clip_c + ""]
+        } else {
+            ly_opts.inputs = [clip_a + "", clip_b + ""]
+        }
+        ly_opts.output_path = ly_out + ""
+        ly_opts.template = tpl + ""
+        ly_opts.width = 320
+        ly_opts.height = 180
+        ly_opts.vcodec = "h264"
+        ly_rep := glayout.run_layout(&ly_opts) >>> (err) {
+            _ := err.msg()
+            helper_rm_all_quiet(m47_dir + "")
+            assert(false)
+            <<
+        }
+        assert(ly_rep.frames_encoded > 0 && ly_rep.output_bytes > 512)
+    }
+
+    helper_rm_all_quiet(m47_dir + "")
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -2511,6 +2826,7 @@ fn main() int {
     test_wave3_all_routes()
     test_agent_native_runtime()
     test_hotpath_sha256_and_simd_ssim()
-    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M46 (xu-dev U11 Headless #gpu Compute, 3D LUT & External Video Surface: MSL/SPIR-V/DXIL/WGSL + SDL_gpu, 33^3 3D LUT, IOSurface/DMA-BUF/D3D12, MCP 2.0 Core 36 + Full 158 Tools) suite passed!")
+    test_m47_portable_vfx_watch_cache_and_muxers()
+    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 (Zero-Copy 5-Container Muxers, STFT DSP LUTs, Watch Sheet Cache & 100% Headless VFX Fallbacks) suite passed!")
     << 0
 }

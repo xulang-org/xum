@@ -39,6 +39,7 @@ SUITES = [
     "bench/run_m44_verify.py",
     "bench/run_m45_verify.py",
     "bench/run_m46_verify.py",
+    "bench/run_m47_verify.py",
     "bench/run_compat_verify.py",
     "bench/run_agent_verify.py",
 ]
