@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xum-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  version-check:
+    name: Version Metadata Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify version metadata consistency
+        run: python3 tools/sync_version.py --check
+
+  build-and-test:
+    name: Build & Test (${{ matrix.target }})
+    needs: version-check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            ext: ""
+          - target: macos-x64
+            os: macos-15-intel
+            ext: ""
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: ""
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
+          - target: windows-x64
+            os: windows-2022
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Python3 & MinGW toolchain setup [Windows]
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+            cp "$PY_BIN" "$(dirname "$PY_BIN")/python3.exe"
+          fi
+          for cand in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+            if [ -x "$cand/gcc.exe" ]; then
+              echo "$cand" >> "$GITHUB_PATH"
+              echo "WIN_CC=$cand/gcc.exe" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xum-xu-sdk-${{ matrix.target }}-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/install_xu_sdk.py --target "${{ matrix.target }}" --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Build native C/ObjC bridges
+        run: python3 native/build.py
+
+      - name: Static check & build xum binary
+        run: |
+          "$XU" check cmd/xum/main.xu
+          "$XU" build cmd/xum/main.xu -o "xum${{ matrix.ext }}"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - ./xum
+          fi
+
+      - name: CLI & native bridge smoke tests
+        run: |
+          ./xum${{ matrix.ext }} --version
+          ./xum${{ matrix.ext }} platform --test-portable
+          ./xum${{ matrix.ext }} doctor --json
+          ./xum${{ matrix.ext }} --ffmpeg -i in.mp4 -vf scale=640:-2 out.mp4 --explain --json
+
+      - name: Run Xu unit & regression suite
+        run: "$XU" run tests/test_all.xu

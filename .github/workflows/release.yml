@@ -1,0 +1,348 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0). Defaults to v + xu.xun version"
+        required: false
+        type: string
+      custom_notes:
+        description: "Optional custom highlights (Markdown)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark as pre-release (auto: true if tag contains -dev/-rc/-alpha/-beta)"
+        required: false
+        default: auto
+        type: choice
+        options:
+          - auto
+          - "true"
+          - "false"
+      draft:
+        description: "Create release as draft"
+        required: false
+        default: false
+        type: boolean
+      build_only:
+        description: "Build and verify release artifacts without publishing GitHub Release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xum-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  release-policy:
+    name: Verify Release Tag & Policy
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      published: ${{ steps.policy.outputs.published }}
+      tag: ${{ steps.policy.outputs.tag }}
+      version: ${{ steps.policy.outputs.version }}
+      source_sha: ${{ steps.policy.outputs.source_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate release tag, version consistency, and publication state
+        id: policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          BUILD_ONLY: ${{ inputs.build_only }}
+        run: |
+          VERSION=$(python3 -c 'import pathlib, re; t = pathlib.Path("xu.xun").read_text(); print(re.search(r"^version:\s*!ver\s+([^\s]+)$", t, re.M).group(1))')
+          EXPECTED_TAG="v${VERSION}"
+          TAG="${REQUESTED_TAG:-$GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF_TYPE" != tag && -z "$REQUESTED_TAG" ]]; then
+            TAG="$EXPECTED_TAG"
+          fi
+          python3 tools/sync_version.py --check --tag "$TAG"
+          if [[ "$BUILD_ONLY" != true ]] && [[ ! "$TAG" =~ -(dev|rc|alpha|beta) ]]; then
+            git fetch origin main
+            git merge-base --is-ancestor HEAD origin/main
+          fi
+          ERROR_FILE="$RUNNER_TEMP/xum-release-pub-err.txt"
+          if PUBLISHED=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.draft == false and .published_at != null' 2>"$ERROR_FILE"); then
+            case "$PUBLISHED" in
+              true|false) ;;
+              *) echo "Invalid release state response" >&2; exit 1 ;;
+            esac
+          elif grep -q 'HTTP 404' "$ERROR_FILE"; then
+            PUBLISHED=false
+          else
+            cat "$ERROR_FILE" >&2
+            exit 1
+          fi
+          echo "published=$PUBLISHED" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "source_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ "$PUBLISHED" == true ]]; then
+            echo "Release $TAG is already published; skipping rebuild."
+          fi
+
+  build-platform:
+    name: Build & Stage (${{ matrix.target }})
+    needs: release-policy
+    if: needs.release-policy.outputs.published == 'false'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            ext: ""
+          - target: macos-x64
+            os: macos-15-intel
+            ext: ""
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: ""
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
+          - target: windows-x64
+            os: windows-2022
+            ext: ".exe"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Python3 & MinGW toolchain setup [Windows]
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+            cp "$PY_BIN" "$(dirname "$PY_BIN")/python3.exe"
+          fi
+          for cand in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+            if [ -x "$cand/gcc.exe" ]; then
+              echo "$cand" >> "$GITHUB_PATH"
+              echo "WIN_CC=$cand/gcc.exe" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xum-xu-sdk-${{ matrix.target }}-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/install_xu_sdk.py --target "${{ matrix.target }}" --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Build native C/ObjC bridges
+        run: python3 native/build.py
+
+      - name: Check, build, and unit-test xum
+        run: |
+          "$XU" check cmd/xum/main.xu
+          "$XU" build cmd/xum/main.xu -o "xum${{ matrix.ext }}"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - ./xum
+          fi
+          "$XU" run tests/test_all.xu
+
+      - name: Stage & smoke-verify platform release archive
+        run: |
+          python3 tools/package_release.py stage \
+            --target "${{ matrix.target }}" \
+            --version "${{ needs.release-policy.outputs.version }}" \
+            --binary "xum${{ matrix.ext }}" \
+            --native-dir native \
+            --out-dir dist/staged
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xum-staged-${{ matrix.target }}
+          path: dist/staged/
+          if-no-files-found: error
+
+  assemble-release:
+    name: Assemble Release Bundle & Checksums
+    needs: [release-policy, build-platform]
+    if: needs.release-policy.outputs.published == 'false' && needs.build-platform.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      artifact_id: ${{ steps.bundle.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Download all staged target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: xum-staged-*
+          merge-multiple: true
+          path: staged-in
+      - name: Assemble SHA256SUMS, install.sh, release notes, and receipt
+        env:
+          CUSTOM_NOTES: ${{ inputs.custom_notes }}
+        run: |
+          EXTRA_ARGS=()
+          if [[ -n "$CUSTOM_NOTES" ]]; then
+            NOTES_FILE="$RUNNER_TEMP/xum-custom-notes.md"
+            printf '%s\n' "$CUSTOM_NOTES" > "$NOTES_FILE"
+            EXTRA_ARGS+=(--custom-notes "$NOTES_FILE")
+          fi
+          python3 tools/package_release.py assemble \
+            --staged-dir staged-in \
+            --out-dir dist/release \
+            --version "${{ needs.release-policy.outputs.version }}" \
+            --commit "${{ needs.release-policy.outputs.source_sha }}" \
+            --receipt dist/validation.json \
+            "${EXTRA_ARGS[@]}"
+          cat dist/release/RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload verified release bundle
+        id: bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: xum-release-bundle-${{ needs.release-policy.outputs.tag }}-${{ github.run_attempt }}
+          path: |
+            dist/release/
+            dist/validation.json
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Verified GitHub Release
+    needs: [release-policy, assemble-release]
+    if: always() && !cancelled() && needs.assemble-release.result == 'success' && inputs.build_only != true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      # Isolated publish job: never checks out or executes untrusted repository code.
+      - uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ needs.assemble-release.outputs.artifact_id }}
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          path: verified
+
+      - name: Verify SHA-256 receipt and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EXPECTED_SHA: ${{ needs.release-policy.outputs.source_sha }}
+          EXPECTED_TAG: ${{ needs.release-policy.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.release-policy.outputs.version }}
+          RELEASE_PRERELEASE: ${{ inputs.prerelease || 'auto' }}
+          RELEASE_DRAFT: ${{ inputs.draft }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, os, pathlib, re, subprocess
+          root = pathlib.Path("verified/release")
+          receipt = json.loads(pathlib.Path("verified/validation.json").read_text())
+          tag, version, sha = (os.environ[k] for k in ("EXPECTED_TAG", "EXPECTED_VERSION", "EXPECTED_SHA"))
+          assert re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?", tag)
+          assert receipt["tag"] == tag == "v" + version
+          assert receipt["version"] == version and receipt["source_commit"] == sha
+          assets = receipt["assets"]
+          actual_names = {p.name for p in root.iterdir() if p.name != "RELEASE_NOTES.md"}
+          assert actual_names == set(assets), f"{actual_names} != {set(assets)}"
+          for name, record in assets.items():
+              assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name)
+              path = root / name
+              assert path.is_file() and not path.is_symlink()
+              with path.open("rb") as src:
+                  digest = hashlib.file_digest(src, "sha256").hexdigest()
+              assert digest == record["sha256"] and path.stat().st_size == record["size"], name
+
+          def gh(*args):
+              return subprocess.check_output(["gh", *args], text=True)
+
+          def api(path, method="GET", data=None):
+              cmd = ["gh", "api", "--method", method, path]
+              if data is not None:
+                  cmd += ["--input", "-"]
+              return json.loads(subprocess.check_output(cmd, input=json.dumps(data) if data is not None else None, text=True))
+
+          repo = os.environ["GH_REPO"]
+          release, page = None, 1
+          while release is None:
+              batch = api(f"repos/{repo}/releases?per_page=100&page={page}")
+              release = next((r for r in batch if r["tag_name"] == tag), None)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          prerelease = os.environ["RELEASE_PRERELEASE"]
+          is_prerelease = prerelease == "true" or (prerelease == "auto" and bool(re.search(r"-(dev|rc|alpha|beta)", tag)))
+          notes_body = (root / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+          if release is None:
+              release = api(f"repos/{repo}/releases", "POST", {
+                  "tag_name": tag,
+                  "target_commitish": sha,
+                  "name": f"xum {tag}",
+                  "body": notes_body,
+                  "draft": True,
+                  "prerelease": is_prerelease,
+              })
+          release_id = release["id"]
+          assert release["target_commitish"] == sha, "existing release targets a different commit"
+          published = {a["name"]: a for a in release["assets"]}
+          assert set(published) <= set(assets), "draft has unexpected assets"
+
+          if not release["draft"]:
+              assert set(published) == set(assets), "published release differs from verified bundle"
+              print(f"{tag} is already published; preserving existing release")
+              raise SystemExit(0)
+
+          for name in sorted(set(assets) - set(published)):
+              uploaded = json.loads(gh(
+                  "api", "--method", "POST",
+                  f"https://uploads.github.com/repos/{repo}/releases/{release_id}/assets?name={name}",
+                  "--header", "Content-Type: application/octet-stream",
+                  "--input", str(root / name),
+              ))
+              assert uploaded["size"] == assets[name]["size"], name
+
+          final = api(f"repos/{repo}/releases/{release_id}", "PATCH", {
+              "body": notes_body,
+              "prerelease": is_prerelease,
+              "draft": os.environ["RELEASE_DRAFT"] == "true",
+          })
+          assert len(final["assets"]) == len(assets)
+          print("Published xum Release: " + final["html_url"])
+          PYTHON
