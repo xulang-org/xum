@@ -224,6 +224,109 @@ pub fn is_valid_mp3_sync_at(m &mmap.Mapping, off int) bool {
     << bidx >= 1 && bidx <= 14 && sidx >= 0 && sidx <= 2
 }
 
+pub fn is_valid_adts_at(m &mmap.Mapping, off int) bool {
+    sz := m.len()
+    if off < 0 || off + 7 > sz { << false }
+    b0 := rd_u8_q(m, off)
+    b1 := rd_u8_q(m, off + 1)
+    if b0 != 0xFF || (b1 & 0xF6) != 0xF0 { << false }
+    b2 := rd_u8_q(m, off + 2)
+    b3 := rd_u8_q(m, off + 3)
+    b4 := rd_u8_q(m, off + 4)
+    b5 := rd_u8_q(m, off + 5)
+    sr_idx := (b2 >> 2) & 0x0F
+    if sr_idx >= 13 { << false }
+    hdr_len := 7
+    $hl := hdr_len
+    if (b1 & 1) == 0 { hl = 9 }
+    flen := ((b3 & 0x03) << 11) | (b4 << 3) | ((b5 >> 5) & 0x07)
+    if flen < hl || off + flen > sz { << false }
+    if off + flen == sz { << true }
+    if off + flen + 2 <= sz {
+        nb0 := rd_u8_q(m, off + flen)
+        nb1 := rd_u8_q(m, off + flen + 1)
+        << nb0 == 0xFF && (nb1 & 0xF6) == 0xF0
+    }
+    << false
+}
+
+fn adts_sr_table(idx int) int {
+    rates := [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+    if idx >= 0 && idx < rates.len { << rates[idx] }
+    << 44100
+}
+
+pub fn parse_adts_stream(m &mmap.Mapping, path string) media.ContainerInfo {
+    sz := m.len()
+    if !is_valid_adts_at(m, 0) {
+        >> errors.new("xum/detect: not a valid ADTS AAC stream")
+    }
+    b1_0 := rd_u8_q(m, 1)
+    b2_0 := rd_u8_q(m, 2)
+    b3_0 := rd_u8_q(m, 3)
+    _ := b1_0
+    profile := (b2_0 >> 6) & 3
+    sr_idx := (b2_0 >> 2) & 0x0F
+    ch_cfg := ((b2_0 & 1) << 2) | ((b3_0 >> 6) & 3)
+    $sr := adts_sr_table(sr_idx)
+    $ch := ch_cfg
+    if ch <= 0 { ch = 2 }
+    aot := profile + 1
+    $asc := []u8{}
+    asc.push(u8(((aot & 0x1F) << 3) | ((sr_idx >> 1) & 0x07)))
+    asc.push(u8(((sr_idx & 1) << 7) | ((ch_cfg & 0x0F) << 3)))
+
+    $samples := []media.SampleEntry{}
+    $pos := 0
+    $idx := 0
+    $payload_tot := 0
+    while pos + 7 <= sz {
+        b0 := rd_u8_q(m, pos)
+        b1 := rd_u8_q(m, pos + 1)
+        if b0 != 0xFF || (b1 & 0xF6) != 0xF0 { <- }
+        b3 := rd_u8_q(m, pos + 3)
+        b4 := rd_u8_q(m, pos + 4)
+        b5 := rd_u8_q(m, pos + 5)
+        $hlen := 7
+        if (b1 & 1) == 0 { hlen = 9 }
+        flen := ((b3 & 0x03) << 11) | (b4 << 3) | ((b5 >> 5) & 0x07)
+        if flen < hlen || pos + flen > sz { <- }
+        psz := flen - hlen
+        pts_v := idx * 1024
+        samples.push(media.SampleEntry{
+            offset: pos + hlen,
+            size: psz,
+            pts: pts_v,
+            dts: pts_v,
+            duration: 1024,
+            is_key: true
+        })
+        payload_tot += psz
+        pos += flen
+        idx += 1
+    }
+    if samples.len == 0 {
+        >> errors.new("xum/detect: empty ADTS AAC stream")
+    }
+
+    $info := make_base_container(path + "", "aac", sz)
+    $st := media.empty_stream(1)
+    st.kind = media.TRACK_AUDIO
+    st.codec = media.CODEC_AAC
+    st.codec_tag = "mp4a"
+    st.sample_rate = sr
+    st.channels = ch
+    st.timebase = rational.make(1, sr)
+    st.extradata = asc
+    st.samples = samples
+    media.analyze_stream_stats($&st)
+    st.total_bytes = payload_tot
+    info.duration_ms = st.duration_ms
+    info.bitrate_bps = st.bitrate_bps
+    info.streams.push(st)
+    << info
+}
+
 pub fn parse_mp3_header(m &mmap.Mapping, path string) media.ContainerInfo {
     sz := m.len()
     if sz < 4 { >> errors.new("xum/detect: MP3 file too small") }

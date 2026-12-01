@@ -14,6 +14,7 @@ webp #"github.com/xulang-org/xum/format/webp"
 apng #"github.com/xulang-org/xum/format/apng"
 hw #"github.com/xulang-org/xum/codec/hw"
 overlay #"github.com/xulang-org/xum/gpu_filter/overlay"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
 
 // Phase 4 FFmpeg Compat Engines:
 //   - Still & animated lossless WebP (VP8L) + APNG encoders with full RGBA Alpha preservation
@@ -108,28 +109,45 @@ fn apply_dyn_crop_rgba(src &[]u8, sw int, sh int, cx0 int, cy0 int, cw0 int, ch0
     << out
 }
 
-fn apply_dyn_rotate_rgba(src &[]u8, w int, h int, rad f64) []u8 {
-    if rad > -0.0001 && rad < 0.0001 {
+fn apply_dyn_rotate_rgba(src &[]u8, w int, h int, dw_in int, dh_in int, rad f64, fillcolor &string) []u8 {
+    $dw := dw_in
+    $dh := dh_in
+    if dw <= 0 { dw = w }
+    if dh <= 0 { dh = h }
+    if rad > -0.0001 && rad < 0.0001 && w == dw && h == dh {
         << rgba_scale_p4(src, w, h, w, h)
+    }
+    $bg_r := 0
+    $bg_g := 0
+    $bg_b := 0
+    $bg_a := 255
+    fc0 := strings.to_lower(fillcolor)
+    fc := strings.trim_space(&fc0)
+    if fc == "none" {
+        bg_a = 0
+    } else if fc.len > 0 && fc != "black" {
+        parse_hex_rgb_p4(fillcolor, $&bg_r, $&bg_g, $&bg_b)
     }
     ca := math.cos(rad)
     sa := math.sin(rad)
-    hcx := f64(w) * 0.5
-    hcy := f64(h) * 0.5
+    scx := f64(w) * 0.5
+    scy := f64(h) * 0.5
+    dcx := f64(dw) * 0.5
+    dcy := f64(dh) * 0.5
     $out := []u8{}
-    out.resize_zero(w * h * 4)
-    for y in 0:h {
-        dy := f64(y) - hcy + 0.5
-        for x in 0:w {
-            dx := f64(x) - hcx + 0.5
-            fx := hcx + dx * ca + dy * sa - 0.5
-            fy := hcy - dx * sa + dy * ca - 0.5
-            di := (y * w + x) * 4
+    out.resize_zero(dw * dh * 4)
+    for y in 0:dh {
+        dy := f64(y) - dcy + 0.5
+        for x in 0:dw {
+            dx := f64(x) - dcx + 0.5
+            fx := scx + dx * ca + dy * sa - 0.5
+            fy := scy - dx * sa + dy * ca - 0.5
+            di := (y * dw + x) * 4
             if fx < 0.0 || fy < 0.0 || fx > f64(w - 1) || fy > f64(h - 1) {
-                out[di] = u8(0)
-                out[di + 1] = u8(0)
-                out[di + 2] = u8(0)
-                out[di + 3] = u8(255)
+                out[di] = u8(bg_r)
+                out[di + 1] = u8(bg_g)
+                out[di + 2] = u8(bg_b)
+                out[di + 3] = u8(bg_a)
             } else {
                 x0 := int(math.floor(fx))
                 y0 := int(math.floor(fy))
@@ -229,6 +247,54 @@ fn parse_hex_rgb_p4(cstr &string, kr $&int, kg $&int, kb $&int) {
         *kb = 255
         <<
     }
+    if low == "gray" || low == "grey" {
+        *kr = 128
+        *kg = 128
+        *kb = 128
+        <<
+    }
+    if low == "yellow" {
+        *kr = 255
+        *kg = 255
+        *kb = 0
+        <<
+    }
+    if low == "cyan" {
+        *kr = 0
+        *kg = 255
+        *kb = 255
+        <<
+    }
+    if low == "magenta" {
+        *kr = 255
+        *kg = 0
+        *kb = 255
+        <<
+    }
+    if low == "orange" {
+        *kr = 255
+        *kg = 165
+        *kb = 0
+        <<
+    }
+    if low == "navy" {
+        *kr = 0
+        *kg = 0
+        *kb = 128
+        <<
+    }
+    if low == "purple" {
+        *kr = 128
+        *kg = 0
+        *kb = 128
+        <<
+    }
+    if low == "silver" {
+        *kr = 192
+        *kg = 192
+        *kb = 192
+        <<
+    }
     $hex := low + ""
     if strings.has_prefix(&hex, "#") && hex.len >= 7 { hex = hex[1:7] + "" }
     else if strings.has_prefix(&hex, "0x") && hex.len >= 8 { hex = hex[2:8] + "" }
@@ -289,9 +355,1171 @@ fn frame_has_transparency(rgba &[]u8, w int, h int) bool {
     << false
 }
 
-fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, sw int, sh int,
+fn luma_at_p4(src &[]u8, w int, x int, y int) int {
+    cx := clamp_i_p4(x, 0, w - 1)
+    idx := (y * w + cx) * 4
+    << (77 * int(src[idx]) + 150 * int(src[idx + 1]) + 29 * int(src[idx + 2])) >> 8
+}
+
+fn apply_yadif_rgba(buf $&[]u8, prev &[]u8, w int, h int, parity int) {
+    if w < 2 || h < 2 || buf.len < w * h * 4 { << }
+    $src := []u8{}
+    src.resize_zero(buf.len)
+    for i in 0:buf.len { src[i] = buf[i] }
+    has_prev := prev.len >= w * h * 4
+    par := parity & 1
+    for y in 0:h {
+        if (y & 1) == par { -> }
+        if y == 0 || y == h - 1 {
+            $src_y := 1
+            if y != 0 { src_y = h - 2 }
+            for x in 0:w {
+                di := (y * w + x) * 4
+                si := (src_y * w + x) * 4
+                for c in 0:4 { buf[di + c] = src[si + c] }
+            }
+            ->
+        }
+        for x in 0:w {
+            $best_d := 0
+            $best_score := 1000000000
+            for d in -2:3 {
+                $sc := 0
+                for k in -1:2 {
+                    la := luma_at_p4(&src, w, x + k + d, y - 1)
+                    lb := luma_at_p4(&src, w, x + k - d, y + 1)
+                    diff := la - lb
+                    if diff < 0 { sc += 0 - diff } else { sc += diff }
+                }
+                if sc < best_score {
+                    best_score = sc
+                    best_d = d
+                }
+            }
+            xa := clamp_i_p4(x + best_d, 0, w - 1)
+            xb := clamp_i_p4(x - best_d, 0, w - 1)
+            ia := ((y - 1) * w + xa) * 4
+            ib := ((y + 1) * w + xb) * 4
+            di := (y * w + x) * 4
+            $use_spatial := 1.0
+            if has_prev {
+                i_top := ((y - 1) * w + x) * 4
+                i_bot := ((y + 1) * w + x) * 4
+                $md := 0
+                for c in 0:3 {
+                    $d0 := int(src[i_top + c]) - int(prev[i_top + c])
+                    if d0 < 0 { d0 = 0 - d0 }
+                    $d1 := int(src[i_bot + c]) - int(prev[i_bot + c])
+                    if d1 < 0 { d1 = 0 - d1 }
+                    $dc := int(src[di + c]) - int(prev[di + c])
+                    if dc < 0 { dc = 0 - dc }
+                    if d0 > md { md = d0 }
+                    if d1 > md { md = d1 }
+                    if dc > md { md = dc }
+                }
+                if md <= 6 { use_spatial = 0.0 }
+                else if md < 22 { use_spatial = f64(md - 6) / 16.0 }
+            }
+            for c in 0:3 {
+                sp := f64((int(src[ia + c]) + int(src[ib + c]) + 1) >> 1)
+                tp := f64(int(src[di + c]))
+                v := int(tp + (sp - tp) * use_spatial + 0.5)
+                buf[di + c] = u8(clamp_i_p4(v, 0, 255))
+            }
+            buf[di + 3] = u8(255)
+        }
+    }
+}
+
+fn build_channel_lut256(expr &string, minval f64, maxval f64) []u8 {
+    $lut := []u8{}
+    lut.resize_zero(256)
+    if expr.len == 0 {
+        for i in 0:256 { lut[i] = u8(i) }
+        << lut
+    }
+    for i in 0:256 {
+        v := eval_ff_lut_expr(expr, f64(i), minval, maxval)
+        lut[i] = u8(clamp_i_p4(int(v + 0.5), 0, 255))
+    }
+    << lut
+}
+
+fn apply_lut_rgba(buf $&[]u8, w int, h int, expr0 &string, expr1 &string, expr2 &string, is_yuv bool) {
+    npix := w * h
+    if npix <= 0 || buf.len < npix * 4 { << }
+    if !is_yuv {
+        l0 := build_channel_lut256(expr0, 0.0, 255.0)
+        l1 := build_channel_lut256(expr1, 0.0, 255.0)
+        l2 := build_channel_lut256(expr2, 0.0, 255.0)
+        for i in 0:npix {
+            di := i * 4
+            buf[di] = l0[int(buf[di])]
+            buf[di + 1] = l1[int(buf[di + 1])]
+            buf[di + 2] = l2[int(buf[di + 2])]
+        }
+        <<
+    }
+    ly := build_channel_lut256(expr0, 16.0, 235.0)
+    lu := build_channel_lut256(expr1, 16.0, 240.0)
+    lv := build_channel_lut256(expr2, 16.0, 240.0)
+    for i in 0:npix {
+        di := i * 4
+        r := f64(int(buf[di]))
+        g := f64(int(buf[di + 1]))
+        b := f64(int(buf[di + 2]))
+        yi := clamp_i_p4(int(16.0 + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0 + 0.5), 0, 255)
+        ui := clamp_i_p4(int(128.0 + (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0 + 0.5), 0, 255)
+        vi := clamp_i_p4(int(128.0 + (112.439 * r - 94.154 * g - 18.285 * b) / 256.0 + 0.5), 0, 255)
+        cy := f64(int(ly[yi])) - 16.0
+        du := f64(int(lu[ui])) - 128.0
+        ev := f64(int(lv[vi])) - 128.0
+        nr := int((298.082 * cy + 408.583 * ev) / 256.0 + 0.5)
+        ng := int((298.082 * cy - 100.291 * du - 208.120 * ev) / 256.0 + 0.5)
+        nb := int((298.082 * cy + 516.412 * du) / 256.0 + 0.5)
+        buf[di] = u8(clamp_i_p4(nr, 0, 255))
+        buf[di + 1] = u8(clamp_i_p4(ng, 0, 255))
+        buf[di + 2] = u8(clamp_i_p4(nb, 0, 255))
+    }
+}
+
+fn apply_pad_rgba(src &[]u8, sw int, sh int, pw int, ph int, px int, py int, color &string) []u8 {
+    $pr := 0
+    $pg := 0
+    $pb := 0
+    parse_hex_rgb_p4(color, $&pr, $&pg, $&pb)
+    $dst := []u8{}
+    dst.resize_zero(pw * ph * 4)
+    np := pw * ph
+    for i in 0:np {
+        di := i * 4
+        dst[di] = u8(pr)
+        dst[di + 1] = u8(pg)
+        dst[di + 2] = u8(pb)
+        dst[di + 3] = u8(255)
+    }
+    for y in 0:sh {
+        dy := py + y
+        if dy < 0 || dy >= ph { -> }
+        for x in 0:sw {
+            dx := px + x
+            if dx < 0 || dx >= pw { -> }
+            si := (y * sw + x) * 4
+            di := (dy * pw + dx) * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = src[si + 3]
+        }
+    }
+    << dst
+}
+
+fn apply_ccm_rgba(buf $&[]u8, w int, h int, spec &string) {
+    if spec.len == 0 { << }
+    $m := [12]f64{1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0}
+    $mi := 0
+    $st := 0
+    for i in 0:(spec.len + 1) {
+        $is_sep := (i == spec.len)
+        if i < spec.len && (spec[i] & 255) == 44 { is_sep = true }
+        if is_sep {
+            if mi < 12 && i > st {
+                tok := spec[st:i] + ""
+                m[mi] = cfmt.parse_f64(&tok)
+            }
+            mi += 1
+            st = i + 1
+        }
+    }
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        r := f64(int(buf[di]))
+        g := f64(int(buf[di + 1]))
+        b := f64(int(buf[di + 2]))
+        a := f64(int(buf[di + 3]))
+        nr := int(m[0] * r + m[1] * g + m[2] * b + m[3] * a + 0.5)
+        ng := int(m[4] * r + m[5] * g + m[6] * b + m[7] * a + 0.5)
+        nb := int(m[8] * r + m[9] * g + m[10] * b + m[11] * a + 0.5)
+        buf[di] = u8(clamp_i_p4(nr, 0, 255))
+        buf[di + 1] = u8(clamp_i_p4(ng, 0, 255))
+        buf[di + 2] = u8(clamp_i_p4(nb, 0, 255))
+    }
+}
+
+fn apply_hue_rgba(buf $&[]u8, w int, h int, deg f64, sat f64, bri f64) {
+    rad := deg * 0.017453292519943295
+    c := math.cos(rad) * sat
+    s := math.sin(rad) * sat
+    y_off := bri * 25.5
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        r := f64(int(buf[di]))
+        g := f64(int(buf[di + 1]))
+        b := f64(int(buf[di + 2]))
+        y := 16.0 + (65.738 * r + 129.057 * g + 25.064 * b) / 256.0 + y_off
+        u := (-37.945 * r - 74.494 * g + 112.439 * b) / 256.0
+        v := (112.439 * r - 94.154 * g - 18.285 * b) / 256.0
+        $nu := u * c - v * s
+        $nv := u * s + v * c
+        if nu < -128.0 { nu = -128.0 } else if nu > 127.0 { nu = 127.0 }
+        if nv < -128.0 { nv = -128.0 } else if nv > 127.0 { nv = 127.0 }
+        cy := y - 16.0
+        nr := int((298.082 * cy + 408.583 * nv) / 256.0 + 0.5)
+        ng := int((298.082 * cy - 100.291 * nu - 208.120 * nv) / 256.0 + 0.5)
+        nb := int((298.082 * cy + 516.412 * nu) / 256.0 + 0.5)
+        buf[di] = u8(clamp_i_p4(nr, 0, 255))
+        buf[di + 1] = u8(clamp_i_p4(ng, 0, 255))
+        buf[di + 2] = u8(clamp_i_p4(nb, 0, 255))
+    }
+}
+
+fn apply_drawbox_and_grid_rgba(buf $&[]u8, w int, h int, specs &[]string, t_cur f64, f_idx int) {
+    for si in 0:specs.len {
+        segs := strings.split(&specs[si], "|")
+        if segs.len < 8 { -> }
+        kind := segs[0] + ""
+        $kr := 0
+        $kg := 0
+        $kb := 0
+        parse_hex_rgb_p4(&segs[5], $&kr, $&kg, $&kb)
+        $alpha := cfmt.parse_f64(&segs[6])
+        if alpha < 0.0 { alpha = 0.0 }
+        if alpha > 1.0 { alpha = 1.0 }
+        inv := 1.0 - alpha
+
+        if kind == "box" {
+            $bx := int(eval_ff_expr_tn(&segs[1], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $by := int(eval_ff_expr_tn(&segs[2], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $bw := int(eval_ff_expr_tn(&segs[3], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $bh := int(eval_ff_expr_tn(&segs[4], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            if bw <= 0 { bw = w }
+            if bh <= 0 { bh = h }
+            low_t := strings.to_lower(&segs[7])
+            is_fill := (low_t == "fill" || low_t == "max")
+            $thick := 3
+            if !is_fill {
+                tv := int(eval_ff_expr_tn(&segs[7], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+                if tv >= 1 { thick = tv }
+            }
+            $x0 := bx
+            if x0 < 0 { x0 = 0 }
+            $y0 := by
+            if y0 < 0 { y0 = 0 }
+            $x1 := bx + bw
+            if x1 > w { x1 = w }
+            $y1 := by + bh
+            if y1 > h { y1 = h }
+            for py in y0:y1 {
+                for px in x0:x1 {
+                    $draw := is_fill
+                    if !draw {
+                        if px < bx + thick || px >= bx + bw - thick || py < by + thick || py >= by + bh - thick {
+                            draw = true
+                        }
+                    }
+                    if draw {
+                        di := (py * w + px) * 4
+                        r := f64(int(buf[di])) * inv + f64(kr) * alpha
+                        g := f64(int(buf[di + 1])) * inv + f64(kg) * alpha
+                        b := f64(int(buf[di + 2])) * inv + f64(kb) * alpha
+                        buf[di] = u8(clamp_i_p4(int(r + 0.5), 0, 255))
+                        buf[di + 1] = u8(clamp_i_p4(int(g + 0.5), 0, 255))
+                        buf[di + 2] = u8(clamp_i_p4(int(b + 0.5), 0, 255))
+                    }
+                }
+            }
+        } else if kind == "grid" {
+            $gx := int(eval_ff_expr_tn(&segs[1], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $gy := int(eval_ff_expr_tn(&segs[2], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $gw := int(eval_ff_expr_tn(&segs[3], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $gh := int(eval_ff_expr_tn(&segs[4], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            $thick := int(eval_ff_expr_tn(&segs[7], f64(w), f64(h), f64(w), f64(h), t_cur, f64(f_idx)) + 0.5)
+            if thick < 1 { thick = 1 }
+            if gw <= 0 && gh <= 0 { -> }
+            for py in 0:h {
+                $row_hit := false
+                if gh > 0 {
+                    $dy := (py - gy) % gh
+                    if dy < 0 { dy += gh }
+                    if dy < thick { row_hit = true }
+                }
+                for px in 0:w {
+                    $hit := row_hit
+                    if !hit && gw > 0 {
+                        $dx := (px - gx) % gw
+                        if dx < 0 { dx += gw }
+                        if dx < thick { hit = true }
+                    }
+                    if hit {
+                        di := (py * w + px) * 4
+                        r := f64(int(buf[di])) * inv + f64(kr) * alpha
+                        g := f64(int(buf[di + 1])) * inv + f64(kg) * alpha
+                        b := f64(int(buf[di + 2])) * inv + f64(kb) * alpha
+                        buf[di] = u8(clamp_i_p4(int(r + 0.5), 0, 255))
+                        buf[di + 1] = u8(clamp_i_p4(int(g + 0.5), 0, 255))
+                        buf[di + 2] = u8(clamp_i_p4(int(b + 0.5), 0, 255))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn apply_colorlevels_rgba(buf $&[]u8, w int, h int, spec &string) {
+    if spec.len == 0 { << }
+    $m := [12]f64{0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0}
+    $mi := 0
+    $st := 0
+    for i in 0:(spec.len + 1) {
+        $is_sep := (i == spec.len)
+        if i < spec.len && (spec[i] & 255) == 44 { is_sep = true }
+        if is_sep {
+            if mi < 12 && i > st {
+                tok := spec[st:i] + ""
+                m[mi] = cfmt.parse_f64(&tok)
+            }
+            mi += 1
+            st = i + 1
+        }
+    }
+    $lr := [256]u8{}
+    $lg := [256]u8{}
+    $lb := [256]u8{}
+    for c in 0:3 {
+        in_min := m[c] * 255.0
+        in_max := m[3 + c] * 255.0
+        out_min := m[6 + c] * 255.0
+        out_max := m[9 + c] * 255.0
+        $coeff := 0.0
+        if in_max > in_min { coeff = (out_max - out_min) / (in_max - in_min) }
+        for v in 0:256 {
+            $vc := f64(v)
+            if vc < in_min { vc = in_min } else if vc > in_max { vc = in_max }
+            ov := u8(clamp_i_p4(int((vc - in_min) * coeff + out_min + 0.5), 0, 255))
+            if c == 0 { lr[v] = ov } else if c == 1 { lg[v] = ov } else { lb[v] = ov }
+        }
+    }
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        buf[di] = lr[int(buf[di]) & 255]
+        buf[di + 1] = lg[int(buf[di + 1]) & 255]
+        buf[di + 2] = lb[int(buf[di + 2]) & 255]
+    }
+}
+
+fn build_curve_lut_p4(pts_str &string) [256]u8 {
+    $lut := [256]u8{}
+    for i in 0:256 { lut[i] = u8(i) }
+    if pts_str.len == 0 { << lut }
+
+    $xs := []f64{}
+    $ys := []f64{}
+    toks := strings.split(pts_str, " ")
+    for ti in 0:toks.len {
+        tk := strings.trim_space(&toks[ti])
+        sl := strings.index_of(&tk, "/")
+        if sl > 0 && sl + 1 < tk.len {
+            sx := tk[0:sl] + ""
+            sy := tk[(sl + 1):tk.len] + ""
+            $xv := cfmt.parse_f64(&sx)
+            $yv := cfmt.parse_f64(&sy)
+            if xv < 0.0 { xv = 0.0 } else if xv > 1.0 { xv = 1.0 }
+            if yv < 0.0 { yv = 0.0 } else if yv > 1.0 { yv = 1.0 }
+            xs.push(xv)
+            ys.push(yv)
+        }
+    }
+    if xs.len == 0 { << lut }
+    if xs.len == 1 {
+        v0 := u8(clamp_i_p4(int(ys[0] * 255.0 + 0.5), 0, 255))
+        for i in 0:256 { lut[i] = v0 }
+        << lut
+    }
+    for i in 1:xs.len {
+        kx := xs[i]
+        ky := ys[i]
+        $j := i - 1
+        while j >= 0 && xs[j] > kx {
+            xs[j + 1] = xs[j]
+            ys[j + 1] = ys[j]
+            j -= 1
+        }
+        xs[j + 1] = kx
+        ys[j + 1] = ky
+    }
+    if xs[0] > 0.0001 {
+        $nxs := [0.0]
+        $nys := [ys[0]]
+        for i in 0:xs.len { nxs.push(xs[i]) nys.push(ys[i]) }
+        xs = nxs
+        ys = nys
+    }
+    last_i := xs.len - 1
+    if xs[last_i] < 0.9999 {
+        xs.push(1.0)
+        ys.push(ys[last_i])
+    }
+    n := xs.len
+    $z := []f64{}
+    for _ in 0:n { z.push(0.0) }
+    if n >= 3 {
+        $h := []f64{}
+        for i in 0:(n - 1) {
+            $d := xs[i + 1] - xs[i]
+            if d < 1e-6 { d = 1e-6 }
+            h.push(d)
+        }
+        $cp := []f64{}
+        $dp := []f64{}
+        for _ in 0:n { cp.push(0.0) dp.push(0.0) }
+        for i in 1:(n - 1) {
+            a_i := h[i - 1]
+            b_i := 2.0 * (h[i - 1] + h[i])
+            c_i := h[i]
+            r_i := 6.0 * ((ys[i + 1] - ys[i]) / h[i] - (ys[i] - ys[i - 1]) / h[i - 1])
+            $denom := b_i - a_i * cp[i - 1]
+            if denom < 1e-9 && denom > -1e-9 { denom = 1e-9 }
+            cp[i] = c_i / denom
+            dp[i] = (r_i - a_i * dp[i - 1]) / denom
+        }
+        $bi := n - 2
+        while bi >= 1 {
+            z[bi] = dp[bi] - cp[bi] * z[bi + 1]
+            bi -= 1
+        }
+    }
+    $seg := 0
+    for k in 0:256 {
+        x := f64(k) / 255.0
+        while seg + 1 < n - 1 && x > xs[seg + 1] { seg += 1 }
+        $hi := xs[seg + 1] - xs[seg]
+        if hi < 1e-6 { hi = 1e-6 }
+        $dx := x - xs[seg]
+        if dx < 0.0 { dx = 0.0 }
+        if dx > hi { dx = hi }
+        hm := hi - dx
+        yv := (z[seg] / (6.0 * hi)) * hm * hm * hm +
+              (z[seg + 1] / (6.0 * hi)) * dx * dx * dx +
+              (ys[seg + 1] / hi - hi * z[seg + 1] / 6.0) * dx +
+              (ys[seg] / hi - hi * z[seg] / 6.0) * hm
+        lut[k] = u8(clamp_i_p4(int(yv * 255.0 + 0.5), 0, 255))
+    }
+    << lut
+}
+
+fn apply_curves_rgba(buf $&[]u8, w int, h int, all_s &string, r_s &string, g_s &string, b_s &string) {
+    lall := build_curve_lut_p4(all_s)
+    lr := build_curve_lut_p4(r_s)
+    lg := build_curve_lut_p4(g_s)
+    lb := build_curve_lut_p4(b_s)
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        r0 := int(lall[int(buf[di]) & 255]) & 255
+        g0 := int(lall[int(buf[di + 1]) & 255]) & 255
+        b0 := int(lall[int(buf[di + 2]) & 255]) & 255
+        buf[di] = lr[r0]
+        buf[di + 1] = lg[g0]
+        buf[di + 2] = lb[b0]
+    }
+}
+
+fn clamp01_p4(v f64) f64 {
+    if v < 0.0 { << 0.0 }
+    if v > 1.0 { << 1.0 }
+    << v
+}
+
+fn apply_colorbalance_rgba(buf $&[]u8, w int, h int, spec &string) {
+    if spec.len == 0 { << }
+    $m := [9]f64{0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0}
+    $mi := 0
+    $st := 0
+    for i in 0:(spec.len + 1) {
+        $is_sep := (i == spec.len)
+        if i < spec.len && (spec[i] & 255) == 44 { is_sep = true }
+        if is_sep {
+            if mi < 9 && i > st {
+                tok := spec[st:i] + ""
+                $v := cfmt.parse_f64(&tok)
+                if v < -1.0 { v = -1.0 } else if v > 1.0 { v = 1.0 }
+                m[mi] = v
+            }
+            mi += 1
+            st = i + 1
+        }
+    }
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        ri := int(buf[di]) & 255
+        gi := int(buf[di + 1]) & 255
+        bi := int(buf[di + 2]) & 255
+        $mx := ri
+        if gi > mx { mx = gi }
+        if bi > mx { mx = bi }
+        $mn := ri
+        if gi < mn { mn = gi }
+        if bi < mn { mn = bi }
+        l := f64(mx + mn) / 255.0
+        low := clamp01_p4((l - 0.333) / (-0.25) + 0.5) * 0.7
+        mid := clamp01_p4((l - 0.333) / 0.25 + 0.5) * clamp01_p4((l + 0.333 - 1.0) / (-0.25) + 0.5) * 0.7
+        high := clamp01_p4((l + 0.333 - 1.0) / 0.25 + 0.5) * 0.7
+        nr := int((f64(ri) / 255.0 + m[0] * low + m[3] * mid + m[6] * high) * 255.0 + 0.5)
+        ng := int((f64(gi) / 255.0 + m[1] * low + m[4] * mid + m[7] * high) * 255.0 + 0.5)
+        nb := int((f64(bi) / 255.0 + m[2] * low + m[5] * mid + m[8] * high) * 255.0 + 0.5)
+        buf[di] = u8(clamp_i_p4(nr, 0, 255))
+        buf[di + 1] = u8(clamp_i_p4(ng, 0, 255))
+        buf[di + 2] = u8(clamp_i_p4(nb, 0, 255))
+    }
+}
+
+fn apply_swapuv_rgba(buf $&[]u8, w int, h int) {
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        r := f64(int(buf[di]) & 255)
+        g := f64(int(buf[di + 1]) & 255)
+        b := f64(int(buf[di + 2]) & 255)
+        cy := (0.2126 * r + 0.7152 * g + 0.0722 * b)
+        u := (-0.114572 * r - 0.385428 * g + 0.5 * b)
+        v := (0.5 * r - 0.454153 * g - 0.045847 * b)
+        nu := v
+        nv := u
+        nr := int(cy + 1.5748 * nv + 0.5)
+        ng := int(cy - 0.187324 * nu - 0.468124 * nv + 0.5)
+        nb := int(cy + 1.8556 * nu + 0.5)
+        buf[di] = u8(clamp_i_p4(nr, 0, 255))
+        buf[di + 1] = u8(clamp_i_p4(ng, 0, 255))
+        buf[di + 2] = u8(clamp_i_p4(nb, 0, 255))
+    }
+}
+
+fn apply_extractplane_rgba(buf $&[]u8, w int, h int, plane &string) {
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        ri := int(buf[di]) & 255
+        gi := int(buf[di + 1]) & 255
+        bi := int(buf[di + 2]) & 255
+        $pv := ri
+        if *plane == "r" { pv = ri }
+        else if *plane == "g" { pv = gi }
+        else if *plane == "b" { pv = bi }
+        else if *plane == "u" {
+            pv = clamp_i_p4(int(128.0 + (-37.945 * f64(ri) - 74.494 * f64(gi) + 112.439 * f64(bi)) / 256.0 + 0.5), 0, 255)
+        } else if *plane == "v" {
+            pv = clamp_i_p4(int(128.0 + (112.439 * f64(ri) - 94.154 * f64(gi) - 18.285 * f64(bi)) / 256.0 + 0.5), 0, 255)
+        } else {
+            pv = clamp_i_p4(int(16.0 + (65.738 * f64(ri) + 129.057 * f64(gi) + 25.064 * f64(bi)) / 256.0 + 0.5), 0, 255)
+        }
+        upv := u8(pv)
+        buf[di] = upv
+        buf[di + 1] = upv
+        buf[di + 2] = upv
+    }
+}
+
+fn g5_row(row int, a int, b int, c int, d int, e int, f int, g int) int {
+    if row == 0 { << a }
+    if row == 1 { << b }
+    if row == 2 { << c }
+    if row == 3 { << d }
+    if row == 4 { << e }
+    if row == 5 { << f }
+    if row == 6 { << g }
+    << 0
+}
+
+fn drawtext_glyph_row(ch int, row int) int {
+    if row < 0 || row > 6 { << 0 }
+    if ch == 32 { << 0 }
+    if ch == 33 { << g5_row(row, 4, 4, 4, 4, 4, 0, 4) } // !
+    if ch == 34 { << g5_row(row, 10, 10, 0, 0, 0, 0, 0) } // "
+    if ch == 35 { << g5_row(row, 10, 31, 10, 10, 31, 10, 0) } // #
+    if ch == 36 { << g5_row(row, 4, 15, 20, 14, 5, 30, 4) } // $
+    if ch == 37 { << g5_row(row, 25, 26, 2, 4, 8, 11, 19) } // %
+    if ch == 38 { << g5_row(row, 12, 18, 20, 8, 21, 18, 13) } // &
+    if ch == 39 { << g5_row(row, 4, 4, 8, 0, 0, 0, 0) } // '
+    if ch == 40 { << g5_row(row, 2, 4, 8, 8, 8, 4, 2) } // (
+    if ch == 41 { << g5_row(row, 8, 4, 2, 2, 2, 4, 8) } // )
+    if ch == 42 { << g5_row(row, 0, 4, 21, 14, 21, 4, 0) } // *
+    if ch == 43 { << g5_row(row, 0, 4, 4, 31, 4, 4, 0) } // +
+    if ch == 44 { << g5_row(row, 0, 0, 0, 0, 4, 4, 8) } // ,
+    if ch == 45 { << g5_row(row, 0, 0, 0, 31, 0, 0, 0) } // -
+    if ch == 46 { << g5_row(row, 0, 0, 0, 0, 0, 12, 12) } // .
+    if ch == 47 { << g5_row(row, 1, 2, 2, 4, 8, 8, 16) } // /
+    if ch == 48 { << g5_row(row, 14, 17, 19, 21, 25, 17, 14) } // 0
+    if ch == 49 { << g5_row(row, 4, 12, 4, 4, 4, 4, 14) } // 1
+    if ch == 50 { << g5_row(row, 14, 17, 1, 6, 8, 16, 31) } // 2
+    if ch == 51 { << g5_row(row, 30, 1, 1, 14, 1, 1, 30) } // 3
+    if ch == 52 { << g5_row(row, 2, 6, 10, 18, 31, 2, 2) } // 4
+    if ch == 53 { << g5_row(row, 31, 16, 30, 1, 1, 17, 14) } // 5
+    if ch == 54 { << g5_row(row, 6, 8, 16, 30, 17, 17, 14) } // 6
+    if ch == 55 { << g5_row(row, 31, 1, 2, 4, 8, 8, 8) } // 7
+    if ch == 56 { << g5_row(row, 14, 17, 17, 14, 17, 17, 14) } // 8
+    if ch == 57 { << g5_row(row, 14, 17, 17, 15, 1, 2, 12) } // 9
+    if ch == 58 { << g5_row(row, 0, 12, 12, 0, 12, 12, 0) } // :
+    if ch == 59 { << g5_row(row, 0, 4, 4, 0, 4, 4, 8) } // ;
+    if ch == 60 { << g5_row(row, 2, 4, 8, 16, 8, 4, 2) } // <
+    if ch == 61 { << g5_row(row, 0, 0, 31, 0, 31, 0, 0) } // =
+    if ch == 62 { << g5_row(row, 8, 4, 2, 1, 2, 4, 8) } // >
+    if ch == 63 { << g5_row(row, 14, 17, 2, 4, 4, 0, 4) } // ?
+    if ch == 64 { << g5_row(row, 14, 17, 23, 21, 23, 16, 14) } // @
+    if ch == 65 { << g5_row(row, 14, 17, 17, 31, 17, 17, 17) } // A
+    if ch == 66 { << g5_row(row, 30, 17, 17, 30, 17, 17, 30) } // B
+    if ch == 67 { << g5_row(row, 14, 17, 16, 16, 16, 17, 14) } // C
+    if ch == 68 { << g5_row(row, 28, 18, 17, 17, 17, 18, 28) } // D
+    if ch == 69 { << g5_row(row, 31, 16, 16, 30, 16, 16, 31) } // E
+    if ch == 70 { << g5_row(row, 31, 16, 16, 30, 16, 16, 16) } // F
+    if ch == 71 { << g5_row(row, 14, 17, 16, 23, 17, 17, 15) } // G
+    if ch == 72 { << g5_row(row, 17, 17, 17, 31, 17, 17, 17) } // H
+    if ch == 73 { << g5_row(row, 14, 4, 4, 4, 4, 4, 14) } // I
+    if ch == 74 { << g5_row(row, 7, 2, 2, 2, 2, 18, 12) } // J
+    if ch == 75 { << g5_row(row, 17, 18, 20, 24, 20, 18, 17) } // K
+    if ch == 76 { << g5_row(row, 16, 16, 16, 16, 16, 16, 31) } // L
+    if ch == 77 { << g5_row(row, 17, 27, 21, 21, 17, 17, 17) } // M
+    if ch == 78 { << g5_row(row, 17, 25, 21, 19, 17, 17, 17) } // N
+    if ch == 79 { << g5_row(row, 14, 17, 17, 17, 17, 17, 14) } // O
+    if ch == 80 { << g5_row(row, 30, 17, 17, 30, 16, 16, 16) } // P
+    if ch == 81 { << g5_row(row, 14, 17, 17, 17, 21, 18, 13) } // Q
+    if ch == 82 { << g5_row(row, 30, 17, 17, 30, 20, 18, 17) } // R
+    if ch == 83 { << g5_row(row, 15, 16, 16, 14, 1, 1, 30) } // S
+    if ch == 84 { << g5_row(row, 31, 4, 4, 4, 4, 4, 4) } // T
+    if ch == 85 { << g5_row(row, 17, 17, 17, 17, 17, 17, 14) } // U
+    if ch == 86 { << g5_row(row, 17, 17, 17, 17, 17, 10, 4) } // V
+    if ch == 87 { << g5_row(row, 17, 17, 17, 21, 21, 27, 17) } // W
+    if ch == 88 { << g5_row(row, 17, 17, 10, 4, 10, 17, 17) } // X
+    if ch == 89 { << g5_row(row, 17, 17, 10, 4, 4, 4, 4) } // Y
+    if ch == 90 { << g5_row(row, 31, 1, 2, 4, 8, 16, 31) } // Z
+    if ch == 91 { << g5_row(row, 14, 8, 8, 8, 8, 8, 14) } // [
+    if ch == 92 { << g5_row(row, 16, 8, 8, 4, 2, 2, 1) } // backslash
+    if ch == 93 { << g5_row(row, 14, 2, 2, 2, 2, 2, 14) } // ]
+    if ch == 94 { << g5_row(row, 4, 10, 17, 0, 0, 0, 0) } // ^
+    if ch == 95 { << g5_row(row, 0, 0, 0, 0, 0, 0, 31) } // _
+    if ch == 96 { << g5_row(row, 8, 4, 2, 0, 0, 0, 0) } // `
+    if ch == 97 { << g5_row(row, 0, 0, 14, 1, 15, 17, 15) } // a
+    if ch == 98 { << g5_row(row, 16, 16, 22, 25, 17, 17, 30) } // b
+    if ch == 99 { << g5_row(row, 0, 0, 15, 16, 16, 16, 15) } // c
+    if ch == 100 { << g5_row(row, 1, 1, 13, 19, 17, 17, 15) } // d
+    if ch == 101 { << g5_row(row, 0, 0, 14, 17, 31, 16, 14) } // e
+    if ch == 102 { << g5_row(row, 6, 9, 8, 28, 8, 8, 8) } // f
+    if ch == 103 { << g5_row(row, 0, 0, 15, 17, 15, 1, 14) } // g
+    if ch == 104 { << g5_row(row, 16, 16, 22, 25, 17, 17, 17) } // h
+    if ch == 105 { << g5_row(row, 4, 0, 12, 4, 4, 4, 14) } // i
+    if ch == 106 { << g5_row(row, 2, 0, 6, 2, 2, 18, 12) } // j
+    if ch == 107 { << g5_row(row, 16, 16, 18, 20, 24, 20, 18) } // k
+    if ch == 108 { << g5_row(row, 12, 4, 4, 4, 4, 4, 14) } // l
+    if ch == 109 { << g5_row(row, 0, 0, 26, 21, 21, 17, 17) } // m
+    if ch == 110 { << g5_row(row, 0, 0, 22, 25, 17, 17, 17) } // n
+    if ch == 111 { << g5_row(row, 0, 0, 14, 17, 17, 17, 14) } // o
+    if ch == 112 { << g5_row(row, 0, 0, 30, 17, 30, 16, 16) } // p
+    if ch == 113 { << g5_row(row, 0, 0, 13, 19, 15, 1, 1) } // q
+    if ch == 114 { << g5_row(row, 0, 0, 22, 25, 16, 16, 16) } // r
+    if ch == 115 { << g5_row(row, 0, 0, 15, 16, 14, 1, 30) } // s
+    if ch == 116 { << g5_row(row, 8, 8, 28, 8, 8, 9, 6) } // t
+    if ch == 117 { << g5_row(row, 0, 0, 17, 17, 17, 19, 13) } // u
+    if ch == 118 { << g5_row(row, 0, 0, 17, 17, 17, 10, 4) } // v
+    if ch == 119 { << g5_row(row, 0, 0, 17, 17, 21, 21, 10) } // w
+    if ch == 120 { << g5_row(row, 0, 0, 17, 10, 4, 10, 17) } // x
+    if ch == 121 { << g5_row(row, 0, 0, 17, 17, 15, 1, 14) } // y
+    if ch == 122 { << g5_row(row, 0, 0, 31, 2, 4, 8, 31) } // z
+    if ch == 123 { << g5_row(row, 6, 8, 8, 16, 8, 8, 6) } // {
+    if ch == 124 { << g5_row(row, 4, 4, 4, 4, 4, 4, 4) } // |
+    if ch == 125 { << g5_row(row, 12, 2, 2, 1, 2, 2, 12) } // }
+    if ch == 126 { << g5_row(row, 0, 0, 8, 21, 2, 0, 0) } // ~
+    if ch > 127 { << ((ch * 5 + row * 11) & 21) | 10 }
+    << 0
+}
+
+fn fill_rect_alpha_p4(buf $&[]u8, w int, h int, x0 int, y0 int, rw int, rh int, kr int, kg int, kb int, alpha f64) {
+    if alpha <= 0.001 || rw <= 0 || rh <= 0 { << }
+    $sx := x0
+    $sy := y0
+    $ex := x0 + rw
+    $ey := y0 + rh
+    if sx < 0 { sx = 0 }
+    if sy < 0 { sy = 0 }
+    if ex > w { ex = w }
+    if ey > h { ey = h }
+    if sx >= ex || sy >= ey { << }
+    $a := alpha
+    if a > 1.0 { a = 1.0 }
+    inv := 1.0 - a
+    for py in sy:ey {
+        for px in sx:ex {
+            di := (py * w + px) * 4
+            r := f64(int(buf[di]) & 255) * inv + f64(kr) * a
+            g := f64(int(buf[di + 1]) & 255) * inv + f64(kg) * a
+            b := f64(int(buf[di + 2]) & 255) * inv + f64(kb) * a
+            buf[di] = u8(clamp_i_p4(int(r + 0.5), 0, 255))
+            buf[di + 1] = u8(clamp_i_p4(int(g + 0.5), 0, 255))
+            buf[di + 2] = u8(clamp_i_p4(int(b + 0.5), 0, 255))
+        }
+    }
+}
+
+fn apply_drawtext_rgba(buf $&[]u8, w int, h int, items &[]DrawtextSpec, t_cur f64, f_idx int) {
+    for ii in 0:items.len {
+        it := &items[ii]
+        if it.text.len == 0 { -> }
+        if it.has_enable && (t_cur < it.enable_start || t_cur > it.enable_end) { -> }
+        $sc := (it.fontsize + 3) / 7
+        if sc < 1 { sc = 1 }
+        adv := 6 * sc
+        lines := strings.split(&it.text, "\n")
+        $max_chars := 0
+        for li in 0:lines.len {
+            if lines[li].len > max_chars { max_chars = lines[li].len }
+        }
+        $tw := max_chars * adv - sc
+        if tw < sc { tw = sc }
+        $th := lines.len * 8 * sc - sc
+        if th < 7 * sc { th = 7 * sc }
+        x0 := int(eval_ff_expr_tn(&it.x_expr, f64(w), f64(h), f64(tw), f64(th), t_cur, f64(f_idx)) + 0.5)
+        y0 := int(eval_ff_expr_tn(&it.y_expr, f64(w), f64(h), f64(tw), f64(th), t_cur, f64(f_idx)) + 0.5)
+
+        if it.has_box {
+            $br := 255
+            $bg := 255
+            $bb := 255
+            parse_hex_rgb_p4(&it.boxcolor, $&br, $&bg, $&bb)
+            pad := it.boxborderw
+            fill_rect_alpha_p4(buf, w, h, x0 - pad, y0 - pad, tw + pad * 2, th + pad * 2, br, bg, bb, it.box_alpha)
+        }
+
+        $fr := 255
+        $fg := 255
+        $fb := 255
+        parse_hex_rgb_p4(&it.fontcolor, $&fr, $&fg, $&fb)
+        for li in 0:lines.len {
+            line := &lines[li]
+            ly := y0 + li * 8 * sc
+            $cx := x0
+            $ci := 0
+            while ci < line.len {
+                ch := (*line)[ci] & 255
+                if ch != 32 {
+                    for ry in 0:7 {
+                        bits := drawtext_glyph_row(ch, ry)
+                        if bits != 0 {
+                            for rx in 0:5 {
+                                if ((bits >> (4 - rx)) & 1) != 0 {
+                                    fill_rect_alpha_p4(buf, w, h, cx + rx * sc, ly + ry * sc, sc, sc, fr, fg, fb, it.font_alpha)
+                                }
+                            }
+                        }
+                    }
+                }
+                if ch >= 240 { ci += 4 } else if ch >= 224 { ci += 3 } else if ch >= 192 { ci += 2 } else { ci += 1 }
+                cx += adv
+            }
+        }
+    }
+}
+
+fn build_eq_chan_lut_p4(contrast f64, brightness f64, g_tot f64, g_weight f64) [256]u8 {
+    $lut := [256]u8{}
+    $g := g_tot
+    if g < 0.05 { g = 0.05 }
+    inv_g := 1.0 / g
+    $gw := g_weight
+    if gw < 0.0 { gw = 0.0 } else if gw > 1.0 { gw = 1.0 }
+    for i in 0:256 {
+        vin := f64(i) / 255.0
+        $v := (vin - 0.5) * contrast + 0.5 + brightness
+        if v < 0.0 { v = 0.0 } else if v > 1.0 { v = 1.0 }
+        $vg := v
+        if g < 0.9999 || g > 1.0001 {
+            vg = math.pow_f64(v, inv_g)
+        }
+        vout := gw * vg + (1.0 - gw) * v
+        lut[i] = u8(clamp_i_p4(int(vout * 255.0 + 0.5), 0, 255))
+    }
+    << lut
+}
+
+fn apply_eq_rgba(buf $&[]u8, w int, h int, contrast f64, brightness f64, saturation f64,
+                 gamma f64, gr f64, gg f64, gb f64, gw f64) {
+    lr := build_eq_chan_lut_p4(contrast, brightness, gamma * gr, gw)
+    lg := build_eq_chan_lut_p4(contrast, brightness, gamma * gg, gw)
+    lb := build_eq_chan_lut_p4(contrast, brightness, gamma * gb, gw)
+    has_sat := (saturation < 0.9999 || saturation > 1.0001)
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        $r := int(lr[int(buf[di]) & 255]) & 255
+        $g := int(lg[int(buf[di + 1]) & 255]) & 255
+        $b := int(lb[int(buf[di + 2]) & 255]) & 255
+        if has_sat {
+            lum := 0.299 * f64(r) + 0.587 * f64(g) + 0.114 * f64(b)
+            r = clamp_i_p4(int(lum + (f64(r) - lum) * saturation + 0.5), 0, 255)
+            g = clamp_i_p4(int(lum + (f64(g) - lum) * saturation + 0.5), 0, 255)
+            b = clamp_i_p4(int(lum + (f64(b) - lum) * saturation + 0.5), 0, 255)
+        }
+        buf[di] = u8(r)
+        buf[di + 1] = u8(g)
+        buf[di + 2] = u8(b)
+    }
+}
+
+fn boxblur_pass_rgba(buf $&[]u8, w int, h int, rx int, ry int) {
+    if w <= 0 || h <= 0 || buf.len < w * h * 4 { << }
+    if rx <= 0 && ry <= 0 { << }
+    $horiz := []u8{}
+    horiz.resize_zero(w * h * 4)
+    if rx > 0 {
+        for y in 0:h {
+            row_off := y * w * 4
+            $ar := 0 $ag := 0 $ab := 0
+            $init_hi := rx
+            if init_hi >= w { init_hi = w - 1 }
+            for ix in 0:(init_hi + 1) {
+                si := row_off + ix * 4
+                ar += int(buf[si]) & 255
+                ag += int(buf[si + 1]) & 255
+                ab += int(buf[si + 2]) & 255
+            }
+            for x in 0:w {
+                x0 := x - rx
+                $x0_c := x0
+                if x0_c < 0 { x0_c = 0 }
+                $x1_c := x + rx
+                if x1_c >= w { x1_c = w - 1 }
+                cnt := x1_c - x0_c + 1
+                di := row_off + x * 4
+                if cnt > 0 {
+                    horiz[di] = u8(ar / cnt)
+                    horiz[di + 1] = u8(ag / cnt)
+                    horiz[di + 2] = u8(ab / cnt)
+                } else {
+                    horiz[di] = buf[di]
+                    horiz[di + 1] = buf[di + 1]
+                    horiz[di + 2] = buf[di + 2]
+                }
+                horiz[di + 3] = buf[di + 3]
+                if x + rx + 1 < w {
+                    ai := row_off + (x + rx + 1) * 4
+                    ar += int(buf[ai]) & 255
+                    ag += int(buf[ai + 1]) & 255
+                    ab += int(buf[ai + 2]) & 255
+                }
+                if x0 >= 0 {
+                    ri := row_off + x0 * 4
+                    ar -= int(buf[ri]) & 255
+                    ag -= int(buf[ri + 1]) & 255
+                    ab -= int(buf[ri + 2]) & 255
+                }
+            }
+        }
+    } else {
+        for i in 0:(w * h * 4) { horiz[i] = buf[i] }
+    }
+    if ry <= 0 {
+        for i in 0:(w * h * 4) { buf[i] = horiz[i] }
+        <<
+    }
+    for x in 0:w {
+        $ar := 0 $ag := 0 $ab := 0
+        $init_hi := ry
+        if init_hi >= h { init_hi = h - 1 }
+        for iy in 0:(init_hi + 1) {
+            si := (iy * w + x) * 4
+            ar += int(horiz[si]) & 255
+            ag += int(horiz[si + 1]) & 255
+            ab += int(horiz[si + 2]) & 255
+        }
+        for y in 0:h {
+            y0 := y - ry
+            $y0_c := y0
+            if y0_c < 0 { y0_c = 0 }
+            $y1_c := y + ry
+            if y1_c >= h { y1_c = h - 1 }
+            cnt := y1_c - y0_c + 1
+            di := (y * w + x) * 4
+            if cnt > 0 {
+                buf[di] = u8(ar / cnt)
+                buf[di + 1] = u8(ag / cnt)
+                buf[di + 2] = u8(ab / cnt)
+            } else {
+                buf[di] = horiz[di]
+                buf[di + 1] = horiz[di + 1]
+                buf[di + 2] = horiz[di + 2]
+            }
+            if y + ry + 1 < h {
+                ai := ((y + ry + 1) * w + x) * 4
+                ar += int(horiz[ai]) & 255
+                ag += int(horiz[ai + 1]) & 255
+                ab += int(horiz[ai + 2]) & 255
+            }
+            if y0 >= 0 {
+                ri := (y0 * w + x) * 4
+                ar -= int(horiz[ri]) & 255
+                ag -= int(horiz[ri + 1]) & 255
+                ab -= int(horiz[ri + 2]) & 255
+            }
+        }
+    }
+}
+
+fn apply_boxblur_rgba(buf $&[]u8, w int, h int, spec &string) {
+    $lr := 2 $lp := 1
+    parts := strings.split(spec, ":")
+    if parts.len >= 1 {
+        v := int(cfmt.parse_f64(&parts[0]) + 0.5)
+        if v >= 1 { lr = v }
+    }
+    if parts.len >= 2 {
+        v := int(cfmt.parse_f64(&parts[1]) + 0.5)
+        if v >= 1 { lp = v }
+    }
+    $mmax := w / 2
+    if h / 2 < mmax { mmax = h / 2 }
+    if mmax < 1 { mmax = 1 }
+    if lr > mmax { lr = mmax }
+    if lp > 6 { lp = 6 }
+    for _ in 0:lp {
+        boxblur_pass_rgba(buf, w, h, lr, lr)
+    }
+}
+
+fn apply_unsharp_rgba(buf $&[]u8, w int, h int, spec &string) {
+    if w <= 0 || h <= 0 || buf.len < w * h * 4 { << }
+    $lx := 5 $ly := 5 $la := 1.0
+    parts := strings.split(spec, ":")
+    if parts.len >= 1 {
+        v := int(cfmt.parse_f64(&parts[0]) + 0.5)
+        if v >= 3 { lx = v }
+    }
+    if parts.len >= 2 {
+        v := int(cfmt.parse_f64(&parts[1]) + 0.5)
+        if v >= 3 { ly = v }
+    }
+    if parts.len >= 3 {
+        la = cfmt.parse_f64(&parts[2])
+    }
+    if la > -0.001 && la < 0.001 { << }
+    $rx := lx / 2
+    $ry := ly / 2
+    if rx < 1 { rx = 1 }
+    if ry < 1 { ry = 1 }
+    $blurred := clone_rgba_bytes(buf)
+    boxblur_pass_rgba($&blurred, w, h, rx, ry)
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        for c in 0:3 {
+            orig := int(buf[di + c]) & 255
+            bl := int(blurred[di + c]) & 255
+            nv := int(f64(orig) + la * f64(orig - bl) + 0.5)
+            buf[di + c] = u8(clamp_i_p4(nv, 0, 255))
+        }
+    }
+}
+
+fn apply_hqdn3d_rgba(buf $&[]u8, prev &[]u8, w int, h int, spec &string) {
+    if w <= 2 || h <= 2 || buf.len < w * h * 4 { << }
+    $ls := 4.0 $lt := 6.0
+    parts := strings.split(spec, ":")
+    if parts.len >= 1 {
+        v := cfmt.parse_f64(&parts[0])
+        if v >= 0.0 { ls = v }
+    }
+    if parts.len >= 3 {
+        v := cfmt.parse_f64(&parts[2])
+        if v >= 0.0 { lt = v }
+    }
+    src := clone_rgba_bytes(buf)
+    if ls > 0.05 {
+        $rad := 1
+        if ls >= 5.0 { rad = 2 }
+        thresh := int(ls * 9.0 + 12.0)
+        for y in 0:h {
+            for x in 0:w {
+                ci := (y * w + x) * 4
+                cr := int(src[ci]) & 255
+                cg := int(src[ci + 1]) & 255
+                cb := int(src[ci + 2]) & 255
+                $sr := cr * 2
+                $sg := cg * 2
+                $sb := cb * 2
+                $wsum := 2
+                $yy := y - rad
+                while yy <= y + rad {
+                    if yy >= 0 && yy < h {
+                        $xx := x - rad
+                        while xx <= x + rad {
+                            if xx >= 0 && xx < w && !(xx == x && yy == y) {
+                                ni := (yy * w + xx) * 4
+                                nr := int(src[ni]) & 255
+                                ng := int(src[ni + 1]) & 255
+                                nb := int(src[ni + 2]) & 255
+                                $dr := cr - nr
+                                if dr < 0 { dr = 0 - dr }
+                                $dg := cg - ng
+                                if dg < 0 { dg = 0 - dg }
+                                $db := cb - nb
+                                if db < 0 { db = 0 - db }
+                                if dr + dg + db <= thresh {
+                                    sr += nr
+                                    sg += ng
+                                    sb += nb
+                                    wsum += 1
+                                }
+                            }
+                            xx += 1
+                        }
+                    }
+                    yy += 1
+                }
+                if wsum > 0 {
+                    buf[ci] = u8(clamp_i_p4(sr / wsum, 0, 255))
+                    buf[ci + 1] = u8(clamp_i_p4(sg / wsum, 0, 255))
+                    buf[ci + 2] = u8(clamp_i_p4(sb / wsum, 0, 255))
+                }
+            }
+        }
+    }
+    if prev.len == w * h * 4 && lt > 0.05 {
+        $alpha := lt / (lt + 12.0)
+        if alpha < 0.15 { alpha = 0.15 }
+        if alpha > 0.65 { alpha = 0.65 }
+        inv_a := 1.0 - alpha
+        t_th := int(lt * 5.0 + 8.0)
+        np := w * h
+        for i in 0:np {
+            di := i * 4
+            $diff := 0
+            for c in 0:3 {
+                d := (int(buf[di + c]) & 255) - (int(prev[di + c]) & 255)
+                if d < 0 { $ad := 0 - d diff += ad } else { diff += d }
+            }
+            if diff <= t_th {
+                for c in 0:3 {
+                    cur_v := int(buf[di + c]) & 255
+                    prv_v := int(prev[di + c]) & 255
+                    nv := int(f64(cur_v) * inv_a + f64(prv_v) * alpha + 0.5)
+                    buf[di + c] = u8(clamp_i_p4(nv, 0, 255))
+                }
+            }
+        }
+    }
+}
+
+fn apply_noise_rgba(buf $&[]u8, w int, h int, spec &string, f_idx int) {
+    if w <= 0 || h <= 0 || buf.len < w * h * 4 { << }
+    $strength := 12
+    $nflags := "t"
+    parts := strings.split(spec, "|")
+    if parts.len >= 1 {
+        iv := int(cfmt.parse_f64(&parts[0]) + 0.5)
+        if iv >= 0 { strength = iv }
+    }
+    if parts.len >= 2 { nflags = strings.to_lower(&parts[1]) }
+    if strength <= 0 { << }
+    if strength > 100 { strength = 100 }
+    temporal := strings.contains(&nflags, "t") || nflags.len == 0
+    uniform := strings.contains(&nflags, "u")
+    $rng := 1234567
+    if temporal {
+        rng = ((f_idx + 1) * 1664525 + 1013904223) & 2147483647
+        if rng == 0 { rng = 12345 }
+    }
+    span := strength * 2 + 1
+    sp1 := strength + 1
+    np := w * h
+    for i in 0:np {
+        di := i * 4
+        for c in 0:3 {
+            rng = (rng * 1103515245 + 12345) & 2147483647
+            $r1 := (rng >> 16) & 32767
+            $delta := 0
+            if span > 0 {
+                if uniform {
+                    delta = (r1 % span) - strength
+                } else {
+                    rng = (rng * 1103515245 + 12345) & 2147483647
+                    r2 := (rng >> 16) & 32767
+                    if sp1 > 0 {
+                        d1 := r1 % sp1
+                        d2 := r2 % sp1
+                        delta = d1 - d2
+                    }
+                }
+            }
+            ov := int(buf[di + c]) & 255
+            buf[di + c] = u8(clamp_i_p4(ov + delta, 0, 255))
+        }
+    }
+}
+
+fn select_thumbnail_frames(frames &[][]u8, chunk_n int) [][]u8 {
+    if chunk_n < 2 || frames.len <= 1 {
+        $cp := [][]u8{}
+        for i in 0:frames.len { cp.push(clone_rgba_bytes(&frames[i])) }
+        << cp
+    }
+    $out := [][]u8{}
+    $start := 0
+    while start < frames.len {
+        $end := start + chunk_n
+        if end > frames.len { end = frames.len }
+        cnt := end - start
+        $hists := [][]int{}
+        $mean_h := []int{}
+        mean_h.resize_zero(48)
+        for fi in start:end {
+            $h := []int{}
+            h.resize_zero(48)
+            fr := &frames[fi]
+            np := fr.len / 4
+            $step := 1
+            if np > 4096 { step = np / 4096 }
+            if step < 1 { step = 1 }
+            $pi := 0
+            while pi < np {
+                di := pi * 4
+                br := (int(fr[di]) & 255) / 16
+                bg := (int(fr[di + 1]) & 255) / 16
+                bb := (int(fr[di + 2]) & 255) / 16
+                h[br] += 1
+                h[16 + bg] += 1
+                h[32 + bb] += 1
+                mean_h[br] += 1
+                mean_h[16 + bg] += 1
+                mean_h[32 + bb] += 1
+                pi += step
+            }
+            hists.push(h)
+        }
+        $best_idx := start
+        $best_err := -1
+        for k in 0:hists.len {
+            $err := 0
+            for b in 0:48 {
+                $mv := 0
+                if cnt > 0 { mv = mean_h[b] / cnt }
+                d := hists[k][b] - mv
+                err += d * d
+            }
+            if best_err < 0 || err < best_err {
+                best_err = err
+                best_idx = start + k
+            }
+        }
+        out.push(clone_rgba_bytes(&frames[best_idx]))
+        start = end
+    }
+    << out
+}
+
+fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, prev_rgba &[]u8, sw int, sh int,
                              ov_ok bool, ov_rgba &[]u8, ov_w int, ov_h int,
-                             t_cur f64, f_idx int, target_w int, target_h int,
+                             t_cur f64, f_idx int, tot_dur f64, target_w int, target_h int,
                              want_alpha bool, out_w $&int, out_h $&int) []u8 {
     $cur := rgba_scale_p4(base_rgba, sw, sh, sw, sh)
     $cw_cur := sw
@@ -322,8 +1550,19 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, sw int, sh int,
         cur = tmp
     }
 
-    if plan.compose_mode == "chromakey" && want_alpha {
-        apply_chromakey_rgba($&cur, cw_cur, ch_cur, &plan.key_color, plan.key_sim, plan.key_smooth)
+    if (plan.compose_mode == "chromakey" || plan.is_colorkey) && want_alpha {
+        if plan.is_colorkey {
+            apply_colorkey_rgb_rgba($&cur, cw_cur, ch_cur, &plan.key_color, plan.key_sim, plan.key_smooth)
+        } else {
+            apply_chromakey_rgba($&cur, cw_cur, ch_cur, &plan.key_color, plan.key_sim, plan.key_smooth)
+        }
+    }
+    if plan.do_alphaextract {
+        apply_alphaextract_rgba($&cur, cw_cur, ch_cur)
+    }
+
+    if plan.do_deinterlace {
+        apply_yadif_rgba($&cur, prev_rgba, cw_cur, ch_cur, plan.deint_parity)
     }
 
     // Dynamic or static crop
@@ -381,6 +1620,142 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, sw int, sh int,
         ch_cur = target_h
     }
 
+    if plan.has_pad_expr {
+        $pw_v := even_dim_p2(int(eval_ff_expr_tn(&plan.pad_expr_w, f64(cw_cur), f64(ch_cur), f64(cw_cur), f64(ch_cur), t_cur, f64(f_idx)) + 0.5))
+        if pw_v < cw_cur { pw_v = cw_cur }
+        $ph_v := even_dim_p2(int(eval_ff_expr_tn(&plan.pad_expr_h, f64(cw_cur), f64(ch_cur), f64(pw_v), f64(ch_cur), t_cur, f64(f_idx)) + 0.5))
+        if ph_v < ch_cur { ph_v = ch_cur }
+        px_v := int(eval_ff_expr_tn(&plan.pad_expr_x, f64(cw_cur), f64(ch_cur), f64(pw_v), f64(ph_v), t_cur, f64(f_idx)) + 0.5)
+        py_v := int(eval_ff_expr_tn(&plan.pad_expr_y, f64(cw_cur), f64(ch_cur), f64(pw_v), f64(ph_v), t_cur, f64(f_idx)) + 0.5)
+        cur = apply_pad_rgba(&cur, cw_cur, ch_cur, pw_v, ph_v, px_v, py_v, &plan.pad_color)
+        cw_cur = pw_v
+        ch_cur = ph_v
+    }
+
+    if plan.spec.ff_eq_mode {
+        apply_eq_rgba($&cur, cw_cur, ch_cur, plan.spec.contrast, plan.spec.exposure * 0.5,
+                      plan.spec.saturation, plan.spec.gamma, plan.eq_gamma_r, plan.eq_gamma_g,
+                      plan.eq_gamma_b, plan.eq_gamma_weight)
+    }
+
+    if plan.ccm_spec.len > 0 {
+        apply_ccm_rgba($&cur, cw_cur, ch_cur, &plan.ccm_spec)
+    }
+
+    if plan.has_hue {
+        apply_hue_rgba($&cur, cw_cur, ch_cur, plan.hue_deg, plan.hue_sat, plan.hue_bri)
+    }
+
+    if plan.lut_expr_r.len > 0 || plan.lut_expr_g.len > 0 || plan.lut_expr_b.len > 0 {
+        apply_lut_rgba($&cur, cw_cur, ch_cur, &plan.lut_expr_r, &plan.lut_expr_g, &plan.lut_expr_b, plan.lut_is_yuv)
+    }
+
+    if plan.colorlevels_spec.len > 0 {
+        apply_colorlevels_rgba($&cur, cw_cur, ch_cur, &plan.colorlevels_spec)
+    }
+
+    if plan.curves_all.len > 0 || plan.curves_r.len > 0 || plan.curves_g.len > 0 || plan.curves_b.len > 0 {
+        apply_curves_rgba($&cur, cw_cur, ch_cur, &plan.curves_all, &plan.curves_r, &plan.curves_g, &plan.curves_b)
+    }
+
+    if plan.colorbalance_spec.len > 0 {
+        apply_colorbalance_rgba($&cur, cw_cur, ch_cur, &plan.colorbalance_spec)
+    }
+
+    if plan.do_swapuv {
+        apply_swapuv_rgba($&cur, cw_cur, ch_cur)
+    }
+
+    if plan.extract_plane.len > 0 {
+        apply_extractplane_rgba($&cur, cw_cur, ch_cur, &plan.extract_plane)
+    }
+
+    if plan.boxblur_spec.len > 0 {
+        apply_boxblur_rgba($&cur, cw_cur, ch_cur, &plan.boxblur_spec)
+    }
+
+    if plan.hqdn3d_spec.len > 0 {
+        apply_hqdn3d_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.hqdn3d_spec)
+    }
+
+    if plan.unsharp_spec.len > 0 {
+        apply_unsharp_rgba($&cur, cw_cur, ch_cur, &plan.unsharp_spec)
+    }
+
+    if plan.noise_spec.len > 0 {
+        apply_noise_rgba($&cur, cw_cur, ch_cur, &plan.noise_spec, f_idx)
+    }
+
+    if plan.lens_spec.len > 0 {
+        cur = apply_lenscorrection_rgba(&cur, cw_cur, ch_cur, &plan.lens_spec)
+    }
+
+    if plan.persp_spec.len > 0 {
+        cur = apply_perspective_rgba(&cur, cw_cur, ch_cur, &plan.persp_spec)
+    }
+
+    if plan.geq_r.len > 0 || plan.geq_g.len > 0 || plan.geq_b.len > 0 || plan.geq_a.len > 0 {
+        cur = apply_geq_rgba(&cur, cw_cur, ch_cur, &plan.geq_r, &plan.geq_g, &plan.geq_b, &plan.geq_a,
+                             plan.geq_is_yuv, t_cur, f_idx)
+    }
+
+    if plan.tblend_mode.len > 0 && prev_rgba.len == cw_cur * ch_cur * 4 {
+        apply_blend_mode_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.tblend_mode, plan.tblend_opacity)
+    }
+
+    if plan.drawbox_specs.len > 0 {
+        apply_drawbox_and_grid_rgba($&cur, cw_cur, ch_cur, &plan.drawbox_specs, t_cur, f_idx)
+    }
+
+    if plan.drawtext_items.len > 0 {
+        apply_drawtext_rgba($&cur, cw_cur, ch_cur, &plan.drawtext_items, t_cur, f_idx)
+    }
+
+    if plan.fade_in_sec > 0.0 || plan.fade_out_sec > 0.0 {
+        $fg := 1.0
+        if plan.fade_in_sec > 0.0 {
+            if t_cur <= plan.fade_in_start {
+                fg = 0.0
+            } else if t_cur < plan.fade_in_start + plan.fade_in_sec {
+                fg = (t_cur - plan.fade_in_start) / plan.fade_in_sec
+            }
+        }
+        if plan.fade_out_sec > 0.0 {
+            $fo_st := plan.fade_out_start
+            if !plan.has_fade_out_start {
+                fo_st = tot_dur - plan.fade_out_sec
+                if fo_st < 0.0 { fo_st = 0.0 }
+            }
+            if t_cur >= fo_st + plan.fade_out_sec {
+                fg = 0.0
+            } else if t_cur > fo_st {
+                f_out := 1.0 - (t_cur - fo_st) / plan.fade_out_sec
+                fg = fg * f_out
+            }
+        }
+        if fg < 0.0 { fg = 0.0 }
+        if fg > 1.0 { fg = 1.0 }
+        if fg < 0.9999 {
+            $fr_c := 0
+            $fg_c := 0
+            $fb_c := 0
+            if plan.fade_color.len > 0 && strings.to_lower(&plan.fade_color) != "black" {
+                parse_hex_rgb_p4(&plan.fade_color, $&fr_c, $&fg_c, $&fb_c)
+            }
+            inv_fg := 1.0 - fg
+            np := cw_cur * ch_cur
+            for fi in 0:np {
+                di := fi * 4
+                nr := int(f64(int(cur[di])) * fg + f64(fr_c) * inv_fg + 0.5)
+                ng := int(f64(int(cur[di + 1])) * fg + f64(fg_c) * inv_fg + 0.5)
+                nb := int(f64(int(cur[di + 2])) * fg + f64(fb_c) * inv_fg + 0.5)
+                cur[di] = u8(clamp_i_p4(nr, 0, 255))
+                cur[di + 1] = u8(clamp_i_p4(ng, 0, 255))
+                cur[di + 2] = u8(clamp_i_p4(nb, 0, 255))
+            }
+        }
+    }
+
     // Static or dynamic rotate
     $rot_rad := plan.spec.rotate_rad
     if plan.spec.rotate_deg == 90 { rot_rad = 1.5707963267948966 }
@@ -389,12 +1764,50 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, sw int, sh int,
     if plan.rotate_expr.len > 0 {
         rot_rad = eval_ff_expr_tn(&plan.rotate_expr, f64(cw_cur), f64(ch_cur), f64(cw_cur), f64(ch_cur), t_cur, f64(f_idx))
     }
-    if rot_rad > 0.0001 || rot_rad < -0.0001 {
-        cur = apply_dyn_rotate_rgba(&cur, cw_cur, ch_cur, rot_rad)
+    $rot_dw := cw_cur
+    $rot_dh := ch_cur
+    if plan.rotate_ow_expr.len > 0 {
+        v := even_dim_p2(int(eval_ff_expr_tn(&plan.rotate_ow_expr, f64(cw_cur), f64(ch_cur), f64(cw_cur), f64(ch_cur), t_cur, f64(f_idx)) + 0.5))
+        if v >= 2 { rot_dw = v }
+    }
+    if plan.rotate_oh_expr.len > 0 {
+        v := even_dim_p2(int(eval_ff_expr_tn(&plan.rotate_oh_expr, f64(cw_cur), f64(ch_cur), f64(cw_cur), f64(ch_cur), t_cur, f64(f_idx)) + 0.5))
+        if v >= 2 { rot_dh = v }
+    }
+    if rot_rad > 0.0001 || rot_rad < -0.0001 || rot_dw != cw_cur || rot_dh != ch_cur {
+        cur = apply_dyn_rotate_rgba(&cur, cw_cur, ch_cur, rot_dw, rot_dh, rot_rad, &plan.rotate_fillcolor)
+        cw_cur = rot_dw
+        ch_cur = rot_dh
     }
 
     // Static or dynamic overlay (respecting `enable=between(t,start,end)`)
     if ov_ok && ov_w > 0 && ov_h > 0 {
+        $eff_ov := rgba_scale_p4(ov_rgba, ov_w, ov_h, ov_w, ov_h)
+        $eff_ow := ov_w
+        $eff_oh := ov_h
+        if plan.has_scale2ref {
+            $rw := 0
+            $rh := 0
+            if plan.scale2ref_w.len > 0 && plan.scale2ref_w != "-1" && plan.scale2ref_w != "-2" {
+                rw = int(eval_ff_expr_tn(&plan.scale2ref_w, f64(cw_cur), f64(ch_cur), f64(ov_w), f64(ov_h), t_cur, f64(f_idx)) + 0.5)
+            }
+            if plan.scale2ref_h.len > 0 && plan.scale2ref_h != "-1" && plan.scale2ref_h != "-2" {
+                rh = int(eval_ff_expr_tn(&plan.scale2ref_h, f64(cw_cur), f64(ch_cur), f64(ov_w), f64(ov_h), t_cur, f64(f_idx)) + 0.5)
+            }
+            if rw <= 0 && rh <= 0 {
+                rw = cw_cur
+                rh = ch_cur
+            } else if rw <= 0 && ov_h > 0 {
+                rw = (ov_w * rh) / ov_h
+            } else if rh <= 0 && ov_w > 0 {
+                rh = (ov_h * rw) / ov_w
+            }
+            if rw >= 2 && rh >= 2 && (rw != ov_w || rh != ov_h) {
+                eff_ov = rgba_scale_p4(ov_rgba, ov_w, ov_h, rw, rh)
+                eff_ow = rw
+                eff_oh = rh
+            }
+        }
         $show_ov := true
         if plan.has_overlay_enable {
             if t_cur < plan.overlay_enable_start || t_cur > plan.overlay_enable_end {
@@ -405,12 +1818,12 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, sw int, sh int,
             $ox := 0
             $oy := 0
             if plan.overlay_expr_x.len > 0 {
-                ox = int(eval_ff_expr_tn(&plan.overlay_expr_x, f64(cw_cur), f64(ch_cur), f64(ov_w), f64(ov_h), t_cur, f64(f_idx)) + 0.5)
+                ox = int(eval_ff_expr_tn(&plan.overlay_expr_x, f64(cw_cur), f64(ch_cur), f64(eff_ow), f64(eff_oh), t_cur, f64(f_idx)) + 0.5)
             }
             if plan.overlay_expr_y.len > 0 {
-                oy = int(eval_ff_expr_tn(&plan.overlay_expr_y, f64(cw_cur), f64(ch_cur), f64(ov_w), f64(ov_h), t_cur, f64(f_idx)) + 0.5)
+                oy = int(eval_ff_expr_tn(&plan.overlay_expr_y, f64(cw_cur), f64(ch_cur), f64(eff_ow), f64(eff_oh), t_cur, f64(f_idx)) + 0.5)
             }
-            apply_dyn_overlay_rgba($&cur, cw_cur, ch_cur, ov_rgba, ov_w, ov_h, ox, oy)
+            apply_dyn_overlay_rgba($&cur, cw_cur, ch_cur, &eff_ov, eff_ow, eff_oh, ox, oy)
         }
     }
 
@@ -486,6 +1899,7 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
     }
 
     want_alpha := is_alpha_pix_fmt_p4(&plan.out_pix_fmt) || plan.compose_mode == "chromakey" ||
+                  plan.is_colorkey || plan.do_alphaextract || plan.is_alphamerge ||
                   (plan.spec.vcodec == "prores" && plan.prores_profile == 4) ||
                   (!is_video_out && (plan.is_webp || plan.is_apng))
     $fps := 25.0
@@ -499,6 +1913,10 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
     $final_h := 0
     $limit := plan.vframes
     if limit <= 0 { limit = 10000 }
+    else if plan.thumbnail_n >= 2 {
+        limit = plan.vframes * plan.thumbnail_n
+        if limit > 10000 { limit = 10000 }
+    }
 
     // Case 1: Image sequence input (`img_%03d.png` or glob)
     if plan.is_img_seq_in {
@@ -513,14 +1931,16 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
             t_max := int((f64(plan.spec.trim_duration_ms) / 1000.0) * fps + 0.5)
             if t_max > 0 && t_max < max_f { max_f = t_max }
         }
+        tot_seq_dur := f64(max_f) / fps
         for fi in 0:max_f {
             im := overlay.load_image_rgba(files[fi] + "") >>>
             t_cur := f64(fi) / fps
             $ow_o := 0
             $oh_o := 0
-            fr := process_single_rgba_frame(plan, &im.rgba, im.width, im.height,
+            $no_prev := []u8{}
+            fr := process_single_rgba_frame(plan, &im.rgba, &no_prev, im.width, im.height,
                                             ov_ok, &ov_rgba, ov_w, ov_h,
-                                            t_cur, fi, tw, th, want_alpha, $&ow_o, $&oh_o)
+                                            t_cur, fi, tot_seq_dur, tw, th, want_alpha, $&ow_o, $&oh_o)
             if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
             final_w = ow_o
             final_h = oh_o
@@ -551,14 +1971,16 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
         if nf > limit { nf = limit }
         $raw_rgba := []u8{}
         raw_rgba.resize_zero(sw * sh * 4)
+        $no_prev_r := []u8{}
+        tot_raw_dur := f64(nf) / fps
         for fi in 0:nf {
             if raw_frame_to_rgba(&m, fi * fb, sw, sh, &ipf, $&raw_rgba) < 0 { <- }
             t_cur := f64(fi) / fps
             $ow_o := 0
             $oh_o := 0
-            fr := process_single_rgba_frame(plan, &raw_rgba, sw, sh,
+            fr := process_single_rgba_frame(plan, &raw_rgba, &no_prev_r, sw, sh,
                                             ov_ok, &ov_rgba, ov_w, ov_h,
-                                            t_cur, fi, tw, th, want_alpha, $&ow_o, $&oh_o)
+                                            t_cur, fi, tot_raw_dur, tw, th, want_alpha, $&ow_o, $&oh_o)
             if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
             final_w = ow_o
             final_h = oh_o
@@ -573,6 +1995,51 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
         << frames
     }
 
+    // Case 2b: Y4M (YUV4MPEG2) input
+    if plan.is_y4m_in {
+        $m := mmap.open(plan.inputs[0].path + "") >>>
+        $sw := 0
+        $sh := 0
+        $pf := "yuv420p"
+        $y4m_fps := 25.0
+        $fb := 0
+        spans := parse_y4m_file_spans(&m, $&sw, $&sh, $&pf, $&y4m_fps, $&fb)
+        if spans.len == 0 {
+            close_m_q($&m)
+            >> errors.new("xum --ffmpeg [y4m]: invalid or empty YUV4MPEG2 stream")
+        }
+        if plan.out_fps <= 0.1 && plan.fps_target <= 0 && y4m_fps > 0.1 { fps = y4m_fps }
+        $tw := 0
+        $th := 0
+        resolve_target_dims_p4(plan, sw, sh, is_video_out, $&tw, $&th)
+        $nf := spans.len
+        if nf > limit { nf = limit }
+        $raw_rgba := []u8{}
+        raw_rgba.resize_zero(sw * sh * 4)
+        $no_prev_y := []u8{}
+        tot_y4m_dur := f64(nf) / fps
+        for fi in 0:nf {
+            if raw_frame_to_rgba(&m, spans[fi].off, sw, sh, &pf, $&raw_rgba) < 0 { <- }
+            t_cur := f64(fi) / fps
+            $ow_o := 0
+            $oh_o := 0
+            fr := process_single_rgba_frame(plan, &raw_rgba, &no_prev_y, sw, sh,
+                                            ov_ok, &ov_rgba, ov_w, ov_h,
+                                            t_cur, fi, tot_y4m_dur, tw, th, want_alpha, $&ow_o, $&oh_o)
+            if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
+            final_w = ow_o
+            final_h = oh_o
+            frames.push(fr)
+        }
+        close_m_q($&m)
+        if frames.len == 0 { >> errors.new("xum --ffmpeg [y4m]: decoded 0 frames") }
+        *out_w = final_w
+        *out_h = final_h
+        *out_fps = fps
+        *out_has_alpha = any_alpha || is_alpha_pix_fmt_p4(&plan.out_pix_fmt)
+        << frames
+    }
+
     // Case 3: Single still image input
     if has_image_ext(&plan.inputs[0].path) {
         im := overlay.load_image_rgba(plan.inputs[0].path + "") >>>
@@ -581,9 +2048,10 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
         resolve_target_dims_p4(plan, im.width, im.height, is_video_out, $&tw, $&th)
         $ow_o := 0
         $oh_o := 0
-        fr := process_single_rgba_frame(plan, &im.rgba, im.width, im.height,
+        $no_prev_s := []u8{}
+        fr := process_single_rgba_frame(plan, &im.rgba, &no_prev_s, im.width, im.height,
                                         ov_ok, &ov_rgba, ov_w, ov_h,
-                                        0.0, 0, tw, th, want_alpha, $&ow_o, $&oh_o)
+                                        0.0, 0, 1.0, tw, th, want_alpha, $&ow_o, $&oh_o)
         if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
         frames.push(fr)
         *out_w = ow_o
@@ -637,6 +2105,11 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
     if start_s < 0.0 { start_s = 0.0 }
     has_end := plan.spec.trim_duration_ms > 0
     end_s := start_s + f64(plan.spec.trim_duration_ms) / 1000.0
+    $tot_vid_dur := 0.0
+    if has_end { tot_vid_dur = f64(plan.spec.trim_duration_ms) / 1000.0 }
+    else if vs.duration_ms > 0 { tot_vid_dur = f64(vs.duration_ms) / 1000.0 - start_s }
+    else { tot_vid_dur = f64(vs.samples.len) / src_fps - start_s }
+    if tot_vid_dur < 0.05 { tot_vid_dur = 0.05 }
     $next_t := start_s
     $dt := 0.0
     if plan.out_fps > 0.0 || plan.fps_target > 0 { dt = 1.0 / fps }
@@ -658,6 +2131,7 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
     }
 
     $dec_idx := 0
+    $prev_rgba := []u8{}
     if use_port {
         $pdec := hw.open_portable_video_decoder(vs.codec, sw, sh, &vs.extradata, sw, sh) >>> (err) {
             close_m_q($&m)
@@ -688,19 +2162,29 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
                     dp := f64(got_pts - base_pts) / ts_f
                     if dp >= 0.0 { t_cur = dp }
                 }
+                raw_idx := dec_idx
                 dec_idx += 1
                 if has_end && t_cur >= end_s - 0.0005 { <- }
                 if t_cur + 0.0005 < next_t { -> }
                 if dt > 0.0 { next_t = next_t + dt } else { next_t = -1.0 }
+                if plan.frame_step >= 2 {
+                    fs := plan.frame_step
+                    if fs > 0 && (raw_idx % fs) != 0 { -> }
+                }
+                if plan.select_expr.len > 0 {
+                    sel := eval_ff_expr_tn(&plan.select_expr, f64(sw), f64(sh), f64(tw), f64(th), t_cur, f64(raw_idx))
+                    if sel == 0.0 { -> }
+                }
 
                 base_rgba := rgb24_to_rgba_p4(&rgb, sw, sh)
                 $ow_o := 0
                 $oh_o := 0
                 $t_rel := t_cur - start_s
                 if t_rel < 0.0 { t_rel = 0.0 }
-                fr := process_single_rgba_frame(plan, &base_rgba, sw, sh,
+                fr := process_single_rgba_frame(plan, &base_rgba, &prev_rgba, sw, sh,
                                                 ov_ok, &ov_rgba, ov_w, ov_h,
-                                                t_rel, frames.len, tw, th, want_alpha, $&ow_o, $&oh_o)
+                                                t_rel, frames.len, tot_vid_dur, tw, th, want_alpha, $&ow_o, $&oh_o)
+                if plan.do_deinterlace || plan.hqdn3d_spec.len > 0 || plan.tblend_mode.len > 0 { prev_rgba = clone_rgba_bytes(&base_rgba) }
                 if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
                 final_w = ow_o
                 final_h = oh_o
@@ -732,19 +2216,29 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
                     got := adec.pop_y_into(ffi.bytes_mut_ptr($&rgb), dec_bytes)
                     if got < dec_bytes { <- }
                     t_cur := f64(dec_idx) / src_fps
+                    raw_idx := dec_idx
                     dec_idx += 1
                     if has_end && t_cur >= end_s - 0.0005 { <- }
                     if t_cur + 0.0005 < next_t { -> }
                     if dt > 0.0 { next_t = next_t + dt } else { next_t = -1.0 }
+                    if plan.frame_step >= 2 {
+                    fs := plan.frame_step
+                    if fs > 0 && (raw_idx % fs) != 0 { -> }
+                }
+                    if plan.select_expr.len > 0 {
+                        sel := eval_ff_expr_tn(&plan.select_expr, f64(sw), f64(sh), f64(tw), f64(th), t_cur, f64(raw_idx))
+                        if sel == 0.0 { -> }
+                    }
 
                     base_rgba := rgb24_to_rgba_p4(&rgb, sw, sh)
                     $ow_o := 0
                     $oh_o := 0
                     $t_rel := t_cur - start_s
                     if t_rel < 0.0 { t_rel = 0.0 }
-                    fr := process_single_rgba_frame(plan, &base_rgba, sw, sh,
+                    fr := process_single_rgba_frame(plan, &base_rgba, &prev_rgba, sw, sh,
                                                     ov_ok, &ov_rgba, ov_w, ov_h,
-                                                    t_rel, frames.len, tw, th, want_alpha, $&ow_o, $&oh_o)
+                                                    t_rel, frames.len, tot_vid_dur, tw, th, want_alpha, $&ow_o, $&oh_o)
+                    if plan.do_deinterlace || plan.hqdn3d_spec.len > 0 || plan.tblend_mode.len > 0 { prev_rgba = clone_rgba_bytes(&base_rgba) }
                     if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
                     final_w = ow_o
                     final_h = oh_o
@@ -758,6 +2252,29 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
     close_m_q($&m)
     if frames.len == 0 {
         >> errors.new("xum --ffmpeg: decoded 0 video frames")
+    }
+    if plan.vloop_count > 0 && frames.len > 0 {
+        $st_l := plan.vloop_start
+        if st_l < 0 { st_l = 0 }
+        if st_l >= frames.len { st_l = frames.len - 1 }
+        $sz_l := plan.vloop_size
+        if sz_l <= 0 || st_l + sz_l > frames.len { sz_l = frames.len - st_l }
+        $looped := [][]u8{}
+        for i in 0:st_l {
+            if looped.len >= limit { <- }
+            looped.push(clone_rgba_bytes(&frames[i]))
+        }
+        for _ in 0:(plan.vloop_count + 1) {
+            for i in st_l:(st_l + sz_l) {
+                if looped.len >= limit { <- }
+                looped.push(clone_rgba_bytes(&frames[i]))
+            }
+        }
+        for i in (st_l + sz_l):frames.len {
+            if looped.len >= limit { <- }
+            looped.push(clone_rgba_bytes(&frames[i]))
+        }
+        frames = looped
     }
     if plan.tpad_start_sec > 0.0 || plan.tpad_stop_sec > 0.0 {
         n_start := int(plan.tpad_start_sec * fps + 0.5)
@@ -793,6 +2310,29 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
                 }
             }
             frames = padded
+        }
+    }
+    if plan.tmix_frames >= 2 && frames.len > 1 {
+        frames = apply_tmix_frames(&frames, plan.tmix_frames, &plan.tmix_weights)
+    }
+    if plan.lagfun_decay > 0.0 && frames.len > 1 {
+        frames = apply_lagfun_frames(&frames, plan.lagfun_decay)
+    }
+    if plan.deflicker_size >= 2 && frames.len > 1 {
+        frames = apply_deflicker_frames(&frames, plan.deflicker_size)
+    }
+    if plan.decimate_cycle >= 2 && frames.len >= plan.decimate_cycle {
+        frames = apply_decimate_frames(&frames, plan.decimate_cycle)
+    }
+    if plan.mpdecimate_hi > 0 && frames.len > 1 {
+        frames = apply_mpdecimate_frames(&frames, final_w, final_h, plan.mpdecimate_hi, plan.mpdecimate_lo, plan.mpdecimate_frac)
+    }
+    if plan.thumbnail_n >= 2 && frames.len > 1 {
+        frames = select_thumbnail_frames(&frames, plan.thumbnail_n)
+        if plan.vframes > 0 && frames.len > plan.vframes {
+            $capped_t := [][]u8{}
+            for ci in 0:plan.vframes { capped_t.push(clone_rgba_bytes(&frames[ci])) }
+            frames = capped_t
         }
     }
     *out_w = final_w
@@ -863,9 +2403,13 @@ pub fn execute_dyn_expr_video(plan $&FfPlan) int {
     $fps_f := 25.0
     $has_alpha := false
     frames := collect_compat_rgba_frames(plan, true, $&dw, $&dh, $&fps_f, $&has_alpha) >>>
+    << encode_rgba_frames_to_video_p4(plan, &frames, dw, dh, fps_f, has_alpha) >>>
+}
+
+pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, dh_in int, fps_f f64, has_alpha bool) int {
     _ := has_alpha
-    dw = even_dim_p2(dw)
-    dh = even_dim_p2(dh)
+    dw := even_dim_p2(dw_in)
+    dh := even_dim_p2(dh_in)
     $fps := int(fps_f + 0.5)
     if fps < 1 { fps = 1 }
 

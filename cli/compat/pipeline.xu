@@ -69,7 +69,9 @@ fn is_audio_filter_tok(item &string) bool {
        fname == "lowpass" || fname == "bandpass" || fname == "aresample" ||
        fname == "anull" || fname == "aformat" || fname == "asetpts" ||
        fname == "apad" || fname == "asplit" || fname == "channelmap" ||
-       fname == "amix" || fname == "amerge" || fname == "sidechaincompress" || fname == "acrossfade"
+       fname == "amix" || fname == "amerge" || fname == "sidechaincompress" || fname == "acrossfade" ||
+       fname == "ashowinfo" || fname == "tremolo" || fname == "dcshift" ||
+       fname == "bandreject" || fname == "allpass" || fname == "aloop"
 }
 
 fn apply_filter_list_to_plan(filters &[]string, sub $&FfPlan) {
@@ -141,6 +143,7 @@ fn init_stage_plan(in_path &string, out_path &string, src &FfPlan, is_last bool)
         stream_loop: 0,
         has_stream_loop: false,
         itsoffset_ms: 0,
+        itsscale: 0.0,
         fps: 0.0,
         width: 0,
         height: 0,
@@ -148,7 +151,9 @@ fn init_stage_plan(in_path &string, out_path &string, src &FfPlan, is_last bool)
         has_start_number: false,
         img_loop: 0,
         pix_fmt: "",
-        pattern_type: ""
+        pattern_type: "",
+        ar: 0,
+        ac: 0
     })
     sub.spec.input_path = in_path + ""
     sub.output_path = out_path + ""
@@ -201,6 +206,8 @@ fn has_stage_c(plan &FfPlan) bool {
        plan.afade_out_sec > 0.0 || plan.adelay_ms > 0 ||
        plan.highpass_hz > 0.0 || plan.lowpass_hz > 0.0 || plan.has_acompressor ||
        plan.eq_bands.len > 0 ||
+       plan.pan_spec.len > 0 || plan.has_tremolo || plan.has_dcshift ||
+       plan.aloop_count != 0 || plan.has_extrastereo || plan.stereotools_spec.len > 0 ||
        plan.apad_dur_sec != 0.0 || plan.apad_whole_sec > 0.0 ||
        plan.ac == 1 || plan.ac == 2
 }
@@ -214,8 +221,9 @@ pub fn needs_multi_stage(plan &FfPlan) bool {
        m == "pass1" || m == "imgfx" || m == "frames" || m == "split" ||
        m == "generate" || m == "push" || m == "spectrogram" || m == "waveform" ||
        m == "scopes" || m == "filmstrip" || m == "visualizer" || m == "trim_silence" ||
-       m == "img_seq_in" || m == "still_loop" || m == "rawvideo_in" ||
+       m == "img_seq_in" || m == "still_loop" || m == "rawvideo_in" || m == "y4m_in" ||
        m == "rawvideo_out" || m == "image2pipe_in" || m == "image2pipe_out" ||
+       m == "showinfo" || m == "ashowinfo" ||
        m == "raw_es" || m == "acrossfade" ||
        m == "webp" || m == "apng" || m == "dyn_expr" ||
        plan.is_null_out {
@@ -278,6 +286,44 @@ fn copy_stage_a_fields(src &FfPlan, dst $&FfPlan) {
     dst.spec.wb_temp = sp.wb_temp
     dst.spec.wb_tint = sp.wb_tint
     dst.spec.vignette = sp.vignette
+    dst.spec.ff_eq_mode = sp.ff_eq_mode
+    dst.spec.hue_deg = sp.hue_deg
+    dst.do_deinterlace = src.do_deinterlace
+    dst.deint_parity = src.deint_parity
+    dst.lut_expr_r = src.lut_expr_r + ""
+    dst.lut_expr_g = src.lut_expr_g + ""
+    dst.lut_expr_b = src.lut_expr_b + ""
+    dst.lut_is_yuv = src.lut_is_yuv
+    dst.frame_step = src.frame_step
+    dst.select_expr = src.select_expr + ""
+    dst.ccm_spec = src.ccm_spec + ""
+    dst.has_hue = src.has_hue
+    dst.hue_deg = src.hue_deg
+    dst.hue_sat = src.hue_sat
+    dst.hue_bri = src.hue_bri
+    dst.has_pad_expr = src.has_pad_expr
+    dst.pad_expr_w = src.pad_expr_w + ""
+    dst.pad_expr_h = src.pad_expr_h + ""
+    dst.pad_expr_x = src.pad_expr_x + ""
+    dst.pad_expr_y = src.pad_expr_y + ""
+    dst.pad_color = src.pad_color + ""
+    dst.drawbox_specs = []string{}
+    for i in 0:src.drawbox_specs.len { dst.drawbox_specs.push(src.drawbox_specs[i] + "") }
+    dst.fade_in_start = src.fade_in_start
+    dst.fade_out_start = src.fade_out_start
+    dst.has_fade_out_start = src.has_fade_out_start
+    dst.fade_color = src.fade_color + ""
+    dst.colorlevels_spec = src.colorlevels_spec + ""
+    dst.curves_all = src.curves_all + ""
+    dst.curves_r = src.curves_r + ""
+    dst.curves_g = src.curves_g + ""
+    dst.curves_b = src.curves_b + ""
+    dst.colorbalance_spec = src.colorbalance_spec + ""
+    dst.do_swapuv = src.do_swapuv
+    dst.extract_plane = src.extract_plane + ""
+    dst.vloop_count = src.vloop_count
+    dst.vloop_size = src.vloop_size
+    dst.vloop_start = src.vloop_start
     dst.spec.lut_path = sp.lut_path + ""
     dst.spec.rotate_deg = sp.rotate_deg
     dst.spec.rotate_rad = sp.rotate_rad
@@ -335,6 +381,8 @@ pub fn execute_multi_stage_pipeline(plan $&FfPlan) int {
         if plan.is_master || plan.spec.loudnorm_lufs < 0.0 { stages.push("master") }
         if plan.has_volume || plan.afade_in_sec > 0.0 || plan.afade_out_sec > 0.0 || plan.adelay_ms > 0 ||
            plan.highpass_hz > 0.0 || plan.lowpass_hz > 0.0 || plan.has_acompressor ||
+           plan.pan_spec.len > 0 || plan.has_tremolo || plan.has_dcshift ||
+           plan.aloop_count != 0 || plan.has_extrastereo || plan.stereotools_spec.len > 0 ||
            plan.apad_dur_sec != 0.0 || plan.apad_whole_sec > 0.0 ||
            plan.ac == 1 || plan.ac == 2 {
             stages.push("audio_dsp")
@@ -518,7 +566,7 @@ fn needs_final_container_remux(out_path &string, out_fmt &string, is_fmp4 bool, 
 
 fn step_is_audio_only(st &DagExecStep, pad_audio_names &[]string) bool {
     if st.is_merge {
-        if st.merge_op == "amix" || st.merge_op == "amerge" || st.merge_op == "sidechaincompress" {
+        if st.merge_op == "amix" || st.merge_op == "amerge" || st.merge_op == "join" || st.merge_op == "sidechaincompress" {
             << true
         }
         if st.merge_op == "concat" {
@@ -537,6 +585,15 @@ fn step_is_audio_only(st &DagExecStep, pad_audio_names &[]string) bool {
             }
         }
         << false
+    }
+    if st.filters.len > 0 {
+        $f0_n := "" $f0_b := ""
+        split_filter_name_body(&st.filters[0], $&f0_n, $&f0_b)
+        if f0_n == "channelsplit" || f0_n == "aeval" || f0_n == "aphaser" || f0_n == "flanger" ||
+           f0_n == "vibrato" || f0_n == "chorus" || f0_n == "compand" || f0_n == "speechnorm" ||
+           f0_n == "deesser" || f0_n == "adeclick" || f0_n == "adeclip" || f0_n == "asetnsamples" {
+            << true
+        }
     }
     if st.in_pads.len > 0 {
         p0 := &st.in_pads[0]
@@ -694,6 +751,7 @@ fn run_dag_merge_step(step &DagExecStep, in_paths &[]string, out_path &string, p
             stream_loop: 0,
             has_stream_loop: false,
             itsoffset_ms: 0,
+            itsscale: 0.0,
             fps: 0.0,
             width: 0,
             height: 0,
@@ -701,7 +759,9 @@ fn run_dag_merge_step(step &DagExecStep, in_paths &[]string, out_path &string, p
             has_start_number: false,
             img_loop: 0,
             pix_fmt: "",
-            pattern_type: ""
+            pattern_type: "",
+            ar: 0,
+            ac: 0
         })
         parse_filter_complex(&merge_spec, $&sub)
         sub.mode = "run"
@@ -725,38 +785,85 @@ fn run_dag_merge_step(step &DagExecStep, in_paths &[]string, out_path &string, p
         }
         if post_dst.len > 0 && go.vcodec != "h264" && go.vcodec != "hevc" { go.vcodec = "h264" }
         _ := grid.run_grid(&go) >>>
+    } else if op == "blend" || op == "alphamerge" {
+        if in_paths.len < 2 {
+            >> errors.new("xum --ffmpeg [dag]: merge '" + op + "' requires >= 2 inputs")
+        }
+        $sub := init_stage_plan(&in_paths[0], &eff_out, plan, is_last)
+        sub.inputs.push(FfInput{
+            path: in_paths[1] + "",
+            fmt: "",
+            ss_ms: 0,
+            t_ms: 0,
+            to_ms: 0,
+            stream_loop: 0,
+            has_stream_loop: false,
+            itsoffset_ms: 0,
+            itsscale: 0.0,
+            fps: 0.0,
+            width: 0,
+            height: 0,
+            start_number: 1,
+            has_start_number: false,
+            img_loop: 0,
+            pix_fmt: "",
+            pattern_type: "",
+            ar: 0,
+            ac: 0
+        })
+        parse_filter_complex(&merge_spec, $&sub)
+        _ := execute_blend2_or_alphamerge($&sub) >>>
     } else if op == "concat" {
         cat_paths := prepare_concat_inputs(in_paths, &step.merge_body, plan, tmp_dir, tag + "") >>>
         _ := concat.concat_files(&cat_paths, eff_out + "") >>>
-    } else if op == "amix" || op == "amerge" || op == "sidechaincompress" {
+    } else if op == "amix" || op == "amerge" || op == "join" || op == "sidechaincompress" {
         if in_paths.len < 2 {
             >> errors.new("xum --ffmpeg [dag]: audio merge requires >= 2 inputs")
         }
-        $cur_mix := in_paths[0] + ""
-        for mi in 1:in_paths.len {
-            mix_last := (mi == in_paths.len - 1)
-            $mix_out := eff_out + ""
-            if !mix_last {
-                mix_out = platform.join_path(tmp_dir + "", "dag_amix_" + tag + "_" + strconv.itoa(mi) + ".mp4")
+        low_eff := strings.to_lower(&eff_out)
+        want_w8_amix := (op == "amerge" || op == "join" || has_audio_ext(&low_eff) || plan.no_video ||
+                         mp.amix_weights.len > 0 || !mp.amix_normalize || mp.amix_duration != "longest" ||
+                         in_paths.len > 2) && op != "sidechaincompress"
+        if want_w8_amix {
+            $sub := init_stage_plan(&in_paths[0], &eff_out, plan, is_last)
+            for mi in 1:in_paths.len {
+                sub.inputs.push(FfInput{
+                    path: in_paths[mi] + "",
+                    fmt: "", ss_ms: 0, t_ms: 0, to_ms: 0, stream_loop: 0, has_stream_loop: false,
+                    itsoffset_ms: 0, itsscale: 0.0, fps: 0.0, width: 0, height: 0,
+                    start_number: 1, has_start_number: false, img_loop: 0, pix_fmt: "",
+                    pattern_type: "", ar: 0, ac: 0
+                })
             }
-            $mo := mixer.default_mix_options()
-            mo.main_path = cur_mix + ""
-            mo.bgm_path = in_paths[mi] + ""
-            mo.output_path = mix_out + ""
-            if op == "sidechaincompress" { mo.duck_db = -12.0 } else { mo.duck_db = 0.0 }
-            mo.bgm_gain_db = 0.0
-            mo.fade_in_sec = 0.0
-            mo.fade_out_sec = 0.0
-            mo.loop_bgm = false
-            if mix_last && is_last {
-                if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" {
-                    mo.acodec = plan.spec.acodec + ""
+            parse_filter_complex(&merge_spec, $&sub)
+            _ := execute_amix_or_amerge(&sub, eff_out + "") >>>
+        } else {
+            $cur_mix := in_paths[0] + ""
+            for mi in 1:in_paths.len {
+                mix_last := (mi == in_paths.len - 1)
+                $mix_out := eff_out + ""
+                if !mix_last {
+                    mix_out = platform.join_path(tmp_dir + "", "dag_amix_" + tag + "_" + strconv.itoa(mi) + ".mp4")
                 }
-                if plan.spec.abitrate_kbps > 0 { mo.abitrate_kbps = plan.spec.abitrate_kbps }
-                if plan.spec.loudnorm_lufs < 0.0 { mo.loudnorm_lufs = plan.spec.loudnorm_lufs }
+                $mo := mixer.default_mix_options()
+                mo.main_path = cur_mix + ""
+                mo.bgm_path = in_paths[mi] + ""
+                mo.output_path = mix_out + ""
+                if op == "sidechaincompress" { mo.duck_db = -12.0 } else { mo.duck_db = 0.0 }
+                mo.bgm_gain_db = 0.0
+                mo.fade_in_sec = 0.0
+                mo.fade_out_sec = 0.0
+                mo.loop_bgm = false
+                if mix_last && is_last {
+                    if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" {
+                        mo.acodec = plan.spec.acodec + ""
+                    }
+                    if plan.spec.abitrate_kbps > 0 { mo.abitrate_kbps = plan.spec.abitrate_kbps }
+                    if plan.spec.loudnorm_lufs < 0.0 { mo.loudnorm_lufs = plan.spec.loudnorm_lufs }
+                }
+                _ := mixer.run_mix(&mo) >>>
+                cur_mix = mix_out + ""
             }
-            _ := mixer.run_mix(&mo) >>>
-            cur_mix = mix_out + ""
         }
     } else {
         if in_paths.len < 2 {
@@ -812,7 +919,7 @@ fn execute_fc_steps_to_file(steps &[]DagExecStep, plan &FfPlan, final_out &strin
         is_last := (si == steps.len - 1)
         step_audio := step_is_audio_only(st, &pad_audio_names)
         $step_ext := ".mp4"
-        if step_audio { step_ext = ".m4a" }
+        if step_audio { step_ext = ".wav" }
 
         $step_out := ""
         if is_last {

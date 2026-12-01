@@ -231,6 +231,15 @@ XUM_INTERNAL int64_t xum_port_y8_grade_fx_mt(uint8_t *y_p, int32_t y_stride, int
                                              float exposure, float contrast, float gamma,
                                              float sharpen, float vignette,
                                              int64_t posterize_levels, int64_t invert);
+XUM_INTERNAL int64_t xum_port_yuv420p_grade_fx_mt(uint8_t *y_p, int32_t y_stride,
+                                                  uint8_t *u_p, int32_t u_stride,
+                                                  uint8_t *v_p, int32_t v_stride,
+                                                  int32_t w, int32_t h,
+                                                  int range_flags,
+                                                  float exposure, float contrast,
+                                                  float saturation, float gamma,
+                                                  float sharpen, float vignette,
+                                                  int64_t posterize_levels, int64_t invert);
 XUM_INTERNAL int xum_av_mjpeg_available(void);
 XUM_INTERNAL int64_t xum_av_decode_mjpeg_to_rgb24(const uint8_t *data, int64_t size,
                                                   uint8_t *dst_rgb, int64_t dst_cap,

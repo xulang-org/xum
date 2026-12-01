@@ -1,0 +1,171 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#errors
+#os
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// FFmpeg FFMETADATA1 formatter & parser (`-f ffmetadata` export/import).
+
+fn ffmeta_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        b := (*s)[i] & 255
+        if b == 61 || b == 59 || b == 35 || b == 92 || b == 10 {
+            out.push_byte(92)
+        }
+        out.push_byte(b)
+    }
+    << out
+}
+
+fn ffmeta_unescape(s &string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        b := (*s)[i] & 255
+        if b == 92 && i + 1 < s.len {
+            nb := (*s)[i + 1] & 255
+            out.push_byte(nb)
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    << out
+}
+
+pub fn is_ffmetadata_file(path &string) bool {
+    if path.len == 0 { << false }
+    low := strings.to_lower(path)
+    if strings.has_suffix(&low, ".ffmetadata") || strings.has_suffix(&low, ".ffmeta") {
+        << true
+    }
+    raw := os.read(*path + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << strings.has_prefix(&raw, ";FFMETADATA")
+}
+
+pub fn format_ffmetadata(info &media.ContainerInfo) string {
+    $out := ";FFMETADATA1\n"
+    for i in 0:info.tags.len {
+        k := ffmeta_escape(&info.tags[i].key)
+        v := ffmeta_escape(&info.tags[i].value)
+        if k.len > 0 {
+            out = out + k + "=" + v + "\n"
+        }
+    }
+    for ci in 0:info.chapters.len {
+        ch := &info.chapters[ci]
+        st := ch.start_ms
+        $en := st + 1000
+        if ci + 1 < info.chapters.len {
+            nxt := info.chapters[ci + 1].start_ms
+            if nxt >= st { en = nxt }
+        } else if info.duration_ms > st {
+            en = info.duration_ms
+        }
+        out = out + "[CHAPTER]\n"
+        out = out + "TIMEBASE=1/1000\n"
+        out = out + "START=" + strconv.itoa(st) + "\n"
+        out = out + "END=" + strconv.itoa(en) + "\n"
+        out = out + "title=" + ffmeta_escape(&ch.title) + "\n"
+    }
+    << out
+}
+
+fn ffmeta_split_kv(line &string, key_out $&string, val_out $&string) bool {
+    $i := 0
+    while i < line.len {
+        b := (*line)[i] & 255
+        if b == 92 && i + 1 < line.len {
+            i += 2
+            ->
+        }
+        if b == 61 {
+            rk := (*line)[0:i] + ""
+            $rv := ""
+            if i + 1 < line.len { rv = (*line)[(i + 1):line.len] + "" }
+            *key_out = ffmeta_unescape(&rk)
+            *val_out = ffmeta_unescape(&rv)
+            << true
+        }
+        i += 1
+    }
+    << false
+}
+
+fn ffmeta_flush_chapter(in_chap bool, tb_num int, tb_den int, start_raw int, title &string,
+                        chapters_out $&[]media.ChapterEntry) {
+    if !in_chap || start_raw < 0 { << }
+    $den := tb_den
+    if den <= 0 { den = 1000 }
+    $num := tb_num
+    if num <= 0 { num = 1 }
+    st_ms := int((f64(start_raw) * 1000.0 * f64(num)) / f64(den) + 0.5)
+    $ttl := *title + ""
+    if ttl.len == 0 { ttl = "Chapter " + strconv.itoa(chapters_out.len + 1) }
+    chapters_out.push(media.ChapterEntry{start_ms: st_ms, title: ttl})
+}
+
+pub fn parse_ffmetadata_file(path &string, tags_out $&[]media.TagEntry, chapters_out $&[]media.ChapterEntry) int {
+    raw := os.read(*path + "") >>>
+    lines := strings.split(&raw, "\n")
+    $sec := 0 // 0=global, 1=chapter, 2=stream
+    $tb_num := 1
+    $tb_den := 1000
+    $ch_start := -1
+    $ch_title := ""
+    for li in 0:lines.len {
+        $ln := lines[li] + ""
+        if ln.len > 0 && (ln[ln.len - 1] & 255) == 13 {
+            ln = ln[0:(ln.len - 1)] + ""
+        }
+        if ln.len == 0 { -> }
+        b0 := ln[0] & 255
+        if b0 == 59 || b0 == 35 { -> }
+        if ln == "[CHAPTER]" {
+            ffmeta_flush_chapter(sec == 1, tb_num, tb_den, ch_start, &ch_title, chapters_out)
+            sec = 1
+            tb_num = 1
+            tb_den = 1000
+            ch_start = -1
+            ch_title = ""
+            ->
+        }
+        if ln == "[STREAM]" {
+            ffmeta_flush_chapter(sec == 1, tb_num, tb_den, ch_start, &ch_title, chapters_out)
+            sec = 2
+            ->
+        }
+        $k := ""
+        $v := ""
+        if ffmeta_split_kv(&ln, $&k, $&v) {
+            lk := strings.to_lower(&k)
+            if sec == 0 {
+                if k.len > 0 { tags_out.push(media.TagEntry{key: k + "", value: v + ""}) }
+            } else if sec == 1 {
+                if lk == "timebase" {
+                    sl := strings.index_of(&v, "/")
+                    if sl > 0 && sl + 1 < v.len {
+                        n_s := v[0:sl] + ""
+                        d_s := v[(sl + 1):v.len] + ""
+                        tb_num = int(cfmt.parse_f64(&n_s) + 0.5)
+                        tb_den = int(cfmt.parse_f64(&d_s) + 0.5)
+                    }
+                } else if lk == "start" {
+                    ch_start = int(cfmt.parse_f64(&v) + 0.5)
+                } else if lk == "title" {
+                    ch_title = v + ""
+                }
+            }
+        }
+    }
+    ffmeta_flush_chapter(sec == 1, tb_num, tb_den, ch_start, &ch_title, chapters_out)
+    << tags_out.len + chapters_out.len
+}

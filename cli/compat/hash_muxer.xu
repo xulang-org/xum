@@ -1,0 +1,456 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#crypto/md5
+#crypto/sha1
+#crypto/sha256
+#crypto/sha512
+#encoding/hex
+#errors
+#ffi
+#hash/adler32
+#hash/crc32
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+detect #"github.com/xulang-org/xum/format/detect"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Pure-Xu FFmpeg Hash Muxers (`-f streamhash`, `-f md5`, `-f hash`, `-f framemd5`, `-f framehash`)
+// Hashes raw demuxed packet payloads directly over #os/mmap without decode overhead.
+
+fn close_m_hm(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn advise_seq_hm(m &mmap.Mapping) {
+    if !platform.is_windows() {
+        m.advise_sequential() >>> (err) { << }
+    }
+}
+
+fn normalize_hash_algo(raw &string, fmt &string) string {
+    $a := strings.to_lower(&strings.trim_space(raw))
+    if a.len == 0 {
+        if *fmt == "md5" || *fmt == "framemd5" { << "md5" }
+        << "sha256"
+    }
+    if a == "sha160" { << "sha1" }
+    << a
+}
+
+fn hash_label_upper(algo &string) string {
+    if *algo == "md5" { << "MD5" }
+    if *algo == "sha1" { << "SHA1" }
+    if *algo == "sha256" { << "SHA256" }
+    if *algo == "sha384" { << "SHA384" }
+    if *algo == "sha512" { << "SHA512" }
+    if *algo == "crc32" { << "CRC32" }
+    if *algo == "adler32" { << "adler32" }
+    << strings.to_upper(algo)
+}
+
+struct HashAcc {
+    algo string
+    d_md5 md5.Digest
+    d_sha1 sha1.Digest
+    d_sha256 sha256.Digest
+    d_sha512 sha512.Digest
+    d_crc32 crc32.Digest
+    d_adler32 adler32.Digest
+}
+
+fn new_hash_acc(algo &string) HashAcc {
+    $d512 := sha512.new()
+    if *algo == "sha384" { d512 = sha512.new384() }
+    << HashAcc{
+        algo: *algo + "",
+        d_md5: md5.new(),
+        d_sha1: sha1.new(),
+        d_sha256: sha256.new(),
+        d_sha512: d512,
+        d_crc32: crc32.new_ieee(),
+        d_adler32: adler32.new()
+    }
+}
+
+fn (h $&HashAcc) update_str(s &string) {
+    if s.len == 0 { << }
+    if h.algo == "md5" {
+        dm := $&h.d_md5
+        _ := dm.write(s)
+    } else if h.algo == "sha1" {
+        ds1 := $&h.d_sha1
+        _ := ds1.write(s)
+    } else if h.algo == "sha256" {
+        ds2 := $&h.d_sha256
+        _ := ds2.write(s)
+    } else if h.algo == "sha384" || h.algo == "sha512" {
+        ds5 := $&h.d_sha512
+        _ := ds5.write(s)
+    } else if h.algo == "crc32" {
+        dc := $&h.d_crc32
+        _ := dc.write(s)
+    } else if h.algo == "adler32" {
+        da := $&h.d_adler32
+        _ := da.write(s)
+    }
+}
+
+fn (h $&HashAcc) update_bytes(b &[]u8) {
+    if b.len == 0 { << }
+    $s := make_string(b.len)
+    for i in 0:b.len {
+        s[i] = int(b[i]) & 255
+    }
+    h.update_str(&s)
+}
+
+fn (h &HashAcc) finish_hex() string {
+    if h.algo == "md5" { << h.d_md5.sum() }
+    if h.algo == "sha1" { << h.d_sha1.sum() }
+    if h.algo == "sha256" { << h.d_sha256.sum() }
+    if h.algo == "sha384" || h.algo == "sha512" { << h.d_sha512.sum() }
+    if h.algo == "crc32" { << hex.encode_to_string(h.d_crc32.sum_bytes()) }
+    if h.algo == "adler32" { << hex.encode_to_string(h.d_adler32.sum_bytes()) }
+    << ""
+}
+
+fn hash_bytes_once(algo &string, b &[]u8) string {
+    $acc := new_hash_acc(algo)
+    acc.update_bytes(b)
+    << acc.finish_hex()
+}
+
+fn pad_left_int(v int, width int) string {
+    $s := strconv.itoa(v)
+    while s.len < width {
+        s = " " + s
+    }
+    << s
+}
+
+fn hm_stream_char(kind int) string {
+    if kind == media.TRACK_VIDEO { << "v" }
+    if kind == media.TRACK_AUDIO { << "a" }
+    if kind == media.TRACK_SUBTITLE { << "s" }
+    << "d"
+}
+
+fn parse_idx_hm(s string) int {
+    << strconv.atoi(s) >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn hm_stream_selected(st &media.StreamInfo, st_idx int, plan &FfPlan) bool {
+    if st.kind == media.TRACK_VIDEO && plan.no_video { << false }
+    if st.kind == media.TRACK_AUDIO && plan.no_audio { << false }
+    if st.kind == media.TRACK_SUBTITLE && plan.no_sub { << false }
+    if st.kind != media.TRACK_VIDEO && st.kind != media.TRACK_AUDIO && st.kind != media.TRACK_SUBTITLE { << false }
+    if st.samples.len == 0 { << false }
+    if plan.maps.len == 0 { << true }
+    $has_pos := false
+    for k in 0:plan.maps.len {
+        mp := strings.trim_space(&plan.maps[k])
+        if mp.len == 0 { -> }
+        if (mp[0] & 255) != 45 { has_pos = true }
+    }
+    $matched := !has_pos
+    for k in 0:plan.maps.len {
+        $mp := strings.trim_space(&plan.maps[k])
+        if mp.len == 0 { -> }
+        $is_neg := false
+        if (mp[0] & 255) == 45 {
+            is_neg = true
+            mp = mp[1:mp.len]
+        }
+        $want := false
+        if mp == "0" || mp == "0:*" {
+            want = true
+        } else if mp == "0:v" || mp == "v" {
+            want = (st.kind == media.TRACK_VIDEO)
+        } else if mp == "0:a" || mp == "a" {
+            want = (st.kind == media.TRACK_AUDIO)
+        } else if mp == "0:s" || mp == "s" {
+            want = (st.kind == media.TRACK_SUBTITLE)
+        } else if strings.has_prefix(&mp, "0:") {
+            rest := mp[2:mp.len]
+            ridx := parse_idx_hm(rest + "")
+            if ridx == st_idx || (rest == "v:0" && st.kind == media.TRACK_VIDEO) || (rest == "a:0" && st.kind == media.TRACK_AUDIO) {
+                want = true
+            }
+        }
+        if want {
+            if is_neg { << false }
+            matched = true
+        }
+    }
+    << matched
+}
+
+fn filter_samples_by_trim(st $&media.StreamInfo, plan &FfPlan) {
+    $start_ms := 0.0
+    $dur_ms := 0.0
+    if plan.inputs.len > 0 {
+        start_ms = f64(plan.inputs[0].ss_ms)
+        dur_ms = f64(plan.inputs[0].t_ms)
+    }
+    if start_ms <= 0.0 && plan.spec.trim_start_ms > 0 {
+        start_ms = f64(plan.spec.trim_start_ms)
+    }
+    if dur_ms <= 0.0 && plan.spec.trim_duration_ms > 0 {
+        dur_ms = f64(plan.spec.trim_duration_ms)
+    }
+    if start_ms <= 0.0 && dur_ms <= 0.0 { << }
+    $tb_num := st.timebase.num
+    $tb_den := st.timebase.den
+    if tb_num <= 0 { tb_num = 1 }
+    if tb_den <= 0 { tb_den = 1000 }
+    $has_end := dur_ms > 0.0
+    $end_ms := start_ms + dur_ms
+    $kept := []media.SampleEntry{}
+    $start_ticks := int((start_ms * f64(tb_den)) / (1000.0 * f64(tb_num)) + 0.5)
+    for i in 0:st.samples.len {
+        ent := st.samples[i]
+        t_ms := (f64(ent.dts) * f64(tb_num) * 1000.0) / f64(tb_den)
+        if start_ms > 0.0 && t_ms + 0.5 < start_ms { -> }
+        if has_end && t_ms >= end_ms - 0.5 { -> }
+        kept.push(media.SampleEntry{
+            offset: ent.offset,
+            size: ent.size,
+            pts: ent.pts - start_ticks,
+            dts: ent.dts - start_ticks,
+            duration: ent.duration,
+            is_key: ent.is_key
+        })
+    }
+    st.samples = kept
+}
+
+fn write_hash_output(out_path &string, text &string) int {
+    if *out_path == "" || *out_path == "-" || *out_path == "pipe:" || *out_path == "pipe:1" {
+        if text.len > 0 && (text[text.len - 1] & 255) == 10 {
+            println(text[0:(text.len - 1)])
+        } else {
+            println(*text)
+        }
+        << 0
+    }
+    os.write(*out_path + "", *text + "") >>> (err) {
+        >> errors.new("xum --ffmpeg: failed writing hash output to '" + *out_path + "': " + err.msg())
+    }
+    << 0
+}
+
+pub fn execute_hash_muxer(plan &FfPlan) int {
+    if plan.inputs.len == 0 || plan.inputs[0].path.len == 0 {
+        >> errors.new("xum --ffmpeg: -f " + plan.hash_fmt + " requires an input file")
+    }
+    inp := &plan.inputs[0]
+    $fmt := strings.to_lower(&strings.trim_space(&plan.hash_fmt))
+    $algo := normalize_hash_algo(&plan.hash_algo, &fmt)
+    if fmt == "md5" || fmt == "framemd5" {
+        algo = "md5"
+    }
+    if algo != "md5" && algo != "sha1" && algo != "sha256" && algo != "sha384" && algo != "sha512" && algo != "crc32" && algo != "adler32" {
+        >> errors.new("xum --ffmpeg: unsupported -hash algorithm '" + algo + "' (supported: md5, sha1, sha256, sha384, sha512, crc32, adler32)")
+    }
+
+    $m := mmap.open(inp.path + "") >>>
+    advise_seq_hm(&m)
+    info := detect.probe_mapping(&m, inp.path + "") >>> (err) {
+        close_m_hm($&m)
+        >> errors.new("xum --ffmpeg: " + err.msg())
+    }
+    fsize := info.file_size
+    $streams := []media.StreamInfo{}
+    for i in 0:info.streams.len {
+        if hm_stream_selected(&info.streams[i], i, plan) {
+            $st := media.clone_stream(&info.streams[i])
+            if inp.itsscale > 0.0001 && (inp.itsscale < 0.999999 || inp.itsscale > 1.000001) {
+                detect.scale_stream_timestamps($&st, inp.itsscale)
+            }
+            filter_samples_by_trim($&st, plan)
+            streams.push(st)
+        }
+    }
+
+    label := hash_label_upper(&algo)
+    $sb := ""
+
+    if fmt == "streamhash" {
+        for si in 0:streams.len {
+            st := &streams[si]
+            $hex_str := ""
+            if algo == "sha256" {
+                $ps := hw.open_portable_sha256()
+                if ps.active {
+                    unsafe {
+                        base := m.raw_ptr()
+                        $j := 0
+                        while j < st.samples.len {
+                            ent := st.samples[j]
+                            j += 1
+                            if ent.size <= 0 || ent.offset < 0 || ent.offset + ent.size > fsize { -> }
+                            $run_off := ent.offset
+                            $run_len := ent.size
+                            while j < st.samples.len {
+                                nx := st.samples[j]
+                                if nx.size > 0 && nx.offset == run_off + run_len && nx.offset + nx.size <= fsize {
+                                    run_len += nx.size
+                                    j += 1
+                                } else {
+                                    <-
+                                }
+                            }
+                            ps.update_ptr(base, run_off, run_len)
+                        }
+                    }
+                    hex_str = ps.finish_hex()
+                }
+            }
+            if hex_str.len == 0 {
+                $acc := new_hash_acc(&algo)
+                for j in 0:st.samples.len {
+                    ent := st.samples[j]
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                        pkt := m.string_at(ent.offset, ent.size) >>> (err) {
+                            close_m_hm($&m)
+                            >> err
+                        }
+                        acc.update_str(&pkt)
+                    }
+                }
+                hex_str = acc.finish_hex()
+            }
+            sb = sb + strconv.itoa(si) + "," + hm_stream_char(st.kind) + "," + label + "=" + hex_str + "\n"
+        }
+        close_m_hm($&m)
+        _ := write_hash_output(&plan.output_path, &sb) >>>
+        << 0
+    }
+
+    if fmt == "md5" || fmt == "hash" {
+        // Interleave packets across streams in ascending DTS order (matching FFmpeg muxer order)
+        $cursors := []int{}
+        for _i in 0:streams.len { cursors.push(0) }
+        $use_port := false
+        $ps := hw.open_portable_sha256()
+        if algo == "sha256" && ps.active { use_port = true }
+        $acc := new_hash_acc(&algo)
+
+        while true {
+            $best_s := -1
+            $best_ms := 0.0
+            for si in 0:streams.len {
+                c := cursors[si]
+                if c >= streams[si].samples.len { -> }
+                $tn := streams[si].timebase.num
+                $td := streams[si].timebase.den
+                if tn <= 0 { tn = 1 }
+                if td <= 0 { td = 1000 }
+                t_ms := (f64(streams[si].samples[c].dts) * f64(tn) * 1000.0) / f64(td)
+                if best_s < 0 || t_ms < best_ms {
+                    best_s = si
+                    best_ms = t_ms
+                }
+            }
+            if best_s < 0 { <- }
+            c := cursors[best_s]
+            cursors[best_s] = c + 1
+            ent := streams[best_s].samples[c]
+            if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                if use_port {
+                    unsafe {
+                        ps.update_ptr(m.raw_ptr(), ent.offset, ent.size)
+                    }
+                } else {
+                    pkt := m.string_at(ent.offset, ent.size) >>> (err) {
+                        close_m_hm($&m)
+                        >> err
+                    }
+                    acc.update_str(&pkt)
+                }
+            }
+        }
+        $hex_str := ""
+        if use_port { hex_str = ps.finish_hex() } else { hex_str = acc.finish_hex() }
+        sb = label + "=" + hex_str + "\n"
+        close_m_hm($&m)
+        _ := write_hash_output(&plan.output_path, &sb) >>>
+        << 0
+    }
+
+    if fmt == "framemd5" || fmt == "framehash" {
+        sb = "#format: frame checksums\n#version: 2\n#hash: " + label + "\n"
+        for si in 0:streams.len {
+            st := &streams[si]
+            if st.extradata.len > 0 {
+                ex_hex := hash_bytes_once(&algo, &st.extradata)
+                sb = sb + "#extradata " + strconv.itoa(si) + ", " + pad_left_int(st.extradata.len, 31) + ", " + ex_hex + "\n"
+            }
+        }
+        for si in 0:streams.len {
+            st := &streams[si]
+            $tn := st.timebase.num
+            $td := st.timebase.den
+            if tn <= 0 { tn = 1 }
+            if td <= 0 { td = 1000 }
+            sb = sb + "#tb " + strconv.itoa(si) + ": " + strconv.itoa(tn) + "/" + strconv.itoa(td) + "\n"
+            sb = sb + "#media_type " + strconv.itoa(si) + ": " + media.track_kind_name(st.kind) + "\n"
+            sb = sb + "#codec_id " + strconv.itoa(si) + ": " + media.codec_name(st.codec) + "\n"
+            if st.kind == media.TRACK_VIDEO {
+                sb = sb + "#dimensions " + strconv.itoa(si) + ": " + strconv.itoa(st.width) + "x" + strconv.itoa(st.height) + "\n"
+                sb = sb + "#sar " + strconv.itoa(si) + ": 1/1\n"
+            } else if st.kind == media.TRACK_AUDIO {
+                sb = sb + "#sample_rate " + strconv.itoa(si) + ": " + strconv.itoa(st.sample_rate) + "\n"
+            }
+        }
+        sb = sb + "#stream#, dts,        pts, duration,     size, hash\n"
+
+        $cursors := []int{}
+        for _i in 0:streams.len { cursors.push(0) }
+        while true {
+            $best_s := -1
+            $best_ms := 0.0
+            for si in 0:streams.len {
+                c := cursors[si]
+                if c >= streams[si].samples.len { -> }
+                $tn := streams[si].timebase.num
+                $td := streams[si].timebase.den
+                if tn <= 0 { tn = 1 }
+                if td <= 0 { td = 1000 }
+                t_ms := (f64(streams[si].samples[c].dts) * f64(tn) * 1000.0) / f64(td)
+                if best_s < 0 || t_ms < best_ms {
+                    best_s = si
+                    best_ms = t_ms
+                }
+            }
+            if best_s < 0 { <- }
+            c := cursors[best_s]
+            cursors[best_s] = c + 1
+            ent := streams[best_s].samples[c]
+            $hex_str := ""
+            if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                pkt := m.string_at(ent.offset, ent.size) >>> (err) {
+                    close_m_hm($&m)
+                    >> err
+                }
+                $acc := new_hash_acc(&algo)
+                acc.update_str(&pkt)
+                hex_str = acc.finish_hex()
+            } else {
+                $acc := new_hash_acc(&algo)
+                hex_str = acc.finish_hex()
+            }
+            sb = sb + strconv.itoa(best_s) + ", " + pad_left_int(ent.dts, 10) + ", " + pad_left_int(ent.pts, 10) + ", " + pad_left_int(ent.duration, 8) + ", " + pad_left_int(ent.size, 8) + ", " + hex_str + "\n"
+        }
+        close_m_hm($&m)
+        _ := write_hash_output(&plan.output_path, &sb) >>>
+        << 0
+    }
+
+    close_m_hm($&m)
+    >> errors.new("xum --ffmpeg: unknown hash format '" + fmt + "'")
+}

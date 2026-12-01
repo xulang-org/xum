@@ -510,7 +510,9 @@ fn test_m7_multi_backend_codegen() {
         denoise: 0.6,
         grain: 0.25,
         wb_temp: 0.2,
-        wb_tint: -0.1
+        wb_tint: -0.1,
+        do_ff_eq: false,
+        hue_deg: 0.0
     }
     msl := codegen.emit_msl(&fcfg)
     glsl := codegen.emit_vulkan_glsl(&fcfg)
@@ -1988,7 +1990,9 @@ fn test_m46_v50_gpu_compute_and_u11() {
         denoise: 0.0,
         grain: 0.0,
         wb_temp: 0.0,
-        wb_tint: 0.0
+        wb_tint: 0.0,
+        do_ff_eq: false,
+        hue_deg: 0.0
     }
     hlsl := codegen.emit_d3d12_hlsl(&fcfg)
     sdl_msl := codegen.emit_sdl_gpu_msl(&fcfg)
@@ -2185,11 +2189,299 @@ fn test_compat_ffmpeg_and_flag() {
     p_atr := ff_parse(["-i", "in.mp4", "-vn", "-af", "atrim=start=0.2:end=1.0", "out.wav"])
     assert(p_atr.spec.trim_start_ms == 200 && p_atr.spec.trim_duration_ms == 800)
     p_vfx2 := ff_parse(["-i", "in.mp4", "-vf", "yadif,colorbalance=rs=0.1", "out.mp4"])
-    assert(p_vfx2.mode == "run" && p_vfx2.spec.denoise >= 0.07 && p_vfx2.spec.wb_temp > 0.04)
+    assert(p_vfx2.mode == "dyn_expr" && p_vfx2.do_deinterlace && p_vfx2.spec.wb_temp > 0.04)
     p_fade := ff_parse(["-i", "in.mp4", "-vf", "yadif,colorbalance=rs=0.1,fade=t=in:d=0.3", "out.mp4"])
-    assert(p_fade.mode == "animate" && p_fade.fade_in_sec > 0.29 && p_fade.fade_in_sec < 0.31)
+    assert(p_fade.mode == "dyn_expr" && p_fade.do_deinterlace && p_fade.fade_in_sec > 0.29 && p_fade.fade_in_sec < 0.31)
     p_cap := ff_parse(["-f", "avfoundation", "-list_devices", "true", "-i", ""])
     assert(p_cap.is_capture && p_cap.capture_fmt == "avfoundation" && p_cap.list_devices)
+
+    // FFmpeg compatibility gap closures: hash muxers, -itsscale, -sws_flags, -tag:v, scripts, LUT/yadif/select/audio DSP
+    p_sh := ff_parse(["-i", "in.mp4", "-c", "copy", "-f", "streamhash", "-"])
+    assert(p_sh.mode == "hash_out" && p_sh.is_hash_out && p_sh.hash_fmt == "streamhash" && p_sh.output_path == "-")
+    p_fm := ff_parse(["-i", "in.mp4", "-f", "framemd5", "-hash", "md5", "out.txt"])
+    assert(p_fm.mode == "hash_out" && p_fm.hash_fmt == "framemd5" && p_fm.hash_algo == "md5")
+    p_its := ff_parse(["-itsscale", "0.5", "-i", "in.mp4", "-c", "copy", "-tag:v", "hvc1", "-sws_flags", "lanczos", "out.mp4"])
+    assert(p_its.mode == "remux" && p_its.inputs[0].itsscale > 0.49 && p_its.inputs[0].itsscale < 0.51 && p_its.video_tag == "hvc1")
+    p_yad_b := ff_parse(["-i", "in.mp4", "-vf", "bwdif=parity=bff,framestep=2", "out.mp4"])
+    assert(p_yad_b.mode == "dyn_expr" && p_yad_b.do_deinterlace && p_yad_b.deint_parity == 1 && p_yad_b.frame_step == 2)
+    p_lut := ff_parse(["-i", "in.mp4", "-vf", "lutrgb=r=negval:g=negval:b=negval", "out.mp4"])
+    assert(p_lut.mode == "dyn_expr" && !p_lut.lut_is_yuv && p_lut.lut_expr_r == "negval" && compat.eval_ff_lut_expr(&"negval", 200.0, 0.0, 255.0) == 55.0)
+    p_lyuv := ff_parse(["-i", "in.mp4", "-vf", "lutyuv=y=negval:u=128:v=128,select='not(mod(n\\,2))'", "out.mp4"])
+    assert(p_lyuv.mode == "dyn_expr" && p_lyuv.lut_is_yuv && p_lyuv.lut_expr_g == "128" && p_lyuv.select_expr.len > 0)
+    p_setp := ff_parse(["-i", "in.mp4", "-vf", "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709", "out.mp4"])
+    assert(p_setp.color_primaries == 1 && p_setp.color_trc == 1 && p_setp.color_matrix == 1)
+    p_adsp2 := ff_parse(["-i", "in.wav", "-af", "alimiter=limit=-6dB,aecho=0.8:0.88:60:0.4,agate=threshold=-20dB:ratio=4,aresample=24000", "out.wav"])
+    assert(p_adsp2.mode == "audio_dsp" && p_adsp2.has_alimiter && p_adsp2.alimiter_limit_db < -5.9 && p_adsp2.aecho_spec == "0.8:0.88:60:0.4" && p_adsp2.has_agate && p_adsp2.agate_thresh_db < -19.9 && p_adsp2.ar == 24000)
+    p_aset := ff_parse(["-i", "in.wav", "-af", "asetrate=44100*1.25", "out.wav"])
+    assert(p_aset.mode == "pitch" && p_aset.asetrate_hz > 55124.0 && p_aset.asetrate_hz < 55126.0)
+    p_webp := ff_parse(["-i", "in.mp4", "-c:v", "libwebp", "out.bin"])
+    assert(p_webp.is_webp && p_webp.mode == "webp")
+    p_apng := ff_parse(["-i", "in.mp4", "-c:v", "apng", "out.bin"])
+    assert(p_apng.is_apng && p_apng.mode == "apng")
+    sc_tmp := platform.join_path(platform.temp_dir(), "xum_test_fcs_" + strconv.itoa(os.getpid()) + ".txt")
+    assert(helper_write_text_ok(sc_tmp + "", "scale=160:120,hflip"))
+    p_fcs := ff_parse(["-i", "in.mp4", "-filter_complex_script", sc_tmp + "", "out.mp4"])
+    p_slash := ff_parse(["-i", "in.mp4", "-/filter_complex", sc_tmp + "", "out.mp4"])
+    helper_rm_quiet(sc_tmp + "")
+    assert(p_fcs.spec.dst_width == 160 && p_fcs.spec.dst_height == 120 && p_fcs.spec.flip_h)
+    assert(p_slash.spec.dst_width == 160 && p_slash.spec.dst_height == 120 && p_slash.spec.flip_h)
+
+    // Wave 2 FFmpeg parity: volumedetect, astats, areverse, raw PCM, y4m, ccm, hue, pad expr/color, transpose=0/3
+    p_vd := ff_parse(["-i", "in.wav", "-af", "volumedetect", "-f", "null", "-"])
+    assert(p_vd.is_volumedetect && p_vd.mode == "volumedetect")
+    p_as := ff_parse(["-i", "in.wav", "-af", "astats", "-f", "null", "-"])
+    assert(p_as.is_astats && p_as.mode == "astats")
+    p_rev := ff_parse(["-i", "in.wav", "-af", "areverse", "out.wav"])
+    assert(p_rev.is_reverse && p_rev.mode == "reverse")
+    p_pcm := ff_parse(["-i", "in.wav", "-f", "s16le", "-ac", "1", "-ar", "16000", "out.pcm"])
+    assert(p_pcm.mode == "audio_dsp" && p_pcm.output_format == "s16le" && p_pcm.ac == 1 && p_pcm.ar == 16000)
+    p_f32 := ff_parse(["-i", "in.wav", "-f", "f32le", "out.f32"])
+    assert(p_f32.mode == "audio_dsp" && p_f32.output_format == "f32le")
+    p_y4m := ff_parse(["-i", "in.mp4", "-f", "yuv4mpegpipe", "out.y4m"])
+    assert(p_y4m.is_y4m_out && p_y4m.mode == "y4m_out")
+    p_ccm := ff_parse(["-i", "in.mp4", "-vf", "colorchannelmixer=rr=0:rb=1:br=1:bb=0", "out.mp4"])
+    assert(p_ccm.mode == "dyn_expr" && strings.has_prefix(&p_ccm.ccm_spec, "0,0,1,0,0,1,0,0,1,0,0,0"))
+    p_hue := ff_parse(["-i", "in.mp4", "-vf", "hue=h=90:s=1.2:b=1", "out.mp4"])
+    assert(p_hue.mode == "run" && p_hue.spec.ff_eq_mode && p_hue.spec.hue_deg > 89.9 && p_hue.spec.saturation > 1.19 && p_hue.spec.exposure > 0.19)
+    p_pad := ff_parse(["-i", "in.mp4", "-vf", "pad=iw+40:ih+40:20:20:color=red", "out.mp4"])
+    assert(p_pad.mode == "dyn_expr" && p_pad.has_pad_expr && p_pad.pad_expr_w == "iw+40" && p_pad.pad_color == "red")
+    p_t0 := ff_parse(["-i", "in.mp4", "-vf", "transpose=0", "out.mp4"])
+    assert(p_t0.spec.flip_v && p_t0.spec.rotate_deg == 90)
+    p_t3 := ff_parse(["-i", "in.mp4", "-vf", "transpose=3", "out.mp4"])
+    assert(p_t3.spec.flip_h && p_t3.spec.rotate_deg == 90)
+
+    // Wave 3: raw PCM input, Y4M input, showinfo/ashowinfo, blackdetect/freezedetect, drawbox/drawgrid, fade/afade st=, pan/tremolo/dcshift
+    pcm_s := [f32(0.0), f32(0.5), f32(-0.5), f32(0.25)]
+    assert(helper_pcm_roundtrip_ok("s16le", &pcm_s))
+    assert(helper_pcm_roundtrip_ok("s16be", &pcm_s))
+    assert(helper_pcm_roundtrip_ok("s24le", &pcm_s))
+    assert(helper_pcm_roundtrip_ok("s32le", &pcm_s))
+    assert(helper_pcm_roundtrip_ok("u8", &pcm_s))
+    assert(helper_pcm_roundtrip_ok("f32le", &pcm_s))
+
+    p_rpcm := ff_parse(["-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "in.pcm", "out.wav"])
+    assert(p_rpcm.is_raw_pcm_in && p_rpcm.inputs[0].ar == 44100 && p_rpcm.inputs[0].ac == 2 && p_rpcm.mode == "audio_dsp")
+    p_y4m_in1 := ff_parse(["-i", "in.y4m", "out.mp4"])
+    assert(p_y4m_in1.is_y4m_in && p_y4m_in1.mode == "y4m_in")
+    p_y4m_in2 := ff_parse(["-f", "yuv4mpegpipe", "-i", "in.y4m", "out.mp4"])
+    assert(p_y4m_in2.is_y4m_in && p_y4m_in2.mode == "y4m_in")
+    p_si := ff_parse(["-i", "in.mp4", "-vf", "showinfo", "-f", "null", "-"])
+    assert(p_si.mode == "showinfo" && p_si.is_showinfo)
+    p_asi := ff_parse(["-i", "in.wav", "-af", "ashowinfo", "-f", "null", "-"])
+    assert(p_asi.mode == "ashowinfo" && p_asi.is_ashowinfo)
+    p_bf := ff_parse(["-i", "in.mp4", "-vf", "blackdetect=d=0.3:pix_th=0.15,freezedetect=n=-50dB:d=0.4", "-f", "null", "-"])
+    assert(p_bf.mode == "anomalies" && p_bf.want_blackdetect && p_bf.want_freezedetect && p_bf.black_min_sec > 0.29 && p_bf.black_pix_th > 0.14 && p_bf.freeze_min_sec > 0.39 && p_bf.freeze_noise > 0.0)
+    p_dbx := ff_parse(["-i", "in.mp4", "-vf", "drawbox=x=10:y=20:w=50:h=30:color=red@0.5:t=fill", "out.mp4"])
+    assert(p_dbx.mode == "dyn_expr" && p_dbx.drawbox_specs.len == 1 && strings.contains(&p_dbx.drawbox_specs[0], "red|0.5|fill"))
+    p_dgr := ff_parse(["-i", "in.mp4", "-vf", "drawgrid=w=40:h=40:t=2:c=white@0.5", "out.mp4"])
+    assert(p_dgr.mode == "dyn_expr" && p_dgr.drawbox_specs.len == 1 && strings.has_prefix(&p_dgr.drawbox_specs[0], "grid|"))
+    p_fd := ff_parse(["-i", "in.mp4", "-vf", "fade=t=out:st=0.5:d=0.4", "out.mp4"])
+    assert(p_fd.mode == "dyn_expr" && !p_fd.is_animate && p_fd.fade_out_sec > 0.39 && p_fd.fade_out_start > 0.49 && p_fd.has_fade_out_start)
+    p_afd := ff_parse(["-i", "in.wav", "-af", "afade=t=in:st=0.1:d=0.2,afade=t=out:st=0.5:d=0.3", "out.wav"])
+    assert(p_afd.afade_in_start > 0.09 && p_afd.afade_in_sec > 0.19 && p_afd.afade_out_start > 0.49 && p_afd.has_afade_out_start)
+    p_ptd := ff_parse(["-i", "in.wav", "-af", "pan=stereo|c0=c1|c1=c0,tremolo=f=5:d=0.5,dcshift=0.1", "out.wav"])
+    assert(p_ptd.pan_spec == "stereo|c0=c1|c1=c0" && p_ptd.has_tremolo && p_ptd.tremolo_freq > 4.9 && p_ptd.has_dcshift && p_ptd.dcshift_val > 0.09)
+
+    // Wave 4: loglevel, aframes, colorlevels/curves/colorbalance/swapuv/extractplanes/loop, acompressor/bandreject/allpass/channelmap/aloop/extrastereo/stereotools
+    assert(ff_parse(["-loglevel", "error", "-i", "in.mp4", "out.mp4"]).log_level == 16)
+    assert(ff_parse(["-v", "quiet", "-i", "in.mp4", "out.mp4"]).log_level == -8)
+    assert(ff_parse(["-v", "repeat+warning", "-i", "in.mp4", "out.mp4"]).log_level == 24)
+    p_afr := ff_parse(["-i", "in.wav", "-aframes", "5", "out.wav"])
+    assert(p_afr.aframes == 5 && p_afr.mode == "audio_dsp")
+    p_clv := ff_parse(["-i", "in.mp4", "-vf", "colorlevels=rimin=0.1:rimax=0.9:gomin=0.2:gomax=0.8", "out.mp4"])
+    assert(p_clv.mode == "dyn_expr" && strings.has_prefix(&p_clv.colorlevels_spec, "0.1,"))
+    p_crv := ff_parse(["-i", "in.mp4", "-vf", "curves=all='0/0 0.5/0.8 1/1'", "out.mp4"])
+    assert(p_crv.mode == "dyn_expr" && p_crv.curves_all == "0/0 0.5/0.8 1/1")
+    p_cbl := ff_parse(["-i", "in.mp4", "-vf", "colorbalance=rs=0.5:gm=-0.3:bh=0.4", "out.mp4"])
+    assert(p_cbl.mode == "dyn_expr" && strings.contains(&p_cbl.colorbalance_spec, "-0.3"))
+    assert(ff_parse(["-i", "in.mp4", "-vf", "swapuv", "out.mp4"]).do_swapuv)
+    assert(ff_parse(["-i", "in.mp4", "-vf", "extractplanes=y", "out.mp4"]).extract_plane == "y")
+    p_vlp := ff_parse(["-i", "in.mp4", "-vf", "loop=loop=2:size=5:start=0", "out.mp4"])
+    assert(p_vlp.mode == "dyn_expr" && p_vlp.vloop_count == 2 && p_vlp.vloop_size == 5)
+    p_cmp := ff_parse(["-i", "in.wav", "-af", "acompressor=threshold=-20dB:ratio=4:attack=10:release=100:makeup=2,bandreject=f=1000:w=200:t=h,allpass=f=500:w=1:t=q", "out.wav"])
+    assert(p_cmp.has_acompressor && p_cmp.acomp_thresh_db < -19.9 && p_cmp.acomp_ratio > 3.9 && p_cmp.acomp_attack_ms > 9.9 && p_cmp.acomp_release_ms > 99.9 && p_cmp.acomp_makeup > 1.9 && p_cmp.eq_bands.len == 2 && p_cmp.eq_bands[0].kind == 4 && p_cmp.eq_bands[1].kind == 5)
+    p_chm := ff_parse(["-i", "in.wav", "-af", "channelmap=1-0|0-1:channel_layout=stereo", "out.wav"])
+    assert(p_chm.pan_spec == "stereo|c0=c1|c1=c0")
+    p_aes := ff_parse(["-i", "in.wav", "-af", "aloop=loop=2:size=22050:start=0,extrastereo=m=2.0,stereotools=mutel=1:mode=lr>lr", "out.wav"])
+    assert(p_aes.aloop_count == 2 && p_aes.aloop_size == 22050 && p_aes.has_extrastereo && p_aes.extrastereo_m > 1.99 && strings.has_prefix(&p_aes.stereotools_spec, "lr>lr|1|0|"))
+
+    // Wave 5: styled drawtext, eq per-channel gamma, loudnorm full params/JSON, setpts/asetpts, apad sample len, -video_size/-pixel_format/-sn/-dn, introspection, ffmetadata, aac_adtstoasc
+    p_dtx := ff_parse(["-i", "in.mp4", "-vf", "drawtext=text='HELLO':x=(w-text_w)/2:y=20:fontsize=24:fontcolor=yellow@0.8:box=1:boxcolor=black@0.5:boxborderw=6", "out.mp4"])
+    assert(p_dtx.mode == "dyn_expr" && p_dtx.drawtext_items.len == 1 && p_dtx.drawtext_items[0].text == "HELLO" && p_dtx.drawtext_items[0].fontsize == 24 && p_dtx.drawtext_items[0].has_box && p_dtx.drawtext_items[0].boxborderw == 6)
+    p_eqg := ff_parse(["-i", "in.mp4", "-vf", "eq=gamma_r=1.5:gamma_g=0.8:gamma_b=1.2:gamma_weight=0.7", "out.mp4"])
+    assert(p_eqg.mode == "dyn_expr" && p_eqg.spec.ff_eq_mode && p_eqg.eq_gamma_r > 1.49 && p_eqg.eq_gamma_g < 0.81 && p_eqg.eq_gamma_b > 1.19 && p_eqg.eq_gamma_weight > 0.69)
+    p_ln1 := ff_parse(["-i", "in.wav", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json", "-f", "null", "-"])
+    assert(p_ln1.mode == "loudnorm_measure" && p_ln1.has_loudnorm && p_ln1.spec.loudnorm_lufs < -15.9 && p_ln1.loudnorm_tp < -1.49 && p_ln1.loudnorm_print_fmt == "json")
+    p_ln2 := ff_parse(["-i", "in.wav", "-af", "loudnorm=I=-16:TP=-1.5:LRA=11:measured_I=-20.5:measured_LRA=4.0:measured_tp=-2.1:measured_thresh=-30.5:offset=0.2:linear=true", "out.wav"])
+    assert(p_ln2.mode == "audio_dsp" && p_ln2.loudnorm_has_measured && p_ln2.loudnorm_linear && p_ln2.loudnorm_offset > 0.19)
+    assert(ff_parse(["-i", "in.mp4", "-vf", "setpts=PTS-STARTPTS", "out.mp4"]).speed_rate == 0.0)
+    assert(ff_parse(["-i", "in.mp4", "-vf", "setpts=0.5*(PTS-STARTPTS)", "out.mp4"]).mode == "speed")
+    assert(ff_parse(["-i", "in.wav", "-af", "asetpts=PTS/2", "out.wav"]).mode == "speed")
+    assert(ff_parse(["-i", "in.wav", "-af", "apad=pad_len=4410", "out.wav"]).apad_pad_samples == 4410)
+    p_vsz := ff_parse(["-f", "rawvideo", "-video_size", "320x240", "-pixel_format", "rgb24", "-i", "in.raw", "-sn", "-dn", "out.mp4"])
+    assert(p_vsz.inputs[0].width == 320 && p_vsz.inputs[0].height == 240 && p_vsz.inputs[0].pix_fmt == "rgb24" && p_vsz.no_sub && p_vsz.no_data)
+    assert(ff_parse(["-version"]).query_mode == "version")
+    assert(ff_parse(["-filters"]).query_mode == "filters")
+    assert(ff_parse(["-i", "in.mp4", "-f", "ffmetadata", "meta.txt"]).mode == "ffmetadata_out")
+    p_mm1 := ff_parse(["-i", "in.mp4", "-f", "ffmetadata", "-i", "meta.txt", "-map_metadata", "1", "-c", "copy", "out.mp4"])
+    assert(p_mm1.mode == "remux" && p_mm1.map_metadata_idx == 1 && p_mm1.inputs[1].fmt == "ffmetadata")
+    p_adts := ff_parse(["-i", "in.aac", "-c", "copy", "-bsf:a", "aac_adtstoasc", "out.m4a"])
+    assert(p_adts.mode == "remux" && p_adts.bsf_a == "aac_adtstoasc")
+
+    // ffmetadata format + parse round-trip
+    $ci_meta := media.empty_container("in.mp4", "mp4", 1024)
+    ci_meta.duration_ms = 5000
+    ci_meta.tags.push(media.TagEntry{key: "title", value: "Test=Title;1"})
+    ci_meta.chapters.push(media.ChapterEntry{start_ms: 0, title: "Intro"})
+    ci_meta.chapters.push(media.ChapterEntry{start_ms: 2500, title: "Body"})
+    meta_txt := compat.format_ffmetadata(&ci_meta)
+    assert(strings.has_prefix(&meta_txt, ";FFMETADATA1") && strings.contains(&meta_txt, "title=Test\\=Title\\;1") && strings.contains(&meta_txt, "[CHAPTER]"))
+    assert(helper_ffmeta_roundtrip_ok(&meta_txt))
+
+    // Wave 6 filter & flag compat parsing checks
+    p_bb := ff_parse(["-i", "in.mp4", "-vf", "boxblur=2:2", "out.mp4"])
+    assert(p_bb.mode == "dyn_expr" && p_bb.boxblur_spec == "2:2")
+    p_ush_pos := ff_parse(["-i", "in.mp4", "-vf", "unsharp=7:7:1.5", "out.mp4"])
+    assert(p_ush_pos.mode == "dyn_expr" && strings.has_prefix(&p_ush_pos.unsharp_spec, "7:7:"))
+    p_ush_neg := ff_parse(["-i", "in.mp4", "-vf", "unsharp=5:5:-1.0", "out.mp4"])
+    assert(p_ush_neg.mode == "dyn_expr" && strings.has_prefix(&p_ush_neg.unsharp_spec, "5:5:-1"))
+    p_hq := ff_parse(["-i", "in.mp4", "-vf", "hqdn3d=4:3:6:4.5", "out.mp4"])
+    assert(p_hq.mode == "dyn_expr" && p_hq.hqdn3d_spec.len > 0)
+    p_noi := ff_parse(["-i", "in.mp4", "-vf", "noise=alls=15:allf=t", "out.mp4"])
+    assert(p_noi.mode == "dyn_expr" && p_noi.noise_spec == "15|t")
+    p_rot_w := ff_parse(["-i", "in.mp4", "-vf", "rotate=pi/4:ow=rotw(pi/4):oh=roth(pi/4):c=blue", "out.mp4"])
+    assert(p_rot_w.mode == "dyn_expr" && p_rot_w.rotate_ow_expr == "rotw(pi/4)" && p_rot_w.rotate_oh_expr == "roth(pi/4)" && p_rot_w.rotate_fillcolor == "blue")
+    p_sar := ff_parse(["-i", "in.mp4", "-vf", "setsar=4/3,setdar=16/9", "out.mp4"])
+    assert(p_sar.sar_num == 4 && p_sar.sar_den == 3 && p_sar.dar_num == 16 && p_sar.dar_den == 9)
+    p_th := ff_parse(["-i", "in.mp4", "-vf", "thumbnail=10", "-vframes", "1", "out.png"])
+    assert(p_th.thumbnail_n == 10 && p_th.has_dyn_expr)
+    p_s2r := ff_parse(["-i", "v.mp4", "-i", "logo.png", "-filter_complex", "[1:v][0:v]scale2ref=iw/2:-1[lg][m];[m][lg]overlay=10:10", "out.mp4"])
+    assert(p_s2r.has_scale2ref && p_s2r.scale2ref_w == "iw/2" && p_s2r.scale2ref_h == "-1")
+    p_am3 := ff_parse(["-i", "a.wav", "-i", "b.wav", "-i", "c.wav", "-filter_complex", "amix=inputs=3:duration=shortest:weights=1 2 1:normalize=0", "out.wav"])
+    assert(p_am3.mode == "mix" && p_am3.amix_inputs == 3 && p_am3.amix_duration == "shortest" && !p_am3.amix_normalize && p_am3.amix_weights == "1 2 1")
+    p_amg := ff_parse(["-i", "l.wav", "-i", "r.wav", "-filter_complex", "amerge=inputs=2", "out.wav"])
+    assert(p_amg.mode == "mix" && p_amg.amix_is_amerge)
+    p_pal := ff_parse(["-i", "in.mp4", "-vf", "palettegen=max_colors=32,paletteuse=dither=none", "out.gif"])
+    assert(p_pal.mode == "gif" && p_pal.gif_max_colors == 32 && !p_pal.gif_dither)
+    p_qs := ff_parse(["-i", "dist.mp4", "-i", "ref.mp4", "-lavfi", "psnr=stats_file=p.log", "-f", "null", "-"])
+    assert(p_qs.mode == "quality" && p_qs.quality_stats_file == "p.log")
+    p_xf := ff_parse(["-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "xfade=transition=slideleft:duration=1:offset=2", "out.mp4"])
+    assert(p_xf.mode == "compose" && p_xf.compose_mode == "wipe" && p_xf.xfade_offset > 1.9)
+    p_sub := ff_parse(["-i", "in.mp4", "-vf", "subtitles=a.srt:force_style=FontSize=24", "out.mp4"])
+    assert(p_sub.spec.subtitle_path == "a.srt" && p_sub.sub_force_style == "FontSize=24")
+    p_w6f := ff_parse([
+        "-copyts", "-start_at_zero", "-avoid_negative_ts", "make_zero", "-fflags", "+genpts",
+        "-i", "in.mp4", "-aspect", "16:9", "-tag:a", "mp4a", "-disposition:a:0", "0",
+        "-vsync", "cfr", "-reset_timestamps", "1", "-hls_playlist_type", "event", "-hls_list_size", "3",
+        "-q:a", "2", "-qmin", "2", "-qmax", "31", "-sc_threshold", "0", "-keyint_min", "24",
+        "-compression_level", "6", "-bsf:v", "h264_metadata=sample_aspect_ratio=4/3", "out.mp4"
+    ])
+    assert(p_w6f.copyts && p_w6f.start_at_zero && p_w6f.avoid_neg_ts == "make_zero" && p_w6f.fflags_val == "+genpts")
+    assert(p_w6f.dar_num == 16 && p_w6f.dar_den == 9 && p_w6f.audio_tag == "mp4a" && p_w6f.disp_audio == 0)
+    assert(p_w6f.vsync_mode == "cfr" && p_w6f.reset_timestamps == 1 && p_w6f.hls_playlist_type == "event" && p_w6f.hls_list_size == 3)
+    assert(p_w6f.sar_num == 4 && p_w6f.sar_den == 3 && p_w6f.ignored_flags.len == 0)
+
+    // Wave 7 P2 video filters & lavfi parsing checks
+    p_ck := ff_parse(["-i", "in.mp4", "-vf", "colorkey=0x00ff00:0.25:0.1", "out.webp"])
+    assert(p_ck.mode == "webp" && p_ck.is_colorkey && p_ck.key_color == "green" && p_ck.key_sim > 0.24 && p_ck.has_dyn_expr)
+    p_ae := ff_parse(["-i", "in.mp4", "-vf", "alphaextract", "out.mp4"])
+    assert(p_ae.mode == "dyn_expr" && p_ae.do_alphaextract)
+    p_amg2 := ff_parse(["-i", "bg.mp4", "-i", "mask.png", "-filter_complex", "alphamerge", "out.webp"])
+    assert(p_amg2.mode == "blend2" && p_amg2.is_alphamerge)
+    p_bl := ff_parse(["-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "blend=all_mode=difference:all_opacity=0.8", "out.mp4"])
+    assert(p_bl.mode == "blend2" && p_bl.is_blend2 && p_bl.blend_mode == "difference" && p_bl.blend_opacity > 0.79)
+    p_tbl := ff_parse(["-i", "in.mp4", "-vf", "tblend=all_mode=difference", "out.mp4"])
+    assert(p_tbl.mode == "dyn_expr" && p_tbl.tblend_mode == "difference")
+    p_dec := ff_parse(["-i", "in.mp4", "-vf", "decimate=cycle=5", "out.mp4"])
+    assert(p_dec.mode == "dyn_expr" && p_dec.decimate_cycle == 5)
+    p_mpd := ff_parse(["-i", "in.mp4", "-vf", "mpdecimate=hi=768:lo=320:frac=0.33", "out.mp4"])
+    assert(p_mpd.mode == "dyn_expr" && p_mpd.mpdecimate_hi == 768 && p_mpd.mpdecimate_lo == 320)
+    p_idt := ff_parse(["-i", "in.mp4", "-vf", "idet", "-f", "null", "-"])
+    assert(p_idt.mode == "idet" && p_idt.is_idet)
+    p_sig := ff_parse(["-i", "in.mp4", "-vf", "signalstats", "-f", "null", "-"])
+    assert(p_sig.mode == "signalstats" && p_sig.is_signalstats)
+    p_zs := ff_parse(["-i", "in.mp4", "-vf", "zscale=w=160:h=120:matrix=bt709:primaries=bt709:transfer=bt709:f=lanczos", "out.mp4"])
+    assert(p_zs.spec.dst_width == 160 && p_zs.spec.dst_height == 120 && p_zs.color_matrix == 1 && p_zs.color_primaries == 1)
+    p_gq := ff_parse(["-i", "in.mp4", "-vf", "geq=r=255-r(X,Y):g=g(X,Y):b=b(X,Y)", "out.mp4"])
+    assert(p_gq.mode == "dyn_expr" && p_gq.geq_r == "255-r(X,Y)" && !p_gq.geq_is_yuv)
+    p_lc := ff_parse(["-i", "in.mp4", "-vf", "lenscorrection=cx=0.5:cy=0.5:k1=-0.25:k2=0.05", "out.mp4"])
+    assert(p_lc.mode == "dyn_expr" && p_lc.lens_spec == "0.5|0.5|-0.25|0.05")
+    p_ps := ff_parse(["-i", "in.mp4", "-vf", "perspective=0:0:W:0:20:H:W-20:H", "out.mp4"])
+    assert(p_ps.mode == "dyn_expr" && strings.has_prefix(&p_ps.persp_spec, "0|0|W|0|20|H|W-20|H"))
+    p_tm := ff_parse(["-i", "in.mp4", "-vf", "tmix=frames=3,lagfun=decay=0.95,deflicker=size=5", "out.mp4"])
+    assert(p_tm.mode == "dyn_expr" && p_tm.tmix_frames == 3 && p_tm.lagfun_decay > 0.94 && p_tm.deflicker_size == 5)
+
+    // Wave 8 P2 audio filters, lavfi audio sources, and generalized multi-branch DAG checks
+    p_an := ff_parse(["-f", "lavfi", "-i", "anoisesrc=color=pink:duration=1:sample_rate=44100", "out.wav"])
+    assert(p_an.mode == "generate" && strings.has_prefix(&p_an.lavfi_video, "anoisesrc"))
+    p_aev_s := ff_parse(["-f", "lavfi", "-i", "aevalsrc=0.5*sin(2*PI*440*t)|0.5*sin(2*PI*880*t):s=44100:d=1", "out.wav"])
+    assert(p_aev_s.mode == "generate" && strings.has_prefix(&p_aev_s.lavfi_video, "aevalsrc"))
+    p_aev := ff_parse(["-i", "in.wav", "-af", "aeval=val(0)*0.5", "out.wav"])
+    assert(p_aev.mode == "audio_dsp" && p_aev.aeval_expr == "val(0)*0.5")
+    p_aph := ff_parse(["-i", "in.wav", "-af", "aphaser=0.5:0.8:3:0.4:0.5:t", "out.wav"])
+    assert(p_aph.mode == "audio_dsp" && p_aph.aphaser_spec.len > 0)
+    p_flg := ff_parse(["-i", "in.wav", "-af", "flanger=delay=0:depth=2", "out.wav"])
+    assert(p_flg.mode == "audio_dsp" && p_flg.flanger_spec.len > 0)
+    p_vib := ff_parse(["-i", "in.wav", "-af", "vibrato=f=6.0:d=0.5", "out.wav"])
+    assert(p_vib.mode == "audio_dsp" && p_vib.vibrato_spec == "f=6.0:d=0.5")
+    p_chr := ff_parse(["-i", "in.wav", "-af", "chorus=0.5:0.9:50|60:0.4|0.32:0.25|0.4:2|2.3", "out.wav"])
+    assert(p_chr.mode == "audio_dsp" && p_chr.chorus_spec.len > 0)
+    p_cmp := ff_parse(["-i", "in.wav", "-af", "compand=0.3:0.8:-70/-70|-30/-15|0/-3", "out.wav"])
+    assert(p_cmp.mode == "audio_dsp" && p_cmp.compand_spec.len > 0)
+    p_spn := ff_parse(["-i", "in.wav", "-af", "speechnorm=e=10:p=0.95", "out.wav"])
+    assert(p_spn.mode == "audio_dsp" && p_spn.speechnorm_spec.len > 0)
+    p_dee := ff_parse(["-i", "in.wav", "-af", "deesser=i=0.4:m=0.5:f=0.5", "out.wav"])
+    assert(p_dee.mode == "audio_dsp" && p_dee.deesser_spec.len > 0)
+    p_adc := ff_parse(["-i", "in.wav", "-af", "adeclick=t=2.0,adeclip=t=10.0,asetnsamples=n=1024:p=1", "out.wav"])
+    assert(p_adc.mode == "audio_dsp" && p_adc.adeclick_spec.len > 0 && p_adc.adeclip_spec.len > 0 && p_adc.asetnsamples_n == 1024 && p_adc.asetnsamples_pad)
+
+    dag_cs := "[0:a]channelsplit=channel_layout=stereo[L][R];[L]volume=0.5[L2];[L2][R]join=inputs=2:channel_layout=stereo[out]"
+    assert(compat.needs_general_fc_dag(&[dag_cs + ""], &["[out]"]))
+    steps_cs := compat.build_fc_exec_plan(&[dag_cs + ""], &"out")
+    assert(steps_cs.len == 4 && steps_cs[3].is_merge && steps_cs[3].merge_op == "join")
+
+    dag_bl := "[0:v]split[a][b];[b]hflip[bf];[a][bf]blend=all_mode=average[out]"
+    assert(compat.needs_general_fc_dag(&[dag_bl + ""], &["[out]"]))
+    steps_bl := compat.build_fc_exec_plan(&[dag_bl + ""], &"out")
+    assert(steps_bl.len == 2 && steps_bl[1].is_merge && steps_bl[1].merge_op == "blend")
+}
+
+fn helper_ffmeta_roundtrip_ok(meta_txt &string) bool {
+    meta_p := platform.join_path(platform.temp_dir(), "xum_ffmeta_test_" + strconv.itoa(os.getpid()) + ".txt")
+    _ := os.write(meta_p + "", *meta_txt + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    $ptags := []media.TagEntry{}
+    $pchaps := []media.ChapterEntry{}
+    _ := compat.parse_ffmetadata_file(&meta_p, $&ptags, $&pchaps) >>> (err) {
+        _ := err.msg()
+        helper_rm_quiet(meta_p + "")
+        << false
+    }
+    helper_rm_quiet(meta_p + "")
+    << ptags.len == 1 && ptags[0].value == "Test=Title;1" && pchaps.len == 2 && pchaps[1].start_ms == 2500 && pchaps[1].title == "Body"
+}
+
+fn helper_pcm_roundtrip_ok(fmt string, samples &[]f32) bool {
+    p := platform.join_path(platform.temp_dir(), "xum_pcm_rt_" + fmt + "_" + strconv.itoa(os.getpid()) + ".raw")
+    _ := wav.write_raw_pcm(p + "", &fmt, samples) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    got := wav.read_raw_pcm(p + "", &fmt) >>> (err) {
+        _ := err.msg()
+        helper_rm_quiet(p + "")
+        << false
+    }
+    helper_rm_quiet(p + "")
+    if got.len != samples.len { << false }
+    for i in 0:got.len {
+        $d := f64(got[i] - samples[i])
+        if d < 0.0 { d = 0.0 - d }
+        if d > 0.01 { << false }
+    }
+    << true
 }
 
 fn helper_expect_in_err(pol &contract.GuardPolicy, p string) string {
@@ -2211,6 +2503,14 @@ fn helper_expect_budget_err(pol &contract.GuardPolicy, b int) string {
         << contract.classify_error(&err.msg()).code
     }
     << ""
+}
+
+fn helper_write_text_ok(p string, body string) bool {
+    os.write(p + "", body + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
 }
 
 fn helper_rm_quiet(p string) {

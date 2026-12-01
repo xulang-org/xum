@@ -154,6 +154,64 @@ def framemd5_lines(path: Path) -> list[str]:
     return [ln.strip() for ln in proc.stdout.splitlines() if ln.strip() and not ln.startswith("#")]
 
 
+def video_payload_md5s(path: Path) -> list[str]:
+    proc, _ = run_cmd([FFMPEG, "-v", "error", "-i", str(path), "-map", "0:v:0", "-f", "framemd5", "-"], check=True)
+    out: list[str] = []
+    for ln in proc.stdout.splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#"):
+            continue
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 6:
+            out.append(f"{parts[4]}:{parts[5]}")
+    return out
+
+
+def probe_stream_summary(path: Path) -> dict[str, Any]:
+    proc, _ = run_cmd(
+        [
+            FFPROBE, "-v", "error", "-count_packets",
+            "-show_entries", "format=duration,size:stream=codec_type,codec_name,width,height,nb_read_packets",
+            "-of", "json", str(path),
+        ],
+        check=True,
+    )
+    info = json.loads(proc.stdout)
+    fmt = info.get("format", {})
+    dur = float(fmt.get("duration", 0.0) or 0.0)
+    vid = next((s for s in info.get("streams", []) if s.get("codec_type") == "video"), {})
+    aud = next((s for s in info.get("streams", []) if s.get("codec_type") == "audio"), {})
+    return {
+        "duration": dur,
+        "width": int(vid.get("width", 0) or 0),
+        "height": int(vid.get("height", 0) or 0),
+        "vcodec": vid.get("codec_name", ""),
+        "v_packets": int(vid.get("nb_read_packets", 0) or 0),
+        "a_packets": int(aud.get("nb_read_packets", 0) or 0),
+    }
+
+
+def measure_visual_parity(a: Path, b: Path, *, rgb_display: bool = False) -> tuple[float, float]:
+    conv = ",format=rgb24" if rgb_display else ""
+    vf = (
+        f"[0:v]setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709{conv},split[a1][a2];"
+        f"[1:v]setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709{conv},split[b1][b2];"
+        "[a1][b1]psnr;[a2][b2]ssim"
+    )
+    proc, _ = run_cmd([FFMPEG, "-v", "info", "-i", str(a), "-i", str(b), "-lavfi", vf, "-f", "null", "-"], check=False)
+    pm = re.search(r"average:([0-9.]+|inf)", proc.stderr)
+    sm = re.search(r"All:([0-9.]+)", proc.stderr)
+    psnr = 100.0 if (pm and pm.group(1) == "inf") else (float(pm.group(1)) if pm else 0.0)
+    ssim = float(sm.group(1)) if sm else 0.0
+    return psnr, ssim
+
+
+def measure_lufs(path: Path) -> float | None:
+    proc, _ = run_cmd([FFMPEG, "-v", "info", "-i", str(path), "-af", "ebur128=framelog=quiet", "-f", "null", "-"], check=False)
+    im = re.search(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", proc.stderr)
+    return float(im.group(1)) if im else None
+
+
 def detect_host_env() -> dict[str, Any]:
     cpu_brand = platform.processor() or platform.machine()
     if platform.system() == "Darwin":
@@ -230,7 +288,8 @@ def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
         "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=30:duration=10",
         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=10",
         "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "22M", "-maxrate", "22M", "-bufsize", "44M", "-g", "30",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-b:a", "160k",
+        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-ac", "2", "-b:a", "160k",
         "-movflags", "+faststart", str(src_30m),
     ])
     fx["src_30m"] = src_30m
@@ -242,7 +301,8 @@ def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
         "-f", "lavfi", "-i", "testsrc2=size=1920x1080:rate=60:duration=4",
         "-f", "lavfi", "-i", "sine=frequency=523.25:sample_rate=48000:duration=4",
         "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "12M", "-g", "60",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-ac", "2", "-b:a", "128k",
         "-movflags", "+faststart", str(src_1080p60),
     ])
     fx["src_1080p60"] = src_1080p60
@@ -253,7 +313,8 @@ def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
         FFMPEG, "-y", "-hide_banner", "-loglevel", "error",
         "-i", str(src_1080p60),
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-g", "60",
-        "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart", str(enc_1080p60),
+        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "copy", "-movflags", "+faststart", str(enc_1080p60),
     ])
     fx["enc_1080p60"] = enc_1080p60
 
@@ -288,7 +349,8 @@ def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
             "-f", "lavfi", "-i", src_f,
             "-f", "lavfi", "-i", f"sine=frequency={freq}:sample_rate=48000:duration=2",
             "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-g", "30",
-            "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+            "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-c:a", "aac", "-ac", "2", "-b:a", "128k",
             "-movflags", "+faststart", str(p),
         ])
         clips.append(p)
@@ -313,7 +375,8 @@ def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
         "-f", "lavfi", "-i", "color=c=#00ff00:s=1280x720:r=30:d=2,drawbox=x=380:y=160:w=520:h=400:color=orange@1:t=fill",
         "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2",
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-g", "30",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-ac", "2", "-b:a", "128k",
+        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-ac", "2", "-b:a", "128k",
         "-movflags", "+faststart", str(fg_green),
     ])
     fx["fg_green"] = fg_green
@@ -339,7 +402,8 @@ def generate_fixtures(td: Path, include_hdr4k: bool = True) -> dict[str, Path]:
         "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=10",
         "-i", str(audio_wav),
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-g", "30",
-        "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "160k",
+        "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-c:a", "aac", "-b:a", "160k",
         "-movflags", "+faststart", str(audio_mp4),
     ])
     fx["audio_mp4"] = audio_mp4
@@ -383,7 +447,7 @@ def build_workloads(
             "runs": 5,
             "xum_cmd": [x, "bitrate", str(fx["src_30m"]), "--json"],
             "ffmpeg_cmd": [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=size,pts_time,flags", "-of", "csv=p=0", str(fx["src_30m"])],
-            "verify": "json_ok",
+            "verify": "bitrate_parity",
         },
         {
             "id": "hash_stream",
@@ -392,7 +456,7 @@ def build_workloads(
             "unit": "ms",
             "runs": 5,
             "xum_cmd": [x, "hash", str(fx["src_30m"]), "--json"],
-            "ffmpeg_cmd": [FFMPEG, "-v", "error", "-i", str(fx["src_30m"]), "-f", "framemd5", "-"],
+            "ffmpeg_cmd": [FFMPEG, "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"],
             "verify": "json_ok",
         },
 
@@ -421,7 +485,7 @@ def build_workloads(
             "out_ff": work_dir / "remux_ff.mkv",
             "xum_cmd": [x, "remux", str(fx["src_30m"]), str(work_dir / "remux_xum.mkv")],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", str(work_dir / "remux_ff.mkv")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
         {
             "id": "remux_ts",
@@ -434,7 +498,7 @@ def build_workloads(
             "out_ff": work_dir / "remux_ff.ts",
             "xum_cmd": [x, "remux", str(fx["src_30m"]), str(work_dir / "remux_xum.ts")],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", str(work_dir / "remux_ff.ts")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
         {
             "id": "remux_flv",
@@ -447,7 +511,7 @@ def build_workloads(
             "out_ff": work_dir / "remux_ff.flv",
             "xum_cmd": [x, "--ffmpeg", "-y", "-i", str(fx["src_30m"]), "-c", "copy", str(work_dir / "remux_xum.flv")],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", str(work_dir / "remux_ff.flv")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
         {
             "id": "remux_avi",
@@ -460,7 +524,7 @@ def build_workloads(
             "out_ff": work_dir / "remux_ff.avi",
             "xum_cmd": [x, "--ffmpeg", "-y", "-i", str(fx["src_30m"]), "-c", "copy", str(work_dir / "remux_xum.avi")],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", str(work_dir / "remux_ff.avi")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
         {
             "id": "tag_mp4",
@@ -473,7 +537,7 @@ def build_workloads(
             "out_ff": work_dir / "tag_ff.mp4",
             "xum_cmd": [x, "tag", str(fx["src_30m"]), "-o", str(work_dir / "tag_xum.mp4"), "--title", "XUM Benchmark"],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", "-movflags", "+faststart", "-metadata", "title=XUM Benchmark", str(work_dir / "tag_ff.mp4")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
         {
             "id": "concat_3clips",
@@ -485,7 +549,7 @@ def build_workloads(
             "out_ff": work_dir / "concat_ff.mp4",
             "xum_cmd": [x, "concat", str(fx["clip_a"]), str(fx["clip_b"]), str(fx["clip_c"]), "-o", str(work_dir / "concat_xum.mp4")],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(fx["concat_list"]), "-c", "copy", "-movflags", "+faststart", str(work_dir / "concat_ff.mp4")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
         {
             "id": "split_2s",
@@ -510,7 +574,7 @@ def build_workloads(
             "out_ff": work_dir / "loop_ff.mp4",
             "xum_cmd": [x, "loop", str(fx["clip_a"]), "-o", str(work_dir / "loop_xum.mp4"), "--count", "4"],
             "ffmpeg_cmd": [FFMPEG, "-y", "-v", "error", "-stream_loop", "3", "-i", str(fx["clip_a"]), "-c", "copy", "-movflags", "+faststart", str(work_dir / "loop_ff.mp4")],
-            "verify": "decode",
+            "verify": "decode_and_md5",
         },
 
         # --- Category 3: GPU / Hardware Video Transcode & Filter Fusion ---
@@ -532,12 +596,13 @@ def build_workloads(
                 "--overlay-badge", "--vcodec", "hevc", "--bitrate", "8M",
             ],
             "ffmpeg_cmd": [
-                FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(fx["src_4k_hdr"]),
-                "-vf", "scale=1920:1080,format=gbrpf32le,tonemap=hable:desat=0,format=yuv420p,eq=contrast=1.05:saturation=1.1,unsharp=3:3:0.3,vignette=PI/6,drawbox=x=32:y=32:w=180:h=52:color=black@0.8:t=fill",
+                FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
+                "-i", str(fx["src_4k_hdr"]),
+                "-vf", "scale_vt=1920:1080:color_primaries=bt709:color_transfer=bt709:color_matrix=bt709,hwdownload,format=p010le,format=nv12,eq=contrast=1.05:saturation=1.1,unsharp=3:3:0.3,vignette=PI/6,drawbox=x=32:y=32:w=180:h=52:color=black@0.8:t=fill",
                 "-c:v", "hevc_videotoolbox", "-b:v", "8M", "-tag:v", "hvc1", "-c:a", "copy", "-movflags", "+faststart",
                 str(work_dir / "hdr_fx_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "video_parity",
         },
         {
             "id": "hdr4k_to_1080p_scale",
@@ -553,17 +618,18 @@ def build_workloads(
                 "--resize", "1080p", "--hdr", "sdr", "--vcodec", "hevc", "--bitrate", "8M",
             ],
             "ffmpeg_cmd": [
-                FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(fx["src_4k_hdr"]),
-                "-vf", "scale=1920:1080,format=nv12",
+                FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
+                "-i", str(fx["src_4k_hdr"]),
+                "-vf", "scale_vt=1920:1080:color_primaries=bt709:color_transfer=bt709:color_matrix=bt709",
                 "-c:v", "hevc_videotoolbox", "-b:v", "8M", "-tag:v", "hvc1", "-c:a", "copy", "-movflags", "+faststart",
                 str(work_dir / "hdr_sc_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "video_parity",
         },
         {
-            "id": "rotate_blur_tc",
+            "id": "rotate_blur",
             "category": "GPU / Hardware Video & ABR",
-            "title": "`run` 1080p60 Portrait (`--rotate 90 --blur 1.5 --timecode`, 240f)",
+            "title": "`run` 1080p60 Portrait (`--rotate 90 --blur 1.5`, 240f)",
             "unit": "ms",
             "frames": 240,
             "runs": 3,
@@ -571,7 +637,7 @@ def build_workloads(
             "out_ff": work_dir / "rot_ff.mp4",
             "xum_cmd": [
                 x, "run", str(fx["src_1080p60"]), "-o", str(work_dir / "rot_xum.mp4"),
-                "--rotate", "90", "--blur", "1.5", "--timecode", "--vcodec", "hevc", "--bitrate", "6M",
+                "--rotate", "90", "--blur", "1.5", "--vcodec", "hevc", "--bitrate", "6M",
             ],
             "ffmpeg_cmd": [
                 FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(fx["src_1080p60"]),
@@ -579,7 +645,7 @@ def build_workloads(
                 "-c:v", "hevc_videotoolbox", "-b:v", "6M", "-tag:v", "hvc1", "-c:a", "copy", "-movflags", "+faststart",
                 str(work_dir / "rot_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "video_parity",
         },
         {
             "id": "prores_422",
@@ -592,10 +658,10 @@ def build_workloads(
             "out_ff": work_dir / "prores_ff.mov",
             "xum_cmd": [x, "run", str(fx["src_1080p60"]), "-o", str(work_dir / "prores_xum.mov"), "--vcodec", "prores"],
             "ffmpeg_cmd": [
-                FFMPEG, "-y", "-v", "error", "-i", str(fx["src_1080p60"]),
-                "-c:v", "prores_ks", "-profile:v", "2", "-c:a", "copy", str(work_dir / "prores_ff.mov"),
+                FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-i", str(fx["src_1080p60"]),
+                "-c:v", "prores_videotoolbox", "-profile:v", "2", "-c:a", "copy", str(work_dir / "prores_ff.mov"),
             ],
-            "verify": "decode",
+            "verify": "video_parity",
         },
         {
             "id": "abr_cmaf_hls",
@@ -612,12 +678,13 @@ def build_workloads(
                 "--vcodec", "hevc", "--hdr", "sdr",
             ],
             "ffmpeg_cmd": [
-                FFMPEG, "-y", "-v", "error", "-i", str(fx["src_4k_hdr"]),
+                FFMPEG, "-y", "-v", "error", "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
+                "-i", str(fx["src_4k_hdr"]),
                 "-filter_complex",
-                "[0:v]format=gbrpf32le,tonemap=hable,format=nv12,split=3[s0][s1][s2];"
-                "[s0]scale=1920:1080:flags=bicubic[v0];"
-                "[s1]scale=1280:720:flags=bicubic[v1];"
-                "[s2]scale=854:480:flags=bicubic[v2]",
+                "[0:v]split=3[s0][s1][s2];"
+                "[s0]scale_vt=1920:1080:color_primaries=bt709:color_transfer=bt709:color_matrix=bt709[v0];"
+                "[s1]scale_vt=1280:720:color_primaries=bt709:color_transfer=bt709:color_matrix=bt709[v1];"
+                "[s2]scale_vt=854:480:color_primaries=bt709:color_transfer=bt709:color_matrix=bt709[v2]",
                 "-map", "[v0]", "-c:v:0", "hevc_videotoolbox", "-b:v:0", "6M", "-g", "120", "-tag:v:0", "hvc1",
                 "-map", "[v1]", "-c:v:1", "hevc_videotoolbox", "-b:v:1", "3M", "-g", "120", "-tag:v:1", "hvc1",
                 "-map", "[v2]", "-c:v:2", "hevc_videotoolbox", "-b:v:2", "1.2M", "-g", "120", "-tag:v:2", "hvc1",
@@ -651,7 +718,7 @@ def build_workloads(
                 "-map", "[out]", "-map", "0:a", "-c:v", "hevc_videotoolbox", "-b:v", "6M", "-tag:v", "hvc1",
                 "-c:a", "copy", "-movflags", "+faststart", str(work_dir / "ck_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "video_parity",
         },
 
         # --- Category 4: Cross-Platform Portable CPU Pipeline ---
@@ -676,7 +743,7 @@ def build_workloads(
                 "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy", "-movflags", "+faststart",
                 str(work_dir / "port_g720_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "video_parity",
         },
         {
             "id": "portable_fx_noir",
@@ -693,11 +760,11 @@ def build_workloads(
             ],
             "ffmpeg_cmd": [
                 FFMPEG, "-y", "-v", "error", "-i", str(fx["src_1080p60"]),
-                "-vf", "format=gray,format=yuv420p",
+                "-vf", "eq=contrast=1.38:gamma=0.92:saturation=0,vignette=PI/4*0.55",
                 "-c:v", "libx264", "-preset", "veryfast", "-c:a", "copy", "-movflags", "+faststart",
                 str(work_dir / "port_noir_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "video_display_parity",
         },
 
         # --- Category 5: Broadcast Audio DSP & Mastering ---
@@ -719,7 +786,7 @@ def build_workloads(
             "runs": 5,
             "xum_cmd": [x, "silence", str(fx["audio_wav"]), "--json"],
             "ffmpeg_cmd": [FFMPEG, "-v", "info", "-i", str(fx["audio_wav"]), "-af", "silencedetect=n=-35dB:d=0.5", "-f", "null", "-"],
-            "verify": "json_ok",
+            "verify": "silence_parity",
         },
         {
             "id": "enhance_podcast",
@@ -735,7 +802,7 @@ def build_workloads(
                 "-c:v", "copy", "-af", "afftdn,acompressor,loudnorm=I=-16:TP=-1.5:LRA=11",
                 "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(work_dir / "enh_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "audio_dsp_parity",
         },
         {
             "id": "master_mp4",
@@ -751,7 +818,7 @@ def build_workloads(
                 "-c:v", "copy", "-af", "equalizer=f=100:t=q:w=1:g=1,loudnorm=I=-14:TP=-1:LRA=11,alimiter=limit=0.89",
                 "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", str(work_dir / "master_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "audio_dsp_parity",
         },
         {
             "id": "speed_2x",
@@ -763,12 +830,12 @@ def build_workloads(
             "out_ff": work_dir / "speed_ff.mp4",
             "xum_cmd": [x, "speed", str(fx["audio_mp4"]), "-o", str(work_dir / "speed_xum.mp4"), "--rate", "2.0"],
             "ffmpeg_cmd": [
-                FFMPEG, "-y", "-v", "error", "-i", str(fx["audio_mp4"]),
-                "-vf", "setpts=0.5*PTS", "-af", "atempo=2.0",
-                "-c:v", "h264_videotoolbox", "-b:v", "3M", "-c:a", "aac", "-movflags", "+faststart",
-                str(work_dir / "speed_ff.mp4"),
+                FFMPEG, "-y", "-v", "error", "-itsscale", "0.5", "-i", str(fx["audio_mp4"]),
+                "-i", str(fx["audio_mp4"]),
+                "-map", "0:v", "-map", "1:a", "-c:v", "copy", "-af", "atempo=2.0",
+                "-c:a", "aac", "-movflags", "+faststart", str(work_dir / "speed_ff.mp4"),
             ],
-            "verify": "decode",
+            "verify": "audio_dsp_parity",
         },
         {
             "id": "beats_dsp",
@@ -841,7 +908,7 @@ def build_workloads(
                 FFMPEG, "-y", "-v", "error", "-i", str(fx["audio_wav"]),
                 "-filter_complex", "showwavespic=s=1280x360", "-frames:v", "1", str(work_dir / "wave_ff.png"),
             ],
-            "verify": "decode",
+            "verify": "image_dim_parity",
         },
         {
             "id": "spectrogram_png",
@@ -854,9 +921,9 @@ def build_workloads(
             "xum_cmd": [x, "spectrogram", str(fx["audio_wav"]), "-o", str(work_dir / "spec_xum.png")],
             "ffmpeg_cmd": [
                 FFMPEG, "-y", "-v", "error", "-i", str(fx["audio_wav"]),
-                "-lavfi", "showspectrumpic=s=1280x512", "-frames:v", "1", str(work_dir / "spec_ff.png"),
+                "-lavfi", "showspectrumpic=s=1280x512:legend=0", "-frames:v", "1", str(work_dir / "spec_ff.png"),
             ],
-            "verify": "decode",
+            "verify": "image_dim_parity",
         },
         {
             "id": "gif_encode",
@@ -872,7 +939,7 @@ def build_workloads(
                 "-vf", "fps=12,scale=480:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
                 str(work_dir / "out_ff.gif"),
             ],
-            "verify": "decode",
+            "verify": "gif_parity",
         },
         {
             "id": "watch_warm_cache",
@@ -895,7 +962,7 @@ def build_workloads(
     apple_only_ids = {
         "hdr4k_to_1080p_fx",
         "hdr4k_to_1080p_scale",
-        "rotate_blur_tc",
+        "rotate_blur",
         "prores_422",
         "abr_cmaf_hls",
         "chromakey_compose",
@@ -908,14 +975,36 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
         return f"FAIL: {res.get('error', '')[:120]}"
     kind = wl.get("verify", "")
     out_p: Path | None = wl.get("out_xum")
+    out_ff: Path | None = wl.get("out_ff")
+    has_ff = out_ff is not None and out_ff.exists()
     if kind == "json_streams":
         data = json.loads(res["stdout"])
         streams = data.get("streams", [])
         assert len(streams) >= 2, f"Expected >=2 streams, got {len(streams)}"
+        if ff_res and ff_res.get("status") == "OK":
+            ff_streams = json.loads(ff_res["stdout"]).get("streams", [])
+            assert len(streams) == len(ff_streams), f"Stream count mismatch: {len(streams)} vs {len(ff_streams)}"
         return f"JSON OK ({len(streams)} streams)"
+    if kind == "bitrate_parity":
+        data = json.loads(res["stdout"])
+        x_bytes = int(data.get("total_bytes", 0))
+        if ff_res and ff_res.get("status") == "OK":
+            ff_lines = [ln for ln in ff_res.get("stdout", "").splitlines() if ln.strip()]
+            ff_bytes = sum(int(ln.split(",")[1]) for ln in ff_lines if len(ln.split(",")) >= 2 and ln.split(",")[1].isdigit())
+            assert x_bytes == ff_bytes, f"Bitrate total_bytes mismatch: {x_bytes} vs {ff_bytes}"
+            return f"JSON OK (exact {x_bytes:,} B)"
+        return "JSON OK"
     if kind == "json_ok":
         data = json.loads(res["stdout"])
         assert isinstance(data, dict)
+        return "JSON OK"
+    if kind == "silence_parity":
+        data = json.loads(res["stdout"])
+        spans = data.get("silences", data.get("spans", []))
+        if ff_res and ff_res.get("status") == "OK":
+            ff_cnt = len(re.findall(r"silence_start:", ff_res.get("stderr", "")))
+            assert len(spans) == ff_cnt, f"Silence span count mismatch: {len(spans)} vs {ff_cnt}"
+            return f"JSON OK ({len(spans)}/{ff_cnt} spans)"
         return "JSON OK"
     if kind == "decode":
         assert out_p is not None and out_p.exists()
@@ -923,29 +1012,106 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
     if kind == "decode_and_md5":
         assert out_p is not None and out_p.exists()
         msg = verify_decode_zero_errors(out_p)
-        out_ff: Path | None = wl.get("out_ff")
-        if out_ff is not None and out_ff.exists():
+        if has_ff:
             m_x = framemd5_lines(out_p)
             m_f = framemd5_lines(out_ff)
             if m_x == m_f:
                 return f"bit-exact framemd5 ({len(m_x)} pkts), {msg}"
-            return f"framemd5 delta ({len(m_x)} vs {len(m_f)} pkts), {msg}"
+            vp_x = video_payload_md5s(out_p)
+            vp_f = video_payload_md5s(out_ff)
+            assert vp_x == vp_f, f"Video payload MD5 mismatch ({len(vp_x)} vs {len(vp_f)} frames)"
+            return f"exact video payload MD5 ({len(vp_x)}/{len(vp_f)}f), {msg}"
         return msg
     if kind == "dir_nonempty_mp4":
         assert out_p is not None and out_p.is_dir()
         mp4s = sorted(out_p.glob("*.mp4"))
         assert len(mp4s) >= 2, f"Expected >=2 split mp4s, got {len(mp4s)}"
-        verify_decode_zero_errors(mp4s[0])
-        return f"{len(mp4s)} clips, 0 decode errs"
+        for mp in mp4s:
+            verify_decode_zero_errors(mp)
+        if has_ff and out_ff.is_dir():
+            ff_mp4s = sorted(out_ff.glob("*.mp4"))
+            assert len(mp4s) == len(ff_mp4s), f"Split clip count mismatch: {len(mp4s)} vs {len(ff_mp4s)}"
+        return f"{len(mp4s)}/{len(mp4s)} clips verified, 0 decode errs"
     if kind == "dir_nonempty_wav":
         assert out_p is not None and out_p.is_dir()
         wavs = sorted(out_p.glob("*.wav"))
         assert len(wavs) >= 2, f"Expected >=2 stems wavs, got {len(wavs)}"
         return f"{len(wavs)} WAV stems OK"
+    if kind in ("video_parity", "video_display_parity"):
+        rgb_disp = (kind == "video_display_parity")
+        assert out_p is not None and out_p.exists()
+        msg = verify_decode_zero_errors(out_p)
+        if has_ff:
+            sx = probe_stream_summary(out_p)
+            sf = probe_stream_summary(out_ff)
+            assert (sx["width"], sx["height"]) == (sf["width"], sf["height"]), (
+                f"Resolution mismatch: {sx['width']}x{sx['height']} vs {sf['width']}x{sf['height']}"
+            )
+            assert sx["v_packets"] == sf["v_packets"], (
+                f"Frame count mismatch: {sx['v_packets']} vs {sf['v_packets']}"
+            )
+            assert abs(sx["duration"] - sf["duration"]) <= 0.08, (
+                f"Duration mismatch: {sx['duration']:.3f}s vs {sf['duration']:.3f}s"
+            )
+            psnr, ssim = measure_visual_parity(out_p, out_ff, rgb_display=rgb_disp)
+            assert ssim >= 0.94, f"Visual SSIM too low vs FFmpeg: {ssim:.4f} (PSNR {psnr:.2f} dB)"
+            prefix = "RGB " if rgb_disp else ""
+            return f"{prefix}PSNR {psnr:.2f} dB, SSIM {ssim:.4f}, {sx['v_packets']}f, {msg}"
+        return msg
     if kind == "hls_master":
         assert out_p is not None and (out_p / "master.m3u8").is_file()
         verify_decode_zero_errors(out_p / "master.m3u8")
+        if has_ff and (out_ff / "stream_0.m3u8").is_file():
+            psnr, ssim = measure_visual_parity(out_p / "v0" / "media.m3u8", out_ff / "stream_0.m3u8")
+            assert ssim >= 0.94, f"HLS 1080p SSIM too low vs FFmpeg: {ssim:.4f} (PSNR {psnr:.2f} dB)"
+            return f"master.m3u8 + 1080p PSNR {psnr:.2f} dB, SSIM {ssim:.4f}, 0 decode errs"
         return "master.m3u8 + CMAF 0 decode errs"
+    if kind == "audio_dsp_parity":
+        assert out_p is not None and out_p.exists()
+        msg = verify_decode_zero_errors(out_p)
+        if has_ff:
+            sx = probe_stream_summary(out_p)
+            sf = probe_stream_summary(out_ff)
+            vp_x = video_payload_md5s(out_p)
+            vp_f = video_payload_md5s(out_ff)
+            assert vp_x == vp_f, f"Video passthrough MD5 mismatch ({len(vp_x)} vs {len(vp_f)}f)"
+            assert abs(sx["duration"] - sf["duration"]) <= 0.10, (
+                f"Duration mismatch: {sx['duration']:.3f}s vs {sf['duration']:.3f}s"
+            )
+            lx = measure_lufs(out_p)
+            lf = measure_lufs(out_ff)
+            lufs_note = f", {lx:.1f} vs {lf:.1f} LUFS" if (lx is not None and lf is not None) else ""
+            return f"V_md5=exact ({len(vp_x)}f){lufs_note}, {msg}"
+        return msg
+    if kind == "gif_parity":
+        assert out_p is not None and out_p.exists()
+        msg = verify_decode_zero_errors(out_p)
+        if has_ff:
+            sx = probe_stream_summary(out_p)
+            sf = probe_stream_summary(out_ff)
+            assert (sx["width"], sx["height"]) == (sf["width"], sf["height"]), (
+                f"GIF size mismatch: {sx['width']}x{sx['height']} vs {sf['width']}x{sf['height']}"
+            )
+            assert sx["v_packets"] == sf["v_packets"], (
+                f"GIF frame count mismatch: {sx['v_packets']} vs {sf['v_packets']}"
+            )
+            assert abs(sx["duration"] - sf["duration"]) <= 0.03, (
+                f"GIF duration mismatch: {sx['duration']:.3f}s vs {sf['duration']:.3f}s"
+            )
+            psnr, ssim = measure_visual_parity(out_p, out_ff)
+            return f"{sx['v_packets']}f {sx['duration']:.3f}s (|Δt|={abs(sx['duration']-sf['duration']):.3f}s), PSNR {psnr:.2f} dB, SSIM {ssim:.4f}"
+        return msg
+    if kind == "image_dim_parity":
+        assert out_p is not None and out_p.exists()
+        msg = verify_decode_zero_errors(out_p)
+        if has_ff:
+            sx = probe_stream_summary(out_p)
+            sf = probe_stream_summary(out_ff)
+            assert (sx["width"], sx["height"]) == (sf["width"], sf["height"]), (
+                f"Image dim mismatch: {sx['width']}x{sx['height']} vs {sf['width']}x{sf['height']}"
+            )
+            return f"dim={sx['width']}x{sx['height']} exact, {msg}"
+        return msg
     if kind == "loudness_parity":
         data = json.loads(res["stdout"])
         x_lufs = float(data.get("integrated_lufs", data.get("lufs", 0.0)))
@@ -953,7 +1119,9 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
             m = re.search(r"I:\s*(-?\d+(?:\.\d+)?)\s*LUFS", ff_res.get("stderr", ""))
             if m:
                 f_lufs = float(m.group(1))
-                return f"{x_lufs:.2f} LUFS (|Δ|={abs(x_lufs - f_lufs):.2f} LU)"
+                delta = abs(x_lufs - f_lufs)
+                assert delta <= 0.25, f"LUFS parity delta too large: |Δ|={delta:.2f} LU"
+                return f"{x_lufs:.2f} LUFS (|Δ|={delta:.2f} LU)"
         return f"{x_lufs:.2f} LUFS"
     if kind == "quality_parity":
         data = json.loads(res["stdout"])
@@ -966,9 +1134,13 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
             sm = re.search(r"All:(\d+(?:\.\d+)?)", stderr)
             deltas = []
             if pm:
-                deltas.append(f"|ΔPSNR|={abs(x_psnr - float(pm.group(1))):.2f} dB")
+                dp = abs(x_psnr - float(pm.group(1)))
+                assert dp <= 0.5, f"PSNR parity delta too large: {dp:.2f} dB"
+                deltas.append(f"|ΔPSNR|={dp:.2f} dB")
             if sm:
-                deltas.append(f"|ΔSSIM|={abs(x_ssim - float(sm.group(1))):.4f}")
+                ds = abs(x_ssim - float(sm.group(1)))
+                assert ds <= 0.01, f"SSIM parity delta too large: {ds:.4f}"
+                deltas.append(f"|ΔSSIM|={ds:.4f}")
             if deltas:
                 note += " (" + ", ".join(deltas) + ")"
         return note
@@ -1059,14 +1231,16 @@ def benchmark_xum_binary(
     use_apple = apple_metal_vt and meta.get("apple_metal_vt", False)
     workloads = build_workloads(fx, xum_work, xum_bin=str(bin_path), apple_metal_vt=use_apple)
 
-    # Keep FFmpeg output path reference for framemd5 comparison on remux_mp4
-    ff_remux_mp4 = td / "work_ffmpeg" / "remux_ff.mp4"
+    # Wire FFmpeg output paths from work_ffmpeg for side-by-side output verification
+    ff_work_dir = td / "work_ffmpeg"
 
     records: list[dict[str, Any]] = []
     for wl in workloads:
         wid = wl["id"]
-        if wid == "remux_mp4" and ff_remux_mp4.exists():
-            wl["out_ff"] = ff_remux_mp4
+        if wl.get("out_ff"):
+            ff_cand = ff_work_dir / wl["out_ff"].name
+            if ff_cand.exists():
+                wl["out_ff"] = ff_cand
         if wl.get("watch_cache_dir"):
             clean_path(wl["watch_cache_dir"])
 
@@ -1198,11 +1372,14 @@ def render_comparison_markdown(snapshots: list[dict[str, Any]]) -> str:
             categories.append(w["category"])
 
     lines: list[str] = []
-    lines.append("# `xum` vs `FFmpeg` 版本化性能测评对比报告")
+    if prev is not None:
+        lines.append("# `xum` vs `FFmpeg` 版本化性能测评对比报告")
+    else:
+        lines.append("# `xum` vs `FFmpeg` 等价性能测评对比报告")
     lines.append("")
     lines.append(
         "> 所有数据均由 [`bench/run_ffmpeg_benchmark.py`](../run_ffmpeg_benchmark.py) 在同一台主机、同一组确定性测试素材上实测生成（含预热与多次运行中位数），"
-        "每个输出文件均通过 `ffprobe` 与 `ffmpeg -v error -f null -` 零错误解码验证。"
+        "每个输出文件均通过 `ffprobe` 与 `ffmpeg -v error -f null -` 零错误解码验证，并执行像素/帧载荷/响度/指标等价性校验。"
         "性能对比统一采用 **运行效率倍率 = 对方耗时 / 我方耗时**（数值越大表示运行效率越高，即「运行效率是对方的 X 倍」）。"
     )
     lines.append("")
@@ -1359,14 +1536,10 @@ def render_comparison_markdown(snapshots: list[dict[str, Any]]) -> str:
         lines.append("")
 
     # Reproducibility
-    lines.append(f"## {sec}. 复现与后续版本纵向对比方法")
+    lines.append(f"## {sec}. 复现方法")
     lines.append("")
     lines.append("```sh")
-    lines.append("# 测评当前版本并保存版本快照（例如 v0.1.0 或后续 v0.2.0）：")
-    lines.append("python3 bench/run_ffmpeg_benchmark.py --binary v0.1.0=./xum --with-ffmpeg --reports-dir bench/reports")
-    lines.append("")
-    lines.append("# 汇总历代版本快照自动生成跨版本对比报告：")
-    lines.append("python3 bench/run_ffmpeg_benchmark.py --compare bench/reports/ffmpeg_bench_v*.json --md-out bench/reports/ffmpeg_comparison.md")
+    lines.append("python3 bench/run_ffmpeg_benchmark.py --binary v0.2.1=./xum --with-ffmpeg --reports-dir bench/reports")
     lines.append("```")
     lines.append("")
     return "\n".join(lines)

@@ -60,25 +60,25 @@ See [docs/CLI.md](docs/CLI.md) for the full command catalog, `--ffmpeg` / `--ffp
 
 ## Benchmarks (`xum` vs `FFmpeg 9.0.1`)
 
-Measured on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.3`, `FFmpeg 9.0.1`)** using deterministic fixtures, median wall time, and zero-error decode verification (`efficiency = FFmpeg time / xum time`):
+Measured on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.3`, `FFmpeg 9.0.1`)** using deterministic result-equivalent workloads, median wall time, zero-error decode verification, and payload/pixel/LUFS/metric parity (`efficiency = FFmpeg time / xum time`):
 
-- **Native (`34/34` PASS)**: `30/30` (100%) comparable workloads ≥ 1.00×, **3.05×** geometric mean vs `FFmpeg 9.0.1`.
-- **Pure Portable (`XUM_FORCE_PORTABLE=1`, `28/28` PASS)**: `24/24` (100%) comparable workloads ≥ 1.00×, **3.96×** geometric mean vs `FFmpeg 9.0.1`.
+- **Native (`34/34` PASS)**: `30/30` (100%) comparable workloads ≥ 1.00×, **3.06×** geometric mean vs `FFmpeg 9.0.1`.
+- **Pure Portable (`XUM_FORCE_PORTABLE=1`, `28/28` PASS)**: `22/24` comparable workloads ≥ 1.00×, **3.06×** geometric mean vs `FFmpeg 9.0.1`.
 
 | Category | Workloads | Efficiency vs `FFmpeg 9.0.1` |
 | --- | ---: | ---: |
-| Inspection & Hashing | 3 | **15.63×** |
-| Zero-Copy Containers & Remux | 9 | **2.11×** |
-| GPU / Hardware Video & ABR | 6 | **2.56×** |
-| Cross-Platform Portable CPU | 2 | **1.90×** |
-| Broadcast Audio DSP | 8 | **3.79×** |
-| Quality, Visuals & Agent Runtime | 6 | **2.64×** |
-| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **3.05×** |
+| Inspection & Hashing | 3 | **6.79×** |
+| Zero-Copy Containers & Remux | 9 | **4.30×** |
+| GPU / Hardware Video & ABR | 6 | **1.59×** |
+| Cross-Platform Portable CPU | 2 | **2.29×** |
+| Broadcast Audio DSP | 8 | **2.87×** |
+| Quality, Visuals & Agent Runtime | 6 | **2.67×** |
+| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **3.06×** |
 
-Full per-workload results: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON](bench/reports/ffmpeg_bench_v0.2.0.json)). Reproduce locally with:
+Full per-workload results: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON](bench/reports/ffmpeg_bench_v0.2.1.json)). Reproduce locally with:
 
 ```sh
-python3 bench/run_ffmpeg_benchmark.py --binary xum=./xum --with-ffmpeg --reports-dir bench/reports
+python3 bench/run_ffmpeg_benchmark.py --binary v0.2.1=./xum --with-ffmpeg --reports-dir bench/reports
 ```
 
 ## Build from Source

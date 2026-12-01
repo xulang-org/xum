@@ -1041,7 +1041,7 @@ pub fn execute_image_zoompan(plan $&FfPlan) int {
 
 fn is_supported_raw_pix_fmt(pf &string) bool {
     << *pf == "rgb24" || *pf == "bgr24" || *pf == "rgba" || *pf == "bgra" ||
-       *pf == "yuv420p" || *pf == "nv12" || *pf == "gray" || *pf == "gray8"
+       *pf == "yuv420p" || *pf == "yuv422p" || *pf == "yuv444p" || *pf == "nv12" || *pf == "gray" || *pf == "gray8"
 }
 
 fn convert_rgb24_to_pix_fmt(rgb &[]u8, w int, h int, pf &string) []u8 {
@@ -1189,7 +1189,36 @@ fn emit_decoded_frame_to_file(fout &os.File, plan &FfPlan, rgb &[]u8, dw int, dh
     << write_u8_slice_p2(fout, &png_buf) >>>
 }
 
-fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool) int {
+fn y4m_fps_ratio_p2(f f64, num_out $&int, den_out $&int) {
+    if f > 23.9 && f < 23.985 {
+        *num_out = 24000
+        *den_out = 1001
+        <<
+    }
+    if f > 29.9 && f < 29.985 {
+        *num_out = 30000
+        *den_out = 1001
+        <<
+    }
+    if f > 59.9 && f < 59.985 {
+        *num_out = 60000
+        *den_out = 1001
+        <<
+    }
+    ni := int(f + 0.5)
+    $df := f - f64(ni)
+    if df < 0.0 { df = 0.0 - df }
+    if df < 0.01 && ni > 0 {
+        *num_out = ni
+        *den_out = 1
+        <<
+    }
+    *num_out = int(f * 1000.0 + 0.5)
+    if *num_out < 1000 { *num_out = 25000 }
+    *den_out = 1000
+}
+
+fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool, is_y4m bool) int {
     in0 := plan.inputs[0].path + ""
     out := plan.output_path + ""
     $m := mmap.open(in0 + "") >>>
@@ -1239,6 +1268,20 @@ fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool
 
     $src_fps := vs.fps.to_f64()
     if src_fps <= 0.1 { src_fps = 30.0 }
+    if is_y4m {
+        $y4m_fps := src_fps
+        if plan.out_fps > 0.0 { y4m_fps = plan.out_fps }
+        else if plan.fps_target > 0 { y4m_fps = f64(plan.fps_target) }
+        $fn_y := 25
+        $fd_y := 1
+        y4m_fps_ratio_p2(y4m_fps, $&fn_y, $&fd_y)
+        hdr := "YUV4MPEG2 W" + strconv.itoa(dw) + " H" + strconv.itoa(dh) + " F" + strconv.itoa(fn_y) + ":" + strconv.itoa(fd_y) + " Ip A1:1 C420jpeg\n"
+        _ := fout.write(hdr) >>> (err) {
+            close_f_p2($&fout)
+            close_m_q($&m)
+            >> errors.new(err.msg())
+        }
+    }
     $ts := 1000
     if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
     $ts_f := f64(ts)
@@ -1300,6 +1343,14 @@ fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool
                 if t_cur + 0.0005 < next_t { -> }
                 if dt > 0.0 { next_t = next_t + dt } else { next_t = -1.0 }
 
+                if is_y4m {
+                    _ := fout.write("FRAME\n") >>> (err) {
+                        pdec.close()
+                        close_f_p2($&fout)
+                        close_m_q($&m)
+                        >> errors.new(err.msg())
+                    }
+                }
                 _ := emit_decoded_frame_to_file(&fout, plan, &rgb, dw, dh, is_raw, &pf, want_jpeg, &tmp_jpg) >>> (err) {
                     if tmp_jpg.len > 0 { rm_all_q(tmp_jpg + "") }
                     pdec.close()
@@ -1341,6 +1392,14 @@ fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool
                     if t_cur + 0.0005 < next_t { -> }
                     if dt > 0.0 { next_t = next_t + dt } else { next_t = -1.0 }
 
+                    if is_y4m {
+                        _ := fout.write("FRAME\n") >>> (err) {
+                            adec.close()
+                            close_f_p2($&fout)
+                            close_m_q($&m)
+                            >> errors.new(err.msg())
+                        }
+                    }
                     _ := emit_decoded_frame_to_file(&fout, plan, &rgb, dw, dh, is_raw, &pf, want_jpeg, &tmp_jpg) >>> (err) {
                         if tmp_jpg.len > 0 { rm_all_q(tmp_jpg + "") }
                         adec.close()
@@ -1370,15 +1429,21 @@ pub fn execute_rawvideo_out(plan $&FfPlan) int {
     if !is_supported_raw_pix_fmt(&pf) {
         >> errors.new("xum --ffmpeg [rawvideo]: unsupported -pix_fmt '" + pf + "' (supported: rgb24, bgr24, rgba, bgra, yuv420p, nv12, gray)")
     }
-    nf := pipe_decode_video_frames(plan, true, pf + "", false) >>>
+    nf := pipe_decode_video_frames(plan, true, pf + "", false, false) >>>
     compat_log(plan, "xum --ffmpeg [rawvideo]: " + strconv.itoa(nf) + " frames (" + pf + ") -> " + plan.output_path)
+    << 0
+}
+
+pub fn execute_y4m_out(plan $&FfPlan) int {
+    nf := pipe_decode_video_frames(plan, true, "yuv420p", false, true) >>>
+    compat_log(plan, "xum --ffmpeg [y4m]: " + strconv.itoa(nf) + " frames -> " + plan.output_path)
     << 0
 }
 
 pub fn execute_image2pipe_out(plan $&FfPlan) int {
     vc := strings.to_lower(&plan.vcodec_raw)
     want_jpeg := (vc == "mjpeg" || vc == "jpeg" || vc == "jpg")
-    nf := pipe_decode_video_frames(plan, false, "", want_jpeg) >>>
+    nf := pipe_decode_video_frames(plan, false, "", want_jpeg, false) >>>
     $lbl := "png"
     if want_jpeg { lbl = "mjpeg" }
     compat_log(plan, "xum --ffmpeg [image2pipe]: " + strconv.itoa(nf) + " " + lbl + " frames -> " + plan.output_path)
@@ -1396,6 +1461,8 @@ fn raw_frame_byte_size(w int, h int, pf &string) int {
     if *pf == "rgb24" || *pf == "bgr24" { << w * h * 3 }
     if *pf == "rgba" || *pf == "bgra" { << w * h * 4 }
     if *pf == "yuv420p" || *pf == "nv12" { << (w * h * 3) / 2 }
+    if *pf == "yuv422p" { << w * h * 2 }
+    if *pf == "yuv444p" { << w * h * 3 }
     if *pf == "gray" || *pf == "gray8" { << w * h }
     << 0
 }
@@ -1451,14 +1518,25 @@ fn raw_frame_to_rgba(m &mmap.Mapping, off int, w int, h int, pf &string, out_rgb
                 out_rgba[d + 3] = u8(255)
             }
         } else {
-            uv_w := w / 2
+            $uv_w := w / 2
+            $uv_h := h / 2
+            is_422 := (*pf == "yuv422p")
+            is_444 := (*pf == "yuv444p")
+            if is_422 {
+                uv_h = h
+            } else if is_444 {
+                uv_w = w
+                uv_h = h
+            }
             u_off := off + npix
-            v_off := u_off + uv_w * (h / 2)
+            v_off := u_off + uv_w * uv_h
             is_nv12 := (*pf == "nv12")
             for y_row in 0:h {
-                cy := y_row / 2
+                $cy := y_row / 2
+                if is_422 || is_444 { cy = y_row }
                 for x_col in 0:w {
-                    cx := x_col / 2
+                    $cx := x_col / 2
+                    if is_444 { cx = x_col }
                     yv := int(ffi.read_u8(base, off + y_row * w + x_col))
                     $uv := 128
                     $vv := 128
@@ -1637,7 +1715,9 @@ fn encode_mmap_frames_stream(plan &FfPlan, out &string, dw int, dh int, fps int,
             $fw := sw
             $fh := sh
             if is_raw {
-                _ := raw_frame_to_rgba(m, fi * raw_fbytes, sw, sh, pf, $&rgba)
+                $off_r := fi * raw_fbytes
+                if spans.len > fi { off_r = spans[fi].off }
+                _ := raw_frame_to_rgba(m, off_r, sw, sh, pf, $&rgba)
             } else {
                 unsafe {
                     rgba = hw.portable_img_decode_rgba32_ptr(ffi.offset(m.raw_ptr(), spans[fi].off), spans[fi].size, $&fw, $&fh)
@@ -1691,7 +1771,9 @@ fn encode_mmap_frames_stream(plan &FfPlan, out &string, dw int, dh int, fps int,
             $fw := sw
             $fh := sh
             if is_raw {
-                _ := raw_frame_to_rgba(m, fi * raw_fbytes, sw, sh, pf, $&rgba)
+                $off_r := fi * raw_fbytes
+                if spans.len > fi { off_r = spans[fi].off }
+                _ := raw_frame_to_rgba(m, off_r, sw, sh, pf, $&rgba)
             } else {
                 unsafe {
                     rgba = hw.portable_img_decode_rgba32_ptr(ffi.offset(m.raw_ptr(), spans[fi].off), spans[fi].size, $&fw, $&fh)
@@ -1785,6 +1867,121 @@ pub fn execute_rawvideo_in(plan $&FfPlan) int {
     aud_in := find_compat_audio_input(plan, 1)
     wb := mux_video_and_optional_audio(plan, vdat_path + "", vstream, dur_sec, aud_in + "", out + "") >>>
     compat_log(plan, "xum --ffmpeg [rawvideo->video]: " + strconv.itoa(nframes) + "f (" +
+        strconv.itoa(sw) + "x" + strconv.itoa(sh) + " " + pf + ", " + strconv.itoa(wb) + " B) -> " + out)
+    << 0
+}
+
+fn find_newline_p2(m &mmap.Mapping, start int, max_scan int) int {
+    sz := m.len()
+    $end_s := start + max_scan
+    if end_s > sz { end_s = sz }
+    for i in start:end_s {
+        if byte_at_or_p2(m, i, -1) == 10 { << i }
+    }
+    << -1
+}
+
+pub fn parse_y4m_file_spans(m &mmap.Mapping, w_out $&int, h_out $&int, pf_out $&string, fps_out $&f64, fb_out $&int) []PipeImgSpan {
+    nl := find_newline_p2(m, 0, 512)
+    if nl <= 9 { << []PipeImgSpan{} }
+    hdr := str_at_or_p2(m, 0, nl)
+    if !strings.has_prefix(&hdr, "YUV4MPEG2") { << []PipeImgSpan{} }
+    $sw := 0
+    $sh := 0
+    $pf := "yuv420p"
+    $fps := 25.0
+    toks := strings.split(&hdr, " ")
+    for ti in 1:toks.len {
+        tk := strings.trim_space(&toks[ti])
+        if tk.len < 2 { -> }
+        tag_c := tk[0] & 255
+        rest := tk[1:tk.len] + ""
+        if tag_c == 87 {
+            sw = atoi_or(&rest, 0)
+        } else if tag_c == 72 {
+            sh = atoi_or(&rest, 0)
+        } else if tag_c == 70 {
+            col := strings.index_of(&rest, ":")
+            if col > 0 && col + 1 < rest.len {
+                nu := cfmt.parse_f64(&(rest[0:col] + ""))
+                de := cfmt.parse_f64(&(rest[(col + 1):rest.len] + ""))
+                if nu > 0.0 && de > 0.0 { fps = nu / de }
+            }
+        } else if tag_c == 67 {
+            low_c := strings.to_lower(&rest)
+            if strings.has_prefix(&low_c, "422") { pf = "yuv422p" }
+            else if strings.has_prefix(&low_c, "444") { pf = "yuv444p" }
+            else if strings.has_prefix(&low_c, "mono") { pf = "gray" }
+            else { pf = "yuv420p" }
+        }
+    }
+    if sw <= 0 || sh <= 0 { << []PipeImgSpan{} }
+    fbytes := raw_frame_byte_size(sw, sh, &pf)
+    if fbytes <= 0 { << []PipeImgSpan{} }
+
+    $spans := []PipeImgSpan{}
+    sz := m.len()
+    $pos := nl + 1
+    while pos + 5 <= sz {
+        fnl := find_newline_p2(m, pos, 256)
+        if fnl < 0 { <- }
+        fl := str_at_or_p2(m, pos, fnl - pos)
+        if !strings.has_prefix(&fl, "FRAME") { <- }
+        data_off := fnl + 1
+        if data_off + fbytes > sz { <- }
+        spans.push(PipeImgSpan{off: data_off, size: fbytes})
+        pos = data_off + fbytes
+    }
+    *w_out = sw
+    *h_out = sh
+    *pf_out = pf + ""
+    *fps_out = fps
+    *fb_out = fbytes
+    << spans
+}
+
+pub fn execute_y4m_in(plan $&FfPlan) int {
+    if plan.inputs.len == 0 { >> errors.new("xum --ffmpeg [y4m]: missing input") }
+    in0 := &plan.inputs[0]
+    $m := mmap.open(in0.path + "") >>>
+    $sw := 0
+    $sh := 0
+    $pf := "yuv420p"
+    $y4m_fps := 25.0
+    $fbytes := 0
+    spans := parse_y4m_file_spans(&m, $&sw, $&sh, $&pf, $&y4m_fps, $&fbytes)
+    if spans.len == 0 {
+        close_m_q($&m)
+        >> errors.new("xum --ffmpeg [y4m]: invalid or empty YUV4MPEG2 stream")
+    }
+    $fps := int(y4m_fps + 0.5)
+    if fps < 1 { fps = 25 }
+    if in0.fps >= 1.0 { fps = int(in0.fps + 0.5) }
+    else if plan.out_fps >= 1.0 { fps = int(plan.out_fps + 0.5) }
+    else if plan.fps_target >= 1 { fps = plan.fps_target }
+
+    $nframes := spans.len
+    if plan.vframes > 0 && plan.vframes < nframes { nframes = plan.vframes }
+    if plan.spec.trim_duration_ms > 0 {
+        max_f := int((f64(plan.spec.trim_duration_ms) / 1000.0) * f64(fps) + 0.5)
+        if max_f > 0 && max_f < nframes { nframes = max_f }
+    }
+
+    $dw := 0
+    $dh := 0
+    resolve_enc_dims(plan, sw, sh, $&dw, $&dh)
+    out := plan.output_path + ""
+    vdat_path := out + ".xum_y4mv_" + strconv.itoa(os.getpid()) + ".tmp"
+    vstream := encode_mmap_frames_stream(plan, &out, dw, dh, fps, vdat_path + "",
+                                         true, &m, sw, sh, &pf, fbytes, nframes, &spans) >>> (err) {
+        close_m_q($&m)
+        >> errors.new(err.msg())
+    }
+    close_m_q($&m)
+    dur_sec := f64(nframes) / f64(fps)
+    aud_in := find_compat_audio_input(plan, 1)
+    wb := mux_video_and_optional_audio(plan, vdat_path + "", vstream, dur_sec, aud_in + "", out + "") >>>
+    compat_log(plan, "xum --ffmpeg [y4m->video]: " + strconv.itoa(nframes) + "f (" +
         strconv.itoa(sw) + "x" + strconv.itoa(sh) + " " + pf + ", " + strconv.itoa(wb) + " B) -> " + out)
     << 0
 }
@@ -2105,7 +2302,7 @@ pub fn execute_raw_es(plan $&FfPlan) int {
     low_fmt := strings.to_lower(&plan.output_format)
 
     $want := media.CODEC_UNKNOWN
-    if low_fmt == "adts" || strings.has_suffix(&low_out, ".aac") || plan.bsf_a == "aac_adtstoasc" {
+    if low_fmt == "adts" || strings.has_suffix(&low_out, ".aac") {
         want = media.CODEC_AAC
     } else if low_fmt == "hevc" || low_fmt == "h265" || strings.has_suffix(&low_out, ".h265") ||
               strings.has_suffix(&low_out, ".hevc") || plan.bsf_v == "hevc_mp4toannexb" {

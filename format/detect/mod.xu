@@ -31,6 +31,7 @@ pub const FMT_MP3 = 9
 pub const FMT_PNG = 10
 pub const FMT_JPEG = 11
 pub const FMT_WEBP = 12
+pub const FMT_ADTS = 13
 
 pub fn sniff(m &mmap.Mapping) int {
     n := m.len()
@@ -90,6 +91,10 @@ pub fn sniff(m &mmap.Mapping) int {
        tag == "wide" || tag == "styp" || tag == "moof" || tag == "skip" {
         << FMT_MP4
     }
+    // ADTS AAC magic: 0xFFF syncword + layer 00
+    if is_valid_adts_at(m, 0) {
+        << FMT_ADTS
+    }
     // MP3 magic: "ID3" or raw MPEG audio sync frame
     if (n >= 10 && b0 == 0x49 && b1 == 0x44 && b2 == 0x33) ||
        (b0 == 0xFF && (b1 & 0xE0) == 0xE0 && is_valid_mp3_sync_at(m, 0)) {
@@ -112,7 +117,8 @@ pub fn probe_mapping(m &mmap.Mapping, path string) media.ContainerInfo {
     if kind == FMT_PNG { << parse_png_header(m, path) >>> }
     if kind == FMT_JPEG { << parse_jpeg_header(m, path) >>> }
     if kind == FMT_WEBP { << parse_webp_header(m, path) >>> }
-    >> errors.new("xum: unsupported or unrecognized media container (supported: MP4/MOV/fMP4, MKV/WebM, MPEG-TS, FLV, AVI, Ogg, WAV, FLAC, MP3, PNG, APNG, JPEG, WebP)")
+    if kind == FMT_ADTS { << parse_adts_stream(m, path) >>> }
+    >> errors.new("xum: unsupported or unrecognized media container (supported: MP4/MOV/fMP4, MKV/WebM, MPEG-TS, FLV, AVI, Ogg, WAV, FLAC, MP3, ADTS AAC, PNG, APNG, JPEG, WebP)")
 }
 
 pub fn probe_file(path string) media.ContainerInfo {
@@ -158,6 +164,18 @@ pub struct RemuxMetaOps {
     pub strip_metadata bool
     pub strip_chapters bool
     pub stream_tags []RemuxStreamTag
+    pub itsscale f64
+    pub video_tag string
+    pub sar_num int
+    pub sar_den int
+    pub dar_num int
+    pub dar_den int
+    pub audio_tag string
+    pub disp_video int
+    pub disp_audio int
+    pub disp_sub int
+    pub start_at_zero bool
+    pub avoid_neg_ts bool
 }
 
 fn infer_output_format(opts &RemuxOptions, in_fmt &string) string {
@@ -253,7 +271,19 @@ pub fn remux_file_advanced(opts &RemuxOptions, primaries int, transfer int, matr
     empty_meta := RemuxMetaOps{
         strip_metadata: false,
         strip_chapters: false,
-        stream_tags: []RemuxStreamTag{}
+        stream_tags: []RemuxStreamTag{},
+        itsscale: 1.0,
+        video_tag: "",
+        sar_num: 0,
+        sar_den: 0,
+        dar_num: 0,
+        dar_den: 0,
+        audio_tag: "",
+        disp_video: -1,
+        disp_audio: -1,
+        disp_sub: -1,
+        start_at_zero: false,
+        avoid_neg_ts: false
     }
     << remux_file_with_meta(opts, primaries, transfer, matrix, full_range, max_bytes, itsoffset_ms, &empty_meta) >>>
 }
@@ -326,6 +356,47 @@ fn apply_remux_stream_offset(st $&media.StreamInfo, offset_ms int) {
     st.duration_ticks = 0
     st.duration_ms = 0
     media.analyze_stream_stats(st)
+}
+
+fn scale_ts_val(v int, scale f64) int {
+    if v < 0 {
+        << 0 - int(f64(0 - v) * scale + 0.5)
+    }
+    << int(f64(v) * scale + 0.5)
+}
+
+fn apply_remux_stream_scale(st $&media.StreamInfo, scale f64) {
+    if scale <= 0.0001 || (scale > 0.999999 && scale < 1.000001) || st.samples.len == 0 {
+        <<
+    }
+    st.edts_raw = []u8{}
+    for i in 0:st.samples.len {
+        st.samples[i].pts = scale_ts_val(st.samples[i].pts, scale)
+        st.samples[i].dts = scale_ts_val(st.samples[i].dts, scale)
+        $nd := int(f64(st.samples[i].duration) * scale + 0.5)
+        if nd < 1 { nd = 1 }
+        st.samples[i].duration = nd
+    }
+    st.duration_ticks = 0
+    st.duration_ms = 0
+    media.analyze_stream_stats(st)
+}
+
+fn gcd_pos_det(a int, b int) int {
+    $x := a
+    $y := b
+    if x <= 0 || y <= 0 { << 1 }
+    while y != 0 {
+        t := x % y
+        x = y
+        y = t
+    }
+    if x <= 0 { << 1 }
+    << x
+}
+
+pub fn scale_stream_timestamps(st $&media.StreamInfo, scale f64) {
+    apply_remux_stream_scale(st, scale)
 }
 
 fn truncate_streams_to_budget(streams &[]media.StreamInfo, payload_budget int) []media.StreamInfo {
@@ -503,6 +574,87 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
     if itsoffset_ms != 0 {
         for si in 0:final_streams.len {
             apply_remux_stream_offset($&final_streams[si], itsoffset_ms)
+        }
+    }
+
+    if meta_ops.itsscale > 0.0001 && (meta_ops.itsscale < 0.999999 || meta_ops.itsscale > 1.000001) {
+        for si in 0:final_streams.len {
+            apply_remux_stream_scale($&final_streams[si], meta_ops.itsscale)
+        }
+    }
+
+    if meta_ops.video_tag.len == 4 {
+        for si in 0:final_streams.len {
+            if final_streams[si].kind == media.TRACK_VIDEO {
+                final_streams[si].codec_tag = meta_ops.video_tag + ""
+            }
+        }
+    }
+
+    if meta_ops.audio_tag.len == 4 {
+        for si in 0:final_streams.len {
+            if final_streams[si].kind == media.TRACK_AUDIO {
+                final_streams[si].codec_tag = meta_ops.audio_tag + ""
+            }
+        }
+    }
+
+    if meta_ops.sar_num > 0 && meta_ops.sar_den > 0 {
+        g := gcd_pos_det(meta_ops.sar_num, meta_ops.sar_den)
+        if g > 0 {
+            for si in 0:final_streams.len {
+                if final_streams[si].kind == media.TRACK_VIDEO {
+                    final_streams[si].sar_num = meta_ops.sar_num / g
+                    final_streams[si].sar_den = meta_ops.sar_den / g
+                }
+            }
+        }
+    } else if meta_ops.dar_num > 0 && meta_ops.dar_den > 0 {
+        for si in 0:final_streams.len {
+            st := $&final_streams[si]
+            if st.kind == media.TRACK_VIDEO && st.width > 0 && st.height > 0 {
+                sn := meta_ops.dar_num * st.height
+                sd := meta_ops.dar_den * st.width
+                g := gcd_pos_det(sn, sd)
+                if g > 0 {
+                    st.sar_num = sn / g
+                    st.sar_den = sd / g
+                }
+            }
+        }
+    }
+
+    for si in 0:final_streams.len {
+        st := $&final_streams[si]
+        $dv := -1
+        if st.kind == media.TRACK_VIDEO { dv = meta_ops.disp_video }
+        else if st.kind == media.TRACK_AUDIO { dv = meta_ops.disp_audio }
+        else if st.kind == media.TRACK_SUBTITLE { dv = meta_ops.disp_sub }
+        if dv == 0 {
+            st.is_default = false
+            st.is_forced = false
+        } else if dv == 1 {
+            st.is_default = true
+        } else if dv == 2 {
+            st.is_default = true
+            st.is_forced = true
+        }
+    }
+
+    if meta_ops.start_at_zero || meta_ops.avoid_neg_ts {
+        for si in 0:final_streams.len {
+            st := $&final_streams[si]
+            if st.samples.len > 0 {
+                base_dts := st.samples[0].dts
+                if (meta_ops.start_at_zero && base_dts != 0) || (meta_ops.avoid_neg_ts && base_dts < 0) {
+                    for k in 0:st.samples.len {
+                        st.samples[k].pts = st.samples[k].pts - base_dts
+                        st.samples[k].dts = st.samples[k].dts - base_dts
+                    }
+                    st.start_offset_ms = 0
+                    st.edts_raw = []u8{}
+                }
+            }
         }
     }
 

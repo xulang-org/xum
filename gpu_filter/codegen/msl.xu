@@ -157,6 +157,8 @@ pub struct FusionConfig {
     pub grain f64
     pub wb_temp f64
     pub wb_tint f64
+    pub do_ff_eq bool
+    pub hue_deg f64
 }
 
 fn rot_rad_active(rad f64) bool {
@@ -614,6 +616,33 @@ pub fn emit_msl(cfg &FusionConfig) string {
         s = s + "    float3 rgb = float3(stageTex.sample(samp, norm).rgb);\n"
     } else {
         s = s + "    float2 src_uv = float2(u.crop_x + norm.x * u.crop_w, u.crop_y + norm.y * u.crop_h);\n"
+        if cfg.do_ff_eq && cfg.reframe_mode == 0 && !use_pp && !cfg.do_tonemap && !cfg.do_lut3d && !cfg.do_overlay && !cfg.do_sub && !cfg.do_blur && !cfg.do_sharpen && !cfg.do_timecode && fx_stages.len == 0 && cfg.redact_spec.len == 0 && cfg.denoise <= 0.005 && cfg.grain <= 0.005 && !rot_rad_active(cfg.rotate_rad) && !(cfg.wb_temp > 0.005 || cfg.wb_temp < -0.005 || cfg.wb_tint > 0.005 || cfg.wb_tint < -0.005) {
+            s = s + "    float fy = srcY.sample(samp, src_uv).r;\n"
+            s = s + "    float2 fuv = srcUV.sample(samp, src_uv).rg;\n"
+            if cfg.do_grade {
+                s = s + "    fy = clamp((fy - 0.5f) * u.contrast + 0.5f + (u.exposure * 0.5f), 0.0f, 1.0f);\n"
+                s = s + "    fy = pow(fy, 1.0f / max(u.gamma, 0.05f));\n"
+                if cfg.hue_deg > 0.001 || cfg.hue_deg < -0.001 {
+                    rad := cfg.hue_deg * 0.017453292519943295
+                    cos_h := msl_f(math.cos(rad))
+                    sin_h := msl_f(math.sin(rad))
+                    s = s + "    float2 cuv = fuv - 0.5f;\n"
+                    s = s + "    fuv = clamp(float2(cuv.x * " + cos_h + " - cuv.y * " + sin_h + ", cuv.x * " + sin_h + " + cuv.y * " + cos_h + ") * u.saturation + 0.5f, 0.0f, 1.0f);\n"
+                } else {
+                    s = s + "    fuv = clamp((fuv - 0.5f) * u.saturation + 0.5f, 0.0f, 1.0f);\n"
+                }
+            }
+            if cfg.do_vignette {
+                s = s + "    float2 hdim = 0.5f * max(float2(float(u.dst_w), float(u.dst_h)), 1.0f);\n"
+                s = s + "    float2 dpx = float2(float(px) + 0.5f, float(py) + 0.5f) - hdim;\n"
+                s = s + "    float v_c = cos(min(0.78539816f * u.vignette * (length(dpx) / max(length(hdim), 1.0f)), 1.5707963f));\n"
+                s = s + "    float v2 = v_c * v_c;\n"
+                s = s + "    float vig = v2 * v2;\n"
+                s = s + "    fy *= vig;\n"
+                s = s + "    fuv = clamp((fuv - 0.5f) * vig + 0.5f, 0.0f, 1.0f);\n"
+            }
+            s = s + "    return float3(fy, fuv.x, fuv.y);\n"
+        }
         s = s + "    float3 rgb = sample_src_rgb(srcY, srcUV, samp, src_uv, u);\n"
         if rot_rad_active(cfg.rotate_rad) {
             s = s + "    if (rot_oob) { rgb = float3(0.0f); }\n"
@@ -752,8 +781,12 @@ pub fn emit_msl(cfg &FusionConfig) string {
     }
 
     if cfg.do_grade {
-        s = s + "    rgb = rgb * exp2(u.exposure);\n"
-        s = s + "    rgb = (rgb - 0.5f) * u.contrast + 0.5f;\n"
+        if cfg.do_ff_eq {
+            s = s + "    rgb = (rgb - 0.5f) * u.contrast + 0.5f + (u.exposure * 0.5f);\n"
+        } else {
+            s = s + "    rgb = rgb * exp2(u.exposure);\n"
+            s = s + "    rgb = (rgb - 0.5f) * u.contrast + 0.5f;\n"
+        }
         s = s + "    float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));\n"
         s = s + "    rgb = mix(float3(luma), rgb, u.saturation);\n"
         s = s + "    rgb = pow(clamp(rgb, 0.0f, 1.0f), 1.0f / max(u.gamma, 0.05f));\n"
@@ -786,9 +819,13 @@ pub fn emit_msl(cfg &FusionConfig) string {
     }
 
     if cfg.do_vignette {
-        s = s + "    float2 dc = norm - 0.5f;\n"
-        s = s + "    float vig = 1.0f - clamp(dot(dc, dc) * 2.2f * u.vignette, 0.0f, 0.85f);\n"
-        s = s + "    rgb *= vig;\n"
+        s = s + "    {\n"
+        s = s + "        float2 hdim = 0.5f * max(float2(float(u.dst_w), float(u.dst_h)), 1.0f);\n"
+        s = s + "        float2 dpx = float2(float(px) + 0.5f, float(py) + 0.5f) - hdim;\n"
+        s = s + "        float v_c = cos(min(0.78539816f * u.vignette * (length(dpx) / max(length(hdim), 1.0f)), 1.5707963f));\n"
+        s = s + "        float v2 = v_c * v_c;\n"
+        s = s + "        rgb *= (v2 * v2);\n"
+        s = s + "    }\n"
     }
 
     if cfg.grain > 0.005 {

@@ -543,6 +543,7 @@ typedef struct {
     int has_min_pts;
     int64_t min_pts;
     int y_only;
+    int color_matrix;
     int fps_filter;
     int64_t skip_lead;
     int64_t dec_idx;
@@ -554,16 +555,16 @@ typedef struct {
 static void pvdec_yuv_scale_to_rgb24(const uint8_t *p0, int32_t ls0,
                                      const uint8_t *p1, int32_t ls1,
                                      const uint8_t *p2, int32_t ls2,
-                                     int is_nv12, int full_range,
+                                     int is_nv12, int full_range, int is_bt709,
                                      int32_t fw, int32_t fh,
                                      int32_t tw, int32_t th,
                                      uint8_t *dst_rgb) {
     const int32_t y_mul = full_range ? 16384 : 19077;
     const int32_t y_sub = full_range ? 0 : 16;
-    const int32_t k_rv  = full_range ? 22970 : 26149;
-    const int32_t k_gu  = full_range ? -5638 : -6419;
-    const int32_t k_gv  = full_range ? -11700 : -13320;
-    const int32_t k_bu  = full_range ? 29032 : 33050;
+    const int32_t k_rv  = full_range ? 22970 : (is_bt709 ? 29372 : 26149);
+    const int32_t k_gu  = full_range ? -5638 : (is_bt709 ? -3494 : -6419);
+    const int32_t k_gv  = full_range ? -11700 : (is_bt709 ? -8731 : -13320);
+    const int32_t k_bu  = full_range ? 29032 : (is_bt709 ? 34610 : 33050);
 
     int32_t *x0_tbl = (int32_t *)malloc((size_t)tw * sizeof(int32_t));
     int32_t *x1_tbl = (int32_t *)malloc((size_t)tw * sizeof(int32_t));
@@ -810,16 +811,17 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
 
         int need_resize = (fw != tw || fh != th);
         int ok = 0;
+        int is_bt709 = (d->color_matrix == 1);
         if (need_resize) {
             if (fmt == XUM_AV_PIX_FMT_NV12) {
                 if (p0 && p1) {
-                    pvdec_yuv_scale_to_rgb24(p0, ls0, p1, ls1, NULL, 0, 1, 0, fw, fh, tw, th, dst_rgb);
+                    pvdec_yuv_scale_to_rgb24(p0, ls0, p1, ls1, NULL, 0, 1, 0, is_bt709, fw, fh, tw, th, dst_rgb);
                     ok = 1;
                 }
             } else if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
                 if (p0 && p1 && p2) {
                     pvdec_yuv_scale_to_rgb24(p0, ls0, p1, ls1, p2, ls2, 0,
-                                             (fmt == XUM_AV_PIX_FMT_YUVJ420P), fw, fh, tw, th, dst_rgb);
+                                             (fmt == XUM_AV_PIX_FMT_YUVJ420P), is_bt709, fw, fh, tw, th, dst_rgb);
                     ok = 1;
                 }
             }
@@ -1102,6 +1104,13 @@ XUM_EXPORT int64_t xum_pvdec_set_fps_filter(void *handle, int64_t skip_lead, dou
     d->inv_src_fps = 1.0 / src_fps;
     d->dt_target = 1.0 / dst_fps;
     d->next_keep_t = 0.0;
+    return 1;
+}
+
+XUM_EXPORT int64_t xum_pvdec_set_color_matrix(void *handle, int64_t matrix) {
+    XumPvDecoder *d = (XumPvDecoder *)handle;
+    if (!d) return 0;
+    d->color_matrix = (int)matrix;
     return 1;
 }
 
@@ -1999,6 +2008,8 @@ typedef struct {
     int      flip_v;
     int      rotate_deg;
     int      reframe_mode;
+    int      ff_eq_mode;
+    float    hue_deg;
 
     // Encoder state (encoder thread only until flush/join)
     void           *enc_ctx;
@@ -2171,6 +2182,50 @@ static int ensure_buf(uint8_t **buf, size_t *cap, size_t need) {
     return 0;
 }
 
+static int pvpipe_scale_planar_yuv(XumPvPipe *p, int32_t fmt,
+                                   const uint8_t *p0, int32_t ls0,
+                                   const uint8_t *p1, int32_t ls1,
+                                   const uint8_t *p2, int32_t ls2,
+                                   int32_t fw, int32_t fh,
+                                   int32_t cx, int32_t cy, int32_t cw, int32_t ch,
+                                   uint8_t *dy, int32_t dys,
+                                   uint8_t *du, int32_t dus,
+                                   uint8_t *dv, int32_t dvs,
+                                   int32_t tw, int32_t th) {
+    int32_t cfw = (fw + 1) >> 1;
+    int32_t cfh = (fh + 1) >> 1;
+    int32_t ccw = (cw + 1) >> 1;
+    int32_t cch = (ch + 1) >> 1;
+    int32_t ctw = (tw + 1) >> 1;
+    int32_t cth = (th + 1) >> 1;
+    if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
+        if (!p0 || !p1 || !p2) return 0;
+        xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, cx, cy, cw, ch, dy, tw, th, dys);
+        xum_port_plane_crop_scale_u8_mt(p1, cfw, cfh, ls1, cx >> 1, cy >> 1, ccw, cch, du, ctw, cth, dus);
+        xum_port_plane_crop_scale_u8_mt(p2, cfw, cfh, ls2, cx >> 1, cy >> 1, ccw, cch, dv, ctw, cth, dvs);
+        return 1;
+    }
+    if (!p0 || !p1) return 0;
+    size_t cbytes = (size_t)cfw * (size_t)cfh;
+    if (ensure_buf(&p->uv_u, &p->uv_u_cap, cbytes) != 0 ||
+        ensure_buf(&p->uv_v, &p->uv_v_cap, cbytes) != 0) {
+        return 0;
+    }
+    for (int32_t y = 0; y < cfh; y++) {
+        const uint8_t *uv_row = p1 + (ptrdiff_t)y * (ptrdiff_t)ls1;
+        uint8_t *u_dst = p->uv_u + (size_t)y * (size_t)cfw;
+        uint8_t *v_dst = p->uv_v + (size_t)y * (size_t)cfw;
+        for (int32_t x = 0; x < cfw; x++) {
+            u_dst[x] = uv_row[x * 2];
+            v_dst[x] = uv_row[x * 2 + 1];
+        }
+    }
+    xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, cx, cy, cw, ch, dy, tw, th, dys);
+    xum_port_plane_crop_scale_u8_mt(p->uv_u, cfw, cfh, cfw, cx >> 1, cy >> 1, ccw, cch, du, ctw, cth, dus);
+    xum_port_plane_crop_scale_u8_mt(p->uv_v, cfw, cfh, cfw, cx >> 1, cy >> 1, ccw, cch, dv, ctw, cth, dvs);
+    return 1;
+}
+
 static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     int32_t fw = rd_i32(p->dec_frame, OFF_FRAME_WIDTH);
     int32_t fh = rd_i32(p->dec_frame, OFF_FRAME_HEIGHT);
@@ -2250,6 +2305,13 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
                                     fabsf(p->cfg.saturation) < 1e-6f &&
                                     fabsf(p->cfg.sepia) <= 0.0001f &&
                                     p->cfg.blur_radius < 0.5f);
+    const int is_direct_yuv_luma = (!has_spatial &&
+                                    p->cfg.grade_active &&
+                                    !is_direct_yuv_gray &&
+                                    (fabsf(p->cfg.saturation - 1.0f) < 1e-5f || p->ff_eq_mode) &&
+                                    fabsf(p->cfg.sepia) <= 0.0001f &&
+                                    p->cfg.blur_radius < 0.5f);
+    const int yuv_range_flags = ((fmt == XUM_AV_PIX_FMT_YUVJ420P) ? 1 : 0) | (p->ff_eq_mode ? 3 : 0);
 
     const int mt_suppressed = (p->cfg.threads > 0);
     if (mt_suppressed) {
@@ -2258,43 +2320,9 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     int px_ok = 0;
 
     if (!p->cfg.grade_active && !has_spatial) {
-        if (fmt == XUM_AV_PIX_FMT_YUV420P || fmt == XUM_AV_PIX_FMT_YUVJ420P) {
-            if (!p0 || !p1 || !p2) goto done_cleanup;
-            xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, cx, cy, cw, ch, dy, tw, th, dys);
-            int32_t cfw = (fw + 1) >> 1;
-            int32_t cfh = (fh + 1) >> 1;
-            int32_t ccw = (cw + 1) >> 1;
-            int32_t cch = (ch + 1) >> 1;
-            int32_t ctw = (tw + 1) >> 1;
-            int32_t cth = (th + 1) >> 1;
-            xum_port_plane_crop_scale_u8_mt(p1, cfw, cfh, ls1, cx >> 1, cy >> 1, ccw, cch, du, ctw, cth, dus);
-            xum_port_plane_crop_scale_u8_mt(p2, cfw, cfh, ls2, cx >> 1, cy >> 1, ccw, cch, dv, ctw, cth, dvs);
-        } else {
-            // NV12 direct YUV path: copy/scale Y, deinterleave UV once into reusable scratch, scale U/V
-            if (!p0 || !p1) goto done_cleanup;
-            int32_t cfw = (fw + 1) >> 1;
-            int32_t cfh = (fh + 1) >> 1;
-            size_t cbytes = (size_t)cfw * (size_t)cfh;
-            if (ensure_buf(&p->uv_u, &p->uv_u_cap, cbytes) != 0 ||
-                ensure_buf(&p->uv_v, &p->uv_v_cap, cbytes) != 0) {
-                goto done_cleanup;
-            }
-            for (int32_t y = 0; y < cfh; y++) {
-                const uint8_t *uv_row = p1 + (ptrdiff_t)y * (ptrdiff_t)ls1;
-                uint8_t *u_dst = p->uv_u + (size_t)y * (size_t)cfw;
-                uint8_t *v_dst = p->uv_v + (size_t)y * (size_t)cfw;
-                for (int32_t x = 0; x < cfw; x++) {
-                    u_dst[x] = uv_row[x * 2];
-                    v_dst[x] = uv_row[x * 2 + 1];
-                }
-            }
-            xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, cx, cy, cw, ch, dy, tw, th, dys);
-            int32_t ccw = (cw + 1) >> 1;
-            int32_t cch = (ch + 1) >> 1;
-            int32_t ctw = (tw + 1) >> 1;
-            int32_t cth = (th + 1) >> 1;
-            xum_port_plane_crop_scale_u8_mt(p->uv_u, cfw, cfh, cfw, cx >> 1, cy >> 1, ccw, cch, du, ctw, cth, dus);
-            xum_port_plane_crop_scale_u8_mt(p->uv_v, cfw, cfh, cfw, cx >> 1, cy >> 1, ccw, cch, dv, ctw, cth, dvs);
+        if (!pvpipe_scale_planar_yuv(p, fmt, p0, ls0, p1, ls1, p2, ls2, fw, fh,
+                                     cx, cy, cw, ch, dy, dys, du, dus, dv, dvs, tw, th)) {
+            goto done_cleanup;
         }
         p->direct_yuv_frames++;
         px_ok = 1;
@@ -2302,7 +2330,7 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
         if (!p0) goto done_cleanup;
         xum_port_plane_crop_scale_u8_mt(p0, fw, fh, ls0, cx, cy, cw, ch, dy, tw, th, dys);
         (void)xum_port_y8_grade_fx_mt(dy, dys, tw, th,
-                                      (fmt == XUM_AV_PIX_FMT_YUVJ420P),
+                                      yuv_range_flags,
                                       p->cfg.exposure, p->cfg.contrast, p->cfg.gamma,
                                       p->cfg.sharpen, p->cfg.vignette,
                                       p->cfg.posterize_levels, p->cfg.invert);
@@ -2311,6 +2339,40 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
         for (int32_t cy_i = 0; cy_i < cth; cy_i++) {
             memset(du + (ptrdiff_t)cy_i * (ptrdiff_t)dus, 128, (size_t)ctw);
             memset(dv + (ptrdiff_t)cy_i * (ptrdiff_t)dvs, 128, (size_t)ctw);
+        }
+        p->direct_yuv_frames++;
+        p->graded_frames++;
+        px_ok = 1;
+    } else if (is_direct_yuv_luma) {
+        if (!pvpipe_scale_planar_yuv(p, fmt, p0, ls0, p1, ls1, p2, ls2, fw, fh,
+                                     cx, cy, cw, ch, dy, dys, du, dus, dv, dvs, tw, th)) {
+            goto done_cleanup;
+        }
+        const float grade_sat = (fabsf(p->hue_deg) > 0.001f) ? 1.0f : p->cfg.saturation;
+        (void)xum_port_yuv420p_grade_fx_mt(dy, dys, du, dus, dv, dvs, tw, th,
+                                            yuv_range_flags,
+                                            p->cfg.exposure, p->cfg.contrast,
+                                            grade_sat, p->cfg.gamma,
+                                            p->cfg.sharpen, p->cfg.vignette,
+                                            p->cfg.posterize_levels, p->cfg.invert);
+        if (fabsf(p->hue_deg) > 0.001f) {
+            const int32_t ctw = (tw + 1) >> 1;
+            const int32_t cth = (th + 1) >> 1;
+            const float rad = p->hue_deg * 0.017453292519943295f;
+            const float ch = cosf(rad) * p->cfg.saturation;
+            const float sh = sinf(rad) * p->cfg.saturation;
+            for (int32_t y_i = 0; y_i < cth; y_i++) {
+                uint8_t *ur = du + (ptrdiff_t)y_i * (ptrdiff_t)dus;
+                uint8_t *vr = dv + (ptrdiff_t)y_i * (ptrdiff_t)dvs;
+                for (int32_t x_i = 0; x_i < ctw; x_i++) {
+                    float u = (float)ur[x_i] - 128.0f;
+                    float v = (float)vr[x_i] - 128.0f;
+                    int32_t nu = (int32_t)lrintf(u * ch - v * sh + 128.0f);
+                    int32_t nv = (int32_t)lrintf(u * sh + v * ch + 128.0f);
+                    ur[x_i] = (uint8_t)(nu < 0 ? 0 : (nu > 255 ? 255 : nu));
+                    vr[x_i] = (uint8_t)(nv < 0 ? 0 : (nv > 255 ? 255 : nv));
+                }
+            }
         }
         p->direct_yuv_frames++;
         p->graded_frames++;
@@ -2576,6 +2638,8 @@ XUM_EXPORT void *xum_pvpipe_create_ex(const XumPvPipeConfig *cfg,
                     else if (strcmp(ok, "xum_flip_v") == 0) p->flip_v = (atoi(ov) != 0);
                     else if (strcmp(ok, "xum_rot") == 0) p->rotate_deg = atoi(ov);
                     else if (strcmp(ok, "xum_reframe") == 0) p->reframe_mode = atoi(ov);
+                    else if (strcmp(ok, "xum_ff_eq") == 0) p->ff_eq_mode = (atoi(ov) != 0);
+                    else if (strcmp(ok, "xum_hue_deg") == 0) p->hue_deg = (float)atof(ov);
                 }
             }
             if (!semi) break;

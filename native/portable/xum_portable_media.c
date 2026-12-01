@@ -2141,25 +2141,64 @@ static void sharpen_y8_rows(int64_t y_start, int64_t y_end, void *vctx) {
 }
 
 typedef struct {
-    uint8_t       *rgb;
-    int64_t        w;
-    int64_t        h;
-    size_t         stride;
-    const uint8_t *lut256;
-    const float   *in_lut;
-    const float   *gamma_lut;
-    const float   *vig_x2;
-    const uint8_t *post_lut;
-    float          saturation;
-    float          sep_amt;
-    float          vignette;
-    float          inv_h;
-    int            do_sat;
-    int            do_gam;
-    int            do_sep;
-    int            do_vig;
-    int            do_post_lut;
+    uint8_t        *rgb;
+    uint8_t        *u_p;
+    uint8_t        *v_p;
+    int64_t         w;
+    int64_t         h;
+    size_t          stride;
+    size_t          u_stride;
+    size_t          v_stride;
+    const uint8_t  *lut256;
+    const float    *in_lut;
+    const float    *gamma_lut;
+    const float    *vig_x2;
+    const uint16_t *vig_q12;
+    const uint8_t  *post_lut;
+    float           saturation;
+    float           sep_amt;
+    float           vignette;
+    float           inv_h;
+    float           vig_half_h;
+    float           vig_dy_scale;
+    int32_t         uv_lo;
+    int32_t         uv_hi;
+    int             do_sat;
+    int             do_gam;
+    int             do_sep;
+    int             do_vig;
+    int             do_post_lut;
 } XumColorFxCtx;
+
+static void init_cos4_vig(float vignette, int64_t w, int64_t h,
+                          uint16_t vig_q12[4096], float *vig_x2,
+                          float *out_half_h, float *out_dy_scale) {
+    const float half_w = 0.5f * (float)w;
+    const float half_h = 0.5f * (float)h;
+    float dmax2 = half_w * half_w + half_h * half_h;
+    if (dmax2 < 1.0f) dmax2 = 1.0f;
+    const float scale_t = 4095.0f / dmax2;
+    const float angle = 0.7853981633974483f * vignette;
+
+    for (int k = 0; k < 4096; k++) {
+        float t = (float)k * (1.0f / 4095.0f);
+        float ang = angle * sqrtf(t);
+        if (ang > 1.5707963f) ang = 1.5707963f;
+        float c = cosf(ang);
+        float v = c * c;
+        v = v * v;
+        int32_t q = (int32_t)(v * 4096.0f + 0.5f);
+        if (q < 0) q = 0;
+        if (q > 4096) q = 4096;
+        vig_q12[k] = (uint16_t)q;
+    }
+    for (int64_t x = 0; x < w; x++) {
+        float dx = ((float)x + 0.5f) - half_w;
+        vig_x2[x] = dx * dx * scale_t;
+    }
+    *out_half_h = half_h;
+    *out_dy_scale = scale_t;
+}
 
 static void grade_lut_rows(int64_t y_start, int64_t y_end, void *vctx) {
     const XumColorFxCtx *c = (const XumColorFxCtx *)vctx;
@@ -2181,36 +2220,35 @@ static void grade_lut_vig_rows(int64_t y_start, int64_t y_end, void *vctx) {
     const uint8_t *base_lut = c->lut256;
     const uint8_t *post_lut = c->post_lut;
     const float *vig_x2 = c->vig_x2;
-    const float vig_scale = 2.2f * c->vignette;
-    const float inv_h = c->inv_h;
+    const uint16_t *vig_q12 = c->vig_q12;
+    const float half_h = c->vig_half_h;
+    const float dy_scale = c->vig_dy_scale;
     const int do_post_lut = c->do_post_lut;
 
     for (int64_t y = y_start; y < y_end; y++) {
-        const float ny = ((float)y + 0.5f) * inv_h - 0.5f;
-        const float ny2 = ny * ny;
+        const float dy = ((float)y + 0.5f) - half_h;
+        const float dy2s = dy * dy * dy_scale + 0.5f;
         uint8_t *row = c->rgb + (size_t)y * stride;
 
         if (do_post_lut) {
             for (int64_t x = 0; x < w; x++) {
-                float d2 = (vig_x2[x] + ny2) * vig_scale;
-                if (d2 > 0.85f) d2 = 0.85f;
-                else if (d2 < 0.0f) d2 = 0.0f;
-                const uint32_t vf_q8 = (uint32_t)((1.0f - d2) * 256.0f + 0.5f);
+                int vi = (int)(vig_x2[x] + dy2s);
+                if (vi > 4095) vi = 4095;
+                const uint32_t vf_q12 = vig_q12[vi];
                 uint8_t *px = row + (size_t)x * 3u;
-                px[0] = post_lut[(uint8_t)(((uint32_t)base_lut[px[0]] * vf_q8 + 128u) >> 8)];
-                px[1] = post_lut[(uint8_t)(((uint32_t)base_lut[px[1]] * vf_q8 + 128u) >> 8)];
-                px[2] = post_lut[(uint8_t)(((uint32_t)base_lut[px[2]] * vf_q8 + 128u) >> 8)];
+                px[0] = post_lut[(uint8_t)(((uint32_t)base_lut[px[0]] * vf_q12 + 2048u) >> 12)];
+                px[1] = post_lut[(uint8_t)(((uint32_t)base_lut[px[1]] * vf_q12 + 2048u) >> 12)];
+                px[2] = post_lut[(uint8_t)(((uint32_t)base_lut[px[2]] * vf_q12 + 2048u) >> 12)];
             }
         } else {
             for (int64_t x = 0; x < w; x++) {
-                float d2 = (vig_x2[x] + ny2) * vig_scale;
-                if (d2 > 0.85f) d2 = 0.85f;
-                else if (d2 < 0.0f) d2 = 0.0f;
-                const uint32_t vf_q8 = (uint32_t)((1.0f - d2) * 256.0f + 0.5f);
+                int vi = (int)(vig_x2[x] + dy2s);
+                if (vi > 4095) vi = 4095;
+                const uint32_t vf_q12 = vig_q12[vi];
                 uint8_t *px = row + (size_t)x * 3u;
-                px[0] = (uint8_t)(((uint32_t)base_lut[px[0]] * vf_q8 + 128u) >> 8);
-                px[1] = (uint8_t)(((uint32_t)base_lut[px[1]] * vf_q8 + 128u) >> 8);
-                px[2] = (uint8_t)(((uint32_t)base_lut[px[2]] * vf_q8 + 128u) >> 8);
+                px[0] = (uint8_t)(((uint32_t)base_lut[px[0]] * vf_q12 + 2048u) >> 12);
+                px[1] = (uint8_t)(((uint32_t)base_lut[px[1]] * vf_q12 + 2048u) >> 12);
+                px[2] = (uint8_t)(((uint32_t)base_lut[px[2]] * vf_q12 + 2048u) >> 12);
             }
         }
     }
@@ -2237,20 +2275,60 @@ static void y8_lut_vig_rows(int64_t y_start, int64_t y_end, void *vctx) {
     const uint8_t *base_lut = c->lut256;
     const uint8_t *out_lut = c->post_lut;
     const float *vig_x2 = c->vig_x2;
-    const float vig_scale = 2.2f * c->vignette;
-    const float inv_h = c->inv_h;
+    const uint16_t *vig_q12 = c->vig_q12;
+    const float half_h = c->vig_half_h;
+    const float dy_scale = c->vig_dy_scale;
 
     for (int64_t y = y_start; y < y_end; y++) {
-        const float ny = ((float)y + 0.5f) * inv_h - 0.5f;
-        const float ny2 = ny * ny;
+        const float dy = ((float)y + 0.5f) - half_h;
+        const float dy2s = dy * dy * dy_scale + 0.5f;
         uint8_t *row = c->rgb + (size_t)y * stride;
         for (int64_t x = 0; x < w; x++) {
-            float d2 = (vig_x2[x] + ny2) * vig_scale;
-            if (d2 > 0.85f) d2 = 0.85f;
-            else if (d2 < 0.0f) d2 = 0.0f;
-            const uint32_t vf_q8 = (uint32_t)((1.0f - d2) * 256.0f + 0.5f);
-            const uint8_t v = (uint8_t)(((uint32_t)base_lut[row[x]] * vf_q8 + 128u) >> 8);
+            int vi = (int)(vig_x2[x] + dy2s);
+            if (vi > 4095) vi = 4095;
+            const uint32_t vf_q12 = vig_q12[vi];
+            const uint8_t v = (uint8_t)(((uint32_t)base_lut[row[x]] * vf_q12 + 2048u) >> 12);
             row[x] = out_lut[v];
+        }
+    }
+}
+
+static void uv_lut_vig_rows(int64_t y_start, int64_t y_end, void *vctx) {
+    const XumColorFxCtx *c = (const XumColorFxCtx *)vctx;
+    const int64_t w = c->w;
+    const size_t u_stride = c->u_stride;
+    const size_t v_stride = c->v_stride;
+    const uint8_t *lut = c->lut256;
+    const float *vig_x2 = c->vig_x2;
+    const uint16_t *vig_q12 = c->vig_q12;
+    const float half_h = c->vig_half_h;
+    const float dy_scale = c->vig_dy_scale;
+    const int32_t lo = c->uv_lo;
+    const int32_t hi = c->uv_hi;
+    const int do_vig = c->do_vig;
+
+    for (int64_t y = y_start; y < y_end; y++) {
+        uint8_t *ru = c->u_p + (size_t)y * u_stride;
+        uint8_t *rv = c->v_p + (size_t)y * v_stride;
+        if (!do_vig) {
+            for (int64_t x = 0; x < w; x++) {
+                ru[x] = lut[ru[x]];
+                rv[x] = lut[rv[x]];
+            }
+            continue;
+        }
+        const float dy = ((float)y + 0.5f) - half_h;
+        const float dy2s = dy * dy * dy_scale + 0.5f;
+        for (int64_t x = 0; x < w; x++) {
+            int vi = (int)(vig_x2[x] + dy2s);
+            if (vi > 4095) vi = 4095;
+            const int32_t vf_q12 = (int32_t)vig_q12[vi];
+            const int32_t su = (int32_t)lut[ru[x]] - 128;
+            const int32_t sv = (int32_t)lut[rv[x]] - 128;
+            const int32_t du_o = (su * vf_q12 + ((su >= 0) ? 2048 : -2048)) / 4096;
+            const int32_t dv_o = (sv * vf_q12 + ((sv >= 0) ? 2048 : -2048)) / 4096;
+            ru[x] = clamp_range_i32(128 + du_o, lo, hi);
+            rv[x] = clamp_range_i32(128 + dv_o, lo, hi);
         }
     }
 }
@@ -2262,11 +2340,12 @@ static void grade_general_rows(int64_t y_start, int64_t y_end, void *vctx) {
     const float *in_lut = c->in_lut;
     const float *gamma_lut = c->gamma_lut;
     const float *vig_x2 = c->vig_x2;
+    const uint16_t *vig_q12 = c->vig_q12;
     const uint8_t *post_lut = c->post_lut;
     const float saturation = c->saturation;
     const float sep_amt = c->sep_amt;
-    const float vig_scale = 2.2f * c->vignette;
-    const float inv_h = c->inv_h;
+    const float half_h = c->vig_half_h;
+    const float dy_scale = c->vig_dy_scale;
     const int do_sat = c->do_sat;
     const int do_gam = c->do_gam;
     const int do_sep = c->do_sep;
@@ -2276,8 +2355,8 @@ static void grade_general_rows(int64_t y_start, int64_t y_end, void *vctx) {
     const int is_gray = (do_sat && fabsf(saturation) < 1e-6f && !do_sep);
 
     for (int64_t y = y_start; y < y_end; y++) {
-        const float ny = ((float)y + 0.5f) * inv_h - 0.5f;
-        const float ny2 = ny * ny;
+        const float dy = ((float)y + 0.5f) - half_h;
+        const float dy2s = dy * dy * dy_scale + 0.5f;
         uint8_t *row = c->rgb + (size_t)y * stride;
 
         if (is_gray) {
@@ -2291,10 +2370,9 @@ static void grade_general_rows(int64_t y_start, int64_t y_end, void *vctx) {
                     v = gamma_lut[kv];
                 }
                 if (do_vig) {
-                    float d2 = (vig_x2[x] + ny2) * vig_scale;
-                    if (d2 > 0.85f) d2 = 0.85f;
-                    else if (d2 < 0.0f) d2 = 0.0f;
-                    v *= (1.0f - d2);
+                    int vi = (int)(vig_x2[x] + dy2s);
+                    if (vi > 4095) vi = 4095;
+                    v *= (float)vig_q12[vi] * (1.0f / 4096.0f);
                 }
                 uint8_t uv = clamp_u8_f32(v * 255.0f);
                 if (do_post_lut) uv = post_lut[uv];
@@ -2342,10 +2420,9 @@ static void grade_general_rows(int64_t y_start, int64_t y_end, void *vctx) {
                 b = b + (sb - b) * sep_amt;
             }
             if (do_vig) {
-                float d2 = (vig_x2[x] + ny2) * vig_scale;
-                if (d2 > 0.85f) d2 = 0.85f;
-                if (d2 < 0.0f) d2 = 0.0f;
-                float vig = 1.0f - d2;
+                int vi = (int)(vig_x2[x] + dy2s);
+                if (vi > 4095) vi = 4095;
+                float vig = (float)vig_q12[vi] * (1.0f / 4096.0f);
                 r *= vig;
                 g *= vig;
                 b *= vig;
@@ -2496,11 +2573,9 @@ XUM_EXPORT int64_t xum_port_rgb24_grade_fx(uint8_t *rgb, int64_t w, int64_t h,
             if (!vig_x2) return -2;
             heap_vig = 1;
         }
-        const float inv_w = 1.0f / (float)w;
-        for (int64_t x = 0; x < w; x++) {
-            float nx = ((float)x + 0.5f) * inv_w - 0.5f;
-            vig_x2[x] = nx * nx;
-        }
+        uint16_t vig_q12[4096];
+        float vig_half_h = 0.0f, vig_dy_scale = 0.0f;
+        init_cos4_vig(vignette, w, h, vig_q12, vig_x2, &vig_half_h, &vig_dy_scale);
 
         XumColorFxCtx cctx;
         memset(&cctx, 0, sizeof(cctx));
@@ -2511,8 +2586,10 @@ XUM_EXPORT int64_t xum_port_rgb24_grade_fx(uint8_t *rgb, int64_t w, int64_t h,
         cctx.lut256 = base_lut;
         cctx.post_lut = post_lut;
         cctx.vig_x2 = vig_x2;
+        cctx.vig_q12 = vig_q12;
         cctx.vignette = vignette;
-        cctx.inv_h = 1.0f / (float)h;
+        cctx.vig_half_h = vig_half_h;
+        cctx.vig_dy_scale = vig_dy_scale;
         cctx.do_post_lut = do_post_lut;
 
         if (use_mt) {
@@ -2553,17 +2630,15 @@ XUM_EXPORT int64_t xum_port_rgb24_grade_fx(uint8_t *rgb, int64_t w, int64_t h,
     float stack_vig_x2[4096];
     float *vig_x2 = stack_vig_x2;
     int heap_vig = 0;
+    uint16_t vig_q12[4096];
+    float vig_half_h = 0.0f, vig_dy_scale = 0.0f;
     if (do_vig) {
         if (w > 4096) {
             vig_x2 = (float *)malloc((size_t)w * sizeof(float));
             if (!vig_x2) return -2;
             heap_vig = 1;
         }
-        const float inv_w = 1.0f / (float)w;
-        for (int64_t x = 0; x < w; x++) {
-            float nx = ((float)x + 0.5f) * inv_w - 0.5f;
-            vig_x2[x] = nx * nx;
-        }
+        init_cos4_vig(vignette, w, h, vig_q12, vig_x2, &vig_half_h, &vig_dy_scale);
     }
 
     XumColorFxCtx cctx;
@@ -2575,11 +2650,13 @@ XUM_EXPORT int64_t xum_port_rgb24_grade_fx(uint8_t *rgb, int64_t w, int64_t h,
     cctx.in_lut = in_lut;
     cctx.gamma_lut = gamma_lut;
     cctx.vig_x2 = vig_x2;
+    cctx.vig_q12 = vig_q12;
     cctx.post_lut = post_lut;
     cctx.saturation = saturation;
     cctx.sep_amt = sep_amt;
     cctx.vignette = vignette;
-    cctx.inv_h = 1.0f / (float)h;
+    cctx.vig_half_h = vig_half_h;
+    cctx.vig_dy_scale = vig_dy_scale;
     cctx.do_sat = do_sat;
     cctx.do_gam = do_gam;
     cctx.do_sep = do_sep;
@@ -2655,18 +2732,26 @@ XUM_INTERNAL int64_t xum_port_y8_grade_fx_mt(uint8_t *y_p, int32_t y_stride, int
         return 0;
     }
 
-    const float y_min = full_range ? 0.0f : 16.0f;
-    const float y_span = full_range ? 255.0f : 219.0f;
+    const int is_full = ((full_range & 1) != 0);
+    const int is_ff_eq = ((full_range & 2) != 0);
+    const float y_min = is_full ? 0.0f : 16.0f;
+    const float y_span = is_full ? 255.0f : 219.0f;
     const float inv_y_span = 1.0f / y_span;
-    const int32_t lo_i = full_range ? 0 : 16;
-    const int32_t hi_i = full_range ? 255 : 235;
+    const int32_t lo_i = is_full ? 0 : 16;
+    const int32_t hi_i = is_full ? 255 : 235;
+    const float ff_bright = exposure * 0.5f;
 
     if (!do_vig) {
         uint8_t y_lut[256];
         for (int k = 0; k < 256; k++) {
             float v = clamp01_f32(((float)k - y_min) * inv_y_span);
-            if (do_exp) v *= exp_mul;
-            if (do_con) v = (v - 0.5f) * contrast + 0.5f;
+            if (is_ff_eq) {
+                if (do_con) v = (v - 0.5f) * contrast + 0.5f;
+                if (do_exp) v += ff_bright;
+            } else {
+                if (do_exp) v *= exp_mul;
+                if (do_con) v = (v - 0.5f) * contrast + 0.5f;
+            }
             v = clamp01_f32(v);
             if (do_gam) v = powf(v, inv_gamma);
             if (do_post) v = floorf(clamp01_f32(v) * post_denom + 0.5f) / post_denom;
@@ -2693,8 +2778,13 @@ XUM_INTERNAL int64_t xum_port_y8_grade_fx_mt(uint8_t *y_p, int32_t y_stride, int
     uint8_t out_lut[256];
     for (int k = 0; k < 256; k++) {
         float v = clamp01_f32(((float)k - y_min) * inv_y_span);
-        if (do_exp) v *= exp_mul;
-        if (do_con) v = (v - 0.5f) * contrast + 0.5f;
+        if (is_ff_eq) {
+            if (do_con) v = (v - 0.5f) * contrast + 0.5f;
+            if (do_exp) v += ff_bright;
+        } else {
+            if (do_exp) v *= exp_mul;
+            if (do_con) v = (v - 0.5f) * contrast + 0.5f;
+        }
         v = clamp01_f32(v);
         if (do_gam) v = powf(v, inv_gamma);
         base_lut[k] = clamp_u8_f32(v * 255.0f);
@@ -2716,11 +2806,9 @@ XUM_INTERNAL int64_t xum_port_y8_grade_fx_mt(uint8_t *y_p, int32_t y_stride, int
         if (!vig_x2) return -2;
         heap_vig = 1;
     }
-    const float inv_w = 1.0f / (float)w;
-    for (int32_t x = 0; x < w; x++) {
-        float nx = ((float)x + 0.5f) * inv_w - 0.5f;
-        vig_x2[x] = nx * nx;
-    }
+    uint16_t vig_q12[4096];
+    float vig_half_h = 0.0f, vig_dy_scale = 0.0f;
+    init_cos4_vig(vignette, w, h, vig_q12, vig_x2, &vig_half_h, &vig_dy_scale);
 
     XumColorFxCtx cctx;
     memset(&cctx, 0, sizeof(cctx));
@@ -2731,13 +2819,105 @@ XUM_INTERNAL int64_t xum_port_y8_grade_fx_mt(uint8_t *y_p, int32_t y_stride, int
     cctx.lut256 = base_lut;
     cctx.post_lut = out_lut;
     cctx.vig_x2 = vig_x2;
+    cctx.vig_q12 = vig_q12;
     cctx.vignette = vignette;
-    cctx.inv_h = 1.0f / (float)h;
+    cctx.vig_half_h = vig_half_h;
+    cctx.vig_dy_scale = vig_dy_scale;
 
     if (use_mt) {
         xum_port_parallel_for(h, 16, y8_lut_vig_rows, &cctx);
     } else {
         y8_lut_vig_rows(0, h, &cctx);
+    }
+
+    if (heap_vig) free(vig_x2);
+    return 0;
+}
+
+XUM_INTERNAL int64_t xum_port_yuv420p_grade_fx_mt(uint8_t *y_p, int32_t y_stride,
+                                                  uint8_t *u_p, int32_t u_stride,
+                                                  uint8_t *v_p, int32_t v_stride,
+                                                  int32_t w, int32_t h,
+                                                  int range_flags,
+                                                  float exposure, float contrast,
+                                                  float saturation, float gamma,
+                                                  float sharpen, float vignette,
+                                                  int64_t posterize_levels, int64_t invert) {
+    if (!y_p || !u_p || !v_p || w <= 0 || h <= 0 || y_stride < w) return -1;
+
+    int64_t y_rc = xum_port_y8_grade_fx_mt(y_p, y_stride, w, h, range_flags,
+                                           exposure, contrast, gamma, sharpen, vignette,
+                                           posterize_levels, invert);
+    if (y_rc != 0) return y_rc;
+
+    const int32_t cw = (w + 1) >> 1;
+    const int32_t ch = (h + 1) >> 1;
+    if (u_stride < cw || v_stride < cw) return -1;
+
+    if (fabsf(saturation) < 1e-6f) {
+        for (int32_t cy = 0; cy < ch; cy++) {
+            memset(u_p + (ptrdiff_t)cy * (ptrdiff_t)u_stride, 128, (size_t)cw);
+            memset(v_p + (ptrdiff_t)cy * (ptrdiff_t)v_stride, 128, (size_t)cw);
+        }
+        return 0;
+    }
+
+    const int do_sat = (fabsf(saturation - 1.0f) > 1e-5f);
+    const int do_inv = (invert != 0);
+    const int do_vig = (vignette > 0.0001f);
+    if (!do_sat && !do_inv && !do_vig) {
+        return 0;
+    }
+
+    const int is_full = ((range_flags & 1) != 0);
+    const int32_t uv_lo = is_full ? 0 : 16;
+    const int32_t uv_hi = is_full ? 255 : 240;
+
+    uint8_t uv_lut[256];
+    for (int k = 0; k < 256; k++) {
+        float d = (float)k - 128.0f;
+        if (do_inv) d = -d;
+        if (do_sat) d *= saturation;
+        int32_t q = (int32_t)lroundf(128.0f + d);
+        uv_lut[k] = do_vig ? clamp_range_i32(q, 0, 255) : clamp_range_i32(q, uv_lo, uv_hi);
+    }
+
+    float stack_vig_x2[2048];
+    float *vig_x2 = stack_vig_x2;
+    int heap_vig = 0;
+    uint16_t vig_q12[4096];
+    float vig_half_h = 0.0f, vig_dy_scale = 0.0f;
+    if (do_vig) {
+        if (cw > 2048) {
+            vig_x2 = (float *)malloc((size_t)cw * sizeof(float));
+            if (!vig_x2) return -2;
+            heap_vig = 1;
+        }
+        init_cos4_vig(vignette, cw, ch, vig_q12, vig_x2, &vig_half_h, &vig_dy_scale);
+    }
+
+    XumColorFxCtx cctx;
+    memset(&cctx, 0, sizeof(cctx));
+    cctx.u_p = u_p;
+    cctx.v_p = v_p;
+    cctx.w = cw;
+    cctx.h = ch;
+    cctx.u_stride = (size_t)u_stride;
+    cctx.v_stride = (size_t)v_stride;
+    cctx.lut256 = uv_lut;
+    cctx.vig_x2 = vig_x2;
+    cctx.vig_q12 = vig_q12;
+    cctx.vignette = vignette;
+    cctx.vig_half_h = vig_half_h;
+    cctx.vig_dy_scale = vig_dy_scale;
+    cctx.uv_lo = uv_lo;
+    cctx.uv_hi = uv_hi;
+    cctx.do_vig = do_vig;
+
+    if ((int64_t)cw * (int64_t)ch >= 32768) {
+        xum_port_parallel_for(ch, 16, uv_lut_vig_rows, &cctx);
+    } else {
+        uv_lut_vig_rows(0, ch, &cctx);
     }
 
     if (heap_vig) free(vig_x2);
@@ -3307,6 +3487,7 @@ static int64_t xum_gif_build_palette(const uint8_t *const *frames,
     memset(out_pal768, 0, 768);
 
     uint32_t *hist = (uint32_t *)calloc(32768u, sizeof(uint32_t));
+    uint64_t *rgb_sums = (uint64_t *)calloc(32768u * 3u, sizeof(uint64_t));
     uint8_t *ur = (uint8_t *)malloc(32768u);
     uint8_t *ug = (uint8_t *)malloc(32768u);
     uint8_t *ub = (uint8_t *)malloc(32768u);
@@ -3314,8 +3495,8 @@ static int64_t xum_gif_build_palette(const uint8_t *const *frames,
     uint16_t *order = (uint16_t *)malloc(32768u * sizeof(uint16_t));
     uint16_t *tmp = (uint16_t *)malloc(32768u * sizeof(uint16_t));
     XumGifBox *boxes = (XumGifBox *)calloc(256u, sizeof(XumGifBox));
-    if (!hist || !ur || !ug || !ub || !uc || !order || !tmp || !boxes) {
-        free(hist); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
+    if (!hist || !rgb_sums || !ur || !ug || !ub || !uc || !order || !tmp || !boxes) {
+        free(hist); free(rgb_sums); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
         return 0;
     }
 
@@ -3331,6 +3512,10 @@ static int64_t xum_gif_build_palette(const uint8_t *const *frames,
             const uint8_t *p = fr + (size_t)pi * 3u;
             uint32_t k = (((uint32_t)p[0] >> 3) << 10) | (((uint32_t)p[1] >> 3) << 5) | ((uint32_t)p[2] >> 3);
             hist[k]++;
+            size_t so = (size_t)k * 3u;
+            rgb_sums[so + 0u] += (uint64_t)p[0];
+            rgb_sums[so + 1u] += (uint64_t)p[1];
+            rgb_sums[so + 2u] += (uint64_t)p[2];
         }
     }
 
@@ -3338,9 +3523,11 @@ static int64_t xum_gif_build_palette(const uint8_t *const *frames,
     for (uint32_t k = 0; k < 32768u; k++) {
         uint32_t cnt = hist[k];
         if (cnt > 0u) {
-            ur[n_unique] = (uint8_t)((((k >> 10) & 31u) << 3) | 4u);
-            ug[n_unique] = (uint8_t)((((k >> 5) & 31u) << 3) | 4u);
-            ub[n_unique] = (uint8_t)(((k & 31u) << 3) | 4u);
+            size_t so = (size_t)k * 3u;
+            uint64_t half_c = (uint64_t)cnt >> 1;
+            ur[n_unique] = (uint8_t)((rgb_sums[so + 0u] + half_c) / (uint64_t)cnt);
+            ug[n_unique] = (uint8_t)((rgb_sums[so + 1u] + half_c) / (uint64_t)cnt);
+            ub[n_unique] = (uint8_t)((rgb_sums[so + 2u] + half_c) / (uint64_t)cnt);
             uc[n_unique] = cnt;
             order[n_unique] = (uint16_t)n_unique;
             n_unique++;
@@ -3348,7 +3535,7 @@ static int64_t xum_gif_build_palette(const uint8_t *const *frames,
     }
 
     if (n_unique == 0) {
-        free(hist); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
+        free(hist); free(rgb_sums); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
         return 1;
     }
 
@@ -3451,7 +3638,7 @@ static int64_t xum_gif_build_palette(const uint8_t *const *frames,
         out_pal768[(size_t)bi * 3u + 2u] = (uint8_t)bv;
     }
 
-    free(hist); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
+    free(hist); free(rgb_sums); free(ur); free(ug); free(ub); free(uc); free(order); free(tmp); free(boxes);
     return (int64_t)n_boxes;
 }
 
@@ -3532,19 +3719,21 @@ typedef struct {
     int64_t w;
     int64_t h;
     int64_t dither;
+    const uint8_t *pal768;
     const uint8_t *lut32k;
     uint8_t *idx_all;
 } XumGifQuantCtx;
 
 static void gif_quant_frames_range(int64_t s, int64_t e, void *vctx) {
     static const int32_t kBayer[16] = {
-        -15,  1, -11,  5,
-          9, -7,  13, -3,
-         -9,  7, -13,  3,
-         15, -1,  11, -5
+        -11,  1,  -8,  4,
+          7, -5,  10, -2,
+         -7,  5, -10,  2,
+         11, -1,   8, -4
     };
     XumGifQuantCtx *c = (XumGifQuantCtx *)vctx;
     const size_t px_n = (size_t)c->w * (size_t)c->h;
+    const uint8_t *pal = c->pal768;
     const uint8_t *lut = c->lut32k;
 
     for (int64_t fi = s; fi < e; fi++) {
@@ -3561,12 +3750,23 @@ static void gif_quant_frames_range(int64_t s, int64_t e, void *vctx) {
                 uint8_t *drow = dst + (size_t)y * (size_t)c->w;
                 for (int64_t x = 0; x < c->w; x++) {
                     const uint8_t *px = srow + (size_t)x * 3u;
-                    int32_t d = brow[x & 3];
-                    int32_t rv = (int32_t)px[0] + d; if (rv < 0) rv = 0; else if (rv > 255) rv = 255;
-                    int32_t gv = (int32_t)px[1] + d; if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
-                    int32_t bv = (int32_t)px[2] + d; if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
-                    uint32_t k = (((uint32_t)rv >> 3) << 10) | (((uint32_t)gv >> 3) << 5) | ((uint32_t)bv >> 3);
-                    drow[x] = lut[k];
+                    uint32_t k0 = (((uint32_t)px[0] >> 3) << 10) | (((uint32_t)px[1] >> 3) << 5) | ((uint32_t)px[2] >> 3);
+                    uint8_t idx0 = lut[k0];
+                    const uint8_t *mp = pal + (size_t)idx0 * 3u;
+                    int32_t dr = (int32_t)px[0] - (int32_t)mp[0];
+                    int32_t dg = (int32_t)px[1] - (int32_t)mp[1];
+                    int32_t db = (int32_t)px[2] - (int32_t)mp[2];
+                    // Skip ordered dithering on pixels already close to an exact palette entry
+                    if (dr * dr * 2 + dg * dg * 4 + db * db <= 160) {
+                        drow[x] = idx0;
+                    } else {
+                        int32_t d = brow[x & 3];
+                        int32_t rv = (int32_t)px[0] + d; if (rv < 0) rv = 0; else if (rv > 255) rv = 255;
+                        int32_t gv = (int32_t)px[1] + d; if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
+                        int32_t bv = (int32_t)px[2] + d; if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
+                        uint32_t k = (((uint32_t)rv >> 3) << 10) | (((uint32_t)gv >> 3) << 5) | ((uint32_t)bv >> 3);
+                        drow[x] = lut[k];
+                    }
                 }
             }
         } else {
@@ -3657,10 +3857,19 @@ static void gif_lzw_frames_range(int64_t s, int64_t e, void *vctx) {
         }
 
         // 8-byte GCE + 10-byte Image Descriptor
+        int64_t f_delay = c->delay_cs;
+        if (f_delay < 0) {
+            double fps = (double)(-f_delay) / 1000.0;
+            if (fps < 0.1) fps = 0.1;
+            int64_t t0_cs = (int64_t)((double)fi * 100.0 / fps + 0.5);
+            int64_t t1_cs = (int64_t)((double)(fi + 1) * 100.0 / fps + 0.5);
+            f_delay = t1_cs - t0_cs;
+            if (f_delay < 2) f_delay = 2;
+        }
         buf[0] = 0x21u; buf[1] = 0xF9u; buf[2] = 4u;
         buf[3] = use_trans ? 0x05u : 0x04u;
-        buf[4] = (uint8_t)(c->delay_cs & 255);
-        buf[5] = (uint8_t)((c->delay_cs >> 8) & 255);
+        buf[4] = (uint8_t)(f_delay & 255);
+        buf[5] = (uint8_t)((f_delay >> 8) & 255);
         buf[6] = 255u; buf[7] = 0u;
         buf[8] = 0x2Cu;
         buf[9]  = (uint8_t)(min_x & 255); buf[10] = (uint8_t)((min_x >> 8) & 255);
@@ -3805,7 +4014,7 @@ XUM_EXPORT int64_t xum_port_gif_save_frames_mt(const char *out_path,
     XumGifLutCtx lctx = { pal768, (int32_t)nc, lut32k };
     xum_port_parallel_for(32768, 512, gif_build_lut_range, &lctx);
 
-    XumGifQuantCtx qctx = { frames, w, h, dither, lut32k, idx_all };
+    XumGifQuantCtx qctx = { frames, w, h, dither, pal768, lut32k, idx_all };
     xum_port_parallel_for(n_frames, 2, gif_quant_frames_range, &qctx);
 
     XumGifLzwCtx zctx = { idx_all, w, h, delay_cs, chunks, chunk_lens };
