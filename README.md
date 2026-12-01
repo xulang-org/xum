@@ -2,7 +2,7 @@
 
 `xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.2.1`, built with [Xu](https://xulang.org) `v0.16.3`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
-[CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Changelog](CHANGELOG.md) · [Engineering Log](docs/MILESTONES.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
+[CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
 
 ## Highlights
 
@@ -58,27 +58,27 @@ xum serve --mcp --profile agent       # MCP 2.0 server (agent: 19 / core: 36 / f
 
 See [docs/CLI.md](docs/CLI.md) for the full command catalog, `--ffmpeg` / `--ffprobe` migration guide, and Agent/MCP usage.
 
-## Benchmarks (`v0.2.0` vs `FFmpeg 9.0.1`)
+## Benchmarks (`xum` vs `FFmpeg 9.0.1`)
 
 Measured on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.3`, `FFmpeg 9.0.1`)** using deterministic fixtures, median wall time, and zero-error decode verification (`efficiency = FFmpeg time / xum time`):
 
-- **Native (`34/34` PASS)**: `30/30` (100%) comparable workloads ≥ 1.00×, **3.05×** geometric mean vs `FFmpeg 9.0.1` (**1.15×** vs `v0.1.0`).
+- **Native (`34/34` PASS)**: `30/30` (100%) comparable workloads ≥ 1.00×, **3.05×** geometric mean vs `FFmpeg 9.0.1`.
 - **Pure Portable (`XUM_FORCE_PORTABLE=1`, `28/28` PASS)**: `24/24` (100%) comparable workloads ≥ 1.00×, **3.96×** geometric mean vs `FFmpeg 9.0.1`.
 
-| Category | Workloads | `v0.1.0` vs FFmpeg | `v0.2.0` vs FFmpeg | `v0.2.0` vs `v0.1.0` |
-| --- | ---: | ---: | ---: | ---: |
-| Inspection & Hashing | 3 | **10.78×** | **15.63×** | **1.51×** |
-| Zero-Copy Containers & Remux | 9 | **2.77×** | **2.11×** | 0.67× |
-| GPU / Hardware Video & ABR | 6 | **2.73×** | **2.56×** | 1.05× |
-| Cross-Platform Portable CPU | 2 | **1.53×** | **1.90×** | **1.40×** |
-| Broadcast Audio DSP | 8 | **3.50×** | **3.79×** | **1.29×** |
-| Quality, Visuals & Agent Runtime | 6 | **1.55×** | **2.64×** | **2.01×** |
-| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **2.87×** | **3.05×** | **1.15×** |
+| Category | Workloads | Efficiency vs `FFmpeg 9.0.1` |
+| --- | ---: | ---: |
+| Inspection & Hashing | 3 | **15.63×** |
+| Zero-Copy Containers & Remux | 9 | **2.11×** |
+| GPU / Hardware Video & ABR | 6 | **2.56×** |
+| Cross-Platform Portable CPU | 2 | **1.90×** |
+| Broadcast Audio DSP | 8 | **3.79×** |
+| Quality, Visuals & Agent Runtime | 6 | **2.64×** |
+| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **3.05×** |
 
-Full per-workload results and JSON snapshots: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([`v0.2.0` JSON](bench/reports/ffmpeg_bench_v0.2.0.json) · [`v0.1.0` JSON](bench/reports/ffmpeg_bench_v0.1.0.json)). Reproduce locally with:
+Full per-workload results: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON](bench/reports/ffmpeg_bench_v0.2.0.json)). Reproduce locally with:
 
 ```sh
-python3 bench/run_ffmpeg_benchmark.py --binary v0.2.0=./xum --with-ffmpeg --reports-dir bench/reports
+python3 bench/run_ffmpeg_benchmark.py --binary xum=./xum --with-ffmpeg --reports-dir bench/reports
 ```
 
 ## Build from Source
