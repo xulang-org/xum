@@ -80,6 +80,8 @@ def verify_staged_archive(archive: Path, target: str, version: str) -> None:
         exe = bundle / exe_name
         if not exe.is_file():
             raise SystemExit(f"Missing binary in bundle: {exe}")
+        if fam == "windows" and not (bundle / "xum.exe.manifest").is_file():
+            raise SystemExit(f"Missing Windows UTF-8 manifest in bundle: {bundle / 'xum.exe.manifest'}")
         native_dir = bundle / "native"
         for lib in REQUIRED_LIBS[fam]:
             if not (native_dir / lib).is_file():
@@ -132,6 +134,9 @@ def cmd_stage(args: argparse.Namespace) -> int:
         exe_name = "xum.exe" if fam == "windows" else "xum"
         dst_bin = stage_root / exe_name
         shutil.copy2(binary, dst_bin)
+        win_manifest = ROOT / "scripts" / "xum.exe.manifest"
+        if fam == "windows" and win_manifest.is_file():
+            shutil.copy2(win_manifest, stage_root / "xum.exe.manifest")
         if fam != "windows":
             dst_bin.chmod(0o755)
         if fam == "macos" and sys.platform == "darwin":
