@@ -2,6 +2,16 @@
 
 All notable changes to `xum` are documented in this file.
 
+## [0.2.1] - 2026-12-01
+
+### Highlights
+- **Complete CLI Help Across All 122 Commands & Aliases (`cli/help/mod.xu` & `docs/CLI.md`)**:
+  - Added per-command summaries, verified option flags, and runnable examples for every `xum` command and alias in `xum --help`, `xum help <cmd>`, and `xum <cmd> --help`.
+  - Added Section 5 (`Complete Command Reference`) to [`docs/CLI.md`](docs/CLI.md) covering all 122 commands and aliases across all 7 categories.
+- **Streamlined README & Standalone Engineering Log**:
+  - Condensed [`README.md`](README.md) into a concise user-facing overview (~100 lines) covering highlights, installation, platform support, quick start, benchmark summary, and source build.
+  - Moved the full `M0–M48` engineering milestone archive, historical verification benchmarks, known limitations, and milestone `Makefile` targets into [`docs/MILESTONES.md`](docs/MILESTONES.md) with portable relative links.
+
 ## [0.2.0] - 2026-12-01
 
 ### Highlights
