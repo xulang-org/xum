@@ -1,6 +1,7 @@
 @"github.com/xulang-org/xum/format/cmaf"
 
 #errors
+#ffi
 #os
 #os/mmap
 media #"github.com/xulang-org/xum/core/media"
@@ -422,20 +423,63 @@ pub fn write_cmaf_segment(src_map &mmap.Mapping, samples &[]media.SampleEntry,
     mdat_hdr.put_u32(8 + mdat_payload)
     mdat_hdr.put_fourcc("mdat")
 
-    $f := os.create(path + "") >>>
-    $written := 0
-    written += write_all_u8($&f, &styp_box) >>>
-    written += write_all_u8($&f, &moof_box) >>>
-    written += write_all_u8($&f, &mdat_hdr.buf) >>>
+    $hdr_all := new_bb(styp_box.len + moof_box.len + 8)
+    hdr_all.put_bytes(&styp_box)
+    hdr_all.put_bytes(&moof_box)
+    hdr_all.put_bytes(&mdat_hdr.buf)
 
-    // Zero-copy kernel streaming of every sample straight from mmap -> segment file
-    for i in start_idx:end_idx {
-        e := samples[i]
-        if e.size > 0 {
-            _ := src_map.write_to_file(&f, e.offset, e.size) >>>
-            written += e.size
+    $f := os.create(path + "") >>>
+    fd := f.descriptor() >>> (err) {
+        _ := f.close()
+        >> errors.new(err.msg())
+    }
+    $written := 0
+    unsafe {
+        written += cmaf_write_raw_fd(fd, ffi.bytes_ptr(&hdr_all.buf), hdr_all.buf.len) >>> (err) {
+            _ := f.close()
+            >> errors.new(err.msg())
+        }
+        base_p := src_map.raw_ptr()
+        $run_off := -1
+        $run_len := 0
+        for i in start_idx:end_idx {
+            e := samples[i]
+            if e.size > 0 {
+                if run_off >= 0 && run_off + run_len == e.offset {
+                    run_len += e.size
+                } else {
+                    if run_len > 0 {
+                        written += cmaf_write_raw_fd(fd, ffi.offset(base_p, run_off), run_len) >>> (err) {
+                            _ := f.close()
+                            >> errors.new(err.msg())
+                        }
+                    }
+                    run_off = e.offset
+                    run_len = e.size
+                }
+            }
+        }
+        if run_len > 0 {
+            written += cmaf_write_raw_fd(fd, ffi.offset(base_p, run_off), run_len) >>> (err) {
+                _ := f.close()
+                >> errors.new(err.msg())
+            }
         }
     }
     f.close() >>>
     << written
+}
+
+extern "C" {
+    fn c_write_cmaf_fd(fd c_int, buf c_ptr, count c_size) i64 = "write"
+}
+
+unsafe fn cmaf_write_raw_fd(fd int, ptr c_ptr, count int) int {
+    $done := 0
+    while done < count {
+        n := int(c_write_cmaf_fd(i32(fd), ffi.offset(ptr, done), u64(count - done)))
+        if n <= 0 { >> errors.new("cmaf: write failed") }
+        done += n
+    }
+    << done
 }

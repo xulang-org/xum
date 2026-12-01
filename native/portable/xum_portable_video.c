@@ -1323,10 +1323,10 @@ static const void *pv_find_encoder(int64_t codec_id, const char **out_preset, co
     const char *preset_val = NULL;
     if (codec_id == XUM_VCODEC_H264) {
         enc_name = "libx264";
-        preset_val = "fast";
+        preset_val = "veryfast";
     } else if (codec_id == XUM_VCODEC_HEVC) {
         enc_name = "libx265";
-        preset_val = "fast";
+        preset_val = "ultrafast";
     } else if (codec_id == XUM_VCODEC_AV1) {
         enc_name = "libsvtav1";
         preset_val = "8";
@@ -1483,6 +1483,9 @@ static void *pv_open_encoder_ctx(int64_t codec_id, int64_t w, int64_t h,
     if (preset_val) {
         (void)g_av.av_opt_set(ctx, "preset", preset_val, XUM_AV_OPT_SEARCH_CHILDREN);
     }
+    if (codec_id == XUM_VCODEC_HEVC) {
+        (void)g_av.av_opt_set(ctx, "x265-params", "log-level=error", XUM_AV_OPT_SEARCH_CHILDREN);
+    }
     if (codec_id == XUM_VCODEC_VP9 || codec_id == XUM_VCODEC_VP8) {
         (void)g_av.av_opt_set(ctx, "deadline", "realtime", XUM_AV_OPT_SEARCH_CHILDREN);
         (void)g_av.av_opt_set_int(ctx, "cpu-used", 4, XUM_AV_OPT_SEARCH_CHILDREN);
@@ -1577,7 +1580,7 @@ XUM_EXPORT void *xum_pvenc_create(int64_t codec_id, int64_t w, int64_t h,
         (void)setvbuf(fp, NULL, _IOFBF, 1024u * 1024u);
     }
 
-    void *ctx = pv_open_encoder_ctx(codec_id, w, h, fps_num, fps_den, bitrate_bps, gop, 0, 0, NULL, NULL, 0);
+    void *ctx = pv_open_encoder_ctx(codec_id, w, h, fps_num, fps_den, bitrate_bps, gop, 0, 1, NULL, NULL, 0);
     if (!ctx) {
         if (fp) fclose(fp);
         return NULL;
