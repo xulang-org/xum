@@ -1,6 +1,6 @@
 # `xum` — GPU-First Multi-Core Media & AI Engine in Xu
 
-`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.2.1`, built with [Xu](https://xulang.org) `v0.16.3`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
+`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.3.0`, built with [Xu](https://xulang.org) `v0.16.3`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
 [CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
 
@@ -27,7 +27,7 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
 ```
 
-Or download `xum-v0.2.1-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), keep `xum.exe` alongside `native/`, and add the folder to `PATH`.
+Or download `xum-v0.3.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), keep `xum.exe` alongside `native/`, and add the folder to `PATH`.
 
 ### Platform Support
 

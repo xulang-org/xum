@@ -2,6 +2,17 @@
 
 All notable changes to `xum` are documented in this file.
 
+## [0.3.0] - 2026-12-01
+
+### Highlights
+- **Deep FFmpeg CLI Compatibility Expansion (Waves 1–8)**:
+  - Introspection flags (`-version`, `-formats`, `-codecs`, `-filters`, `-pix_fmts`, `-encoders`, `-decoders`, `-bsfs`), `-f ffmetadata` + `-map_metadata`/`-map_chapters`, hash muxers (`hash`/`md5`/`framehash`/`framemd5`), and bitstream filters (`aac_adtstoasc`, `h264_metadata`/`hevc_metadata`, `filter_units`, `remove_extra`, `setts`).
+  - **Video Filters & Geometry**: `drawtext` (full text + `textfile` + 5×7 ASCII glyph renderer), per-channel `eq` gamma, `setpts`/`asetpts`, `boxblur`, `unsharp`, `hqdn3d`, `noise`, `rotate` (`ow`/`oh`/`rotw`/`roth`/`fillcolor`), `setsar`/`setdar`/`-aspect` (MP4 `pasp` & SAR-scaled `tkhd`), `thumbnail`, `scale2ref`, `subtitles` (`force_style`/`si`), `palettegen`/`paletteuse` (`max_colors` median-cut GIF palette), `psnr`/`ssim` `stats_file`, extended `xfade`, `blend`/`tblend`, `alphaextract`/`alphamerge`, single-stream RGBA `colorkey`, `geq` expression evaluator, `lenscorrection`, closed-form 8-DOF `perspective`, `tmix`, `lagfun`, `deflicker`, `decimate`/`mpdecimate`, `idet`, `signalstats`, and `zscale`.
+  - **Audio DSP & `lavfi` Synthetic Sources**: 2-pass `loudnorm` JSON measurement/normalization, N-input `amix`/`amerge`, `anoisesrc`, `aevalsrc`/`aeval`, `aphaser`, `flanger`, `vibrato`, `chorus`, `compand`, `speechnorm`, `deesser`, `adeclick`, `adeclip`, `channelsplit`, `join`, `asetnsamples`, plus static full-resolution `rgbtestsrc`/`yuvtestsrc`/`testsrc2`/`smptebars`/`smptehdbars`.
+  - **Generalized Multi-Branch `-filter_complex` DAG & Container/Muxer Flags**: Independent `channelsplit` output pads, lossless `.wav` intermediate DAG steps, 2-input `blend`/`alphamerge`/`join` merge nodes, HLS `hls_playlist_type` (`VOD`/`EVENT`) & sliding `hls_list_size`, and 17 P1 CLI flags (`-video_size`, `-pixel_format`, `-sn`, `-dn`, `-disposition`, `-start_at_zero`, `-avoid_neg_ts`, etc.).
+- **Result-Equivalent Parity & Benchmark Verification**:
+  - Portable/GPU vignette, color-matrix, and `ff_eq_mode`/`hue_deg` parity fixes, plus result-equivalent `FFmpeg 9.0.1` benchmark suite (`34/34` PASS, `3.06×` geomean Native & Pure Portable).
+
 ## [0.2.1] - 2026-12-01
 
 ### Highlights
