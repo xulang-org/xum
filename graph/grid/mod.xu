@@ -93,6 +93,14 @@ fn cleanup_srcs_gr(srcs $&[]GridSrc) {
     }
 }
 
+fn close_decs_gr(decs $&[]hw.PortableVideoDecoder) {
+    for i in 0:decs.len {
+        close_one_dec_gr($&decs[i])
+    }
+}
+
+fn close_one_dec_gr(d $&hw.PortableVideoDecoder) { d.close() }
+
 fn clone_audio_trimmed(src &media.StreamInfo, dur_sec f64) media.StreamInfo {
     $as_copy := media.clone_stream(src)
     as_copy.id = 2
@@ -113,6 +121,57 @@ fn clone_audio_trimmed(src &media.StreamInfo, dur_sec f64) media.StreamInfo {
     << as_copy
 }
 
+fn grid_fit_tile_rgb(src &[]u8, sw int, sh int, cw int, ch int, fit_id int) []u8 {
+    if sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 { << []u8{} }
+    if fit_id == 0 || sw * ch == cw * sh {
+        << hw.portable_rgb24_resize(src, sw, sh, cw, ch)
+    }
+    if fit_id == 2 {
+        // contain / letterbox
+        $tw := cw
+        $th := ch
+        if sw * ch > cw * sh {
+            th = (cw * sh) / sw
+            if th < 2 { th = 2 }
+        } else {
+            tw = (ch * sw) / sh
+            if tw < 2 { tw = 2 }
+        }
+        scaled := hw.portable_rgb24_resize(src, sw, sh, tw, th)
+        $box := []u8{}
+        box.resize_zero(cw * ch * 3)
+        ox := (cw - tw) / 2
+        oy := (ch - th) / 2
+        if scaled.len >= tw * th * 3 {
+            unsafe {
+                for y in 0:th {
+                    ffi.memcpy(
+                        ffi.offset(ffi.bytes_mut_ptr($&box), ((oy + y) * cw + ox) * 3),
+                        ffi.offset(ffi.bytes_ptr(&scaled), y * tw * 3),
+                        tw * 3
+                    )
+                }
+            }
+        }
+        << box
+    }
+    // cover (center-crop to aspect ratio then resize)
+    $crop_w := sw
+    $crop_h := sh
+    if sw * ch > cw * sh {
+        crop_w = (sh * cw) / ch
+        if crop_w < 2 { crop_w = 2 }
+        if crop_w > sw { crop_w = sw }
+    } else {
+        crop_h = (sw * ch) / cw
+        if crop_h < 2 { crop_h = 2 }
+        if crop_h > sh { crop_h = sh }
+    }
+    cx := (sw - crop_w) / 2
+    cy := (sh - crop_h) / 2
+    << hw.portable_rgb24_crop_scale(src, sw, sh, cx, cy, crop_w, crop_h, cw, ch)
+}
+
 pub fn run_grid(opts &GridOptions) GridReport {
     t0 := now_ns()
     n_in := opts.inputs.len
@@ -122,8 +181,9 @@ pub fn run_grid(opts &GridOptions) GridReport {
     if opts.output_path.len == 0 {
         >> errors.new("xum grid: requires -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum grid: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum grid: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $cols := opts.cols
@@ -181,7 +241,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
             >> errors.new("xum grid: no video stream in " + p)
         }
         vs := &info.streams[vidx]
-        if vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC {
+        if use_apple && vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC {
             close_m_gr($&m)
             cleanup_srcs_gr($&srcs)
             >> errors.new("xum grid: hardware decode requires H.264/HEVC (" + p + ")")
@@ -212,7 +272,14 @@ pub fn run_grid(opts &GridOptions) GridReport {
     if vc_low == "h264" || vc_low == "avc" {
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
     } else if vc_low == "prores" {
-        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+        if use_apple {
+            dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" vc_name = "prores"
+        } else {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
+        }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" vc_name = "h264"
     }
 
     fit_low := strings.to_lower(&opts.fit)
@@ -222,10 +289,9 @@ pub fn run_grid(opts &GridOptions) GridReport {
     else if fit_low == "stretch" || fit_low == "fill" { fit_id = 0 fit_name = "stretch" }
     packed_mode := (fit_id << 8) | 0
 
-    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when any input camera is HDR and output is HEVC
     $dst_hdr := 0
     $hdr_ref_idx := -1
-    if dst_codec == media.CODEC_HEVC {
+    if use_apple && dst_codec == media.CODEC_HEVC {
         for i in 0:srcs.len {
             vi := srcs[i].vidx
             vs := &srcs[i].info.streams[vi]
@@ -237,99 +303,216 @@ pub fn run_grid(opts &GridOptions) GridReport {
         }
     }
     packed_dst_codec := (dst_hdr << 8) | dst_codec
-
     vdat_path := opts.output_path + ".xum_gridv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $gp := hw.open_grid_pipe(packed_dst_codec, out_w, out_h, packed_mode, cols, rows, cell_w, cell_h, off_x, off_y, gap, f32(0.0),
-                             out_ts, opts.bitrate_kbps * 1000, out_fps * 2, f32(0.70), vdat_path + "") >>> (err) {
-        cleanup_srcs_gr($&srcs)
-        >> errors.new(err.msg())
-    }
 
-    for i in 0:srcs.len {
-        vidx := srcs[i].vidx
-        vs := &srcs[i].info.streams[vidx]
-        $cam_codec := vs.codec
-        if vs.color.is_hdr() || vs.color.bit_depth >= 10 { cam_codec = (1 << 8) | vs.codec }
-        gp.add_cam(i, cam_codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
+    $zc_pct := 0.0
+
+    if use_apple {
+        $gp := hw.open_grid_pipe(packed_dst_codec, out_w, out_h, packed_mode, cols, rows, cell_w, cell_h, off_x, off_y, gap, f32(0.0),
+                                 out_ts, opts.bitrate_kbps * 1000, out_fps * 2, f32(0.70), vdat_path + "") >>> (err) {
+            cleanup_srcs_gr($&srcs)
+            >> errors.new(err.msg())
+        }
+        for i in 0:srcs.len {
+            vidx := srcs[i].vidx
+            vs := &srcs[i].info.streams[vidx]
+            $cam_codec := vs.codec
+            if vs.color.is_hdr() || vs.color.bit_depth >= 10 { cam_codec = (1 << 8) | vs.codec }
+            gp.add_cam(i, cam_codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
+                gp.close()
+                cleanup_srcs_gr($&srcs)
+                rm_q_gr(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+        }
+        prefetch := 6
+        $out_pts := 0
+        $loop_err := ""
+        unsafe {
+            for fi in 0:min_frames {
+                for ci in 0:srcs.len {
+                    vidx := srcs[ci].vidx
+                    vs := &srcs[ci].info.streams[vidx]
+                    base := srcs[ci].m.raw_ptr()
+                    while srcs[ci].spos < vs.samples.len && srcs[ci].spos < fi + prefetch {
+                        sp := srcs[ci].spos
+                        ent := vs.samples[sp]
+                        srcs[ci].spos += 1
+                        if ent.size > 0 {
+                            gp.feed_ptr(ci, ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, srcs[ci].ts) >>> (err) {
+                                loop_err = err.msg()
+                                <-
+                            }
+                        }
+                    }
+                    if loop_err.len > 0 { <- }
+                    if srcs[ci].spos >= vs.samples.len && !srcs[ci].flushed {
+                        _ := gp.flush_dec(ci)
+                        srcs[ci].flushed = true
+                    }
+                }
+                if loop_err.len > 0 { <- }
+                rc := gp.step(out_pts, dur_tick)
+                if rc != 0 { <- }
+                out_pts += dur_tick
+            }
+        }
+        if loop_err.len > 0 {
+            gp.close()
+            cleanup_srcs_gr($&srcs)
+            rm_q_gr(vdat_path + "")
+            >> errors.new("xum grid: " + loop_err)
+        }
+        gp.finish() >>> (err) {
             gp.close()
             cleanup_srcs_gr($&srcs)
             rm_q_gr(vdat_path + "")
             >> errors.new(err.msg())
         }
-    }
-
-    prefetch := 6
-    $out_pts := 0
-    $loop_err := ""
-    unsafe {
-        for fi in 0:min_frames {
-            for ci in 0:srcs.len {
-                vidx := srcs[ci].vidx
-                vs := &srcs[ci].info.streams[vidx]
-                base := srcs[ci].m.raw_ptr()
-                while srcs[ci].spos < vs.samples.len && srcs[ci].spos < fi + prefetch {
-                    sp := srcs[ci].spos
-                    ent := vs.samples[sp]
-                    srcs[ci].spos += 1
-                    if ent.size > 0 {
-                        gp.feed_ptr(ci, ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, srcs[ci].ts) >>> (err) {
-                            loop_err = err.msg()
-                            <-
+        ed = gp.extradata()
+        scnt := gp.sample_count()
+        fc := gp.stat(0)
+        zc := gp.stat(1)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: gp.sample_field(i, 0),
+                size: gp.sample_field(i, 1),
+                pts: gp.sample_field(i, 2),
+                dts: gp.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: gp.sample_field(i, 5) != 0
+            })
+        }
+        gp.close()
+        zc_pct = 100.0
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $decs := []hw.PortableVideoDecoder{}
+        $raw_bufs := [][]u8{}
+        for i in 0:srcs.len {
+            vi := srcs[i].vidx
+            vs := &srcs[i].info.streams[vi]
+            $dw := vs.width
+            $dh := vs.height
+            if fit_id == 0 { dw = cell_w dh = cell_h }
+            dec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
+                close_decs_gr($&decs)
+                cleanup_srcs_gr($&srcs)
+                >> errors.new(err.msg())
+            }
+            decs.push(dec)
+            $rb := []u8{}
+            rb.resize_zero(dw * dh * 3)
+            raw_bufs.push(rb)
+        }
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2800000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, out_w, out_h, out_fps, 1, br_bps, out_fps * 2, vdat_path + "") >>> (err) {
+            close_decs_gr($&decs)
+            cleanup_srcs_gr($&srcs)
+            >> errors.new(err.msg())
+        }
+        nbytes := out_w * out_h * 3
+        $base_bg := []u8{}
+        base_bg.resize_zero(nbytes)
+        for pi in 0:(out_w * out_h) {
+            base_bg[pi * 3] = u8(14)
+            base_bg[pi * 3 + 1] = u8(18)
+            base_bg[pi * 3 + 2] = u8(26)
+        }
+        $canvas := []u8{}
+        canvas.resize_zero(nbytes)
+        $pts_tmp := 0
+        $loop_err := ""
+        unsafe {
+            for fi in 0:min_frames {
+                ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
+                $all_ok := true
+                for ci in 0:srcs.len {
+                    vi := srcs[ci].vidx
+                    vs := &srcs[ci].info.streams[vi]
+                    base := srcs[ci].m.raw_ptr()
+                    while decs[ci].ready() == 0 && srcs[ci].spos < vs.samples.len {
+                        sp := srcs[ci].spos
+                        ent := vs.samples[sp]
+                        srcs[ci].spos += 1
+                        if ent.size > 0 {
+                            _ := decs[ci].feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                        }
+                    }
+                    if decs[ci].ready() == 0 && !srcs[ci].flushed {
+                        srcs[ci].flushed = true
+                        _ := decs[ci].flush()
+                    }
+                    if decs[ci].pop_rgb24($&raw_bufs[ci], $&pts_tmp) <= 0 {
+                        all_ok = false
+                        <-
+                    }
+                    col_i := ci % cols
+                    row_i := ci / cols
+                    tx := off_x + col_i * (cell_w + gap)
+                    ty := off_y + row_i * (cell_h + gap)
+                    if fit_id == 0 {
+                        for y in 0:cell_h {
+                            ffi.memcpy(
+                                ffi.offset(ffi.bytes_mut_ptr($&canvas), ((ty + y) * out_w + tx) * 3),
+                                ffi.offset(ffi.bytes_ptr(&raw_bufs[ci]), y * cell_w * 3),
+                                cell_w * 3
+                            )
+                        }
+                    } else {
+                        tile_rgb := grid_fit_tile_rgb(&raw_bufs[ci], vs.width, vs.height, cell_w, cell_h, fit_id)
+                        if tile_rgb.len >= cell_w * cell_h * 3 {
+                            for y in 0:cell_h {
+                                ffi.memcpy(
+                                    ffi.offset(ffi.bytes_mut_ptr($&canvas), ((ty + y) * out_w + tx) * 3),
+                                    ffi.offset(ffi.bytes_ptr(&tile_rgb), y * cell_w * 3),
+                                    cell_w * 3
+                                )
+                            }
                         }
                     }
                 }
-                if loop_err.len > 0 { <- }
-                if srcs[ci].spos >= vs.samples.len && !srcs[ci].flushed {
-                    _ := gp.flush_dec(ci)
-                    srcs[ci].flushed = true
+                if !all_ok { <- }
+                if pvenc.feed_rgb24(&canvas, fi * dur_tick, dur_tick) < 0 {
+                    loop_err = "portable video encoder failed"
+                    <-
                 }
             }
-            if loop_err.len > 0 { <- }
-            rc := gp.step(out_pts, dur_tick)
-            if rc != 0 { <- }
-            out_pts += dur_tick
         }
+        close_decs_gr($&decs)
+        if loop_err.len > 0 {
+            pvenc.close()
+            cleanup_srcs_gr($&srcs)
+            rm_q_gr(vdat_path + "")
+            >> errors.new("xum grid: " + loop_err)
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
     }
-
-    if loop_err.len > 0 {
-        gp.close()
-        cleanup_srcs_gr($&srcs)
-        rm_q_gr(vdat_path + "")
-        >> errors.new("xum grid: " + loop_err)
-    }
-
-    gp.finish() >>> (err) {
-        gp.close()
-        cleanup_srcs_gr($&srcs)
-        rm_q_gr(vdat_path + "")
-        >> errors.new(err.msg())
-    }
-    ed := gp.extradata()
-    scnt := gp.sample_count()
-    fc := gp.stat(0)
-    zc := gp.stat(1)
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: gp.sample_field(i, 0),
-            size: gp.sample_field(i, 1),
-            pts: gp.sample_field(i, 2),
-            dts: gp.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: gp.sample_field(i, 5) != 0
-        })
-    }
-    gp.close()
 
     frames_out := vsamps.len
     if frames_out == 0 {
         cleanup_srcs_gr($&srcs)
         rm_q_gr(vdat_path + "")
-        >> errors.new("xum grid: hardware encoder produced 0 frames")
+        >> errors.new("xum grid: encoder produced 0 frames")
     }
-    $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

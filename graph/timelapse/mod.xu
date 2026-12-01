@@ -81,8 +81,9 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum timelapse: requires <input> and -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum timelapse: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum timelapse: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $m := mmap.open(opts.input_path + "") >>>
@@ -125,40 +126,39 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
     if trails < 1 { trails = 1 }
     if trails > 8 { trails = 8 }
 
-    // Count IDR keyframes to determine if --keyframe-fast can jump directly between IDRs
     $idr_indices := []int{}
     for i in 0:src_frames {
         if vs.samples[i].is_key { idr_indices.push(i) }
     }
     $kf_fast := (opts.keyframe_fast && trails == 1 && idr_indices.len >= 4)
 
-    // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when input is HDR or `--hdr10` requested!
-    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10 || opts.hdr10)
+    is_hdr := use_apple && (vs.color.is_hdr() || vs.color.bit_depth >= 10 || opts.hdr10)
     vc_low := strings.to_lower(&opts.vcodec)
     $dst_codec := media.CODEC_HEVC $ctag := "hvc1" $ebox := "hvcC"
     if !is_hdr && (vc_low == "h264" || vc_low == "avc") { dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC" }
-    else if vc_low == "prores" { dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = "" }
+    else if vc_low == "prores" {
+        if use_apple {
+            dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        } else {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+        }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+    }
 
     out_ts := dst_fps * 1000
     dur_tick := 1000
     vdat_path := opts.output_path + ".xum_tlpv_" + strconv.itoa(os.getpid()) + ".tmp"
 
-    $src_pix := i32(1)
-    if vs.color.bit_depth >= 10 || vs.color.is_hdr() { src_pix = i32(2) }
-    $dst_pix := i32(1)
     $dst_pri := color.PRI_BT709
     $dst_trc := color.TRC_BT709
     $dst_mat := color.MAT_BT709
     $out_col := color.bt709()
     if is_hdr {
-        dst_pix = i32(2)
         dst_pri = color.PRI_BT2020
         dst_mat = color.MAT_BT2020_NCL
-        if vs.color.transfer == color.TRC_HLG {
-            dst_trc = color.TRC_HLG
-        } else {
-            dst_trc = color.TRC_PQ
-        }
+        if vs.color.transfer == color.TRC_HLG { dst_trc = color.TRC_HLG } else { dst_trc = color.TRC_PQ }
         out_col = color.clone(&vs.color)
         out_col.primaries = dst_pri
         out_col.transfer = dst_trc
@@ -166,58 +166,6 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
         out_col.bit_depth = 10
         out_col.full_range = false
         out_col.explicit = true
-    }
-    $src_bf := i32(0)
-    if vs.has_bframes && !kf_fast { src_bf = i32(1) }
-    $src_fr := u32(0)
-    if vs.color.full_range { src_fr = u32(1) }
-
-    pcfg := hw.PipeConfig{
-        src_codec: i32(vs.codec), dst_codec: i32(dst_codec),
-        src_width: i32(w), src_height: i32(h),
-        dst_width: i32(w), dst_height: i32(h),
-        src_pix_fmt: src_pix, dst_pix_fmt: dst_pix,
-        timescale: i32(out_ts), bitrate_bps: i32(opts.bitrate_kbps * 1000),
-        allow_bframes: i32(0), src_has_bframes: src_bf,
-        keyframe_interval: i32(dst_fps * 2),
-        dst_primaries: i32(dst_pri), dst_transfer: i32(dst_trc),
-        dst_matrix: i32(dst_mat), dst_full_range: i32(0),
-        quality: f32(0.72), av1_preset: i32(8), av1_crf: i32(32), av1_lp: i32(0),
-        fps_num: i32(dst_fps), fps_den: i32(1), pad_cfg: i32(0)
-    }
-
-    uni := hw.FilterUniforms{
-        src_w: u32(w), src_h: u32(h), dst_w: u32(w), dst_h: u32(h),
-        crop_x: f32(0.0), crop_y: f32(0.0), crop_w: f32(1.0), crop_h: f32(1.0),
-        exposure: f32(0.0), contrast: f32(1.0), saturation: f32(1.0), gamma: f32(1.0),
-        sharpen: f32(0.0), vignette: f32(0.0), peak_nits: f32(1000.0),
-        ov_x: f32(0.0), ov_y: f32(0.0), ov_w: f32(0.0), ov_h: f32(0.0), ov_opacity: f32(1.0),
-        has_overlay: u32(0), src_full_range: src_fr, dst_full_range: u32(0), has_lut3d: u32(0),
-        sub_x: f32(0.0), sub_y: f32(0.0), sub_w: f32(0.0), sub_h: f32(0.0), has_sub: u32(0),
-        blur_radius: f32(0.0), tc_frame_num: u32(0), tc_fps: u32(dst_fps),
-        audio_energy: f32(0.0), audio_bass: f32(0.0), has_audio_reactive: u32(0), pad_u0: u32(0)
-    }
-
-    fcfg := codegen.FusionConfig{
-        src_matrix: vs.color.matrix, src_primaries: vs.color.primaries,
-        src_transfer: vs.color.transfer, src_full_range: vs.color.full_range,
-        dst_matrix: dst_mat, dst_primaries: dst_pri,
-        dst_transfer: dst_trc, dst_full_range: false,
-        scale_filter: 0, do_tonemap: false, tonemap_method: 0,
-        do_gamut_2020_to_709: false, do_grade: false, do_sharpen: false,
-        do_vignette: false, do_overlay: false, do_lut3d: false, do_sub: false,
-        do_hq_bloom: false, do_pingpong: false, do_blur: false, do_timecode: false,
-        rotate_deg: 0, rotate_rad: 0.0, flip_h: false, flip_v: false, reframe_mode: 0,
-        fg_x0: 0.0, fg_y0: 0.0, fg_w: 1.0, fg_h: 1.0,
-        bg_x0: 0.0, bg_y0: 0.0, bg_w: 1.0, bg_h: 1.0, bg_blur_rad: 0.0,
-        redact_spec: "", fx_spec: "", fx_start: 0.0, fx_end: 0.0, fx_fade: 0.0,
-        denoise: 0.0, grain: 0.0, wb_temp: 0.0, wb_tint: 0.0
-    }
-
-    msl := codegen.emit_msl(&fcfg)
-    $pipe := hw.open_apple_pipe(pcfg, uni, &vs.extradata, &msl, vdat_path + "") >>> (err) {
-        close_m_tlp($&m)
-        >> errors.new(err.msg())
     }
 
     $dst_target := int((src_dur / eff_speed) * f64(dst_fps) + 0.5)
@@ -230,78 +178,256 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
     else if tmode_s == "max" || tmode_s == "star" || tmode_s == "light-paint" { tmode_s = "max" tmode_id = 2 }
     else { tmode_s = "exp" tmode_id = 0 }
 
-    if kf_fast {
-        pipe.set_timelapse(1.0, 1, 0, dur_tick, 0) >>> (err) {
-            pipe.close() rm_q_tlp(vdat_path + "") close_m_tlp($&m)
-            >> errors.new(err.msg())
-        }
-    } else {
-        pipe.set_timelapse(step_src, trails, dst_target, dur_tick, tmode_id) >>> (err) {
-            pipe.close() rm_q_tlp(vdat_path + "") close_m_tlp($&m)
-            >> errors.new(err.msg())
-        }
-    }
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
+    $zc_pct := 0.0
 
-    $loop_err := ""
-    unsafe {
-        base := m.raw_ptr()
+    if use_apple {
+        $src_pix := i32(1)
+        if vs.color.bit_depth >= 10 || vs.color.is_hdr() { src_pix = i32(2) }
+        $dst_pix := i32(1)
+        if is_hdr { dst_pix = i32(2) }
+        $src_bf := i32(0)
+        if vs.has_bframes && !kf_fast { src_bf = i32(1) }
+        $src_fr := u32(0)
+        if vs.color.full_range { src_fr = u32(1) }
+
+        pcfg := hw.PipeConfig{
+            src_codec: i32(vs.codec), dst_codec: i32(dst_codec),
+            src_width: i32(w), src_height: i32(h),
+            dst_width: i32(w), dst_height: i32(h),
+            src_pix_fmt: src_pix, dst_pix_fmt: dst_pix,
+            timescale: i32(out_ts), bitrate_bps: i32(opts.bitrate_kbps * 1000),
+            allow_bframes: i32(0), src_has_bframes: src_bf,
+            keyframe_interval: i32(dst_fps * 2),
+            dst_primaries: i32(dst_pri), dst_transfer: i32(dst_trc),
+            dst_matrix: i32(dst_mat), dst_full_range: i32(0),
+            quality: f32(0.72), av1_preset: i32(8), av1_crf: i32(32), av1_lp: i32(0),
+            fps_num: i32(dst_fps), fps_den: i32(1), pad_cfg: i32(0)
+        }
+        uni := hw.FilterUniforms{
+            src_w: u32(w), src_h: u32(h), dst_w: u32(w), dst_h: u32(h),
+            crop_x: f32(0.0), crop_y: f32(0.0), crop_w: f32(1.0), crop_h: f32(1.0),
+            exposure: f32(0.0), contrast: f32(1.0), saturation: f32(1.0), gamma: f32(1.0),
+            sharpen: f32(0.0), vignette: f32(0.0), peak_nits: f32(1000.0),
+            ov_x: f32(0.0), ov_y: f32(0.0), ov_w: f32(0.0), ov_h: f32(0.0), ov_opacity: f32(1.0),
+            has_overlay: u32(0), src_full_range: src_fr, dst_full_range: u32(0), has_lut3d: u32(0),
+            sub_x: f32(0.0), sub_y: f32(0.0), sub_w: f32(0.0), sub_h: f32(0.0), has_sub: u32(0),
+            blur_radius: f32(0.0), tc_frame_num: u32(0), tc_fps: u32(dst_fps),
+            audio_energy: f32(0.0), audio_bass: f32(0.0), has_audio_reactive: u32(0), pad_u0: u32(0)
+        }
+        fcfg := codegen.FusionConfig{
+            src_matrix: vs.color.matrix, src_primaries: vs.color.primaries,
+            src_transfer: vs.color.transfer, src_full_range: vs.color.full_range,
+            dst_matrix: dst_mat, dst_primaries: dst_pri,
+            dst_transfer: dst_trc, dst_full_range: false,
+            scale_filter: 0, do_tonemap: false, tonemap_method: 0,
+            do_gamut_2020_to_709: false, do_grade: false, do_sharpen: false,
+            do_vignette: false, do_overlay: false, do_lut3d: false, do_sub: false,
+            do_hq_bloom: false, do_pingpong: false, do_blur: false, do_timecode: false,
+            rotate_deg: 0, rotate_rad: 0.0, flip_h: false, flip_v: false, reframe_mode: 0,
+            fg_x0: 0.0, fg_y0: 0.0, fg_w: 1.0, fg_h: 1.0,
+            bg_x0: 0.0, bg_y0: 0.0, bg_w: 1.0, bg_h: 1.0, bg_blur_rad: 0.0,
+            redact_spec: "", fx_spec: "", fx_start: 0.0, fx_end: 0.0, fx_fade: 0.0,
+            denoise: 0.0, grain: 0.0, wb_temp: 0.0, wb_tint: 0.0
+        }
+        msl := codegen.emit_msl(&fcfg)
+        $pipe := hw.open_apple_pipe(pcfg, uni, &vs.extradata, &msl, vdat_path + "") >>> (err) {
+            close_m_tlp($&m)
+            >> errors.new(err.msg())
+        }
         if kf_fast {
-            // 100% Zero-Copy IDR-Only Hardware Decode -> Metal -> VideoToolbox Encode (0 P/B frames decoded!)
-            for ki in 0:idr_indices.len {
-                ent := vs.samples[idr_indices[ki]]
-                if ent.size <= 0 { -> }
-                pipe.feed_packet_ptr(ffi.offset(base, ent.offset), ent.size, ki * dur_tick, ki * dur_tick, dur_tick) >>> (err) {
-                    loop_err = err.msg()
-                    <-
-                }
+            pipe.set_timelapse(1.0, 1, 0, dur_tick, 0) >>> (err) {
+                pipe.close() rm_q_tlp(vdat_path + "") close_m_tlp($&m)
+                >> errors.new(err.msg())
             }
         } else {
-            for si in 0:src_frames {
-                ent := vs.samples[si]
-                if ent.size <= 0 { -> }
-                pipe.feed_packet_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
-                    loop_err = err.msg()
-                    <-
+            pipe.set_timelapse(step_src, trails, dst_target, dur_tick, tmode_id) >>> (err) {
+                pipe.close() rm_q_tlp(vdat_path + "") close_m_tlp($&m)
+                >> errors.new(err.msg())
+            }
+        }
+
+        $loop_err := ""
+        unsafe {
+            base := m.raw_ptr()
+            if kf_fast {
+                for ki in 0:idr_indices.len {
+                    ent := vs.samples[idr_indices[ki]]
+                    if ent.size <= 0 { -> }
+                    pipe.feed_packet_ptr(ffi.offset(base, ent.offset), ent.size, ki * dur_tick, ki * dur_tick, dur_tick) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                }
+            } else {
+                for si in 0:src_frames {
+                    ent := vs.samples[si]
+                    if ent.size <= 0 { -> }
+                    pipe.feed_packet_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-    }
-    close_m_tlp($&m)
+        close_m_tlp($&m)
 
-    if loop_err.len > 0 {
-        pipe.close() rm_q_tlp(vdat_path + "")
-        >> errors.new("xum timelapse: " + loop_err)
-    }
+        if loop_err.len > 0 {
+            pipe.close() rm_q_tlp(vdat_path + "")
+            >> errors.new("xum timelapse: " + loop_err)
+        }
+        pipe.flush() >>> (err) {
+            pipe.close() rm_q_tlp(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        ed = pipe.extradata()
+        scnt := pipe.sample_count()
+        st := pipe.stats()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pipe.sample_field(i, 0),
+                size: pipe.sample_field(i, 1),
+                pts: pipe.sample_field(i, 2),
+                dts: pipe.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pipe.sample_field(i, 5) != 0
+            })
+        }
+        pipe.close()
+        zc_pct = 100.0
+        if st.frames_filtered > 0 {
+            zc_pct = (f64(st.zero_copy_frames) * 100.0) / f64(st.frames_filtered)
+        }
+    } else {
+        $pvdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+            close_m_tlp($&m)
+            >> errors.new(err.msg())
+        }
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, dst_fps, 1, br_bps, dst_fps * 2, vdat_path + "") >>> (err) {
+            pvdec.close() close_m_tlp($&m)
+            >> errors.new(err.msg())
+        }
+        nbytes := w * h * 3
+        $rgb_buf := []u8{}
+        rgb_buf.resize_zero(nbytes)
+        $trail_buf := []u8{}
+        if trails > 1 { trail_buf.resize_zero(nbytes) }
+        $trail_init := false
+        $pts_tmp := 0
+        $dec_idx := 0
+        $out_idx := 0
+        $loop_err := ""
 
-    pipe.flush() >>> (err) {
-        pipe.close() rm_q_tlp(vdat_path + "")
-        >> errors.new(err.msg())
+        unsafe {
+            base := m.raw_ptr()
+            if kf_fast {
+                for ki in 0:idr_indices.len {
+                    ent := vs.samples[idr_indices[ki]]
+                    if ent.size <= 0 { -> }
+                    _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ki * dur_tick, ki * dur_tick)
+                    while pvdec.ready() > 0 {
+                        if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
+                        if pvenc.feed_rgb24(&rgb_buf, out_idx * dur_tick, dur_tick) < 0 {
+                            loop_err = "portable video encoder failed"
+                            <-
+                        }
+                        out_idx += 1
+                    }
+                    if loop_err.len > 0 { <- }
+                }
+                if loop_err.len == 0 {
+                    _ := pvdec.flush()
+                    while pvdec.ready() > 0 {
+                        if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
+                        if pvenc.feed_rgb24(&rgb_buf, out_idx * dur_tick, dur_tick) < 0 {
+                            loop_err = "portable video encoder failed"
+                            <-
+                        }
+                        out_idx += 1
+                    }
+                }
+            } else {
+                for si in 0:src_frames {
+                    ent := vs.samples[si]
+                    if ent.size <= 0 { -> }
+                    _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                    while pvdec.ready() > 0 && out_idx < dst_target {
+                        if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
+                        if trails > 1 {
+                            if !trail_init {
+                                ffi.memcpy(ffi.bytes_mut_ptr($&trail_buf), ffi.bytes_ptr(&rgb_buf), nbytes)
+                                trail_init = true
+                            } else if tmode_id == 2 {
+                                for bi in 0:nbytes {
+                                    if rgb_buf[bi] > trail_buf[bi] { trail_buf[bi] = rgb_buf[bi] }
+                                    else { trail_buf[bi] = u8((int(trail_buf[bi]) * 236) >> 8) }
+                                }
+                            } else {
+                                w_new := 256 / trails
+                                w_old := 256 - w_new
+                                for bi in 0:nbytes {
+                                    trail_buf[bi] = u8((int(trail_buf[bi]) * w_old + int(rgb_buf[bi]) * w_new) >> 8)
+                                }
+                            }
+                        }
+                        target_src := int(f64(out_idx) * step_src)
+                        if dec_idx >= target_src {
+                            if trails > 1 {
+                                if pvenc.feed_rgb24(&trail_buf, out_idx * dur_tick, dur_tick) < 0 { loop_err = "portable video encoder failed" <- }
+                            } else {
+                                if pvenc.feed_rgb24(&rgb_buf, out_idx * dur_tick, dur_tick) < 0 { loop_err = "portable video encoder failed" <- }
+                            }
+                            out_idx += 1
+                        }
+                        dec_idx += 1
+                    }
+                    if loop_err.len > 0 || out_idx >= dst_target { <- }
+                }
+                if loop_err.len == 0 && out_idx < dst_target {
+                    _ := pvdec.flush()
+                    while pvdec.ready() > 0 && out_idx < dst_target {
+                        if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
+                        target_src := int(f64(out_idx) * step_src)
+                        if dec_idx >= target_src {
+                            if pvenc.feed_rgb24(&rgb_buf, out_idx * dur_tick, dur_tick) < 0 { loop_err = "portable video encoder failed" <- }
+                            out_idx += 1
+                        }
+                        dec_idx += 1
+                    }
+                }
+            }
+        }
+        close_m_tlp($&m)
+        if loop_err.len > 0 {
+            pvenc.close() pvdec.close() rm_q_tlp(vdat_path + "")
+            >> errors.new("xum timelapse: " + loop_err)
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
+        pvdec.close()
     }
-    ed := pipe.extradata()
-    scnt := pipe.sample_count()
-    st := pipe.stats()
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: pipe.sample_field(i, 0),
-            size: pipe.sample_field(i, 1),
-            pts: pipe.sample_field(i, 2),
-            dts: pipe.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: pipe.sample_field(i, 5) != 0
-        })
-    }
-    pipe.close()
 
     frames_out := vsamps.len
     if frames_out == 0 {
         rm_q_tlp(vdat_path + "")
-        >> errors.new("xum timelapse: hardware encoder produced 0 frames")
-    }
-    $zc_pct := 100.0
-    if st.frames_filtered > 0 {
-        zc_pct = (f64(st.zero_copy_frames) * 100.0) / f64(st.frames_filtered)
+        >> errors.new("xum timelapse: encoder produced 0 frames")
     }
 
     $vstream := media.empty_stream(1)

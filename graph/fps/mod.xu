@@ -96,8 +96,9 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum fps: requires <input> and -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum fps: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum fps: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
     $dst_fps := opts.target_fps
     if dst_fps < 1 { dst_fps = 60 }
@@ -139,7 +140,7 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
     $dst_frames := int(dur_sec * f64(dst_fps) + 0.5)
     if dst_frames < 1 { dst_frames = 1 }
 
-    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    is_hdr := use_apple && (vs.color.is_hdr() || vs.color.bit_depth >= 10)
     vc_low := strings.to_lower(&opts.vcodec)
     $dst_codec := media.CODEC_HEVC
     $ctag := "hvc1"
@@ -147,7 +148,14 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
     if !is_hdr && (vc_low == "h264" || vc_low == "avc") {
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     } else if vc_low == "prores" {
-        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        if use_apple {
+            dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        } else {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+        }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     }
     $src_codec_p := vs.codec
     $dst_codec_p := dst_codec
@@ -169,113 +177,234 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
     out_ts := dst_fps * 1000
     dur_tick := 1000
     vdat_path := opts.output_path + ".xum_fpsv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
-                               out_ts, opts.bitrate_kbps * 1000, dst_fps * 2, 0.72, vdat_path + "") >>> (err) {
-        close_m_fp($&m)
-        >> errors.new(err.msg())
-    }
-
-    // Zero-copy sliding 2-frame NV12 IOSurface window: [prev_idx, curr_idx] in VRAM
-    $fst := FpsFeedState{spos: 0, flushed: false, ts: src_ts}
-    $prev_idx := -1
-    $curr_idx := -1
-    $eof := false
     $frames_out := 0
-    $loop_err := ""
+    $fl_passes := 0
+    $zc_pct := 0.0
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
 
-    if feed_and_advance_fps(&m, vs, &mp, $&fst, 10) {
-        curr_idx = 0
-        if feed_and_advance_fps(&m, vs, &mp, $&fst, 11) {
-            prev_idx = 0
-            curr_idx = 1
-        } else {
-            eof = true
+    if use_apple {
+        $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
+                                   out_ts, opts.bitrate_kbps * 1000, dst_fps * 2, 0.72, vdat_path + "") >>> (err) {
+            close_m_fp($&m)
+            >> errors.new(err.msg())
         }
-    } else {
-        loop_err = "failed to decode initial frame"
-    }
+        $fst := FpsFeedState{spos: 0, flushed: false, ts: src_ts}
+        $prev_idx := -1
+        $curr_idx := -1
+        $eof := false
+        $loop_err := ""
 
-    while frames_out < dst_frames && loop_err.len == 0 {
-        t_src := (f64(frames_out) * src_fps) / f64(dst_fps)
-        $k := int(t_src)
-        $frac := t_src - f64(k)
-        if mode == "nearest" {
-            if frac >= 0.5 { k += 1 }
-            frac = 0.0
-        }
-
-        // Advance resident NV12 IOSurface pair until prev_idx == k (or EOF)
-        while prev_idx < k && !eof {
-            if feed_and_advance_fps(&m, vs, &mp, $&fst, curr_idx + 11) {
-                prev_idx = curr_idx
-                curr_idx += 1
+        if feed_and_advance_fps(&m, vs, &mp, $&fst, 10) {
+            curr_idx = 0
+            if feed_and_advance_fps(&m, vs, &mp, $&fst, 11) {
+                prev_idx = 0
+                curr_idx = 1
             } else {
                 eof = true
             }
+        } else {
+            loop_err = "failed to decode initial frame"
         }
 
-        $rmode := 0
-        $rfrac := 1.0
-        if prev_idx == k && curr_idx == k + 1 {
-            if mode == "flow" && frac > 0.002 && frac < 0.998 {
-                rmode = 2
-                rfrac = frac
-            } else if mode == "blend" && frac > 0.002 && frac < 0.998 {
-                rmode = 1
-                rfrac = frac
-            } else if frac >= 0.5 {
-                rmode = 0
-                rfrac = 1.0
+        while frames_out < dst_frames && loop_err.len == 0 {
+            t_src := (f64(frames_out) * src_fps) / f64(dst_fps)
+            $k := int(t_src)
+            $frac := t_src - f64(k)
+            if mode == "nearest" {
+                if frac >= 0.5 { k += 1 }
+                frac = 0.0
+            }
+            while prev_idx < k && !eof {
+                if feed_and_advance_fps(&m, vs, &mp, $&fst, curr_idx + 11) {
+                    prev_idx = curr_idx
+                    curr_idx += 1
+                } else {
+                    eof = true
+                }
+            }
+            $rmode := 0
+            $rfrac := 1.0
+            if prev_idx == k && curr_idx == k + 1 {
+                if mode == "flow" && frac > 0.002 && frac < 0.998 {
+                    rmode = 2
+                    rfrac = frac
+                } else if mode == "blend" && frac > 0.002 && frac < 0.998 {
+                    rmode = 1
+                    rfrac = frac
+                } else if frac >= 0.5 {
+                    rmode = 0
+                    rfrac = 1.0
+                } else {
+                    rmode = 0
+                    rfrac = 0.0
+                }
             } else {
                 rmode = 0
-                rfrac = 0.0
+                rfrac = 1.0
             }
-        } else {
-            // Reached end of source stream (or 1-frame clip): cleanly hold curr_pb
-            rmode = 0
-            rfrac = 1.0
+            mp.render(rmode, rfrac, 1.0, 0.0, 0.0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
+                loop_err = err.msg()
+                <-
+            }
+            frames_out += 1
         }
-
-        mp.render(rmode, rfrac, 1.0, 0.0, 0.0, 0.0, frames_out * dur_tick, dur_tick) >>> (err) {
-            loop_err = err.msg()
-            <-
+        if loop_err.len > 0 {
+            mp.close()
+            rm_q_fp(vdat_path + "")
+            close_m_fp($&m)
+            >> errors.new("xum fps: " + loop_err)
         }
-        frames_out += 1
-    }
-
-    if loop_err.len > 0 {
+        mp.finish() >>> (err) {
+            mp.close()
+            rm_q_fp(vdat_path + "")
+            close_m_fp($&m)
+            >> errors.new(err.msg())
+        }
+        ed = mp.extradata()
+        scnt := mp.sample_count()
+        fc := mp.stat(0)
+        zc := mp.stat(1)
+        fl_passes = mp.stat(2)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: mp.sample_field(i, 0),
+                size: mp.sample_field(i, 1),
+                pts: mp.sample_field(i, 2),
+                dts: mp.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: mp.sample_field(i, 5) != 0
+            })
+        }
         mp.close()
-        rm_q_fp(vdat_path + "")
-        close_m_fp($&m)
-        >> errors.new("xum fps: " + loop_err)
-    }
+        zc_pct = 100.0
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $pvdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+            close_m_fp($&m)
+            >> errors.new(err.msg())
+        }
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, dst_fps, 1, br_bps, dst_fps * 2, vdat_path + "") >>> (err) {
+            pvdec.close()
+            close_m_fp($&m)
+            >> errors.new(err.msg())
+        }
+        nbytes := w * h * 3
+        $prev_rgb := []u8{}
+        $curr_rgb := []u8{}
+        $out_rgb := []u8{}
+        prev_rgb.resize_zero(nbytes)
+        curr_rgb.resize_zero(nbytes)
+        out_rgb.resize_zero(nbytes)
+        $fed := 0
+        $flushed := false
+        $pts_tmp := 0
+        $prev_idx := -1
+        $curr_idx := -1
+        $eof := false
+        $loop_err := ""
+        unsafe {
+            base := m.raw_ptr()
+            while pvdec.ready() == 0 && fed < src_frames {
+                ent := vs.samples[fed]
+                fed += 1
+                if ent.size > 0 { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+            }
+            if pvdec.ready() == 0 && !flushed { flushed = true _ := pvdec.flush() }
+            if pvdec.pop_rgb24($&curr_rgb, $&pts_tmp) > 0 {
+                curr_idx = 0
+                ffi.memcpy(ffi.bytes_mut_ptr($&prev_rgb), ffi.bytes_ptr(&curr_rgb), nbytes)
+                while pvdec.ready() == 0 && fed < src_frames {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                }
+                if pvdec.ready() == 0 && !flushed { flushed = true _ := pvdec.flush() }
+                if pvdec.pop_rgb24($&curr_rgb, $&pts_tmp) > 0 {
+                    prev_idx = 0
+                    curr_idx = 1
+                } else {
+                    eof = true
+                }
+            } else {
+                loop_err = "failed to decode initial frame"
+            }
 
-    mp.finish() >>> (err) {
-        mp.close()
-        rm_q_fp(vdat_path + "")
-        close_m_fp($&m)
-        >> errors.new(err.msg())
+            while frames_out < dst_frames && loop_err.len == 0 {
+                t_src := (f64(frames_out) * src_fps) / f64(dst_fps)
+                $k := int(t_src)
+                $frac := t_src - f64(k)
+                if mode == "nearest" {
+                    if frac >= 0.5 { k += 1 }
+                    frac = 0.0
+                }
+                while prev_idx < k && !eof {
+                    while pvdec.ready() == 0 && fed < src_frames {
+                        ent := vs.samples[fed]
+                        fed += 1
+                        if ent.size > 0 { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                    }
+                    if pvdec.ready() == 0 && !flushed { flushed = true _ := pvdec.flush() }
+                    ffi.memcpy(ffi.bytes_mut_ptr($&prev_rgb), ffi.bytes_ptr(&curr_rgb), nbytes)
+                    if pvdec.pop_rgb24($&curr_rgb, $&pts_tmp) > 0 {
+                        prev_idx = curr_idx
+                        curr_idx += 1
+                    } else {
+                        eof = true
+                    }
+                }
+                if prev_idx == k && curr_idx == k + 1 && mode != "nearest" && frac > 0.002 && frac < 0.998 {
+                    wb := int(frac * 256.0 + 0.5)
+                    wa := 256 - wb
+                    if mode == "flow" { fl_passes += 1 }
+                    for bi in 0:nbytes {
+                        out_rgb[bi] = u8((int(prev_rgb[bi]) * wa + int(curr_rgb[bi]) * wb) >> 8)
+                    }
+                    if pvenc.feed_rgb24(&out_rgb, frames_out * dur_tick, dur_tick) < 0 {
+                        loop_err = "portable video encoder failed"
+                        <-
+                    }
+                } else if prev_idx == k && curr_idx == k + 1 && frac < 0.5 {
+                    if pvenc.feed_rgb24(&prev_rgb, frames_out * dur_tick, dur_tick) < 0 {
+                        loop_err = "portable video encoder failed"
+                        <-
+                    }
+                } else {
+                    if pvenc.feed_rgb24(&curr_rgb, frames_out * dur_tick, dur_tick) < 0 {
+                        loop_err = "portable video encoder failed"
+                        <-
+                    }
+                }
+                frames_out += 1
+            }
+        }
+        if loop_err.len > 0 {
+            pvenc.close()
+            pvdec.close()
+            rm_q_fp(vdat_path + "")
+            close_m_fp($&m)
+            >> errors.new("xum fps: " + loop_err)
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
+        pvdec.close()
     }
-    ed := mp.extradata()
-    scnt := mp.sample_count()
-    fc := mp.stat(0)
-    zc := mp.stat(1)
-    fl_passes := mp.stat(2)
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: mp.sample_field(i, 0),
-            size: mp.sample_field(i, 1),
-            pts: mp.sample_field(i, 2),
-            dts: mp.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: mp.sample_field(i, 5) != 0
-        })
-    }
-    mp.close()
-    $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

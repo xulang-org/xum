@@ -78,31 +78,49 @@ pub fn analyze_beats_pcm(pcm &[]f32, sr int, ch int, min_bpm f64, max_bpm f64, i
     $lp_st := 0.0
     $e_low := []f64{}
     $e_hi := []f64{}
-    e_low.reserve(n_hops)
-    e_hi.reserve(n_hops)
+    e_low.resize_zero(n_hops)
+    e_hi.resize_zero(n_hops)
+    inv_hop := 1000.0 / f64(hop)
 
-    for h in 0:n_hops {
-        s0 := h * hop
-        s1 := s0 + hop
-        $sum_l := 0.0
-        $sum_h := 0.0
-        for i in s0:s1 {
-            $mono := f64(pcm[i * ch])
-            if ch >= 2 { mono = (mono + f64(pcm[i * ch + 1])) * 0.5 }
-            lp_st = lp_st + lp_a * (mono - lp_st)
-            hi := mono - lp_st
-            sum_l = sum_l + lp_st * lp_st
-            sum_h = sum_h + hi * hi
+    if ch >= 2 {
+        for h in 0:n_hops {
+            s0 := h * hop
+            s1 := s0 + hop
+            $sum_l := 0.0
+            $sum_h := 0.0
+            for i in s0:s1 {
+                mono := (f64(pcm[i * ch]) + f64(pcm[i * ch + 1])) * 0.5
+                lp_st = lp_st + lp_a * (mono - lp_st)
+                hi := mono - lp_st
+                sum_l = sum_l + lp_st * lp_st
+                sum_h = sum_h + hi * hi
+            }
+            e_low[h] = math.log10(1.0 + sum_l * inv_hop)
+            e_hi[h] = math.log10(1.0 + sum_h * inv_hop)
         }
-        e_low.push(math.log10(1.0 + 1000.0 * (sum_l / f64(hop))))
-        e_hi.push(math.log10(1.0 + 1000.0 * (sum_h / f64(hop))))
+    } else {
+        for h in 0:n_hops {
+            s0 := h * hop
+            s1 := s0 + hop
+            $sum_l := 0.0
+            $sum_h := 0.0
+            for i in s0:s1 {
+                mono := f64(pcm[i])
+                lp_st = lp_st + lp_a * (mono - lp_st)
+                hi := mono - lp_st
+                sum_l = sum_l + lp_st * lp_st
+                sum_h = sum_h + hi * hi
+            }
+            e_low[h] = math.log10(1.0 + sum_l * inv_hop)
+            e_hi[h] = math.log10(1.0 + sum_h * inv_hop)
+        }
     }
 
-    // Half-wave rectified positive first-difference (onset flux) weighted 65% kick + 35% snare/hat
+    // Half-wave rectified positive first-difference (onset flux) + O(1) prefix sum for local-mean subtraction
     $flux := []f64{}
-    flux.reserve(n_hops)
-    flux.push(0.0)
-    $flux_sum := 0.0
+    $pref := []f64{}
+    flux.resize_zero(n_hops)
+    pref.resize_zero(n_hops + 1)
     for h in 1:n_hops {
         hm := h - 1
         $dl := e_low[h] - e_low[hm]
@@ -110,13 +128,12 @@ pub fn analyze_beats_pcm(pcm &[]f32, sr int, ch int, min_bpm f64, max_bpm f64, i
         if dl < 0.0 { dl = 0.0 }
         if dh < 0.0 { dh = 0.0 }
         v := dl * 0.65 + dh * 0.35
-        flux.push(v)
-        flux_sum = flux_sum + v
+        flux[h] = v
+        pref[h + 1] = pref[h] + v
     }
 
-    // Adaptive local-mean subtraction so only salient percussive onsets stand out
     $onset := []f64{}
-    onset.reserve(n_hops)
+    onset.resize_zero(n_hops)
     $onset_peaks := 0
     $max_on := 1e-6
     for h in 0:n_hops {
@@ -124,12 +141,10 @@ pub fn analyze_beats_pcm(pcm &[]f32, sr int, ch int, min_bpm f64, max_bpm f64, i
         if w0 < 0 { w0 = 0 }
         $w1 := h + 16
         if w1 > n_hops { w1 = n_hops }
-        $loc := 0.0
-        for k in w0:w1 { loc = loc + flux[k] }
-        loc = loc / f64(w1 - w0)
+        loc := (pref[w1] - pref[w0]) / f64(w1 - w0)
         $ov := flux[h] - loc * 1.15
         if ov < 0.0 { ov = 0.0 }
-        onset.push(ov)
+        onset[h] = ov
         if ov > max_on { max_on = ov }
     }
     for h in 1:(n_hops - 1) {

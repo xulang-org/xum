@@ -308,6 +308,11 @@ fn cleanup_trip(srcs $&[]TripSrc) {
     for i in 0:srcs.len { close_m_ly($&srcs[i].m) }
 }
 
+fn close_one_dec_ly(d $&hw.PortableVideoDecoder) { d.close() }
+fn close_decs_ly(decs $&[]hw.PortableVideoDecoder) {
+    for i in 0:decs.len { close_one_dec_ly($&decs[i]) }
+}
+
 // 100% Zero-Copy 3-Camera Metal GPU Triptych Studio Layout (Mode 1 on xum_metal_grid.m!)
 fn run_layout_triptych_zerocopy(opts &LayoutOptions, w int, h int, t0 int) LayoutReport {
     if opts.inputs.len < 3 {
@@ -534,13 +539,333 @@ fn run_layout_triptych_zerocopy(opts &LayoutOptions, w int, h int, t0 int) Layou
     }
 }
 
+fn ly_blit_rgb_tile(canvas $&[]u8, cw int, ch int, tile &[]u8, tw int, th int, dst_x int, dst_y int) {
+    if tile.len < tw * th * 3 { << }
+    for y in 0:th {
+        dy := dst_y + y
+        if dy >= 0 && dy < ch {
+            $sx := 0
+            $dx := dst_x
+            $cpy := tw
+            if dx < 0 { sx = 0 - dx cpy += dx dx = 0 }
+            if dx + cpy > cw { cpy = cw - dx }
+            if cpy > 0 {
+                unsafe {
+                    ffi.memcpy(
+                        ffi.offset(ffi.bytes_mut_ptr(canvas), (dy * cw + dx) * 3),
+                        ffi.offset(ffi.bytes_ptr(tile), (y * tw + sx) * 3),
+                        cpy * 3
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn ly_fit_cover_rgb(src &[]u8, sw int, sh int, tw int, th int) []u8 {
+    if sw <= 0 || sh <= 0 || tw <= 0 || th <= 0 { << []u8{} }
+    if sw * th == tw * sh {
+        << hw.portable_rgb24_resize(src, sw, sh, tw, th)
+    }
+    $cw := sw
+    $ch := sh
+    if sw * th > tw * sh {
+        cw = (sh * tw) / th
+        if cw < 2 { cw = 2 }
+        if cw > sw { cw = sw }
+    } else {
+        ch = (sw * th) / tw
+        if ch < 2 { ch = 2 }
+        if ch > sh { ch = sh }
+    }
+    cx := (sw - cw) / 2
+    cy := (sh - ch) / 2
+    << hw.portable_rgb24_crop_scale(src, sw, sh, cx, cy, cw, ch, tw, th)
+}
+
+fn run_layout_portable(opts &LayoutOptions, tpl string, w int, h int, t0 int) LayoutReport {
+    n_need := 2
+    $need_cnt := n_need
+    if tpl == "triptych" { need_cnt = 3 }
+    if opts.inputs.len < need_cnt {
+        >> errors.new("xum layout --template " + tpl + ": requires " + strconv.itoa(need_cnt) + " input videos")
+    }
+
+    $srcs := []TripSrc{}
+    $total_frames := 0
+    $fps := 30.0
+    $a0_idx := -1
+    for i in 0:need_cnt {
+        $m := mmap.open(opts.inputs[i] + "") >>> (err) {
+            cleanup_trip($&srcs)
+            >> errors.new("xum layout (" + opts.inputs[i] + "): " + err.msg())
+        }
+        info := detect.probe_mapping(&m, opts.inputs[i] + "") >>> (err) {
+            close_m_ly($&m) cleanup_trip($&srcs)
+            >> errors.new("xum layout (" + opts.inputs[i] + "): " + err.msg())
+        }
+        $vi := -1
+        for s in 0:info.streams.len {
+            if info.streams[s].kind == media.TRACK_VIDEO && info.streams[s].samples.len > 0 && vi < 0 { vi = s }
+            if i == 0 && info.streams[s].kind == media.TRACK_AUDIO && info.streams[s].samples.len > 0 && a0_idx < 0 { a0_idx = s }
+        }
+        if vi < 0 {
+            close_m_ly($&m) cleanup_trip($&srcs)
+            >> errors.new("xum layout: input has no video stream: " + opts.inputs[i])
+        }
+        vs := &info.streams[vi]
+        if i == 0 {
+            total_frames = vs.samples.len
+            f0 := vs.fps.to_f64()
+            if f0 > 0.5 && f0 <= 240.0 { fps = f0 }
+        } else if vs.samples.len < total_frames {
+            total_frames = vs.samples.len
+        }
+        srcs.push(TripSrc{m: m, info: info, vidx: vi, ts: 90000, spos: 0, flushed: false})
+    }
+    if total_frames <= 0 {
+        cleanup_trip($&srcs)
+        >> errors.new("xum layout: zero overlapping frames")
+    }
+
+    $fps_i := int(fps + 0.5)
+    if fps_i <= 0 { fps_i = 30 }
+    out_ts := fps_i * 1000
+    dur_tick := 1000
+
+    vc_low := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_HEVC $ctag := "hvc1" $ebox := "hvcC"
+    if vc_low == "h264" || vc_low == "avc" || vc_low == "prores" {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+    }
+    if dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+    }
+
+    $decs := []hw.PortableVideoDecoder{}
+    $raw_bufs := [][]u8{}
+    for i in 0:need_cnt {
+        vi := srcs[i].vidx
+        vs := &srcs[i].info.streams[vi]
+        dec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, vs.width, vs.height) >>> (err) {
+            close_decs_ly($&decs)
+            cleanup_trip($&srcs)
+            >> errors.new(err.msg())
+        }
+        decs.push(dec)
+        $rb := []u8{}
+        rb.resize_zero(vs.width * vs.height * 3)
+        raw_bufs.push(rb)
+    }
+
+    vdat_path := opts.output_path + ".xum_lypv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $br_bps := opts.bitrate_kbps * 1000
+    if br_bps <= 0 { br_bps = 2500000 }
+    $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+        close_decs_ly($&decs)
+        cleanup_trip($&srcs)
+        >> errors.new(err.msg())
+    }
+
+    nbytes := w * h * 3
+    $base_bg := []u8{}
+    base_bg.resize_zero(nbytes)
+    for pi in 0:(w * h) {
+        base_bg[pi * 3] = u8(16)
+        base_bg[pi * 3 + 1] = u8(20)
+        base_bg[pi * 3 + 2] = u8(30)
+    }
+    $canvas := []u8{}
+    canvas.resize_zero(nbytes)
+
+    gap := 16
+    $pts_tmp := 0
+    $loop_err := ""
+
+    unsafe {
+        for fi in 0:total_frames {
+            $all_ok := true
+            for ci in 0:need_cnt {
+                vi := srcs[ci].vidx
+                vs := &srcs[ci].info.streams[vi]
+                base := srcs[ci].m.raw_ptr()
+                while decs[ci].ready() == 0 && srcs[ci].spos < vs.samples.len {
+                    sp := srcs[ci].spos
+                    ent := vs.samples[sp]
+                    srcs[ci].spos += 1
+                    if ent.size > 0 {
+                        _ := decs[ci].feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                    }
+                }
+                if decs[ci].ready() == 0 && !srcs[ci].flushed {
+                    srcs[ci].flushed = true
+                    _ := decs[ci].flush()
+                }
+                if decs[ci].pop_rgb24($&raw_bufs[ci], $&pts_tmp) <= 0 {
+                    all_ok = false
+                    <-
+                }
+            }
+            if !all_ok { <- }
+
+            ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
+            vi0 := srcs[0].vidx
+            vi1 := srcs[1].vidx
+            vs0 := &srcs[0].info.streams[vi0]
+            vs1 := &srcs[1].info.streams[vi1]
+
+            if tpl == "streamer" {
+                main_t := ly_fit_cover_rgb(&raw_bufs[0], vs0.width, vs0.height, w, h)
+                ly_blit_rgb_tile($&canvas, w, h, &main_t, w, h, 0, 0)
+                $pw := (w * 28) / 100
+                if (pw & 1) == 1 { pw += 1 }
+                $ph := (pw * 9) / 16
+                if (ph & 1) == 1 { ph += 1 }
+                pip_t := ly_fit_cover_rgb(&raw_bufs[1], vs1.width, vs1.height, pw, ph)
+                ly_blit_rgb_tile($&canvas, w, h, &pip_t, pw, ph, w - pw - gap, h - ph - gap)
+            } else if tpl == "triptych" {
+                vi2 := srcs[2].vidx
+                vs2 := &srcs[2].info.streams[vi2]
+                $lw := (w - gap * 3) * 56 / 100
+                if (lw & 1) == 1 { lw -= 1 }
+                $rw := w - gap * 3 - lw
+                if (rw & 1) == 1 { rw -= 1 }
+                $lh := h - gap * 2
+                if (lh & 1) == 1 { lh -= 1 }
+                $rh := (lh - gap) / 2
+                if (rh & 1) == 1 { rh -= 1 }
+                t0_rgb := ly_fit_cover_rgb(&raw_bufs[0], vs0.width, vs0.height, lw, lh)
+                t1_rgb := ly_fit_cover_rgb(&raw_bufs[1], vs1.width, vs1.height, rw, rh)
+                t2_rgb := ly_fit_cover_rgb(&raw_bufs[2], vs2.width, vs2.height, rw, rh)
+                ly_blit_rgb_tile($&canvas, w, h, &t0_rgb, lw, lh, gap, gap)
+                ly_blit_rgb_tile($&canvas, w, h, &t1_rgb, rw, rh, gap * 2 + lw, gap)
+                ly_blit_rgb_tile($&canvas, w, h, &t2_rgb, rw, rh, gap * 2 + lw, gap * 2 + rh)
+            } else {
+                // dual-card
+                $cw := (w - gap * 3) / 2
+                if (cw & 1) == 1 { cw -= 1 }
+                $ch := (h * 76) / 100
+                if (ch & 1) == 1 { ch -= 1 }
+                cy := (h - ch) / 2
+                t0_rgb := ly_fit_cover_rgb(&raw_bufs[0], vs0.width, vs0.height, cw, ch)
+                t1_rgb := ly_fit_cover_rgb(&raw_bufs[1], vs1.width, vs1.height, cw, ch)
+                ly_blit_rgb_tile($&canvas, w, h, &t0_rgb, cw, ch, gap, cy)
+                ly_blit_rgb_tile($&canvas, w, h, &t1_rgb, cw, ch, gap * 2 + cw, cy)
+            }
+
+            if pvenc.feed_rgb24(&canvas, fi * dur_tick, dur_tick) < 0 {
+                loop_err = "portable video encoder failed"
+                <-
+            }
+        }
+    }
+
+    close_decs_ly($&decs)
+    if loop_err.len > 0 {
+        pvenc.close()
+        cleanup_trip($&srcs)
+        rm_q_ly(vdat_path + "")
+        >> errors.new("xum layout: " + loop_err)
+    }
+
+    _ := pvenc.flush()
+    ed := pvenc.extradata()
+    scnt := pvenc.sample_count()
+    $vsamps := []media.SampleEntry{}
+    vsamps.reserve(scnt)
+    for i in 0:scnt {
+        vsamps.push(media.SampleEntry{
+            offset: pvenc.sample_field(i, 0),
+            size: pvenc.sample_field(i, 1),
+            pts: pvenc.sample_field(i, 2),
+            dts: pvenc.sample_field(i, 3),
+            duration: dur_tick,
+            is_key: pvenc.sample_field(i, 5) != 0
+        })
+    }
+    pvenc.close()
+
+    frames_out := vsamps.len
+    if frames_out == 0 {
+        cleanup_trip($&srcs)
+        rm_q_ly(vdat_path + "")
+        >> errors.new("xum layout: portable encoder produced 0 frames")
+    }
+
+    $vstream := media.empty_stream(1)
+    vstream.kind = media.TRACK_VIDEO
+    vstream.codec = dst_codec
+    vstream.codec_tag = ctag
+    vstream.extradata_box = ebox
+    vstream.timebase = rational.make(1, out_ts)
+    vstream.width = w
+    vstream.height = h
+    vstream.color = color.bt709()
+    vstream.extradata = ed
+    vstream.samples = vsamps
+    media.analyze_stream_stats($&vstream)
+
+    $out_streams := []media.StreamInfo{}
+    $src_ids := []int{}
+    out_streams.push(vstream)
+    src_ids.push(0)
+
+    $audio_zc := false
+    if opts.copy_audio && a0_idx >= 0 {
+        $acopy := media.clone_stream(&srcs[0].info.streams[a0_idx])
+        acopy.id = 2
+        out_streams.push(acopy)
+        src_ids.push(1)
+        audio_zc = true
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        cleanup_trip($&srcs) rm_q_ly(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    $out_bytes := 0
+    if audio_zc {
+        out_bytes = mp4.write_faststart_dual(&vmap, &srcs[0].m, &out_streams, &src_ids, opts.output_path + "") >>> (err) {
+            close_m_ly($&vmap) cleanup_trip($&srcs) rm_q_ly(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_ly($&vmap) cleanup_trip($&srcs) rm_q_ly(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_ly($&vmap)
+    cleanup_trip($&srcs)
+    rm_q_ly(vdat_path + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(frames_out) / (elapsed_ms / 1000.0) }
+
+    << LayoutReport{
+        output_path: opts.output_path + "",
+        template: tpl,
+        inputs_count: need_cnt,
+        width: w,
+        height: h,
+        frames_encoded: frames_out,
+        zero_copy_pct: 0.0,
+        audio_zero_copy: audio_zc,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}
+
 pub fn run_layout(opts &LayoutOptions) LayoutReport {
     t0 := now_ns()
     if opts.inputs.len < 2 || opts.output_path.len == 0 {
         >> errors.new("xum layout: requires at least 2 input videos and -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum layout: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum layout: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $tpl := strings.to_lower(&opts.template)
@@ -552,6 +877,9 @@ pub fn run_layout(opts &LayoutOptions) LayoutReport {
     if (w & 1) == 1 { w += 1 }
     if (h & 1) == 1 { h += 1 }
 
+    if !use_apple {
+        << run_layout_portable(opts, tpl, w, h, t0) >>>
+    }
     if tpl == "triptych" {
         << run_layout_triptych_zerocopy(opts, w, h, t0) >>>
     }

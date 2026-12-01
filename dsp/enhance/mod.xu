@@ -118,10 +118,9 @@ fn resolve_preset(opts &EnhanceOptions) EnhanceOptions {
 
 // ============== Pure-Xu Radix-2 Cooley-Tukey In-Place FFT / IFFT ==============
 
-pub fn fft_inplace(re $&[]f64, im $&[]f64, invert bool) {
-    n := re.len
-    if n <= 1 || im.len != n { << }
-    // Bit-reversal permutation
+fn build_bitrev_e(n int) []int {
+    $rev := []int{}
+    rev.resize_zero(n)
     $j := 0
     for i in 1:n {
         $bit := n >> 1
@@ -130,48 +129,105 @@ pub fn fft_inplace(re $&[]f64, im $&[]f64, invert bool) {
             bit = bit >> 1
         }
         j = j ^ bit
+        rev[i] = j
+    }
+    << rev
+}
+
+fn build_twiddles_e(n int, tw_r $&[]f64, tw_i $&[]f64) {
+    tw_r.resize_zero(n)
+    tw_i.resize_zero(n)
+    pi := 3.141592653589793
+    $len := 2
+    while len <= n {
+        half := len >> 1
+        ang := (0.0 - 2.0 * pi) / f64(len)
+        for k in 0:half {
+            a := ang * f64(k)
+            tw_r[half + k] = math.cos(a)
+            tw_i[half + k] = math.sin(a)
+        }
+        len = len << 1
+    }
+}
+
+fn fft_rad2_lut_e(re $&[]f64, im $&[]f64, bitrev &[]int, tw_r &[]f64, tw_i &[]f64, invert bool) {
+    n := re.len
+    if n <= 1 || im.len != n { << }
+    for i in 1:n {
+        j := bitrev[i]
         if i < j {
             tr := re[i] re[i] = re[j] re[j] = tr
             ti := im[i] im[i] = im[j] im[j] = ti
         }
     }
-    pi := 3.141592653589793
     $len := 2
-    while len <= n {
-        $ang := (2.0 * pi) / f64(len)
-        if !invert { ang = 0.0 - ang }
-        wlen_r := math.cos(ang)
-        wlen_i := math.sin(ang)
-        half := len >> 1
-        $i := 0
-        while i < n {
-            $wr := 1.0
-            $wi := 0.0
-            for k in 0:half {
-                u_r := re[i + k]
-                u_i := im[i + k]
-                v_r := re[i + k + half] * wr - im[i + k + half] * wi
-                v_i := re[i + k + half] * wi + im[i + k + half] * wr
-                re[i + k] = u_r + v_r
-                im[i + k] = u_i + v_i
-                re[i + k + half] = u_r - v_r
-                im[i + k + half] = u_i - v_i
-                nwr := wr * wlen_r - wi * wlen_i
-                nwi := wr * wlen_i + wi * wlen_r
-                wr = nwr
-                wi = nwi
+    if !invert {
+        while len <= n {
+            half := len >> 1
+            $i := 0
+            while i < n {
+                for k in 0:half {
+                    wr := tw_r[half + k]
+                    wi := tw_i[half + k]
+                    idx1 := i + k
+                    idx2 := idx1 + half
+                    u_r := re[idx1]
+                    u_i := im[idx1]
+                    r2 := re[idx2]
+                    i2 := im[idx2]
+                    v_r := r2 * wr - i2 * wi
+                    v_i := r2 * wi + i2 * wr
+                    re[idx1] = u_r + v_r
+                    im[idx1] = u_i + v_i
+                    re[idx2] = u_r - v_r
+                    im[idx2] = u_i - v_i
+                }
+                i += len
             }
-            i += len
+            len = len << 1
         }
-        len = len << 1
-    }
-    if invert {
+    } else {
+        while len <= n {
+            half := len >> 1
+            $i := 0
+            while i < n {
+                for k in 0:half {
+                    wr := tw_r[half + k]
+                    wi := 0.0 - tw_i[half + k]
+                    idx1 := i + k
+                    idx2 := idx1 + half
+                    u_r := re[idx1]
+                    u_i := im[idx1]
+                    r2 := re[idx2]
+                    i2 := im[idx2]
+                    v_r := r2 * wr - i2 * wi
+                    v_i := r2 * wi + i2 * wr
+                    re[idx1] = u_r + v_r
+                    im[idx1] = u_i + v_i
+                    re[idx2] = u_r - v_r
+                    im[idx2] = u_i - v_i
+                }
+                i += len
+            }
+            len = len << 1
+        }
         inv_n := 1.0 / f64(n)
         for i in 0:n {
             re[i] = re[i] * inv_n
             im[i] = im[i] * inv_n
         }
     }
+}
+
+pub fn fft_inplace(re $&[]f64, im $&[]f64, invert bool) {
+    n := re.len
+    if n <= 1 || im.len != n { << }
+    bitrev := build_bitrev_e(n)
+    $tw_r := []f64{}
+    $tw_i := []f64{}
+    build_twiddles_e(n, $&tw_r, $&tw_i)
+    fft_rad2_lut_e(re, im, &bitrev, &tw_r, &tw_i, invert)
 }
 
 fn sort_f64_asc(arr $&[]f64) {
@@ -200,22 +256,46 @@ pub fn estimate_noise_floor_db(pcm &[]f32, sr int, ch int) f64 {
     $win := sr / 20 // 50ms
     if win < 256 { win = 256 }
     if n_frames < win { << -96.0 }
+    n_wins := (n_frames - win) / win + 1
     $rms_list := []f64{}
-    $pos := 0
-    while pos + win <= n_frames {
-        $e := 0.0
-        for i in 0:win {
-            base := (pos + i) * ch
-            for c in 0:ch {
-                v := f64(pcm[base + c])
+    rms_list.resize_zero(n_wins)
+    inv_wc := 1.0 / f64(win * ch)
+    if ch == 1 {
+        for wi in 0:n_wins {
+            pos := wi * win
+            $e := 0.0
+            for i in 0:win {
+                v := f64(pcm[pos + i])
                 e = e + v * v
             }
+            rms_list[wi] = math.sqrt(e * inv_wc)
         }
-        rms := math.sqrt(e / f64(win * ch))
-        rms_list.push(rms)
-        pos += win
+    } else if ch == 2 {
+        for wi in 0:n_wins {
+            pos := (wi * win) * 2
+            $e := 0.0
+            for i in 0:win {
+                idx := pos + i * 2
+                v0 := f64(pcm[idx])
+                v1 := f64(pcm[idx + 1])
+                e = e + v0 * v0 + v1 * v1
+            }
+            rms_list[wi] = math.sqrt(e * inv_wc)
+        }
+    } else {
+        for wi in 0:n_wins {
+            pos := wi * win
+            $e := 0.0
+            for i in 0:win {
+                base := (pos + i) * ch
+                for c in 0:ch {
+                    v := f64(pcm[base + c])
+                    e = e + v * v
+                }
+            }
+            rms_list[wi] = math.sqrt(e * inv_wc)
+        }
     }
-    if rms_list.len == 0 { << -96.0 }
     sort_f64_asc($&rms_list)
     idx := (rms_list.len * 15) / 100
     r := rms_list[idx]
@@ -234,13 +314,21 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
     bins := n_fft / 2 + 1
     pi := 3.141592653589793
 
+    bitrev := build_bitrev_e(n_fft)
+    $tw_r := []f64{}
+    $tw_i := []f64{}
+    build_twiddles_e(n_fft, $&tw_r, $&tw_i)
+
     $hann := []f64{}
-    hann.reserve(n_fft)
-    for i in 0:n_fft {
-        hann.push(0.5 - 0.5 * math.cos((2.0 * pi * f64(i)) / f64(n_fft)))
-    }
-    // COLA normalization factor for Hann-windowed analysis + synthesis at 75% overlap = 1.5
+    hann.resize_zero(n_fft)
+    $hann_ola := []f64{}
+    hann_ola.resize_zero(n_fft)
     ola_norm := 1.0 / 1.5
+    for i in 0:n_fft {
+        hw_v := 0.5 - 0.5 * math.cos((2.0 * pi * f64(i)) / f64(n_fft))
+        hann[i] = hw_v
+        hann_ola[i] = hw_v * ola_norm
+    }
 
     $str := strength
     if str > 1.0 { str = 1.0 }
@@ -254,14 +342,14 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
 
     $re := []f64{}
     $im := []f64{}
-    re.reserve(n_fft)
-    im.reserve(n_fft)
-    for i in 0:n_fft { re.push(0.0) im.push(0.0) }
+    re.resize_zero(n_fft)
+    im.resize_zero(n_fft)
 
     // Pass 1: Estimate stationary noise PSD per frequency bin using quantile of quiet frames
-    // Compute per-frame total power on mono mixdown to locate quietest 20% frames (or minimum-statistics envelope)
     $frame_e := []f64{}
-    frame_e.reserve(n_stft)
+    frame_e.resize_zero(n_stft)
+    $sorted_e := []f64{}
+    sorted_e.resize_zero(n_stft)
     for fi in 0:n_stft {
         st := fi * hop
         $e := 0.0
@@ -269,82 +357,173 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
             v := f64(pcm[(st + i) * ch])
             e = e + v * v
         }
-        frame_e.push(e)
+        frame_e[fi] = e
+        sorted_e[fi] = e
     }
-    $sorted_e := []f64{}
-    sorted_e.reserve(n_stft)
-    for fi in 0:n_stft { sorted_e.push(frame_e[fi]) }
     sort_f64_asc($&sorted_e)
     $q_idx := (n_stft * 20) / 100
     if q_idx < 1 { q_idx = 1 }
     if q_idx >= n_stft { q_idx = n_stft - 1 }
-    quiet_thresh := sorted_e[q_idx]
+    quiet_thresh := sorted_e[q_idx] * 1.05
 
     $noise_psd := []f64{}
-    noise_psd.reserve(bins)
-    for b in 0:bins { noise_psd.push(0.0) }
-    $quiet_cnt := 0
+    noise_psd.resize_zero(bins)
+    $quiet_frames := []int{}
     for fi in 0:n_stft {
-        if frame_e[fi] <= quiet_thresh * 1.05 {
-            st := fi * hop
-            for i in 0:n_fft {
-                re[i] = f64(pcm[(st + i) * ch]) * hann[i]
-                im[i] = 0.0
-            }
-            fft_inplace($&re, $&im, false)
-            for b in 0:bins {
-                p := re[b] * re[b] + im[b] * im[b]
-                noise_psd[b] = noise_psd[b] + p
-            }
-            quiet_cnt += 1
+        if frame_e[fi] <= quiet_thresh {
+            quiet_frames.push(fi)
         }
     }
+    $qi := 0
+    while qi + 1 < quiet_frames.len {
+        st0 := quiet_frames[qi] * hop
+        st1 := quiet_frames[qi + 1] * hop
+        for i in 0:n_fft {
+            hw_v := hann[i]
+            re[i] = f64(pcm[(st0 + i) * ch]) * hw_v
+            im[i] = f64(pcm[(st1 + i) * ch]) * hw_v
+        }
+        fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, false)
+        noise_psd[0] = noise_psd[0] + re[0] * re[0] + im[0] * im[0]
+        half_n := n_fft / 2
+        noise_psd[half_n] = noise_psd[half_n] + re[half_n] * re[half_n] + im[half_n] * im[half_n]
+        for b in 1:half_n {
+            nb := n_fft - b
+            zr1 := re[b] zi1 := im[b]
+            zr2 := re[nb] zi2 := im[nb]
+            x0r := 0.5 * (zr1 + zr2) x0i := 0.5 * (zi1 - zi2)
+            x1r := 0.5 * (zi1 + zi2) x1i := 0.5 * (zr2 - zr1)
+            noise_psd[b] = noise_psd[b] + (x0r * x0r + x0i * x0i) + (x1r * x1r + x1i * x1i)
+        }
+        qi += 2
+    }
+    if qi < quiet_frames.len {
+        st0 := quiet_frames[qi] * hop
+        for i in 0:n_fft {
+            re[i] = f64(pcm[(st0 + i) * ch]) * hann[i]
+            im[i] = 0.0
+        }
+        fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, false)
+        for b in 0:bins {
+            noise_psd[b] = noise_psd[b] + re[b] * re[b] + im[b] * im[b]
+        }
+    }
+    quiet_cnt := quiet_frames.len
     if quiet_cnt > 0 {
         inv_q := 1.0 / f64(quiet_cnt)
         for b in 0:bins { noise_psd[b] = noise_psd[b] * inv_q }
     }
-    // Also guard against pure continuous signal (no quiet gaps): cap noise_psd per bin at 10th-percentile bin power
-    // by tracking per-bin minimum across 16 evenly sampled frames so pure tones are NEVER cancelled!
-    $bin_min := []f64{}
-    bin_min.reserve(bins)
-    for b in 0:bins { bin_min.push(1.0e30) }
-    $step_s := n_stft / 24
-    if step_s < 1 { step_s = 1 }
-    $fi_s := 0
-    while fi_s < n_stft {
-        st := fi_s * hop
-        for i in 0:n_fft {
-            re[i] = f64(pcm[(st + i) * ch]) * hann[i]
-            im[i] = 0.0
-        }
-        fft_inplace($&re, $&im, false)
-        for b in 0:bins {
-            p := re[b] * re[b] + im[b] * im[b]
-            if p < bin_min[b] { bin_min[b] = p }
-        }
-        fi_s += step_s
-    }
-    // Smooth noise estimate slightly across adjacent frequency bins and combine with minimum statistics
+
     $median_bin := []f64{}
-    median_bin.reserve(bins)
-    for b in 0:bins { median_bin.push(noise_psd[b]) }
+    median_bin.resize_zero(bins)
+    for b in 0:bins { median_bin[b] = noise_psd[b] }
     sort_f64_asc($&median_bin)
     broadband_floor := median_bin[bins / 2] * 3.0
     for b in 0:bins {
-        // If a narrowband bin has huge constant energy (e.g. sustained 440Hz tone), clamp its noise estimate to broadband floor!
         if noise_psd[b] > broadband_floor && broadband_floor > 0.0 {
             noise_psd[b] = broadband_floor
         }
     }
 
     // Pass 2: Per-channel STFT Wiener / Ephraim-Malah smoothed spectral gain
-    $prev_gain := []f64{}
-    prev_gain.reserve(bins)
-    for b in 0:bins { prev_gain.push(1.0) }
+    if ch == 2 {
+        $prev0 := []f64{}
+        $prev1 := []f64{}
+        prev0.resize_zero(bins)
+        prev1.resize_zero(bins)
+        for b in 0:bins { prev0[b] = 1.0 prev1[b] = 1.0 }
+        $out0 := []f64{}
+        $out1 := []f64{}
+        out0.resize_zero(n_frames)
+        out1.resize_zero(n_frames)
+        half_n := n_fft / 2
 
+        for fi in 0:n_stft {
+            st := fi * hop
+            for i in 0:n_fft {
+                idx := (st + i) * 2
+                hw_v := hann[i]
+                re[i] = f64(pcm[idx]) * hw_v
+                im[i] = f64(pcm[idx + 1]) * hw_v
+            }
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, false)
+
+            // Bin 0 & Nyquist (purely real X0 = re[b], X1 = im[b])
+            for bi in 0:2 {
+                $b := 0
+                if bi == 1 { b = half_n }
+                x0r := re[b]
+                x1r := im[b]
+                p0 := x0r * x0r
+                p1 := x1r * x1r
+                np := noise_psd[b] * over_sub
+                $g0 := spec_floor
+                if p0 > 1e-18 && p0 > np {
+                    g0 = math.sqrt((p0 - np) / p0)
+                    if g0 < spec_floor { g0 = spec_floor }
+                }
+                $g1 := spec_floor
+                if p1 > 1e-18 && p1 > np {
+                    g1 = math.sqrt((p1 - np) / p1)
+                    if g1 < spec_floor { g1 = spec_floor }
+                }
+                sg0 := 0.35 * prev0[b] + 0.65 * g0
+                sg1 := 0.35 * prev1[b] + 0.65 * g1
+                prev0[b] = sg0
+                prev1[b] = sg1
+                re[b] = x0r * sg0
+                im[b] = x1r * sg1
+            }
+
+            for b in 1:half_n {
+                nb := n_fft - b
+                zr1 := re[b] zi1 := im[b]
+                zr2 := re[nb] zi2 := im[nb]
+                x0r := 0.5 * (zr1 + zr2) x0i := 0.5 * (zi1 - zi2)
+                x1r := 0.5 * (zi1 + zi2) x1i := 0.5 * (zr2 - zr1)
+                p0 := x0r * x0r + x0i * x0i
+                p1 := x1r * x1r + x1i * x1i
+                np := noise_psd[b] * over_sub
+                $g0 := spec_floor
+                if p0 > 1e-18 && p0 > np {
+                    g0 = math.sqrt((p0 - np) / p0)
+                    if g0 < spec_floor { g0 = spec_floor }
+                }
+                $g1 := spec_floor
+                if p1 > 1e-18 && p1 > np {
+                    g1 = math.sqrt((p1 - np) / p1)
+                    if g1 < spec_floor { g1 = spec_floor }
+                }
+                sg0 := 0.35 * prev0[b] + 0.65 * g0
+                sg1 := 0.35 * prev1[b] + 0.65 * g1
+                prev0[b] = sg0
+                prev1[b] = sg1
+                y0r := x0r * sg0 y0i := x0i * sg0
+                y1r := x1r * sg1 y1i := x1i * sg1
+                re[b] = y0r - y1i
+                im[b] = y0i + y1r
+                re[nb] = y0r + y1i
+                im[nb] = y1r - y0i
+            }
+
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, true)
+            for i in 0:n_fft {
+                ho := hann_ola[i]
+                out0[st + i] = out0[st + i] + re[i] * ho
+                out1[st + i] = out1[st + i] + im[i] * ho
+            }
+        }
+        for i in 0:n_frames {
+            pcm[i * 2] = f32(out0[i])
+            pcm[i * 2 + 1] = f32(out1[i])
+        }
+        <<
+    }
+
+    $prev_gain := []f64{}
+    prev_gain.resize_zero(bins)
     $out_ch := []f64{}
-    out_ch.reserve(n_frames)
-    for i in 0:n_frames { out_ch.push(0.0) }
+    out_ch.resize_zero(n_frames)
 
     for c in 0:ch {
         for i in 0:n_frames { out_ch[i] = 0.0 }
@@ -356,25 +535,16 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
                 re[i] = f64(pcm[(st + i) * ch + c]) * hann[i]
                 im[i] = 0.0
             }
-            fft_inplace($&re, $&im, false)
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, false)
 
             for b in 0:bins {
                 p := re[b] * re[b] + im[b] * im[b]
                 np := noise_psd[b] * over_sub
-                $g := 1.0
-                if p > 1e-18 {
-                    clean_p := p - np
-                    if clean_p <= 0.0 {
-                        g = spec_floor
-                    } else {
-                        // Wiener gain: clean_p / (clean_p + np) smoothed in time
-                        g = math.sqrt(clean_p / p)
-                        if g < spec_floor { g = spec_floor }
-                    }
-                } else {
-                    g = spec_floor
+                $g := spec_floor
+                if p > 1e-18 && p > np {
+                    g = math.sqrt((p - np) / p)
+                    if g < spec_floor { g = spec_floor }
                 }
-                // Temporal smoothing eliminates metallic artifacts
                 sg := 0.35 * prev_gain[b] + 0.65 * g
                 prev_gain[b] = sg
                 re[b] = re[b] * sg
@@ -385,13 +555,12 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
                 }
             }
 
-            fft_inplace($&re, $&im, true)
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, true)
             for i in 0:n_fft {
-                out_ch[st + i] = out_ch[st + i] + re[i] * hann[i] * ola_norm
+                out_ch[st + i] = out_ch[st + i] + re[i] * hann_ola[i]
             }
         }
 
-        // Write denoised channel back (keep tiny leading/trailing fade-in/out clean)
         for i in 0:n_frames {
             pcm[i * ch + c] = f32(out_ch[i])
         }

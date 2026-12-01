@@ -28,6 +28,78 @@ const STYPE_HEVC = 0x24
 const STYPE_AAC  = 0x0F
 const STYPE_MP3  = 0x03
 const STYPE_AC3  = 0x81
+const TS_STAGE_BYTES = 4194304
+
+extern "C" {
+    fn c_write_ts_fd(fd c_int, buf c_ptr, count c_size) i64 = "write"
+}
+
+struct TsBufferedWriter {
+    fd int
+    buf c_ptr
+    len int
+    cap int
+    written int
+}
+
+fn new_ts_writer(f &os.File) TsBufferedWriter {
+    fd := f.descriptor() >>>
+    $b := ffi.null()
+    unsafe { b = ffi.malloc(TS_STAGE_BYTES) }
+    << TsBufferedWriter{fd: fd, buf: b, len: 0, cap: TS_STAGE_BYTES, written: 0}
+}
+
+fn close_ts_writer(w $&TsBufferedWriter) {
+    p := w.buf
+    w.buf = ffi.null()
+    w.len = 0
+    if !ffi.is_null(p) {
+        unsafe { ffi.free(p) }
+    }
+}
+
+unsafe fn ts_write_raw_fd(fd int, ptr c_ptr, count int) int {
+    $done := 0
+    while done < count {
+        n := int(c_write_ts_fd(i32(fd), ffi.offset(ptr, done), u64(count - done)))
+        if n <= 0 { >> errors.new("mpegts mux: write failed") }
+        done += n
+    }
+    << done
+}
+
+fn flush_ts_writer(w $&TsBufferedWriter) int {
+    if w.len <= 0 || ffi.is_null(w.buf) {
+        w.len = 0
+        << 0
+    }
+    n := w.len
+    w.len = 0
+    unsafe {
+        _ := ts_write_raw_fd(w.fd, w.buf, n) >>> (err) {
+            close_ts_writer(w)
+            >> errors.new(err.msg())
+        }
+    }
+    w.written += n
+    << n
+}
+
+fn ts_write_slice(w $&TsBufferedWriter, data &[]u8) {
+    if data.len == 0 { << }
+    if w.len + data.len > w.cap {
+        _ := flush_ts_writer(w) >>> (err) {
+            _ := err
+            <<
+        }
+    }
+    if ffi.is_null(w.buf) { << }
+    unsafe {
+        ffi.memcpy(ffi.offset(w.buf, w.len), ffi.bytes_ptr(data), data.len)
+    }
+    w.len += data.len
+    <<
+}
 
 // ISO/IEC 13818-1 CRC-32/MPEG-2 (poly 0x04C11DB7, init 0xFFFFFFFF, MSB-first, no xorout)
 fn crc32_mpeg2(data &[]u8, start int, length int) int {
@@ -233,15 +305,18 @@ fn push_pes_ts(buf $&[]u8, prefix int, ts90k int) {
     buf.push(u8(((t & 0x7f) << 1) | 1))
 }
 
-fn emit_pes_packets(out $&[]u8, pid int, stream_id int, cc_in int,
-                    payload &[]u8, pts90k int, dts90k int, is_video bool,
-                    emit_pcr bool, pcr90k int) int {
-    // Build only the 14..19 byte PES header; stream payload directly without duplicating it!
-    $pes_hdr := []u8{}
-    pes_hdr.reserve(20)
-    pes_hdr.push(u8(0x00)) pes_hdr.push(u8(0x00)) pes_hdr.push(u8(0x01))
-    pes_hdr.push(u8(stream_id & 0xff))
+unsafe fn write_pes_ts_ptr(dst c_ptr, off int, prefix int, ts90k int) {
+    t := ts90k & 0x1ffffffff
+    ffi.write_u8(dst, off, u8((prefix << 4) | (((t >> 30) & 7) << 1) | 1))
+    ffi.write_u8(dst, off + 1, u8((t >> 22) & 0xff))
+    ffi.write_u8(dst, off + 2, u8((((t >> 15) & 0x7f) << 1) | 1))
+    ffi.write_u8(dst, off + 3, u8((t >> 7) & 0xff))
+    ffi.write_u8(dst, off + 4, u8(((t & 0x7f) << 1) | 1))
+}
 
+unsafe fn emit_pes_packets_fast(tw $&TsBufferedWriter, pes_scratch c_ptr, pid int, stream_id int, cc_in int,
+                                pay_ptr c_ptr, pay_len int, pts90k int, dts90k int, is_video bool,
+                                emit_pcr bool, pcr90k int) int {
     has_dts := (dts90k != pts90k)
     $hdr_data_len := 5
     $pts_dts_flags := 0x80
@@ -249,79 +324,99 @@ fn emit_pes_packets(out $&[]u8, pid int, stream_id int, cc_in int,
         hdr_data_len = 10
         pts_dts_flags = 0xC0
     }
-    $pes_len := 3 + hdr_data_len + payload.len
-    if is_video || pes_len > 65535 { pes_len = 0 } // unbounded PES allowed for video
-    push_u16_be($&pes_hdr, pes_len)
-    pes_hdr.push(u8(0x80)) // MPEG-2 PES marker
-    pes_hdr.push(u8(pts_dts_flags))
-    pes_hdr.push(u8(hdr_data_len))
+    $pes_len := 3 + hdr_data_len + pay_len
+    if is_video || pes_len > 65535 { pes_len = 0 }
+    ffi.write_u8(pes_scratch, 0, u8(0x00))
+    ffi.write_u8(pes_scratch, 1, u8(0x00))
+    ffi.write_u8(pes_scratch, 2, u8(0x01))
+    ffi.write_u8(pes_scratch, 3, u8(stream_id & 0xff))
+    ffi.write_u8(pes_scratch, 4, u8((pes_len >> 8) & 0xff))
+    ffi.write_u8(pes_scratch, 5, u8(pes_len & 0xff))
+    ffi.write_u8(pes_scratch, 6, u8(0x80))
+    ffi.write_u8(pes_scratch, 7, u8(pts_dts_flags))
+    ffi.write_u8(pes_scratch, 8, u8(hdr_data_len))
+    $hlen := 14
     if has_dts {
-        push_pes_ts($&pes_hdr, 3, pts90k)
-        push_pes_ts($&pes_hdr, 1, dts90k)
+        write_pes_ts_ptr(pes_scratch, 9, 3, pts90k)
+        write_pes_ts_ptr(pes_scratch, 14, 1, dts90k)
+        hlen = 19
     } else {
-        push_pes_ts($&pes_hdr, 2, pts90k)
+        write_pes_ts_ptr(pes_scratch, 9, 2, pts90k)
     }
 
-    hlen := pes_hdr.len
-    total_len := hlen + payload.len
+    total_len := hlen + pay_len
     $cc := cc_in & 0x0f
     $pos := 0
     $first := true
+    pid_hi := (pid >> 8) & 0x1f
+    pid_lo := u8(pid & 0xff)
     while pos < total_len {
+        if tw.len + TS_PACKET_SIZE > tw.cap {
+            _ := flush_ts_writer(tw) >>>
+        }
+        pkt := ffi.offset(tw.buf, tw.len)
         rem := total_len - pos
-        $need_pcr := first && emit_pcr
+        need_pcr := first && emit_pcr
         $pcr_bytes := 0
-        if need_pcr { pcr_bytes = 8 } // adapt_len(1) + flags(1) + pcr(6)
-        $max_pay := 184 - pcr_bytes
+        if need_pcr { pcr_bytes = 8 }
+        max_pay := 184 - pcr_bytes
         $take := rem
         if take > max_pay { take = max_pay }
-        $stuff := max_pay - take
+        stuff := max_pay - take
 
-        out.push(u8(TS_SYNC_BYTE))
-        $b1 := (pid >> 8) & 0x1f
+        ffi.write_u8(pkt, 0, u8(TS_SYNC_BYTE))
+        $b1 := pid_hi
         if first { b1 = b1 | 0x40 }
-        out.push(u8(b1))
-        out.push(u8(pid & 0xff))
-
+        ffi.write_u8(pkt, 1, u8(b1))
+        ffi.write_u8(pkt, 2, pid_lo)
+        $po := 4
         if need_pcr || stuff > 0 {
-            out.push(u8(0x30 | cc)) // adaptation + payload
+            ffi.write_u8(pkt, 3, u8(0x30 | cc))
             if need_pcr {
                 alen := 7 + stuff
-                out.push(u8(alen))
-                out.push(u8(0x10)) // PCR flag
+                ffi.write_u8(pkt, 4, u8(alen))
+                ffi.write_u8(pkt, 5, u8(0x10))
                 p := pcr90k & 0x1ffffffff
-                out.push(u8((p >> 25) & 0xff))
-                out.push(u8((p >> 17) & 0xff))
-                out.push(u8((p >> 9) & 0xff))
-                out.push(u8((p >> 1) & 0xff))
-                out.push(u8(((p & 1) << 7) | 0x7e))
-                out.push(u8(0x00))
-                for k in 0:stuff { out.push(u8(0xff)) }
+                ffi.write_u8(pkt, 6, u8((p >> 25) & 0xff))
+                ffi.write_u8(pkt, 7, u8((p >> 17) & 0xff))
+                ffi.write_u8(pkt, 8, u8((p >> 9) & 0xff))
+                ffi.write_u8(pkt, 9, u8((p >> 1) & 0xff))
+                ffi.write_u8(pkt, 10, u8(((p & 1) << 7) | 0x7e))
+                ffi.write_u8(pkt, 11, u8(0x00))
+                if stuff > 0 {
+                    ffi.memset(ffi.offset(pkt, 12), 0xff, stuff)
+                }
+                po = 12 + stuff
             } else if stuff == 1 {
-                out.push(u8(0x00)) // 1-byte adaptation field (length=0)
+                ffi.write_u8(pkt, 4, u8(0x00))
+                po = 5
             } else {
-                out.push(u8(stuff - 1))
-                out.push(u8(0x00)) // flags=0
-                for k in 0:(stuff - 2) { out.push(u8(0xff)) }
+                ffi.write_u8(pkt, 4, u8(stuff - 1))
+                ffi.write_u8(pkt, 5, u8(0x00))
+                if stuff > 2 {
+                    ffi.memset(ffi.offset(pkt, 6), 0xff, stuff - 2)
+                }
+                po = 4 + stuff
             }
         } else {
-            out.push(u8(0x10 | cc)) // payload only
+            ffi.write_u8(pkt, 3, u8(0x10 | cc))
         }
 
-        // Emit header bytes then payload bytes directly
         $rem_t := take
         $p := pos
         if p < hlen {
             $ht := hlen - p
             if ht > rem_t { ht = rem_t }
-            for k in 0:ht { out.push(pes_hdr[p + k]) }
+            ffi.memcpy(ffi.offset(pkt, po), ffi.offset(pes_scratch, p), ht)
+            po += ht
             p += ht
             rem_t -= ht
         }
         if rem_t > 0 {
             poff := p - hlen
-            for k in 0:rem_t { out.push(payload[poff + k]) }
+            ffi.memcpy(ffi.offset(pkt, po), ffi.offset(pay_ptr, poff), rem_t)
         }
+        tw.len += TS_PACKET_SIZE
         pos += take
         cc = (cc + 1) & 0x0f
         first = false
@@ -342,75 +437,70 @@ fn rd_u8_map(m &mmap.Mapping, off int) int {
     << int(b)
 }
 
-fn rd_str_map(m &mmap.Mapping, off int, n int) string {
-    << m.string_at(off, n) >>> (err) { << "" }
-}
-
-// Convert length-prefixed MP4/MKV NAL units from mmap into Annex-B payload
-fn convert_video_sample_to_annexb(m &mmap.Mapping, s &media.StreamInfo, ent &media.SampleEntry,
-                                  param_sets &[]u8) []u8 {
-    $out := []u8{}
-    out.reserve(ent.size + param_sets.len + 16)
+unsafe fn fill_video_annexb_buf(base c_ptr, file_len int, s &media.StreamInfo, ent &media.SampleEntry,
+                                param_sets &[]u8, dst c_ptr) int {
+    $out_len := 0
     if s.codec == media.CODEC_MPEG2 {
         $has_seq := false
-        if ent.size >= 4 {
-            unsafe {
-                base := m.raw_ptr()
-                b0 := int(ffi.read_u8(base, ent.offset))
-                b1 := int(ffi.read_u8(base, ent.offset + 1))
-                b2 := int(ffi.read_u8(base, ent.offset + 2))
-                b3 := int(ffi.read_u8(base, ent.offset + 3))
-                if b0 == 0 && b1 == 0 && b2 == 1 && b3 == 0xB3 { has_seq = true }
-            }
+        if ent.size >= 4 && ent.offset >= 0 && ent.offset + ent.size <= file_len {
+            b0 := int(ffi.read_u8(base, ent.offset))
+            b1 := int(ffi.read_u8(base, ent.offset + 1))
+            b2 := int(ffi.read_u8(base, ent.offset + 2))
+            b3 := int(ffi.read_u8(base, ent.offset + 3))
+            if b0 == 0 && b1 == 0 && b2 == 1 && b3 == 0xB3 { has_seq = true }
         }
         if !has_seq && ent.is_key && param_sets.len > 0 {
-            for k in 0:param_sets.len { out.push(param_sets[k]) }
+            ffi.memcpy(dst, ffi.bytes_ptr(param_sets), param_sets.len)
+            out_len += param_sets.len
         }
-        unsafe {
-            base := m.raw_ptr()
-            for k in 0:ent.size { out.push(ffi.read_u8(base, ent.offset + k)) }
+        if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= file_len {
+            ffi.memcpy(ffi.offset(dst, out_len), ffi.offset(base, ent.offset), ent.size)
+            out_len += ent.size
         }
-        << out
+        << out_len
     }
-    // Emit AUD so broadcast TS decoders cleanly delimit access units
     if s.codec == media.CODEC_H264 {
-        push_start_code($&out)
-        out.push(u8(0x09)) out.push(u8(0xF0))
+        ffi.write_u8(dst, 0, u8(0)) ffi.write_u8(dst, 1, u8(0))
+        ffi.write_u8(dst, 2, u8(0)) ffi.write_u8(dst, 3, u8(1))
+        ffi.write_u8(dst, 4, u8(0x09)) ffi.write_u8(dst, 5, u8(0xF0))
+        out_len = 6
     } else if s.codec == media.CODEC_HEVC {
-        push_start_code($&out)
-        out.push(u8(0x46)) out.push(u8(0x01)) out.push(u8(0x50))
+        ffi.write_u8(dst, 0, u8(0)) ffi.write_u8(dst, 1, u8(0))
+        ffi.write_u8(dst, 2, u8(0)) ffi.write_u8(dst, 3, u8(1))
+        ffi.write_u8(dst, 4, u8(0x46)) ffi.write_u8(dst, 5, u8(0x01)) ffi.write_u8(dst, 6, u8(0x50))
+        out_len = 7
     }
     if ent.is_key && param_sets.len > 0 {
-        for k in 0:param_sets.len { out.push(param_sets[k]) }
+        ffi.memcpy(ffi.offset(dst, out_len), ffi.bytes_ptr(param_sets), param_sets.len)
+        out_len += param_sets.len
     }
-
     $nsz := s.nalu_len_size
     if nsz != 1 && nsz != 2 && nsz != 4 { nsz = 4 }
     $pos := ent.offset
-    end := ent.offset + ent.size
-    unsafe {
-        base := m.raw_ptr()
-        while pos + nsz <= end {
-            $nlen := 0
-            if nsz == 4 { nlen = rd_u32_be_map(m, pos) }
-            else if nsz == 2 { nlen = rd_u16_be_map(m, pos) }
-            else { nlen = rd_u8_map(m, pos) }
-            pos += nsz
-            if nlen <= 0 || pos + nlen > end { <- }
-            push_start_code($&out)
-            for k in 0:nlen { out.push(ffi.read_u8(base, pos + k)) }
-            pos += nlen
+    $end := ent.offset + ent.size
+    if end > file_len { end = file_len }
+    while pos >= 0 && pos + nsz <= end {
+        $nlen := 0
+        if nsz == 4 {
+            nlen = (int(ffi.read_u8(base, pos)) << 24) | (int(ffi.read_u8(base, pos + 1)) << 16) |
+                   (int(ffi.read_u8(base, pos + 2)) << 8) | int(ffi.read_u8(base, pos + 3))
+        } else if nsz == 2 {
+            nlen = (int(ffi.read_u8(base, pos)) << 8) | int(ffi.read_u8(base, pos + 1))
+        } else {
+            nlen = int(ffi.read_u8(base, pos))
         }
+        pos += nsz
+        if nlen <= 0 || pos + nlen > end { <- }
+        ffi.write_u8(dst, out_len, u8(0))
+        ffi.write_u8(dst, out_len + 1, u8(0))
+        ffi.write_u8(dst, out_len + 2, u8(0))
+        ffi.write_u8(dst, out_len + 3, u8(1))
+        out_len += 4
+        ffi.memcpy(ffi.offset(dst, out_len), ffi.offset(base, pos), nlen)
+        out_len += nlen
+        pos += nlen
     }
-    << out
-}
-
-fn write_u8_slice(f &os.File, data &[]u8) int {
-    if data.len == 0 { << 0 }
-    unsafe {
-        s := ffi.string_n(ffi.bytes_ptr(data), data.len)
-        << f.write(s) >>>
-    }
+    << out_len
 }
 
 fn rescale_or(v int, a rational.Rational, b rational.Rational, def int) int {
@@ -428,6 +518,7 @@ pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path str
     $pcr_pid := -1
     $next_vpid := PID_VIDEO
     $next_apid := PID_AUDIO
+    $max_pay_need := 65536
 
     for i in 0:streams.len {
         s := &streams[i]
@@ -435,20 +526,26 @@ pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path str
         if st == 0 || s.samples.len == 0 { -> }
         sel.push(i)
         stypes.push(st)
+        $ps := []u8{}
         if s.kind == media.TRACK_VIDEO {
             pids.push(next_vpid)
             if pcr_pid < 0 { pcr_pid = next_vpid }
             next_vpid += 1
             stream_ids.push(0xE0)
-            v_param_sets.push(extract_param_sets_annexb(s))
+            ps = extract_param_sets_annexb(s)
             adts_list.push(AdtsParams{profile: 1, sr_idx: 3, ch_cfg: 2})
         } else {
             pids.push(next_apid)
             next_apid += 1
             stream_ids.push(0xC0)
-            v_param_sets.push([]u8{})
             adts_list.push(get_adts_params(s))
         }
+        for j in 0:s.samples.len {
+            // Reserve extra headroom in case 1-byte/2-byte NAL length prefixes expand to 4-byte start codes
+            need := s.samples[j].size * 2 + ps.len + 64
+            if need > max_pay_need { max_pay_need = need }
+        }
+        v_param_sets.push(ps)
     }
     if sel.len == 0 {
         >> errors.new("mpegts mux: no TS-compatible streams (H.264, HEVC, AAC, MP3, AC3)")
@@ -458,91 +555,121 @@ pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path str
     pat := build_pat_section()
     pmt := build_pmt_section(&pids, &stypes, pcr_pid)
     tb90k := rational.make(1, 90000)
-    pcr_delay := 126000 // +1.4s initial PCR offset
+    pcr_delay := 126000
 
     $cursors := []int{}
+    $next_dts := []int{}
     $ccs := []int{}
-    for i in 0:sel.len {
+    for k in 0:sel.len {
+        si := sel[k]
         cursors.push(0)
         ccs.push(0)
+        next_dts.push(rescale_or(streams[si].samples[0].dts, streams[si].timebase, tb90k, 0))
     }
     $pat_cc := 0
     $pmt_cc := 0
     $last_pcr := -1000000
 
     $fout := os.create(out_path + "") >>>
-    $chunk_buf := []u8{}
-    chunk_buf.reserve(512 * 1024)
-    $total_written := 0
+    $tw := new_ts_writer(&fout) >>>
+    $psi_tmp := []u8{}
+    psi_tmp.reserve(376)
+    emit_psi_packet($&psi_tmp, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
+    emit_psi_packet($&psi_tmp, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
+    ts_write_slice($&tw, &psi_tmp) >>>
 
-    // Emit initial PAT + PMT
-    emit_psi_packet($&chunk_buf, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
-    emit_psi_packet($&chunk_buf, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
-
-    while true {
-        $best := -1
-        $best_dts := 0
-        for k in 0:sel.len {
-            si := sel[k]
-            idx := cursors[k]
-            if idx < streams[si].samples.len {
-                dts90 := rescale_or(streams[si].samples[idx].dts, streams[si].timebase, tb90k, 0)
-                if best < 0 || dts90 < best_dts {
-                    best = k
-                    best_dts = dts90
+    file_len := src.len()
+    unsafe {
+        base := src.raw_ptr()
+        pay_buf := ffi.malloc(max_pay_need)
+        pes_scratch := ffi.malloc(32)
+        while true {
+            $best := -1
+            $best_dts := 0
+            for k in 0:sel.len {
+                si := sel[k]
+                if cursors[k] < streams[si].samples.len {
+                    dts90 := next_dts[k]
+                    if best < 0 || dts90 < best_dts {
+                        best = k
+                        best_dts = dts90
+                    }
                 }
             }
+            if best < 0 { <- }
+
+            si := sel[best]
+            s := &streams[si]
+            idx := cursors[best]
+            ent := s.samples[idx]
+            nx := idx + 1
+            cursors[best] = nx
+            if nx < s.samples.len {
+                next_dts[best] = rescale_or(s.samples[nx].dts, s.timebase, tb90k, 0)
+            }
+
+            pts90 := rescale_or(ent.pts, s.timebase, tb90k, best_dts) + pcr_delay
+            dts90 := best_dts + pcr_delay
+            is_vid := (s.kind == media.TRACK_VIDEO)
+
+            if is_vid && ent.is_key && idx > 0 {
+                $psi_kf := []u8{}
+                psi_kf.reserve(376)
+                emit_psi_packet($&psi_kf, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
+                emit_psi_packet($&psi_kf, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
+                ts_write_slice($&tw, &psi_kf) >>> (err) {
+                    ffi.free(pes_scratch)
+                    ffi.free(pay_buf)
+                    close_ts_writer($&tw)
+                    >> errors.new(err.msg())
+                }
+            }
+
+            $pay_ptr := pay_buf
+            $pay_len := 0
+            if is_vid {
+                pay_len = fill_video_annexb_buf(base, file_len, s, &ent, &v_param_sets[best], pay_buf)
+            } else if s.codec == media.CODEC_AAC {
+                if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= file_len {
+                    p_adts := &adts_list[best]
+                    fl := ent.size + 7
+                    ffi.write_u8(pay_buf, 0, u8(0xFF))
+                    ffi.write_u8(pay_buf, 1, u8(0xF1))
+                    ffi.write_u8(pay_buf, 2, u8(((p_adts.profile & 3) << 6) | ((p_adts.sr_idx & 0x0f) << 2) | ((p_adts.ch_cfg >> 2) & 1)))
+                    ffi.write_u8(pay_buf, 3, u8(((p_adts.ch_cfg & 3) << 6) | ((fl >> 11) & 3)))
+                    ffi.write_u8(pay_buf, 4, u8((fl >> 3) & 0xff))
+                    ffi.write_u8(pay_buf, 5, u8(((fl & 7) << 5) | 0x1f))
+                    ffi.write_u8(pay_buf, 6, u8(0xfc))
+                    ffi.memcpy(ffi.offset(pay_buf, 7), ffi.offset(base, ent.offset), ent.size)
+                    pay_len = fl
+                }
+            } else {
+                if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= file_len {
+                    pay_ptr = ffi.offset(base, ent.offset)
+                    pay_len = ent.size
+                }
+            }
+
+            do_pcr := (pids[best] == pcr_pid) && (ent.is_key || (dts90 - last_pcr >= 3600))
+            if do_pcr { last_pcr = dts90 }
+            $pcr_v := dts90 - 900
+            if pcr_v < 0 { pcr_v = 0 }
+
+            ccs[best] = emit_pes_packets_fast($&tw, pes_scratch, pids[best], stream_ids[best], ccs[best],
+                                              pay_ptr, pay_len, pts90, dts90, is_vid, do_pcr, pcr_v) >>> (err) {
+                ffi.free(pes_scratch)
+                ffi.free(pay_buf)
+                close_ts_writer($&tw)
+                >> errors.new(err.msg())
+            }
         }
-        if best < 0 { <- }
-
-        si := sel[best]
-        s := &streams[si]
-        idx := cursors[best]
-        ent := s.samples[idx]
-        cursors[best] = idx + 1
-
-        pts90 := rescale_or(ent.pts, s.timebase, tb90k, best_dts) + pcr_delay
-        dts90 := best_dts + pcr_delay
-        is_vid := (s.kind == media.TRACK_VIDEO)
-
-        if is_vid && ent.is_key && idx > 0 {
-            emit_psi_packet($&chunk_buf, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
-            emit_psi_packet($&chunk_buf, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
-        }
-
-        $payload := []u8{}
-        if is_vid {
-            payload = convert_video_sample_to_annexb(src, s, &ent, &v_param_sets[best])
-        } else if s.codec == media.CODEC_AAC {
-            payload.reserve(ent.size + 7)
-            push_adts_header($&payload, &adts_list[best], ent.size)
-            raw := rd_str_map(src, ent.offset, ent.size)
-            for j in 0:raw.len { payload.push(u8(raw[j] & 255)) }
-        } else {
-            payload.reserve(ent.size)
-            raw := rd_str_map(src, ent.offset, ent.size)
-            for j in 0:raw.len { payload.push(u8(raw[j] & 255)) }
-        }
-
-        do_pcr := (pids[best] == pcr_pid) && (ent.is_key || (dts90 - last_pcr >= 3600))
-        if do_pcr { last_pcr = dts90 }
-        $pcr_v := dts90 - 900
-        if pcr_v < 0 { pcr_v = 0 }
-
-        ccs[best] = emit_pes_packets($&chunk_buf, pids[best], stream_ids[best], ccs[best],
-                                     &payload, pts90, dts90, is_vid, do_pcr, pcr_v)
-
-        // Flush 512 KiB chunks to disk for minimal syscalls
-        if chunk_buf.len >= 512 * 1024 {
-            total_written += write_u8_slice(&fout, &chunk_buf) >>>
-            chunk_buf = []u8{}
-            chunk_buf.reserve(512 * 1024)
-        }
+        ffi.free(pes_scratch)
+        ffi.free(pay_buf)
     }
 
-    if chunk_buf.len > 0 {
-        total_written += write_u8_slice(&fout, &chunk_buf) >>>
-    }
+    _ := flush_ts_writer($&tw) >>>
+    total_written := tw.written
+    close_ts_writer($&tw)
     fout.close() >>>
     << total_written
 }
@@ -912,8 +1039,7 @@ fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path str
                         tracks[ti].cur_off = pos
                     }
                     if tracks[ti].has_cur {
-                        chunk := rd_str_map(m, pay_off, pkt_end - pay_off)
-                        for k in 0:chunk.len { tracks[ti].cur_buf.push(u8(chunk[k] & 255)) }
+                        for k in pay_off:pkt_end { tracks[ti].cur_buf.push(u8(rd_u8_map(m, k))) }
                     }
                     <-
                 }
@@ -945,7 +1071,10 @@ fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path str
                     tracks[ti].stream.samples[si].offset = cur_o
                     cur_o += tracks[ti].stream.samples[si].size
                 }
-                es_total += write_u8_slice(&fout, &tracks[ti].es_data) >>>
+                fd_es := fout.descriptor() >>>
+                unsafe {
+                    es_total += ts_write_raw_fd(fd_es, ffi.bytes_ptr(&tracks[ti].es_data), tracks[ti].es_data.len) >>>
+                }
                 file_off += tracks[ti].es_data.len
             }
         }

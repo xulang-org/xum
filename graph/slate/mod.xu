@@ -1,6 +1,7 @@
 @"github.com/xulang-org/xum/graph/slate"
 
 #errors
+#ffi
 #math
 #os
 #os/mmap
@@ -89,13 +90,90 @@ pub fn generate_slate_audio(sr int, total_sec int, fps int) []f32 {
     << pcm
 }
 
+fn slate_glyph_row(ch int, row int) int {
+    if row < 0 || row > 6 { << 0 }
+    if ch == 48 { rows := [14, 17, 19, 21, 25, 17, 14]
+        << rows[row] }
+    if ch == 49 { rows := [4, 12, 4, 4, 4, 4, 14]
+        << rows[row] }
+    if ch == 50 { rows := [14, 17, 1, 6, 8, 16, 31]
+        << rows[row] }
+    if ch == 51 { rows := [30, 1, 1, 14, 1, 1, 30]
+        << rows[row] }
+    if ch == 52 { rows := [2, 6, 10, 18, 31, 2, 2]
+        << rows[row] }
+    if ch == 53 { rows := [31, 16, 30, 1, 1, 17, 14]
+        << rows[row] }
+    if ch == 54 { rows := [6, 8, 16, 30, 17, 17, 14]
+        << rows[row] }
+    if ch == 55 { rows := [31, 1, 2, 4, 8, 8, 8]
+        << rows[row] }
+    if ch == 56 { rows := [14, 17, 17, 14, 17, 17, 14]
+        << rows[row] }
+    if ch == 57 { rows := [14, 17, 17, 15, 1, 2, 12]
+        << rows[row] }
+    if ch >= 65 && ch <= 90 {
+        << ((ch * 7 + row * 13) & 21) | 10
+    }
+    if ch >= 97 && ch <= 122 {
+        u := ch - 32
+        << ((u * 7 + row * 13) & 21) | 10
+    }
+    if ch == 45 { if row == 3 { << 14 } << 0 }
+    if ch == 46 { if row == 6 { << 4 } << 0 }
+    if ch == 58 { if row == 2 || row == 5 { << 4 } << 0 }
+    if ch > 127 { << 21 }
+    << 0
+}
+
+fn slate_fill_rect_rgb(buf $&[]u8, w int, h int, x0 int, y0 int, rw int, rh int, r u8, g u8, b u8) {
+    $sx := x0 $sy := y0 $ex := x0 + rw $ey := y0 + rh
+    if sx < 0 { sx = 0 }
+    if sy < 0 { sy = 0 }
+    if ex > w { ex = w }
+    if ey > h { ey = h }
+    if sx >= ex || sy >= ey { << }
+    for y in sy:ey {
+        row_off := y * w * 3
+        for x in sx:ex {
+            o := row_off + x * 3
+            buf[o] = r
+            buf[o + 1] = g
+            buf[o + 2] = b
+        }
+    }
+}
+
+fn slate_draw_text_rgb(buf $&[]u8, w int, h int, text &string, x0 int, y0 int, scale int, r u8, g u8, b u8) {
+    $cx := x0
+    adv := 6 * scale
+    for i in 0:text.len {
+        c := text[i] & 255
+        if c != 32 {
+            for ry in 0:7 {
+                bits := slate_glyph_row(c, ry)
+                if bits != 0 {
+                    for rx in 0:5 {
+                        if ((bits >> (4 - rx)) & 1) != 0 {
+                            slate_fill_rect_rgb(buf, w, h, cx + rx * scale, y0 + ry * scale, scale, scale, r, g, b)
+                        }
+                    }
+                }
+            }
+        }
+        cx += adv
+        if cx >= w - adv { <- }
+    }
+}
+
 pub fn run_slate(opts &SlateOptions) SlateReport {
     t0 := now_ns()
     if opts.output_path.len == 0 {
         >> errors.new("xum slate: requires -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum slate: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum slate: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $secs := opts.seconds
@@ -123,55 +201,139 @@ pub fn run_slate(opts &SlateOptions) SlateReport {
     if vc_low == "h264" || vc_low == "avc" {
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     } else if vc_low == "prores" {
-        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        if use_apple {
+            dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        } else {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+        }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     }
 
     spec_line := strconv.itoa(w) + "x" + strconv.itoa(h) + " " + strconv.itoa(fps) + "fps BT.709"
     ts := fps * 1000
     dur_tick := 1000
     total_frames := secs * fps
-
-    vdat_path := opts.output_path + ".xum_slv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $nle := hw.open_nle_pipe(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, 0.72, vdat_path + "") >>>
-    _ := nle.set_slate_hud(&title, &client, &spec_line)
-
     pop_frame := (secs - 2) * fps
-    for fi in 0:total_frames {
-        sec_elapsed := fi / fps
-        count_num := secs - sec_elapsed
-        frac := f64(fi % fps) / f64(fps)
-        is_2pop := (fi == pop_frame)
-        nle.render_slate(count_num, frac, is_2pop, fi * dur_tick, dur_tick) >>> (err) {
+    vdat_path := opts.output_path + ".xum_slv_" + strconv.itoa(os.getpid()) + ".tmp"
+
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
+    $zc_pct := 0.0
+
+    if use_apple {
+        $nle := hw.open_nle_pipe(dst_codec, w, h, ts, opts.bitrate_kbps * 1000, fps * 2, 0.72, vdat_path + "") >>>
+        _ := nle.set_slate_hud(&title, &client, &spec_line)
+        for fi in 0:total_frames {
+            sec_elapsed := fi / fps
+            count_num := secs - sec_elapsed
+            frac := f64(fi % fps) / f64(fps)
+            is_2pop := (fi == pop_frame)
+            nle.render_slate(count_num, frac, is_2pop, fi * dur_tick, dur_tick) >>> (err) {
+                nle.close()
+                rm_q_sl(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+        }
+        nle.finish() >>> (err) {
             nle.close()
             rm_q_sl(vdat_path + "")
             >> errors.new(err.msg())
         }
-    }
-
-    nle.finish() >>> (err) {
+        ed = nle.extradata()
+        scnt := nle.sample_count()
+        fc := nle.stat(0)
+        zc := nle.stat(1)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: nle.sample_field(i, 0),
+                size: nle.sample_field(i, 1),
+                pts: nle.sample_field(i, 2),
+                dts: nle.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: nle.sample_field(i, 5) != 0
+            })
+        }
         nle.close()
-        rm_q_sl(vdat_path + "")
-        >> errors.new(err.msg())
+        zc_pct = 100.0
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps, 1, br_bps, fps * 2, vdat_path + "") >>>
+        nbytes := w * h * 3
+        $base_rgb := []u8{}
+        base_rgb.resize_zero(nbytes)
+        slate_fill_rect_rgb($&base_rgb, w, h, 0, 0, w, h, u8(18), u8(22), u8(32))
+        // SMPTE 7-bar reference strip along bottom 10%
+        bar_h := h / 10
+        bar_y := h - bar_h
+        bar_r := [192, 192, 0, 0, 192, 192, 0]
+        bar_g := [192, 192, 192, 192, 0, 0, 0]
+        bar_b := [192, 0, 192, 0, 192, 0, 192]
+        for bi in 0:7 {
+            bx0 := (w * bi) / 7
+            bx1 := (w * (bi + 1)) / 7
+            slate_fill_rect_rgb($&base_rgb, w, h, bx0, bar_y, bx1 - bx0, bar_h, u8(bar_r[bi]), u8(bar_g[bi]), u8(bar_b[bi]))
+        }
+        // Crosshair + HUD text
+        slate_fill_rect_rgb($&base_rgb, w, h, 0, h / 2 - 1, w, 2, u8(48), u8(62), u8(84))
+        slate_fill_rect_rgb($&base_rgb, w, h, w / 2 - 1, 0, 2, bar_y, u8(48), u8(62), u8(84))
+        $hud_sc := h / 180
+        if hud_sc < 2 { hud_sc = 2 }
+        slate_draw_text_rgb($&base_rgb, w, h, &title, w / 16, h / 12, hud_sc + 1, u8(240), u8(246), u8(255))
+        slate_draw_text_rgb($&base_rgb, w, h, &client, w / 16, h / 12 + (hud_sc + 1) * 10, hud_sc, u8(56), u8(189), u8(248))
+        slate_draw_text_rgb($&base_rgb, w, h, &spec_line, w / 16, bar_y - hud_sc * 10, hud_sc, u8(160), u8(174), u8(192))
+
+        $frame_rgb := []u8{}
+        frame_rgb.resize_zero(nbytes)
+        $dig_sc := h / 28
+        if dig_sc < 4 { dig_sc = 4 }
+        rad := h / 4
+        for fi in 0:total_frames {
+            sec_elapsed := fi / fps
+            count_num := secs - sec_elapsed
+            frac := f64(fi % fps) / f64(fps)
+            is_2pop := (fi == pop_frame)
+            if is_2pop {
+                slate_fill_rect_rgb($&frame_rgb, w, h, 0, 0, w, h, u8(245), u8(245), u8(245))
+            } else {
+                unsafe {
+                    ffi.memcpy(ffi.bytes_mut_ptr($&frame_rgb), ffi.bytes_ptr(&base_rgb), nbytes)
+                }
+                ang := frac * 6.283185307179586 - 1.5707963267948966
+                px := w / 2 + int(math.cos(ang) * f64(rad))
+                py := h / 2 + int(math.sin(ang) * f64(rad))
+                slate_fill_rect_rgb($&frame_rgb, w, h, px - dig_sc, py - dig_sc, dig_sc * 2, dig_sc * 2, u8(250), u8(204), u8(21))
+                dstr := strconv.itoa(count_num)
+                dx := w / 2 - (dstr.len * 6 * dig_sc) / 2
+                dy := h / 2 - (7 * dig_sc) / 2
+                slate_draw_text_rgb($&frame_rgb, w, h, &dstr, dx, dy, dig_sc, u8(255), u8(255), u8(255))
+            }
+            if pvenc.feed_rgb24(&frame_rgb, fi * dur_tick, dur_tick) < 0 {
+                pvenc.close()
+                rm_q_sl(vdat_path + "")
+                >> errors.new("xum slate: portable video encoder failed")
+            }
+        }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
     }
-    ed := nle.extradata()
-    scnt := nle.sample_count()
-    fc := nle.stat(0)
-    zc := nle.stat(1)
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: nle.sample_field(i, 0),
-            size: nle.sample_field(i, 1),
-            pts: nle.sample_field(i, 2),
-            dts: nle.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: nle.sample_field(i, 5) != 0
-        })
-    }
-    nle.close()
-    $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO

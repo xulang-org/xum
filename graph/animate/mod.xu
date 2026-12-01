@@ -137,8 +137,9 @@ pub fn run_animate(opts &AnimateOptions) AnimateReport {
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
         >> errors.new("xum animate: requires <input> and -o <output.mp4>")
     }
-    if !hw.apple_available() {
-        >> errors.new("xum animate: Apple Metal/VideoToolbox unavailable")
+    use_apple := hw.apple_available()
+    if !use_apple && !hw.portable_video_available() {
+        >> errors.new("xum animate: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
     $m := mmap.open(opts.input_path + "") >>>
@@ -174,7 +175,7 @@ pub fn run_animate(opts &AnimateOptions) AnimateReport {
     dur_tick := 1000
     dur_sec := f64(n_samps) / f64(fps_i)
 
-    is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
+    is_hdr := use_apple && (vs.color.is_hdr() || vs.color.bit_depth >= 10)
     vc_low := strings.to_lower(&opts.vcodec)
     $dst_codec := media.CODEC_HEVC
     $ctag := "hvc1"
@@ -182,7 +183,14 @@ pub fn run_animate(opts &AnimateOptions) AnimateReport {
     if !is_hdr && (vc_low == "h264" || vc_low == "avc") {
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     } else if vc_low == "prores" {
-        dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        if use_apple {
+            dst_codec = media.CODEC_PRORES ctag = "apcn" ebox = ""
+        } else {
+            dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
+        }
+    }
+    if !use_apple && dst_codec == media.CODEC_HEVC && (hw.portable_video_codec_caps() & hw.VCAP_HEVC_ENC) == 0 {
+        dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     }
     $src_codec_p := vs.codec
     $dst_codec_p := dst_codec
@@ -203,86 +211,181 @@ pub fn run_animate(opts &AnimateOptions) AnimateReport {
 
     preset := strings.to_lower(&opts.preset)
     vdat_path := opts.output_path + ".xum_animv_" + strconv.itoa(os.getpid()) + ".tmp"
-    $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
-                               out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-        close_m_an($&m)
-        >> errors.new(err.msg())
-    }
-
     $frames_out := 0
-    $loop_err := ""
+    $ed := []u8{}
+    $vsamps := []media.SampleEntry{}
+    $zc_pct := 0.0
     denom_f := f64(n_samps - 1)
     $den_safe := denom_f
     if den_safe < 1.0 { den_safe = 1.0 }
 
-    unsafe {
-        base := m.raw_ptr()
+    if use_apple {
+        $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
+                                   out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+        $loop_err := ""
+        unsafe {
+            base := m.raw_ptr()
+            $fed := 0
+            $flushed := false
+            for p in 0:6 {
+                if fed < n_samps {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    }
+                }
+            }
+            while frames_out < n_samps {
+                if fed < n_samps {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := mp.flush_dec()
+                }
+                if !mp.advance() { <- }
+                t := f64(frames_out) / den_safe
+                tr := eval_motion_keyframe(&preset, t, dur_sec, opts.zoom, opts.fade_in_sec, opts.fade_out_sec)
+                mp.render(3, 1.0, f64(tr.scale), f64(tr.tx), f64(tr.ty), f64(tr.fade_black),
+                          frames_out * dur_tick, dur_tick) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
+                frames_out += 1
+            }
+        }
+        if loop_err.len > 0 {
+            mp.close()
+            rm_q_an(vdat_path + "")
+            close_m_an($&m)
+            >> errors.new("xum animate: " + loop_err)
+        }
+        mp.finish() >>> (err) {
+            mp.close()
+            rm_q_an(vdat_path + "")
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+        ed = mp.extradata()
+        scnt := mp.sample_count()
+        fc := mp.stat(0)
+        zc := mp.stat(1)
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: mp.sample_field(i, 0),
+                size: mp.sample_field(i, 1),
+                pts: mp.sample_field(i, 2),
+                dts: mp.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: mp.sample_field(i, 5) != 0
+            })
+        }
+        mp.close()
+        zc_pct = 100.0
+        if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
+    } else {
+        $pvdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+        $br_bps := opts.bitrate_kbps * 1000
+        if br_bps <= 0 { br_bps = 2500000 }
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+            pvdec.close()
+            close_m_an($&m)
+            >> errors.new(err.msg())
+        }
+        $src_rgb := []u8{}
+        src_rgb.resize_zero(w * h * 3)
         $fed := 0
         $flushed := false
-        for p in 0:6 {
-            if fed < n_samps {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+        $pts_tmp := 0
+        $loop_err := ""
+        unsafe {
+            base := m.raw_ptr()
+            while frames_out < n_samps {
+                while pvdec.ready() == 0 && fed < n_samps {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if ent.size > 0 {
+                        _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                    }
                 }
+                if pvdec.ready() == 0 && !flushed {
+                    flushed = true
+                    _ := pvdec.flush()
+                }
+                if pvdec.pop_rgb24($&src_rgb, $&pts_tmp) <= 0 { <- }
+                t := f64(frames_out) / den_safe
+                tr := eval_motion_keyframe(&preset, t, dur_sec, opts.zoom, opts.fade_in_sec, opts.fade_out_sec)
+                $sc := f64(tr.scale)
+                if sc < 1.0 { sc = 1.0 }
+                $cw := int(f64(w) / sc + 0.5)
+                $ch := int(f64(h) / sc + 0.5)
+                if cw < 2 { cw = 2 }
+                if ch < 2 { ch = 2 }
+                if cw > w { cw = w }
+                if ch > h { ch = h }
+                $cx := (w - cw) / 2 + int(f64(tr.tx) * f64(w) * 0.5)
+                $cy := (h - ch) / 2 + int(f64(tr.ty) * f64(h) * 0.5)
+                if cx < 0 { cx = 0 }
+                if cy < 0 { cy = 0 }
+                if cx + cw > w { cx = w - cw }
+                if cy + ch > h { cy = h - ch }
+                $warped := hw.portable_rgb24_crop_scale(&src_rgb, w, h, cx, cy, cw, ch, w, h)
+                if warped.len < w * h * 3 {
+                    warped.resize_zero(w * h * 3)
+                    ffi.memcpy(ffi.bytes_mut_ptr($&warped), ffi.bytes_ptr(&src_rgb), w * h * 3)
+                }
+                if tr.fade_black > f32(0.002) {
+                    keep_mul := int((1.0 - f64(tr.fade_black)) * 256.0 + 0.5)
+                    $km := keep_mul
+                    if km < 0 { km = 0 }
+                    if km > 256 { km = 256 }
+                    tot_b := w * h * 3
+                    for k in 0:tot_b {
+                        warped[k] = u8((int(warped[k]) * km) >> 8)
+                    }
+                }
+                if pvenc.feed_rgb24(&warped, frames_out * dur_tick, dur_tick) < 0 {
+                    loop_err = "portable video encoder failed"
+                    <-
+                }
+                frames_out += 1
             }
         }
-        while frames_out < n_samps {
-            if fed < n_samps {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := mp.flush_dec()
-            }
-            if !mp.advance() { <- }
-            t := f64(frames_out) / den_safe
-            tr := eval_motion_keyframe(&preset, t, dur_sec, opts.zoom, opts.fade_in_sec, opts.fade_out_sec)
-            mp.render(3, 1.0, f64(tr.scale), f64(tr.tx), f64(tr.ty), f64(tr.fade_black),
-                      frames_out * dur_tick, dur_tick) >>> (err) {
-                loop_err = err.msg()
-                <-
-            }
-            frames_out += 1
+        if loop_err.len > 0 {
+            pvenc.close()
+            pvdec.close()
+            rm_q_an(vdat_path + "")
+            close_m_an($&m)
+            >> errors.new("xum animate: " + loop_err)
         }
+        _ := pvenc.flush()
+        ed = pvenc.extradata()
+        scnt := pvenc.sample_count()
+        vsamps.reserve(scnt)
+        for i in 0:scnt {
+            vsamps.push(media.SampleEntry{
+                offset: pvenc.sample_field(i, 0),
+                size: pvenc.sample_field(i, 1),
+                pts: pvenc.sample_field(i, 2),
+                dts: pvenc.sample_field(i, 3),
+                duration: dur_tick,
+                is_key: pvenc.sample_field(i, 5) != 0
+            })
+        }
+        pvenc.close()
+        pvdec.close()
     }
-
-    if loop_err.len > 0 {
-        mp.close()
-        rm_q_an(vdat_path + "")
-        close_m_an($&m)
-        >> errors.new("xum animate: " + loop_err)
-    }
-
-    mp.finish() >>> (err) {
-        mp.close()
-        rm_q_an(vdat_path + "")
-        close_m_an($&m)
-        >> errors.new(err.msg())
-    }
-    ed := mp.extradata()
-    scnt := mp.sample_count()
-    fc := mp.stat(0)
-    zc := mp.stat(1)
-    $vsamps := []media.SampleEntry{}
-    vsamps.reserve(scnt)
-    for i in 0:scnt {
-        vsamps.push(media.SampleEntry{
-            offset: mp.sample_field(i, 0),
-            size: mp.sample_field(i, 1),
-            pts: mp.sample_field(i, 2),
-            dts: mp.sample_field(i, 3),
-            duration: dur_tick,
-            is_key: mp.sample_field(i, 5) != 0
-        })
-    }
-    mp.close()
-    $zc_pct := 100.0
-    if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
 
     $vstream := media.empty_stream(1)
     vstream.kind = media.TRACK_VIDEO
