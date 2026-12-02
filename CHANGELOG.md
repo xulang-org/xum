@@ -2,6 +2,12 @@
 
 All notable changes to `xum` are documented in this file.
 
+## [0.3.1] - 2026-12-02
+
+### Highlights
+- **Typed Read-Only `const` Lookup Tables**: Hoist codec, hardware symbol, bitstream probe, color, media, key-detection, hash, and CLI introspection lookup tables to top-of-file typed `const` arrays across 13 modules (`codec/hw/`, `codec/audio/`, `core/`, `format/`, `dsp/key/`, `cli/compat/introspect.xu`).
+- **Xu SDK Alignment**: Align module manifest, CLI build/runtime, and CI workflows with **Xu v0.16.7**.
+
 ## [0.3.0] - 2026-12-01
 
 ### Highlights
