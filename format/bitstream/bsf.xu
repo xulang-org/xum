@@ -1,0 +1,1297 @@
+@"github.com/xulang-org/xum/format/bitstream"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+
+const BSF_KNOWN_CSV = "aac_adtstoasc,av1_metadata,chomp,dca_core,dump_extra,extract_extradata,filter_units,h264_metadata,h264_mp4toannexb,hevc_metadata,hevc_mp4toannexb,mpeg2_metadata,noise,prores_metadata,remove_extra,setts,truehd_core,vp9_superframe,vp9_superframe_split"
+
+// 100% Pure-Xu Packet-Level Bitstream Filter (BSF) Engine.
+// Supports FFmpeg-compatible BSF chains (-bsf:v / -bsf:a / -bsf) over mmap'd inputs,
+// streaming rewritten packet payloads to a scratch file and updating StreamInfo offsets/PTS/extradata.
+
+struct BsfSpec {
+    name string
+    opts string
+}
+
+struct TypeRange {
+    lo int
+    hi int
+}
+
+struct NaluSlice {
+    start int
+    len int
+    hdr_len int
+}
+
+pub fn is_known_bsf(name &string) bool {
+    tr := strings.trim_space(name)
+    low := strings.to_lower(&tr)
+    csv := BSF_KNOWN_CSV + ""
+    parts := strings.split(&csv, ",")
+    for i in 0:parts.len {
+        if parts[i] == low { << true }
+    }
+    << false
+}
+
+pub fn parse_bsf_name(spec &string) string {
+    t := strings.trim_space(spec)
+    eq := strings.index_of(&t, "=")
+    if eq >= 0 {
+        sub := t[0:eq] + ""
+        tr := strings.trim_space(&sub)
+        << strings.to_lower(&tr)
+    }
+    << strings.to_lower(&t)
+}
+
+fn split_bsf_chain(chain &string) []BsfSpec {
+    $out := []BsfSpec{}
+    t := strings.trim_space(chain)
+    if t.len == 0 { << out }
+    items := strings.split(&t, ",")
+    for i in 0:items.len {
+        it := strings.trim_space(&items[i])
+        if it.len == 0 { -> }
+        eq := strings.index_of(&it, "=")
+        if eq >= 0 {
+            sub_k := it[0:eq] + ""
+            tr_k := strings.trim_space(&sub_k)
+            nm := strings.to_lower(&tr_k)
+            $op_s := ""
+            if eq + 1 < it.len { op_s = it[(eq + 1):it.len] + "" }
+            out.push(BsfSpec{name: nm, opts: op_s})
+        } else {
+            out.push(BsfSpec{name: strings.to_lower(&it), opts: ""})
+        }
+    }
+    << out
+}
+
+fn get_bsf_opt(opts &string, key string) string {
+    if opts.len == 0 { << "" }
+    k_low := strings.to_lower(&key)
+    parts := strings.split(opts, ":")
+    for i in 0:parts.len {
+        p := strings.trim_space(&parts[i])
+        eq := strings.index_of(&p, "=")
+        if eq > 0 {
+            sub_k := p[0:eq] + ""
+            tr_k := strings.trim_space(&sub_k)
+            pk := strings.to_lower(&tr_k)
+            if pk == k_low {
+                if eq + 1 < p.len {
+                    sub_v := p[(eq + 1):p.len] + ""
+                    << strings.trim_space(&sub_v)
+                }
+                << ""
+            }
+        }
+    }
+    << ""
+}
+
+fn atoi_bsf(s &string, def int) int {
+    t := strings.trim_space(s)
+    if t.len == 0 { << def }
+    << strconv.atoi(t) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn parse_type_ranges(spec &string) []TypeRange {
+    $out := []TypeRange{}
+    t := strings.trim_space(spec)
+    if t.len == 0 { << out }
+    tokens := strings.split(&t, "|")
+    for i in 0:tokens.len {
+        tk := strings.trim_space(&tokens[i])
+        if tk.len == 0 { -> }
+        dash := strings.index_of(&tk, "-")
+        if dash > 0 && dash + 1 < tk.len {
+            s_lo := tk[0:dash] + ""
+            s_hi := tk[(dash + 1):tk.len] + ""
+            lo := atoi_bsf(&s_lo, -1)
+            hi := atoi_bsf(&s_hi, -1)
+            if lo >= 0 && hi >= lo { out.push(TypeRange{lo: lo, hi: hi}) }
+        } else {
+            v := atoi_bsf(&tk, -1)
+            if v >= 0 { out.push(TypeRange{lo: v, hi: v}) }
+        }
+    }
+    << out
+}
+
+fn in_type_ranges(ranges &[]TypeRange, val int) bool {
+    for i in 0:ranges.len {
+        if val >= ranges[i].lo && val <= ranges[i].hi { << true }
+    }
+    << false
+}
+
+fn copy_packet_bytes(m &mmap.Mapping, off int, sz int) []u8 {
+    $b := []u8{}
+    if sz <= 0 { << b }
+    s := m.string_at(off, sz) >>> (err) {
+        _ := err.msg()
+        << b
+    }
+    b.reserve(s.len)
+    for i in 0:s.len {
+        b.push(u8(s[i] & 255))
+    }
+    << b
+}
+
+fn write_be_u16_b(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn write_be_u32_b(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn write_len_prefixed_nal(out $&[]u8, nal &[]u8, len_sz int) {
+    if len_sz == 1 {
+        out.push(u8(nal.len & 255))
+    } else if len_sz == 2 {
+        write_be_u16_b(out, nal.len)
+    } else if len_sz == 3 {
+        out.push(u8((nal.len >> 16) & 255))
+        out.push(u8((nal.len >> 8) & 255))
+        out.push(u8(nal.len & 255))
+    } else {
+        write_be_u32_b(out, nal.len)
+    }
+    for i in 0:nal.len { out.push(nal[i]) }
+}
+
+fn write_annexb_nal(out $&[]u8, nal &[]u8) {
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(1))
+    for i in 0:nal.len { out.push(nal[i]) }
+}
+
+fn is_annexb_packet(pkt &[]u8) bool {
+    if pkt.len >= 4 && pkt[0] == u8(0) && pkt[1] == u8(0) && pkt[2] == u8(0) && pkt[3] == u8(1) { << true }
+    if pkt.len >= 3 && pkt[0] == u8(0) && pkt[1] == u8(0) && pkt[2] == u8(1) { << true }
+    << false
+}
+
+fn split_annexb_nalus(pkt &[]u8) []NaluSlice {
+    $out := []NaluSlice{}
+    $starts := []int{}
+    $sc_lens := []int{}
+    $i := 0
+    while i + 2 < pkt.len {
+        if pkt[i] == u8(0) && pkt[i + 1] == u8(0) {
+            if i + 3 < pkt.len && pkt[i + 2] == u8(0) && pkt[i + 3] == u8(1) {
+                starts.push(i)
+                sc_lens.push(4)
+                i += 4
+                ->
+            }
+            if pkt[i + 2] == u8(1) {
+                starts.push(i)
+                sc_lens.push(3)
+                i += 3
+                ->
+            }
+        }
+        i += 1
+    }
+    for k in 0:starts.len {
+        hdr_len := sc_lens[k]
+        nal_start := starts[k] + hdr_len
+        $nal_end := pkt.len
+        if k + 1 < starts.len { nal_end = starts[k + 1] }
+        if nal_end > nal_start {
+            out.push(NaluSlice{start: nal_start, len: nal_end - nal_start, hdr_len: hdr_len})
+        }
+    }
+    << out
+}
+
+fn split_mp4_nalus(pkt &[]u8, len_sz int) []NaluSlice {
+    $out := []NaluSlice{}
+    $ls := len_sz
+    if ls < 1 || ls > 4 { ls = 4 }
+    $pos := 0
+    while pos + ls <= pkt.len {
+        $nlen := 0
+        for b in 0:ls {
+            nlen = (nlen << 8) | int(pkt[pos + b])
+        }
+        pos += ls
+        if nlen <= 0 || pos + nlen > pkt.len {
+            out = []NaluSlice{}
+            << out
+        }
+        out.push(NaluSlice{start: pos, len: nlen, hdr_len: ls})
+        pos += nlen
+    }
+    if pos != pkt.len {
+        << []NaluSlice{}
+    }
+    << out
+}
+
+fn split_nalus_auto(pkt &[]u8, len_sz int, out_is_annexb $&bool) []NaluSlice {
+    if is_annexb_packet(pkt) {
+        *out_is_annexb = true
+        << split_annexb_nalus(pkt)
+    }
+    res := split_mp4_nalus(pkt, len_sz)
+    if res.len > 0 {
+        *out_is_annexb = false
+        << res
+    }
+    ann := split_annexb_nalus(pkt)
+    if ann.len > 0 {
+        *out_is_annexb = true
+        << ann
+    }
+    *out_is_annexb = false
+    << res
+}
+
+fn nal_unit_type_of(codec int, pkt &[]u8, offset int) int {
+    if offset < 0 || offset >= pkt.len { << -1 }
+    b0 := int(pkt[offset])
+    if codec == media.CODEC_H264 { << b0 & 0x1F }
+    if codec == media.CODEC_HEVC { << (b0 >> 1) & 0x3F }
+    << -1
+}
+
+fn slice_u8(src &[]u8, start int, n int) []u8 {
+    $out := []u8{}
+    if start < 0 || n <= 0 || start + n > src.len { << out }
+    out.reserve(n)
+    for i in 0:n { out.push(src[start + i]) }
+    << out
+}
+
+fn split_av1_obus(pkt &[]u8) []NaluSlice {
+    $out := []NaluSlice{}
+    $pos := 0
+    while pos < pkt.len {
+        obu_start := pos
+        b0 := int(pkt[pos])
+        pos += 1
+        has_ext := (b0 >> 2) & 1
+        has_sz := (b0 >> 1) & 1
+        if has_ext == 1 {
+            if pos >= pkt.len { << []NaluSlice{} }
+            pos += 1
+        }
+        $obu_len := 0
+        if has_sz == 1 {
+            $shift := 0
+            $done := false
+            for _ in 0:8 {
+                if pos >= pkt.len { <- }
+                lb := int(pkt[pos])
+                pos += 1
+                obu_len = obu_len | ((lb & 0x7F) << shift)
+                if (lb & 0x80) == 0 {
+                    done = true
+                    <-
+                }
+                shift += 7
+            }
+            if !done || pos + obu_len > pkt.len { << []NaluSlice{} }
+            pos += obu_len
+        } else {
+            pos = pkt.len
+        }
+        out.push(NaluSlice{start: obu_start, len: pos - obu_start, hdr_len: 0})
+    }
+    << out
+}
+
+fn av1_obu_type(pkt &[]u8, obu_start int) int {
+    if obu_start < 0 || obu_start >= pkt.len { << -1 }
+    << (int(pkt[obu_start]) >> 3) & 0x0F
+}
+
+fn build_avcc_from_sets(sps_list &[][]u8, pps_list &[][]u8, len_sz int) []u8 {
+    if sps_list.len == 0 || sps_list[0].len < 4 { << []u8{} }
+    sps0 := &sps_list[0]
+    $ls := len_sz
+    if ls < 1 || ls > 4 { ls = 4 }
+    $b := []u8{}
+    b.push(u8(1))
+    b.push(sps0[1])
+    b.push(sps0[2])
+    b.push(sps0[3])
+    b.push(u8(0xFC | (ls - 1)))
+    $ns := sps_list.len
+    if ns > 31 { ns = 31 }
+    b.push(u8(0xE0 | ns))
+    for i in 0:ns {
+        write_be_u16_b($&b, sps_list[i].len)
+        for j in 0:sps_list[i].len { b.push(sps_list[i][j]) }
+    }
+    $np := pps_list.len
+    if np > 255 { np = 255 }
+    b.push(u8(np))
+    for i in 0:np {
+        write_be_u16_b($&b, pps_list[i].len)
+        for j in 0:pps_list[i].len { b.push(pps_list[i][j]) }
+    }
+    << b
+}
+
+fn build_hvcc_from_sets(vps_list &[][]u8, sps_list &[][]u8, pps_list &[][]u8, len_sz int) []u8 {
+    if sps_list.len == 0 || sps_list[0].len < 6 { << []u8{} }
+    sps0 := &sps_list[0]
+    $raw := slice_u8(sps0, 2, sps0.len - 2)
+    rbsp := ebsp_to_rbsp(&raw)
+    $b := []u8{}
+    b.push(u8(1))
+    if rbsp.len >= 13 {
+        for i in 1:13 { b.push(rbsp[i]) }
+    } else {
+        for _ in 0:12 { b.push(u8(0)) }
+    }
+    write_be_u16_b($&b, 0xF000)
+    b.push(u8(0xFC))
+    b.push(u8(0xFD))
+    b.push(u8(0xF8))
+    b.push(u8(0xF8))
+    write_be_u16_b($&b, 0)
+    $ls := len_sz
+    if ls < 1 || ls > 4 { ls = 4 }
+    b.push(u8(0x0C | (ls - 1)))
+    $narr := 0
+    if vps_list.len > 0 { narr += 1 }
+    if sps_list.len > 0 { narr += 1 }
+    if pps_list.len > 0 { narr += 1 }
+    b.push(u8(narr))
+    if vps_list.len > 0 {
+        b.push(u8(0xA0 | 32))
+        write_be_u16_b($&b, vps_list.len)
+        for i in 0:vps_list.len {
+            write_be_u16_b($&b, vps_list[i].len)
+            for j in 0:vps_list[i].len { b.push(vps_list[i][j]) }
+        }
+    }
+    if sps_list.len > 0 {
+        b.push(u8(0xA0 | 33))
+        write_be_u16_b($&b, sps_list.len)
+        for i in 0:sps_list.len {
+            write_be_u16_b($&b, sps_list[i].len)
+            for j in 0:sps_list[i].len { b.push(sps_list[i][j]) }
+        }
+    }
+    if pps_list.len > 0 {
+        b.push(u8(0xA0 | 34))
+        write_be_u16_b($&b, pps_list.len)
+        for i in 0:pps_list.len {
+            write_be_u16_b($&b, pps_list[i].len)
+            for j in 0:pps_list[i].len { b.push(pps_list[i][j]) }
+        }
+    }
+    << b
+}
+
+fn extract_extradata_nalus(codec int, ed &[]u8) [][]u8 {
+    $out := [][]u8{}
+    if codec == media.CODEC_H264 && ed.len >= 7 {
+        num_sps := int(ed[5]) & 0x1F
+        $pos := 6
+        for _ in 0:num_sps {
+            if pos + 2 > ed.len { <- }
+            nlen := (int(ed[pos]) << 8) | int(ed[pos + 1])
+            pos += 2
+            if pos + nlen > ed.len { <- }
+            out.push(slice_u8(ed, pos, nlen))
+            pos += nlen
+        }
+        if pos < ed.len {
+            num_pps := int(ed[pos])
+            pos += 1
+            for _ in 0:num_pps {
+                if pos + 2 > ed.len { <- }
+                nlen := (int(ed[pos]) << 8) | int(ed[pos + 1])
+                pos += 2
+                if pos + nlen > ed.len { <- }
+                out.push(slice_u8(ed, pos, nlen))
+                pos += nlen
+            }
+        }
+    } else if codec == media.CODEC_HEVC && ed.len >= 23 {
+        num_arr := int(ed[22])
+        $pos := 23
+        for _ in 0:num_arr {
+            if pos + 3 > ed.len { <- }
+            nal_type := int(ed[pos]) & 0x3F
+            num_nalus := (int(ed[pos + 1]) << 8) | int(ed[pos + 2])
+            pos += 3
+            for _ in 0:num_nalus {
+                if pos + 2 > ed.len { <- }
+                nlen := (int(ed[pos]) << 8) | int(ed[pos + 1])
+                pos += 2
+                if pos + nlen > ed.len { <- }
+                if nal_type == 32 || nal_type == 33 || nal_type == 34 {
+                    out.push(slice_u8(ed, pos, nlen))
+                }
+                pos += nlen
+            }
+        }
+    } else if codec == media.CODEC_AV1 && ed.len > 4 {
+        out.push(slice_u8(ed, 4, ed.len - 4))
+    }
+    << out
+}
+
+fn eval_ts_expr(expr_in &string, pts int, dts int, n_idx int,
+                start_pts int, start_dts int, dur int,
+                prev_in_pts int, prev_in_dts int,
+                prev_out_pts int, prev_out_dts int,
+                orig_val int) int {
+    e0 := strings.trim_space(expr_in)
+    if e0.len == 0 { << orig_val }
+    // Tokenize into + / - terms, then * / factors
+    $pos := 0
+    $sum := 0
+    $add_op := 1
+    while pos <= e0.len {
+        if pos == e0.len { <- }
+        // Parse one multiplicative term
+        $term := 1
+        $mul_first := true
+        $mul_op := 42 // '*'
+        while pos < e0.len {
+            while pos < e0.len && (e0[pos] & 255) == 32 { pos += 1 }
+            if pos >= e0.len { <- }
+            $sgn := 1
+            if mul_first && ((e0[pos] & 255) == 43 || (e0[pos] & 255) == 45) {
+                if (e0[pos] & 255) == 45 { sgn = -1 }
+                pos += 1
+                while pos < e0.len && (e0[pos] & 255) == 32 { pos += 1 }
+            }
+            $t_start := pos
+            while pos < e0.len {
+                ch := e0[pos] & 255
+                if ch == 43 || ch == 45 || ch == 42 || ch == 47 || ch == 32 { <- }
+                pos += 1
+            }
+            sub_tok := e0[t_start:pos] + ""
+            tok := strings.to_upper(&sub_tok)
+            $val := 0
+            if tok == "PTS" || tok == "TS" { val = pts }
+            else if tok == "DTS" { val = dts }
+            else if tok == "N" { val = n_idx }
+            else if tok == "STARTPTS" { val = start_pts }
+            else if tok == "STARTDTS" { val = start_dts }
+            else if tok == "DURATION" { val = dur }
+            else if tok == "PREV_INPTS" { val = prev_in_pts }
+            else if tok == "PREV_INDTS" { val = prev_in_dts }
+            else if tok == "PREV_OUTPTS" { val = prev_out_pts }
+            else if tok == "PREV_OUTDTS" { val = prev_out_dts }
+            else if tok == "NOPTS" { val = orig_val }
+            else { val = atoi_bsf(&tok, 0) }
+            val = val * sgn
+            if mul_first {
+                term = val
+                mul_first = false
+            } else if mul_op == 42 {
+                term = term * val
+            } else if mul_op == 47 {
+                if val != 0 { term = term / val }
+            }
+            while pos < e0.len && (e0[pos] & 255) == 32 { pos += 1 }
+            if pos < e0.len && ((e0[pos] & 255) == 42 || (e0[pos] & 255) == 47) {
+                mul_op = e0[pos] & 255
+                pos += 1
+            } else {
+                <-
+            }
+        }
+        if add_op == 1 { sum += term } else { sum -= term }
+        if pos >= e0.len { <- }
+        ch := e0[pos] & 255
+        if ch == 43 {
+            add_op = 1
+            pos += 1
+        } else if ch == 45 {
+            add_op = -1
+            pos += 1
+        } else {
+            <-
+        }
+    }
+    << sum
+}
+
+fn clone_pkt_vec(src &[][]u8) [][]u8 {
+    $out := [][]u8{}
+    out.reserve(src.len)
+    for i in 0:src.len {
+        out.push(slice_u8(&src[i], 0, src[i].len))
+    }
+    << out
+}
+
+fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_state $&int) [][]u8 {
+    $pkts := clone_pkt_vec(pkts_in)
+    nm := spec.name + ""
+    if nm == "chomp" {
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            if p.len <= 1 { -> }
+            $end := p.len
+            while end > 1 && p[end - 1] == u8(0) { end -= 1 }
+            if end < p.len { pkts[i] = slice_u8(p, 0, end) }
+        }
+        << pkts
+    }
+
+    if nm == "noise" {
+        amt_s := get_bsf_opt(&spec.opts, "amount")
+        amt := atoi_bsf(&amt_s, 0)
+        drp_s1 := get_bsf_opt(&spec.opts, "drop")
+        $drp := atoi_bsf(&drp_s1, 0)
+        if drp == 0 {
+            drp_s2 := get_bsf_opt(&spec.opts, "dropamount")
+            drp = atoi_bsf(&drp_s2, 0)
+        }
+        $keep_pkts := [][]u8{}
+        $keep_samps := []media.SampleEntry{}
+        for i in 0:pkts.len {
+            // xorshift32 PRNG
+            $x := *rng_state
+            if x == 0 { x = 2463534242 }
+            x = x ^ ((x << 13) & 0x7FFFFFFF)
+            x = x ^ (x >> 17)
+            x = x ^ ((x << 5) & 0x7FFFFFFF)
+            *rng_state = x
+            $drop_this := false
+            if drp > 0 {
+                if (x % drp) == 0 { drop_this = true }
+            }
+            if drop_this { -> }
+            $pkt := slice_u8(&pkts[i], 0, pkts[i].len)
+            if amt > 0 {
+                for j in 0:pkt.len {
+                    $r := *rng_state
+                    r = r ^ ((r << 13) & 0x7FFFFFFF)
+                    r = r ^ (r >> 17)
+                    r = r ^ ((r << 5) & 0x7FFFFFFF)
+                    *rng_state = r
+                    if (r % amt) == 0 {
+                        pkt[j] = u8((int(pkt[j]) ^ (r & 0xFF)) & 0xFF)
+                    }
+                }
+            }
+            keep_pkts.push(pkt)
+            if i < st.samples.len { keep_samps.push(st.samples[i]) }
+        }
+        st.samples = keep_samps
+        << keep_pkts
+    }
+
+    if nm == "filter_units" {
+        pass_s := get_bsf_opt(&spec.opts, "pass_types")
+        rem_s := get_bsf_opt(&spec.opts, "remove_types")
+        pass_r := parse_type_ranges(&pass_s)
+        rem_r := parse_type_ranges(&rem_s)
+        if pass_r.len == 0 && rem_r.len == 0 { << pkts }
+        ls := st.nalu_len_size
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            if st.codec == media.CODEC_AV1 {
+                obus := split_av1_obus(p)
+                if obus.len == 0 { -> }
+                $out := []u8{}
+                for k in 0:obus.len {
+                    ot := av1_obu_type(p, obus[k].start)
+                    $keep := true
+                    if pass_r.len > 0 { keep = in_type_ranges(&pass_r, ot) }
+                    if rem_r.len > 0 && in_type_ranges(&rem_r, ot) { keep = false }
+                    if keep {
+                        for j in 0:obus[k].len { out.push(p[obus[k].start + j]) }
+                    }
+                }
+                pkts[i] = out
+            } else if st.codec == media.CODEC_H264 || st.codec == media.CODEC_HEVC {
+                $is_ab := false
+                nalus := split_nalus_auto(p, ls, $&is_ab)
+                if nalus.len == 0 { -> }
+                $out := []u8{}
+                for k in 0:nalus.len {
+                    nt := nal_unit_type_of(st.codec, p, nalus[k].start)
+                    $keep := true
+                    if pass_r.len > 0 { keep = in_type_ranges(&pass_r, nt) }
+                    if rem_r.len > 0 && in_type_ranges(&rem_r, nt) { keep = false }
+                    if keep {
+                        nal_bytes := slice_u8(p, nalus[k].start, nalus[k].len)
+                        if is_ab { write_annexb_nal($&out, &nal_bytes) }
+                        else { write_len_prefixed_nal($&out, &nal_bytes, ls) }
+                    }
+                }
+                pkts[i] = out
+            }
+        }
+        << pkts
+    }
+
+    if nm == "h264_metadata" || nm == "hevc_metadata" {
+        aud_raw := get_bsf_opt(&spec.opts, "aud")
+        aud := strings.to_lower(&aud_raw)
+        $pri_s := get_bsf_opt(&spec.opts, "colour_primaries")
+        if pri_s.len == 0 { pri_s = get_bsf_opt(&spec.opts, "color_primaries") }
+        trc_s := get_bsf_opt(&spec.opts, "transfer_characteristics")
+        mat_s := get_bsf_opt(&spec.opts, "matrix_coefficients")
+        fr_s := get_bsf_opt(&spec.opts, "video_full_range_flag")
+        if pri_s.len > 0 {
+            pv := atoi_bsf(&pri_s, 0)
+            if pv > 0 { st.color.primaries = pv st.color.explicit = true }
+        }
+        if trc_s.len > 0 {
+            tv := atoi_bsf(&trc_s, 0)
+            if tv > 0 { st.color.transfer = tv st.color.explicit = true }
+        }
+        if mat_s.len > 0 {
+            mv := atoi_bsf(&mat_s, 0)
+            if mv >= 0 { st.color.matrix = mv st.color.explicit = true }
+        }
+        if fr_s == "1" || fr_s == "0" {
+            st.color.full_range = (fr_s == "1")
+            st.color.explicit = true
+        }
+        if aud == "insert" || aud == "remove" {
+            ls := st.nalu_len_size
+            $aud_type := 9
+            if st.codec == media.CODEC_HEVC { aud_type = 35 }
+            for i in 0:pkts.len {
+                p := &pkts[i]
+                $is_ab := false
+                nalus := split_nalus_auto(p, ls, $&is_ab)
+                if nalus.len == 0 { -> }
+                if aud == "remove" {
+                    $out := []u8{}
+                    for k in 0:nalus.len {
+                        if nal_unit_type_of(st.codec, p, nalus[k].start) != aud_type {
+                            nal_bytes := slice_u8(p, nalus[k].start, nalus[k].len)
+                            if is_ab { write_annexb_nal($&out, &nal_bytes) }
+                            else { write_len_prefixed_nal($&out, &nal_bytes, ls) }
+                        }
+                    }
+                    pkts[i] = out
+                } else {
+                    has_aud := (nal_unit_type_of(st.codec, p, nalus[0].start) == aud_type)
+                    if !has_aud {
+                        $aud_nal := []u8{}
+                        if st.codec == media.CODEC_HEVC {
+                            aud_nal.push(u8(0x46)) aud_nal.push(u8(0x01)) aud_nal.push(u8(0x50))
+                        } else {
+                            aud_nal.push(u8(0x09)) aud_nal.push(u8(0xF0))
+                        }
+                        $out := []u8{}
+                        if is_ab { write_annexb_nal($&out, &aud_nal) }
+                        else { write_len_prefixed_nal($&out, &aud_nal, ls) }
+                        for j in 0:p.len { out.push(p[j]) }
+                        pkts[i] = out
+                    }
+                }
+            }
+        }
+        << pkts
+    }
+
+    if nm == "av1_metadata" {
+        td_raw := get_bsf_opt(&spec.opts, "td")
+        td := strings.to_lower(&td_raw)
+        $pri_s := get_bsf_opt(&spec.opts, "color_primaries")
+        if pri_s.len == 0 { pri_s = get_bsf_opt(&spec.opts, "colour_primaries") }
+        trc_s := get_bsf_opt(&spec.opts, "transfer_characteristics")
+        mat_s := get_bsf_opt(&spec.opts, "matrix_coefficients")
+        rng_raw := get_bsf_opt(&spec.opts, "color_range")
+        rng_s := strings.to_lower(&rng_raw)
+        if pri_s.len > 0 {
+            pv := atoi_bsf(&pri_s, 0)
+            if pv > 0 { st.color.primaries = pv st.color.explicit = true }
+        }
+        if trc_s.len > 0 {
+            tv := atoi_bsf(&trc_s, 0)
+            if tv > 0 { st.color.transfer = tv st.color.explicit = true }
+        }
+        if mat_s.len > 0 {
+            mv := atoi_bsf(&mat_s, 0)
+            if mv >= 0 { st.color.matrix = mv st.color.explicit = true }
+        }
+        if rng_s == "pc" || rng_s == "full" || rng_s == "1" {
+            st.color.full_range = true
+            st.color.explicit = true
+        } else if rng_s == "tv" || rng_s == "limited" || rng_s == "0" {
+            st.color.full_range = false
+            st.color.explicit = true
+        }
+        if td == "insert" || td == "remove" {
+            for i in 0:pkts.len {
+                p := &pkts[i]
+                obus := split_av1_obus(p)
+                if obus.len == 0 { -> }
+                if td == "remove" {
+                    $out := []u8{}
+                    for k in 0:obus.len {
+                        if av1_obu_type(p, obus[k].start) != 2 {
+                            for j in 0:obus[k].len { out.push(p[obus[k].start + j]) }
+                        }
+                    }
+                    pkts[i] = out
+                } else if av1_obu_type(p, obus[0].start) != 2 {
+                    $out := []u8{}
+                    out.push(u8(0x12))
+                    out.push(u8(0x00))
+                    for j in 0:p.len { out.push(p[j]) }
+                    pkts[i] = out
+                }
+            }
+        }
+        << pkts
+    }
+
+    if nm == "prores_metadata" {
+        $pri_s := get_bsf_opt(&spec.opts, "color_primaries")
+        if pri_s.len == 0 { pri_s = get_bsf_opt(&spec.opts, "colour_primaries") }
+        $trc_s := get_bsf_opt(&spec.opts, "color_trc")
+        if trc_s.len == 0 { trc_s = get_bsf_opt(&spec.opts, "transfer_characteristics") }
+        $mat_s := get_bsf_opt(&spec.opts, "colorspace")
+        if mat_s.len == 0 { mat_s = get_bsf_opt(&spec.opts, "matrix_coefficients") }
+        $pv := -1
+        $tv := -1
+        $mv := -1
+        if pri_s.len > 0 {
+            pl := strings.to_lower(&pri_s)
+            if pl == "bt709" { pv = 1 } else if pl == "bt2020" { pv = 9 } else { pv = atoi_bsf(&pri_s, -1) }
+            if pv > 0 { st.color.primaries = pv st.color.explicit = true }
+        }
+        if trc_s.len > 0 {
+            tl := strings.to_lower(&trc_s)
+            if tl == "bt709" { tv = 1 } else if tl == "smpte2084" { tv = 16 } else { tv = atoi_bsf(&trc_s, -1) }
+            if tv > 0 { st.color.transfer = tv st.color.explicit = true }
+        }
+        if mat_s.len > 0 {
+            ml := strings.to_lower(&mat_s)
+            if ml == "bt709" { mv = 1 } else if ml == "bt2020nc" { mv = 9 } else { mv = atoi_bsf(&mat_s, -1) }
+            if mv >= 0 { st.color.matrix = mv st.color.explicit = true }
+        }
+        // ProRes frame container: [frame_size:4]['icpf':4][hdr_sz:2][ver:2][creator:4][w:2][h:2][flags:1][pri:1][trc:1][mat:1]
+        for i in 0:pkts.len {
+            p := $&pkts[i]
+            if p.len >= 28 && p[4] == u8(105) && p[5] == u8(99) && p[6] == u8(112) && p[7] == u8(102) {
+                if pv >= 0 { p[21] = u8(pv & 255) }
+                if tv >= 0 { p[22] = u8(tv & 255) }
+                if mv >= 0 { p[23] = u8(mv & 255) }
+            }
+        }
+        << pkts
+    }
+
+    if nm == "mpeg2_metadata" {
+        $pri_s := get_bsf_opt(&spec.opts, "colour_primaries")
+        if pri_s.len == 0 { pri_s = get_bsf_opt(&spec.opts, "color_primaries") }
+        trc_s := get_bsf_opt(&spec.opts, "transfer_characteristics")
+        mat_s := get_bsf_opt(&spec.opts, "matrix_coefficients")
+        if pri_s.len > 0 {
+            pv := atoi_bsf(&pri_s, 0)
+            if pv > 0 { st.color.primaries = pv st.color.explicit = true }
+        }
+        if trc_s.len > 0 {
+            tv := atoi_bsf(&trc_s, 0)
+            if tv > 0 { st.color.transfer = tv st.color.explicit = true }
+        }
+        if mat_s.len > 0 {
+            mv := atoi_bsf(&mat_s, 0)
+            if mv >= 0 { st.color.matrix = mv st.color.explicit = true }
+        }
+        dar_s := get_bsf_opt(&spec.opts, "display_aspect_ratio")
+        sl := strings.index_of(&dar_s, "/")
+        if sl > 0 && sl + 1 < dar_s.len {
+            dn_s := dar_s[0:sl] + ""
+            dd_s := dar_s[(sl + 1):dar_s.len] + ""
+            dn := atoi_bsf(&dn_s, 0)
+            dd := atoi_bsf(&dd_s, 0)
+            if dn > 0 && dd > 0 && st.width > 0 && st.height > 0 {
+                st.sar_num = dn * st.height
+                st.sar_den = dd * st.width
+            }
+        }
+        << pkts
+    }
+
+    if nm == "vp9_superframe_split" {
+        $out_pkts := [][]u8{}
+        $out_samps := []media.SampleEntry{}
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            n := p.len
+            if n < 3 {
+                out_pkts.push(slice_u8(p, 0, n))
+                if i < st.samples.len { out_samps.push(st.samples[i]) }
+                ->
+            }
+            marker := int(p[n - 1])
+            $split_ok := false
+            if (marker & 0xE0) == 0xC0 {
+                bytes_per_sz := ((marker >> 3) & 3) + 1
+                cnt := (marker & 7) + 1
+                idx_len := 2 + cnt * bytes_per_sz
+                if idx_len < n && int(p[n - idx_len]) == marker {
+                    $sizes := []int{}
+                    $sum_sz := 0
+                    $pos := n - idx_len + 1
+                    for _ in 0:cnt {
+                        $fsz := 0
+                        for b in 0:bytes_per_sz {
+                            fsz = fsz | (int(p[pos + b]) << (b * 8))
+                        }
+                        sizes.push(fsz)
+                        sum_sz += fsz
+                        pos += bytes_per_sz
+                    }
+                    if sum_sz == n - idx_len {
+                        $foff := 0
+                        base_s := st.samples[i]
+                        $sub_dur := base_s.duration
+                        if cnt > 0 && base_s.duration >= cnt { sub_dur = base_s.duration / cnt }
+                        for k in 0:cnt {
+                            fsz := sizes[k]
+                            out_pkts.push(slice_u8(p, foff, fsz))
+                            out_samps.push(media.SampleEntry{
+                                offset: base_s.offset,
+                                size: fsz,
+                                pts: base_s.pts + k * sub_dur,
+                                dts: base_s.dts + k * sub_dur,
+                                duration: sub_dur,
+                                is_key: (k == 0 && base_s.is_key)
+                            })
+                            foff += fsz
+                        }
+                        split_ok = true
+                    }
+                }
+            }
+            if !split_ok {
+                out_pkts.push(slice_u8(p, 0, n))
+                if i < st.samples.len { out_samps.push(st.samples[i]) }
+            }
+        }
+        st.samples = out_samps
+        << out_pkts
+    }
+
+    if nm == "vp9_superframe" {
+        // Merge leading non-shown VP9 frames into a VP9 superframe with trailing index
+        $out_pkts := [][]u8{}
+        $out_samps := []media.SampleEntry{}
+        $pending_p := [][]u8{}
+        $pending_s := []media.SampleEntry{}
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            pending_p.push(slice_u8(p, 0, p.len))
+            if i < st.samples.len { pending_s.push(st.samples[i]) }
+            $is_shown := true
+            if p.len > 0 {
+                b0 := int(p[0])
+                prof := ((b0 >> 5) & 1) | ((b0 >> 3) & 2)
+                if prof < 3 {
+                    if (b0 & 0x10) == 0 && (b0 & 0x04) == 0 { is_shown = false }
+                } else {
+                    if (b0 & 0x08) == 0 && (b0 & 0x02) == 0 { is_shown = false }
+                }
+            }
+            if is_shown || i + 1 == pkts.len || pending_p.len >= 8 {
+                if pending_p.len == 1 {
+                    out_pkts.push(slice_u8(&pending_p[0], 0, pending_p[0].len))
+                    if pending_s.len > 0 { out_samps.push(pending_s[0]) }
+                } else {
+                    $merged := []u8{}
+                    $max_sz := 0
+                    for k in 0:pending_p.len {
+                        if pending_p[k].len > max_sz { max_sz = pending_p[k].len }
+                        for j in 0:pending_p[k].len { merged.push(pending_p[k][j]) }
+                    }
+                    $bps := 1
+                    if max_sz > 0xFFFFFF { bps = 4 }
+                    else if max_sz > 0xFFFF { bps = 3 }
+                    else if max_sz > 0xFF { bps = 2 }
+                    marker := 0xC0 | ((bps - 1) << 3) | ((pending_p.len - 1) & 7)
+                    merged.push(u8(marker))
+                    for k in 0:pending_p.len {
+                        sz := pending_p[k].len
+                        for b in 0:bps { merged.push(u8((sz >> (b * 8)) & 255)) }
+                    }
+                    merged.push(u8(marker))
+                    merged_len := merged.len
+                    out_pkts.push(merged)
+                    if pending_s.len > 0 {
+                        $s0 := pending_s[0]
+                        $tot_dur := 0
+                        $any_key := false
+                        for k in 0:pending_s.len {
+                            tot_dur += pending_s[k].duration
+                            if pending_s[k].is_key { any_key = true }
+                        }
+                        s0.duration = tot_dur
+                        s0.is_key = any_key
+                        s0.size = merged_len
+                        out_samps.push(s0)
+                    }
+                }
+                pending_p = [][]u8{}
+                pending_s = []media.SampleEntry{}
+            }
+        }
+        st.samples = out_samps
+        << out_pkts
+    }
+
+    if nm == "extract_extradata" {
+        rem_opt := get_bsf_opt(&spec.opts, "remove")
+        do_rem := (rem_opt == "1" || rem_opt == "true")
+        ls := st.nalu_len_size
+        $vps_l := [][]u8{}
+        $sps_l := [][]u8{}
+        $pps_l := [][]u8{}
+        $av1_seq := []u8{}
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            if st.codec == media.CODEC_AV1 {
+                obus := split_av1_obus(p)
+                $out := []u8{}
+                for k in 0:obus.len {
+                    ot := av1_obu_type(p, obus[k].start)
+                    if ot == 1 && av1_seq.len == 0 {
+                        av1_seq = slice_u8(p, obus[k].start, obus[k].len)
+                    }
+                    if !do_rem || ot != 1 {
+                        for j in 0:obus[k].len { out.push(p[obus[k].start + j]) }
+                    }
+                }
+                if do_rem { pkts[i] = slice_u8(&out, 0, out.len) }
+            } else if st.codec == media.CODEC_H264 || st.codec == media.CODEC_HEVC {
+                $is_ab := false
+                nalus := split_nalus_auto(p, ls, $&is_ab)
+                $out := []u8{}
+                for k in 0:nalus.len {
+                    nt := nal_unit_type_of(st.codec, p, nalus[k].start)
+                    $is_param := false
+                    if st.codec == media.CODEC_H264 {
+                        if nt == 7 {
+                            if sps_l.len == 0 { sps_l.push(slice_u8(p, nalus[k].start, nalus[k].len)) }
+                            is_param = true
+                        } else if nt == 8 {
+                            if pps_l.len == 0 { pps_l.push(slice_u8(p, nalus[k].start, nalus[k].len)) }
+                            is_param = true
+                        }
+                    } else {
+                        if nt == 32 {
+                            if vps_l.len == 0 { vps_l.push(slice_u8(p, nalus[k].start, nalus[k].len)) }
+                            is_param = true
+                        } else if nt == 33 {
+                            if sps_l.len == 0 { sps_l.push(slice_u8(p, nalus[k].start, nalus[k].len)) }
+                            is_param = true
+                        } else if nt == 34 {
+                            if pps_l.len == 0 { pps_l.push(slice_u8(p, nalus[k].start, nalus[k].len)) }
+                            is_param = true
+                        }
+                    }
+                    if !do_rem || !is_param {
+                        if do_rem {
+                            nb := slice_u8(p, nalus[k].start, nalus[k].len)
+                            if is_ab { write_annexb_nal($&out, &nb) }
+                            else { write_len_prefixed_nal($&out, &nb, ls) }
+                        }
+                    }
+                }
+                if do_rem && nalus.len > 0 { pkts[i] = slice_u8(&out, 0, out.len) }
+            }
+        }
+        if st.codec == media.CODEC_H264 && sps_l.len > 0 {
+            ed := build_avcc_from_sets(&sps_l, &pps_l, ls)
+            if ed.len > 0 { st.extradata = slice_u8(&ed, 0, ed.len) st.extradata_box = "avcC" }
+        } else if st.codec == media.CODEC_HEVC && sps_l.len > 0 {
+            ed := build_hvcc_from_sets(&vps_l, &sps_l, &pps_l, ls)
+            if ed.len > 0 { st.extradata = slice_u8(&ed, 0, ed.len) st.extradata_box = "hvcC" }
+        } else if st.codec == media.CODEC_AV1 && av1_seq.len > 0 {
+            $ed := []u8{}
+            ed.push(u8(0x81))
+            ed.push(u8(0x04))
+            ed.push(u8(0x0C))
+            ed.push(u8(0x00))
+            for j in 0:av1_seq.len { ed.push(av1_seq[j]) }
+            st.extradata = slice_u8(&ed, 0, ed.len)
+            st.extradata_box = "av1C"
+        }
+        << pkts
+    }
+
+    if nm == "dump_extra" {
+        freq_raw := get_bsf_opt(&spec.opts, "freq")
+        freq := strings.to_lower(&freq_raw)
+        all_f := (freq == "a" || freq == "all" || freq == "e")
+        sets := extract_extradata_nalus(st.codec, &st.extradata)
+        if sets.len == 0 { << pkts }
+        ls := st.nalu_len_size
+        for i in 0:pkts.len {
+            is_k := (i < st.samples.len && st.samples[i].is_key) || i == 0
+            if !all_f && !is_k { -> }
+            p := &pkts[i]
+            is_ab := is_annexb_packet(p)
+            $out := []u8{}
+            if st.codec == media.CODEC_AV1 {
+                for j in 0:sets[0].len { out.push(sets[0][j]) }
+            } else {
+                for s_i in 0:sets.len {
+                    if is_ab { write_annexb_nal($&out, &sets[s_i]) }
+                    else { write_len_prefixed_nal($&out, &sets[s_i], ls) }
+                }
+            }
+            for j in 0:p.len { out.push(p[j]) }
+            pkts[i] = out
+        }
+        << pkts
+    }
+
+    if nm == "remove_extra" {
+        freq_raw := get_bsf_opt(&spec.opts, "freq")
+        freq := strings.to_lower(&freq_raw)
+        key_only := (freq == "k" || freq == "keyframe")
+        ls := st.nalu_len_size
+        for i in 0:pkts.len {
+            is_k := (i < st.samples.len && st.samples[i].is_key) || i == 0
+            if key_only && !is_k { -> }
+            p := &pkts[i]
+            if st.codec == media.CODEC_AV1 {
+                obus := split_av1_obus(p)
+                if obus.len == 0 { -> }
+                $out := []u8{}
+                for k in 0:obus.len {
+                    ot := av1_obu_type(p, obus[k].start)
+                    if ot != 1 && ot != 2 {
+                        for j in 0:obus[k].len { out.push(p[obus[k].start + j]) }
+                    }
+                }
+                pkts[i] = out
+            } else if st.codec == media.CODEC_H264 || st.codec == media.CODEC_HEVC {
+                $is_ab := false
+                nalus := split_nalus_auto(p, ls, $&is_ab)
+                if nalus.len == 0 { -> }
+                $out := []u8{}
+                for k in 0:nalus.len {
+                    nt := nal_unit_type_of(st.codec, p, nalus[k].start)
+                    $strip := false
+                    if st.codec == media.CODEC_H264 {
+                        if nt == 6 || nt == 7 || nt == 8 || nt == 9 { strip = true }
+                    } else {
+                        if nt == 32 || nt == 33 || nt == 34 || nt == 35 || nt == 39 || nt == 40 { strip = true }
+                    }
+                    if !strip {
+                        nb := slice_u8(p, nalus[k].start, nalus[k].len)
+                        if is_ab { write_annexb_nal($&out, &nb) }
+                        else { write_len_prefixed_nal($&out, &nb, ls) }
+                    }
+                }
+                pkts[i] = out
+            }
+        }
+        << pkts
+    }
+
+    if nm == "aac_adtstoasc" {
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            if p.len > 7 && p[0] == u8(0xFF) && (int(p[1]) & 0xF0) == 0xF0 {
+                prot_abs := int(p[1]) & 1
+                $skip := 7
+                if prot_abs == 0 { skip = 9 }
+                if st.extradata.len == 0 {
+                    prof := ((int(p[2]) >> 6) & 3) + 1
+                    sr_idx := (int(p[2]) >> 2) & 0x0F
+                    ch := ((int(p[2]) & 1) << 2) | ((int(p[3]) >> 6) & 3)
+                    $asc := []u8{}
+                    asc.push(u8(((prof << 3) | (sr_idx >> 1)) & 0xFF))
+                    asc.push(u8((((sr_idx & 1) << 7) | (ch << 3)) & 0xFF))
+                    st.extradata = asc
+                    st.extradata_box = "esds"
+                }
+                if skip < p.len {
+                    pkts[i] = slice_u8(p, skip, p.len - skip)
+                }
+            }
+        }
+        << pkts
+    }
+
+    if nm == "dca_core" {
+        // Strip DTS-HD extension sync (0x64 0x58 0x20 0x25) leaving DTS core frame
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            $cut := -1
+            if p.len >= 8 {
+                for j in 4:(p.len - 4) {
+                    if p[j] == u8(0x64) && p[j + 1] == u8(0x58) && p[j + 2] == u8(0x20) && p[j + 3] == u8(0x25) {
+                        cut = j
+                        <-
+                    }
+                }
+            }
+            if cut > 0 {
+                pkts[i] = slice_u8(p, 0, cut)
+            }
+        }
+        << pkts
+    }
+
+    if nm == "setts" {
+        ts_e := get_bsf_opt(&spec.opts, "ts")
+        pts_e := get_bsf_opt(&spec.opts, "pts")
+        dts_e := get_bsf_opt(&spec.opts, "dts")
+        dur_e := get_bsf_opt(&spec.opts, "duration")
+        if st.samples.len == 0 { << pkts }
+        s_pts := st.samples[0].pts
+        s_dts := st.samples[0].dts
+        $prev_in_pts := s_pts
+        $prev_in_dts := s_dts
+        $prev_out_pts := s_pts
+        $prev_out_dts := s_dts
+        for i in 0:st.samples.len {
+            in_pts := st.samples[i].pts
+            in_dts := st.samples[i].dts
+            in_dur := st.samples[i].duration
+            $out_pts := in_pts
+            $out_dts := in_dts
+            $out_dur := in_dur
+            if ts_e.len > 0 {
+                nv := eval_ts_expr(&ts_e, in_pts, in_dts, i, s_pts, s_dts, in_dur,
+                                   prev_in_pts, prev_in_dts, prev_out_pts, prev_out_dts, in_pts)
+                out_pts = nv
+                out_dts = nv
+            }
+            if pts_e.len > 0 {
+                out_pts = eval_ts_expr(&pts_e, in_pts, in_dts, i, s_pts, s_dts, in_dur,
+                                       prev_in_pts, prev_in_dts, prev_out_pts, prev_out_dts, out_pts)
+            }
+            if dts_e.len > 0 {
+                out_dts = eval_ts_expr(&dts_e, in_pts, in_dts, i, s_pts, s_dts, in_dur,
+                                       prev_in_pts, prev_in_dts, prev_out_pts, prev_out_dts, out_dts)
+            }
+            if dur_e.len > 0 {
+                nd := eval_ts_expr(&dur_e, in_pts, in_dts, i, s_pts, s_dts, in_dur,
+                                   prev_in_pts, prev_in_dts, prev_out_pts, prev_out_dts, out_dur)
+                if nd >= 0 { out_dur = nd }
+            }
+            st.samples[i].pts = out_pts
+            st.samples[i].dts = out_dts
+            st.samples[i].duration = out_dur
+            prev_in_pts = in_pts
+            prev_in_dts = in_dts
+            prev_out_pts = out_pts
+            prev_out_dts = out_dts
+        }
+        st.edts_raw = []u8{}
+        << pkts
+    }
+    << pkts
+}
+
+fn spec_list_requires_rewrite(specs &[]BsfSpec) bool {
+    for i in 0:specs.len {
+        nm := specs[i].name + ""
+        if nm != "h264_mp4toannexb" && nm != "hevc_mp4toannexb" {
+            << true
+        }
+    }
+    << false
+}
+
+fn close_bsf_file_q(f $&os.File) {
+    f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+// Apply comma-separated BSF chains (-bsf:v / -bsf:a) across matching streams.
+// Returns true and writes concatenated rewritten packet payloads to `out_es_path`
+// when any packet or timestamp mutation occurred.
+pub fn apply_bsf_chain_to_streams(src &mmap.Mapping, streams $&[]media.StreamInfo,
+                                      bsf_v &string, bsf_a &string, out_es_path string) bool {
+    v_specs := split_bsf_chain(bsf_v)
+    a_specs := split_bsf_chain(bsf_a)
+    if !spec_list_requires_rewrite(&v_specs) && !spec_list_requires_rewrite(&a_specs) {
+        << false
+    }
+
+    $fout := os.create(out_es_path + "") >>>
+    $write_off := 0
+    $rng := 135792468
+    $any_modified := false
+
+    for si in 0:streams.len {
+        st := $&streams[si]
+        $specs := []BsfSpec{}
+        if st.kind == media.TRACK_VIDEO {
+            for k in 0:v_specs.len { specs.push(v_specs[k]) }
+        } else if st.kind == media.TRACK_AUDIO {
+            for k in 0:a_specs.len { specs.push(a_specs[k]) }
+        }
+
+        $pkts := [][]u8{}
+        pkts.reserve(st.samples.len)
+        for j in 0:st.samples.len {
+            ent := st.samples[j]
+            pkts.push(copy_packet_bytes(src, ent.offset, ent.size))
+        }
+
+        if specs.len > 0 {
+            any_modified = true
+            for bi in 0:specs.len {
+                pkts = apply_single_bsf(&specs[bi], st, &pkts, $&rng)
+            }
+        }
+
+        $cnt := pkts.len
+        if st.samples.len < cnt { cnt = st.samples.len }
+        for j in 0:cnt {
+            p := &pkts[j]
+            if p.len > 0 {
+                $s := make_string(p.len)
+                for b_i in 0:p.len { s[b_i] = int(p[b_i]) & 255 }
+                _ := fout.write(s) >>> (err) {
+                    close_bsf_file_q($&fout)
+                    >> errors.new(err.msg())
+                }
+            }
+            st.samples[j].offset = write_off
+            st.samples[j].size = p.len
+            write_off += p.len
+        }
+        st.duration_ticks = 0
+        st.duration_ms = 0
+        media.analyze_stream_stats(st)
+    }
+
+    fout.close() >>> (err) {
+        _ := err.msg()
+        << any_modified
+    }
+    << any_modified
+}

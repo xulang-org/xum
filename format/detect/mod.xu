@@ -14,6 +14,7 @@ mpegts #"github.com/xulang-org/xum/format/mpegts"
 flv #"github.com/xulang-org/xum/format/flv"
 avi #"github.com/xulang-org/xum/format/avi"
 ogg #"github.com/xulang-org/xum/format/ogg"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
 
 // Magic-byte container detection, unified probe, GOP-aligned stream slicing,
 // and cross-container lossless zero-copy remux orchestration (MP4/fMP4 <-> MKV/WebM <-> MPEG-TS <-> FLV <-> AVI <-> Ogg).
@@ -32,6 +33,11 @@ pub const FMT_PNG = 10
 pub const FMT_JPEG = 11
 pub const FMT_WEBP = 12
 pub const FMT_ADTS = 13
+pub const FMT_AIFF = 14
+pub const FMT_CAF = 15
+pub const FMT_M2TS = 16
+pub const FMT_AVIF = 17
+pub const FMT_MXF = 18
 
 pub fn sniff(m &mmap.Mapping) int {
     n := m.len()
@@ -63,6 +69,33 @@ pub fn sniff(m &mmap.Mapping) int {
         if f8 == "WAVE" { << FMT_WAV }
         if f8 == "WEBP" { << FMT_WEBP }
     }
+    // AIFF magic: "FORM" ... ("AIFF" | "AIFC")
+    if n >= 12 && b0 == 0x46 && b1 == 0x4F && b2 == 0x52 && b3 == 0x4D {
+        f8 := m.string_at(8, 4) >>> (err) { << FMT_UNKNOWN }
+        if f8 == "AIFF" || f8 == "AIFC" { << FMT_AIFF }
+    }
+    // CAF magic: "caff"
+    if n >= 12 && b0 == 0x63 && b1 == 0x61 && b2 == 0x66 && b3 == 0x66 {
+        << FMT_CAF
+    }
+    // MXF SMPTE KLV Header Partition UL prefix
+    $mxf_lim := 4096
+    if n - 16 < mxf_lim { mxf_lim = n - 16 }
+    if mxf_lim > 0 {
+        for mi in 0:mxf_lim {
+            mb0 := int(m.byte_at(mi) >>> (e) { <- })
+            if mb0 == 0x06 {
+                mb1 := int(m.byte_at(mi + 1) >>> (e) { <- })
+                mb2 := int(m.byte_at(mi + 2) >>> (e) { <- })
+                mb3 := int(m.byte_at(mi + 3) >>> (e) { <- })
+                mb4 := int(m.byte_at(mi + 4) >>> (e) { <- })
+                mb5 := int(m.byte_at(mi + 5) >>> (e) { <- })
+                if mb1 == 0x0E && mb2 == 0x2B && mb3 == 0x34 && mb4 == 0x02 && mb5 == 0x05 {
+                    << FMT_MXF
+                }
+            }
+        }
+    }
     // FLAC magic: "fLaC"
     if n >= 42 && b0 == 0x66 && b1 == 0x4C && b2 == 0x61 && b3 == 0x43 {
         << FMT_FLAC
@@ -79,15 +112,26 @@ pub fn sniff(m &mmap.Mapping) int {
     if b0 == 0x1A && b1 == 0x45 && b2 == 0xDF && b3 == 0xA3 {
         << FMT_MKV
     }
-    // MPEG-2 Transport Stream: 0x47 sync byte every 188 bytes
+    // MPEG-2 Transport Stream: 0x47 sync byte every 188 bytes or BDAV 192 bytes
     if n >= 377 && b0 == 0x47 {
         s1 := int(m.byte_at(188) >>> (err) { << FMT_UNKNOWN })
         s2 := int(m.byte_at(376) >>> (err) { << FMT_UNKNOWN })
         if s1 == 0x47 && s2 == 0x47 { << FMT_MPEGTS }
     }
+    if n >= 389 {
+        m4 := int(m.byte_at(4) >>> (err) { << FMT_UNKNOWN })
+        m196 := int(m.byte_at(196) >>> (err) { << FMT_UNKNOWN })
+        m388 := int(m.byte_at(388) >>> (err) { << FMT_UNKNOWN })
+        if m4 == 0x47 && m196 == 0x47 && m388 == 0x47 { << FMT_M2TS }
+    }
     // ISOBMFF top-level box tag at offset 4
     tag := m.string_at(4, 4) >>> (err) { << FMT_UNKNOWN }
-    if tag == "ftyp" || tag == "moov" || tag == "mdat" || tag == "free" ||
+    if tag == "ftyp" && n >= 12 {
+        brand := m.string_at(8, 4) >>> (err) { << FMT_MP4 }
+        if brand == "avif" || brand == "avis" { << FMT_AVIF }
+        << FMT_MP4
+    }
+    if tag == "moov" || tag == "mdat" || tag == "free" ||
        tag == "wide" || tag == "styp" || tag == "moof" || tag == "skip" {
         << FMT_MP4
     }
@@ -107,7 +151,7 @@ pub fn probe_mapping(m &mmap.Mapping, path string) media.ContainerInfo {
     kind := sniff(m)
     if kind == FMT_MP4 { << mp4.parse(m, path) >>> }
     if kind == FMT_MKV { << mkv.parse(m, path) >>> }
-    if kind == FMT_MPEGTS { << mpegts.parse(m, path) >>> }
+    if kind == FMT_MPEGTS || kind == FMT_M2TS { << mpegts.parse(m, path) >>> }
     if kind == FMT_FLV { << flv.parse(m, path) >>> }
     if kind == FMT_AVI { << avi.parse(m, path) >>> }
     if kind == FMT_OGG { << ogg.parse(m, path) >>> }
@@ -118,7 +162,11 @@ pub fn probe_mapping(m &mmap.Mapping, path string) media.ContainerInfo {
     if kind == FMT_JPEG { << parse_jpeg_header(m, path) >>> }
     if kind == FMT_WEBP { << parse_webp_header(m, path) >>> }
     if kind == FMT_ADTS { << parse_adts_stream(m, path) >>> }
-    >> errors.new("xum: unsupported or unrecognized media container (supported: MP4/MOV/fMP4, MKV/WebM, MPEG-TS, FLV, AVI, Ogg, WAV, FLAC, MP3, ADTS AAC, PNG, APNG, JPEG, WebP)")
+    if kind == FMT_AIFF { << parse_aiff_header(m, path) >>> }
+    if kind == FMT_CAF { << parse_caf_header(m, path) >>> }
+    if kind == FMT_AVIF { << parse_avif_header(m, path) >>> }
+    if kind == FMT_MXF { << parse_mxf_header(m, path) >>> }
+    >> errors.new("xum: unsupported or unrecognized media container (supported: MP4/MOV/3GP/fMP4, MKV/WebM, MPEG-TS/M2TS, FLV, AVI, Ogg, WAV, AIFF, CAF, FLAC, MP3, ADTS AAC, PNG, APNG, JPEG, WebP, AVIF, MXF)")
 }
 
 pub fn probe_file(path string) media.ContainerInfo {
@@ -176,18 +224,24 @@ pub struct RemuxMetaOps {
     pub disp_sub int
     pub start_at_zero bool
     pub avoid_neg_ts bool
+    pub bsf_v string
+    pub bsf_a string
 }
 
 fn infer_output_format(opts &RemuxOptions, in_fmt &string) string {
     if opts.output_format.len > 0 { << opts.output_format + "" }
     p := strings.to_lower(&opts.output_path)
-    if strings.has_suffix(&p, ".ts") || strings.has_suffix(&p, ".m2ts") { << "ts" }
+    if strings.has_suffix(&p, ".m2ts") || strings.has_suffix(&p, ".mts") { << "m2ts" }
+    if strings.has_suffix(&p, ".ts") { << "ts" }
+    if strings.has_suffix(&p, ".3gp") { << "3gp" }
+    if strings.has_suffix(&p, ".3g2") { << "3g2" }
+    if strings.has_suffix(&p, ".mov") { << "mov" }
     if strings.has_suffix(&p, ".flv") { << "flv" }
     if strings.has_suffix(&p, ".avi") { << "avi" }
     if strings.has_suffix(&p, ".ogg") || strings.has_suffix(&p, ".opus") { << "ogg" }
     if strings.has_suffix(&p, ".mkv") { << "mkv" }
     if strings.has_suffix(&p, ".webm") { << "webm" }
-    if strings.has_suffix(&p, ".mp4") || strings.has_suffix(&p, ".m4v") || strings.has_suffix(&p, ".m4a") || strings.has_suffix(&p, ".mov") {
+    if strings.has_suffix(&p, ".mp4") || strings.has_suffix(&p, ".m4v") || strings.has_suffix(&p, ".m4a") {
         << "mp4"
     }
     if *in_fmt == "matroska" { << "mkv" }
@@ -283,7 +337,9 @@ pub fn remux_file_advanced(opts &RemuxOptions, primaries int, transfer int, matr
         disp_audio: -1,
         disp_sub: -1,
         start_at_zero: false,
-        avoid_neg_ts: false
+        avoid_neg_ts: false,
+        bsf_v: "",
+        bsf_a: ""
     }
     << remux_file_with_meta(opts, primaries, transfer, matrix, full_range, max_bytes, itsoffset_ms, &empty_meta) >>>
 }
@@ -477,6 +533,15 @@ fn write_remux_output(src &mmap.Mapping, out_fmt &string, streams &[]media.Strea
         }
         << mp4.write_faststart(src, streams, out_path + "") >>>
     }
+    if *out_fmt == "3gp" {
+        << mp4.write_faststart_with_brand(src, streams, "3gp4", out_path + "") >>>
+    }
+    if *out_fmt == "3g2" {
+        << mp4.write_faststart_with_brand(src, streams, "3g2a", out_path + "") >>>
+    }
+    if *out_fmt == "mov" {
+        << mp4.write_faststart_with_brand(src, streams, "qt  ", out_path + "") >>>
+    }
     if *out_fmt == "fmp4" {
         << mp4.write_fragmented_mp4(src, streams, out_path + "") >>>
     }
@@ -485,6 +550,9 @@ fn write_remux_output(src &mmap.Mapping, out_fmt &string, streams &[]media.Strea
     }
     if *out_fmt == "webm" {
         << mkv.write_mkv(src, streams, out_path + "", true) >>>
+    }
+    if *out_fmt == "m2ts" {
+        << mpegts.write_m2ts(src, streams, out_path + "") >>>
     }
     if *out_fmt == "ts" || *out_fmt == "mpegts" {
         << mpegts.write_mpegts(src, streams, out_path + "") >>>
@@ -505,7 +573,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
     kind := sniff(m)
     $tmp_es_path := ""
     $info := media.empty_container(opts.input_path + "", "", 0)
-    if kind == FMT_MPEGTS {
+    if kind == FMT_MPEGTS || kind == FMT_M2TS {
         tmp_es_path = opts.output_path + ".xum_tses_" + strconv.itoa(os.getpid()) + ".tmp"
         info = mpegts.extract_to_elementary(m, opts.input_path + "", tmp_es_path + "") >>>
     } else {
@@ -693,6 +761,36 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
                     }
                     ord += 1
                 }
+            }
+        }
+    }
+
+    if meta_ops.bsf_v.len > 0 || meta_ops.bsf_a.len > 0 {
+        tmp_bsf_path := opts.output_path + ".xum_bsf_" + strconv.itoa(os.getpid()) + ".tmp"
+        $did_bsf := false
+        if tmp_es_path.len > 0 {
+            $old_es_map := mmap.open(tmp_es_path + "") >>> (err) {
+                remove_file_quiet(tmp_es_path + "")
+                >> errors.new(err.msg())
+            }
+            did_bsf = bitstream.apply_bsf_chain_to_streams(&old_es_map, $&final_streams, &meta_ops.bsf_v, &meta_ops.bsf_a, tmp_bsf_path + "") >>> (err) {
+                close_map_quiet($&old_es_map)
+                remove_file_quiet(tmp_es_path + "")
+                remove_file_quiet(tmp_bsf_path + "")
+                >> errors.new(err.msg())
+            }
+            close_map_quiet($&old_es_map)
+            if did_bsf {
+                remove_file_quiet(tmp_es_path + "")
+                tmp_es_path = tmp_bsf_path + ""
+            }
+        } else {
+            did_bsf = bitstream.apply_bsf_chain_to_streams(m, $&final_streams, &meta_ops.bsf_v, &meta_ops.bsf_a, tmp_bsf_path + "") >>> (err) {
+                remove_file_quiet(tmp_bsf_path + "")
+                >> errors.new(err.msg())
+            }
+            if did_bsf {
+                tmp_es_path = tmp_bsf_path + ""
             }
         }
     }

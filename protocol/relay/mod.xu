@@ -1,0 +1,1653 @@
+@"github.com/xulang-org/xum/protocol/relay"
+
+#errors
+#os
+#strconv
+#strings
+#sync/pool
+#time
+live #"github.com/xulang-org/xum/protocol/live"
+rtmp #"github.com/xulang-org/xum/protocol/rtmp"
+httpflv #"github.com/xulang-org/xum/protocol/httpflv"
+srt #"github.com/xulang-org/xum/protocol/srt"
+rtsp #"github.com/xulang-org/xum/protocol/rtsp"
+udp #"github.com/xulang-org/xum/protocol/udp"
+
+pub const SINK_RTMP = 1
+pub const SINK_FMP4 = 2
+pub const SINK_HLS = 3
+pub const SINK_SRT = 4
+pub const SINK_RTSP = 5
+pub const SINK_UDP = 6
+
+pub struct LiveSinkSpec {
+    pub kind int
+    pub target string
+    pub hls_window int
+    pub delete_segments bool
+    pub omit_endlist bool
+    pub llhls_enabled bool
+    pub part_target_ms int
+}
+
+pub struct LiveRelayConfig {
+    pub source_url string
+    pub sinks []LiveSinkSpec
+    pub retry live.RetryPolicy
+    pub max_dur_sec f64
+    pub timeout_ms int
+    pub stats_interval_ms int
+    pub verbose bool
+}
+
+struct RtmpSinkState {
+    target string
+    open bool
+    allow_retry bool
+    need_key bool
+    has_vseq bool
+    vseq live.LivePacket
+    has_aseq bool
+    aseq live.LivePacket
+    fails int
+    client rtmp.RtmpPushClient
+}
+
+fn open_rtmp_sink_state(url string, meta &live.LiveStreamMeta, timeout_ms int, allow_retry bool) RtmpSinkState {
+    $ok := true
+    $cli := rtmp.open_rtmp_push(url + "", meta, timeout_ms) >>> (err) {
+        if !allow_retry {
+            >> errors.new("relay: failed opening RTMP sink " + url + ": " + err.msg())
+        }
+        << RtmpSinkState{
+            target: url + "",
+            open: false,
+            allow_retry: allow_retry,
+            need_key: true,
+            has_vseq: false,
+            vseq: live.empty_packet(),
+            has_aseq: false,
+            aseq: live.empty_packet(),
+            fails: 1,
+            client: rtmp.closed_push_client()
+        }
+    }
+    << RtmpSinkState{
+        target: url + "",
+        open: ok,
+        allow_retry: allow_retry,
+        need_key: false,
+        has_vseq: false,
+        vseq: live.empty_packet(),
+        has_aseq: false,
+        aseq: live.empty_packet(),
+        fails: 0,
+        client: cli
+    }
+}
+
+fn dir_of_path(p &string) string {
+    $last_sep := -1
+    for i in 0:p.len {
+        if p[i] == 47 || p[i] == 92 { last_sep = i }
+    }
+    if last_sep <= 0 { << "." }
+    << p[0:last_sep] + ""
+}
+
+fn base_of_path(p &string) string {
+    $last_sep := -1
+    for i in 0:p.len {
+        if p[i] == 47 || p[i] == 92 { last_sep = i }
+    }
+    if last_sep < 0 || last_sep + 1 >= p.len { << p + "" }
+    << p[(last_sep + 1):p.len] + ""
+}
+
+fn push_packet_to_rtmp_sinks(rs $&[]RtmpSinkState, pkt &live.LivePacket, stats $&live.LiveStats,
+                               meta &live.LiveStreamMeta, timeout_ms int) int {
+    for i in 0:rs.len {
+        s := $&rs[i]
+        if pkt.kind == live.PKT_VIDEO && pkt.is_seq_header {
+            s.has_vseq = true
+            s.vseq = live.clone_packet(pkt)
+        } else if pkt.kind == live.PKT_AUDIO && pkt.is_seq_header {
+            s.has_aseq = true
+            s.aseq = live.clone_packet(pkt)
+        }
+
+        if !s.open {
+            if !pkt.is_key && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header {
+                stats.dropped_video += 1
+                ->
+            }
+            // Attempt reconnect on keyframe
+            c2 := rtmp.open_rtmp_push(s.target + "", meta, timeout_ms) >>> (err) {
+                _ := err.msg()
+                stats.dropped_video += 1
+                ->
+            }
+            s.client = c2
+            s.open = true
+            s.need_key = true
+            stats.reconnects += 1
+            cptr := $&s.client
+            if s.has_vseq {
+                _ := cptr.send_packet(&s.vseq) >>> (e) {
+                    _ := e.msg()
+                    s.open = false
+                    << 0
+                }
+            }
+            if s.open && s.has_aseq {
+                _ := cptr.send_packet(&s.aseq) >>> (e) {
+                    _ := e.msg()
+                    s.open = false
+                    << 0
+                }
+            }
+        }
+        if !s.open { -> }
+
+        if s.need_key && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header && !pkt.is_key {
+            stats.dropped_video += 1
+            ->
+        }
+        cptr := $&s.client
+        _ := cptr.send_packet(pkt) >>> (err) {
+            msg := err.msg()
+            cptr.close()
+            s.open = false
+            s.need_key = true
+            s.fails += 1
+            stats.dropped_video += 1
+            if !s.allow_retry {
+                >> errors.new("relay: RTMP sink disconnected: " + msg)
+            }
+            ->
+        }
+        if pkt.kind == live.PKT_VIDEO && pkt.is_key {
+            s.need_key = false
+        }
+    }
+    << 0
+}
+
+struct SrtSinkState {
+    target string
+    open bool
+    allow_retry bool
+    need_key bool
+    has_vseq bool
+    vseq live.LivePacket
+    has_aseq bool
+    aseq live.LivePacket
+    client srt.SrtPushClient
+}
+
+fn open_srt_sink_state(url string, allow_retry bool) SrtSinkState {
+    cli := srt.open_srt_push(url + "") >>> (err) {
+        >> errors.new("relay: failed opening SRT sink " + url + ": " + err.msg())
+    }
+    << SrtSinkState{
+        target: url + "",
+        open: true,
+        allow_retry: allow_retry,
+        need_key: false,
+        has_vseq: false,
+        vseq: live.empty_packet(),
+        has_aseq: false,
+        aseq: live.empty_packet(),
+        client: cli
+    }
+}
+
+fn push_packet_to_srt_sinks(ss $&[]SrtSinkState, pkt &live.LivePacket, stats $&live.LiveStats) int {
+    for i in 0:ss.len {
+        s := $&ss[i]
+        if pkt.kind == live.PKT_VIDEO && pkt.is_seq_header {
+            s.has_vseq = true
+            s.vseq = live.clone_packet(pkt)
+        } else if pkt.kind == live.PKT_AUDIO && pkt.is_seq_header {
+            s.has_aseq = true
+            s.aseq = live.clone_packet(pkt)
+        }
+        if !s.open {
+            if pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header { stats.dropped_video += 1 }
+            ->
+        }
+        if s.need_key && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header && !pkt.is_key {
+            stats.dropped_video += 1
+            ->
+        }
+        cptr := $&s.client
+        _ := cptr.send_packet(pkt) >>> (err) {
+            msg := err.msg()
+            cptr.close()
+            s.open = false
+            s.need_key = true
+            stats.dropped_video += 1
+            if !s.allow_retry {
+                >> errors.new("relay: SRT sink disconnected: " + msg)
+            }
+            ->
+        }
+        if pkt.kind == live.PKT_VIDEO && pkt.is_key {
+            s.need_key = false
+        }
+    }
+    << 0
+}
+
+struct RtspSinkState {
+    target string
+    open bool
+    allow_retry bool
+    need_key bool
+    client rtsp.RtspPushClient
+}
+
+fn open_rtsp_sink_state(url string, timeout_ms int, allow_retry bool) RtspSinkState {
+    cli := rtsp.open_rtsp_push(url + "", timeout_ms) >>> (err) {
+        if !allow_retry {
+            >> errors.new("relay: failed opening RTSP sink " + url + ": " + err.msg())
+        }
+        empty_cli := rtsp.open_rtsp_push("rtsp://127.0.0.1:554/empty", timeout_ms) >>> (e2) {
+            >> err
+        }
+        << RtspSinkState{
+            target: url + "", open: false, allow_retry: allow_retry, need_key: true, client: empty_cli
+        }
+    }
+    << RtspSinkState{
+        target: url + "", open: true, allow_retry: allow_retry, need_key: false, client: cli
+    }
+}
+
+fn push_packet_to_rtsp_sinks(ss $&[]RtspSinkState, pkt &live.LivePacket, stats $&live.LiveStats) int {
+    for i in 0:ss.len {
+        s := $&ss[i]
+        if !s.open {
+            if pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header { stats.dropped_video += 1 }
+            ->
+        }
+        if s.need_key && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header && !pkt.is_key {
+            stats.dropped_video += 1
+            ->
+        }
+        cptr := $&s.client
+        _ := cptr.send_packet(pkt) >>> (err) {
+            msg := err.msg()
+            cptr.close()
+            s.open = false
+            s.need_key = true
+            stats.dropped_video += 1
+            if !s.allow_retry {
+                >> errors.new("relay: RTSP sink disconnected: " + msg)
+            }
+            ->
+        }
+        if pkt.kind == live.PKT_VIDEO && pkt.is_key {
+            s.need_key = false
+        }
+    }
+    << 0
+}
+
+struct UdpSinkState {
+    target string
+    open bool
+    client udp.UdpTsPushClient
+}
+
+fn open_udp_sink_state(url string, allow_retry bool) UdpSinkState {
+    cli := udp.open_udp_ts_push(url + "") >>> (err) {
+        if !allow_retry {
+            >> errors.new("relay: failed opening UDP sink " + url + ": " + err.msg())
+        }
+        << UdpSinkState{target: url + "", open: false, client: udp.closed_udp_ts_push()}
+    }
+    << UdpSinkState{target: url + "", open: true, client: cli}
+}
+
+fn push_packet_to_udp_sinks(us $&[]UdpSinkState, pkt &live.LivePacket) int {
+    for i in 0:us.len {
+        s := $&us[i]
+        if !s.open { -> }
+        cptr := $&s.client
+        _ := cptr.send_packet(pkt) >>> (err) {
+            _ := err.msg()
+            cptr.close()
+            s.open = false
+            ->
+        }
+    }
+    << 0
+}
+
+struct RelaySinkBundle {
+    rtmp_sinks []RtmpSinkState
+    srt_sinks []SrtSinkState
+    rtsp_sinks []RtspSinkState
+    udp_sinks []UdpSinkState
+    fmp4_sinks []live.LiveFmp4Recorder
+    hls_sinks []live.LiveRollingHls
+}
+
+fn open_sink_bundle(sinks &[]LiveSinkSpec, meta &live.LiveStreamMeta, timeout_ms int, allow_retry bool) RelaySinkBundle {
+    $rtmp_sinks := []RtmpSinkState{}
+    $srt_sinks := []SrtSinkState{}
+    $rtsp_sinks := []RtspSinkState{}
+    $udp_sinks := []UdpSinkState{}
+    $fmp4_sinks := []live.LiveFmp4Recorder{}
+    $hls_sinks := []live.LiveRollingHls{}
+    $rtmp_targets := []string{}
+    $srt_targets := []string{}
+    $rtsp_targets := []string{}
+    $udp_targets := []string{}
+
+    for i in 0:sinks.len {
+        sk := &sinks[i]
+        if sk.kind == SINK_RTMP {
+            rtmp_targets.push(sk.target + "")
+        } else if sk.kind == SINK_SRT {
+            srt_targets.push(sk.target + "")
+        } else if sk.kind == SINK_RTSP {
+            rtsp_targets.push(sk.target + "")
+        } else if sk.kind == SINK_UDP {
+            udp_targets.push(sk.target + "")
+        } else if sk.kind == SINK_FMP4 {
+            fmp4_sinks.push(live.new_fmp4_recorder(sk.target + ""))
+        } else if sk.kind == SINK_HLS {
+            dir := dir_of_path(&sk.target)
+            pname := base_of_path(&sk.target)
+            $hw := live.new_rolling_hls(dir + "", sk.hls_window, sk.delete_segments, sk.omit_endlist)
+            if sk.llhls_enabled {
+                hw = live.new_rolling_llhls(dir + "", sk.hls_window, sk.delete_segments, sk.omit_endlist, sk.part_target_ms)
+            }
+            if strings.has_suffix(&pname, ".m3u8") { hw.playlist_name = pname + "" }
+            hls_sinks.push(hw)
+        }
+    }
+
+    for i in 0:rtmp_targets.len {
+        turl := rtmp_targets[i] + ""
+        st := open_rtmp_sink_state(turl + "", meta, timeout_ms, allow_retry) >>>
+        rtmp_sinks.push(st)
+    }
+    for i in 0:srt_targets.len {
+        turl := srt_targets[i] + ""
+        st := open_srt_sink_state(turl + "", allow_retry) >>>
+        srt_sinks.push(st)
+    }
+    for i in 0:rtsp_targets.len {
+        turl := rtsp_targets[i] + ""
+        st := open_rtsp_sink_state(turl + "", timeout_ms, allow_retry) >>>
+        rtsp_sinks.push(st)
+    }
+    for i in 0:udp_targets.len {
+        turl := udp_targets[i] + ""
+        st := open_udp_sink_state(turl + "", allow_retry) >>>
+        udp_sinks.push(st)
+    }
+    << RelaySinkBundle{
+        rtmp_sinks: rtmp_sinks,
+        srt_sinks: srt_sinks,
+        rtsp_sinks: rtsp_sinks,
+        udp_sinks: udp_sinks,
+        fmp4_sinks: fmp4_sinks,
+        hls_sinks: hls_sinks
+    }
+}
+
+fn push_packet_bundle(b $&RelaySinkBundle, pkt &live.LivePacket, stats $&live.LiveStats,
+                      meta &live.LiveStreamMeta, timeout_ms int) int {
+    _ := push_packet_to_rtmp_sinks($&b.rtmp_sinks, pkt, stats, meta, timeout_ms) >>>
+    _ := push_packet_to_srt_sinks($&b.srt_sinks, pkt, stats) >>>
+    _ := push_packet_to_rtsp_sinks($&b.rtsp_sinks, pkt, stats) >>>
+    _ := push_packet_to_udp_sinks($&b.udp_sinks, pkt) >>>
+    for fi in 0:b.fmp4_sinks.len {
+        fr := $&b.fmp4_sinks[fi]
+        if meta.width > 0 && !fr.init_written {
+            fr.width = meta.width
+            fr.height = meta.height
+        }
+        _ := fr.feed_packet(pkt)
+    }
+    for hi in 0:b.hls_sinks.len {
+        hw := $&b.hls_sinks[hi]
+        if meta.width > 0 && !hw.init_written {
+            hw.width = meta.width
+            hw.height = meta.height
+        }
+        _ := hw.feed_packet(pkt)
+    }
+    << 0
+}
+
+fn close_sink_bundle(b $&RelaySinkBundle) {
+    for i in 0:b.rtmp_sinks.len {
+        cs := $&b.rtmp_sinks[i].client
+        cs.close()
+    }
+    for i in 0:b.srt_sinks.len {
+        cs := $&b.srt_sinks[i].client
+        cs.close()
+    }
+    for i in 0:b.rtsp_sinks.len {
+        cs := $&b.rtsp_sinks[i].client
+        cs.close()
+    }
+    for i in 0:b.udp_sinks.len {
+        cs := $&b.udp_sinks[i].client
+        cs.close()
+    }
+    for fi in 0:b.fmp4_sinks.len {
+        fr := $&b.fmp4_sinks[fi]
+        _ := fr.finish()
+    }
+    for hi in 0:b.hls_sinks.len {
+        hw := $&b.hls_sinks[hi]
+        _ := hw.finish()
+    }
+}
+
+fn relay_track_packet(pkt &live.LivePacket, stats $&live.LiveStats, first_dts $&int) {
+    if pkt.kind == live.PKT_VIDEO {
+        if !pkt.is_seq_header {
+            stats.video_pkts += 1
+            stats.video_bytes += pkt.data.len
+            stats.last_dts_ms = pkt.dts_ms
+            if pkt.is_key { stats.gop_count += 1 }
+            if *first_dts < 0 { *first_dts = pkt.dts_ms }
+        }
+    } else if pkt.kind == live.PKT_AUDIO {
+        if !pkt.is_seq_header {
+            stats.audio_pkts += 1
+            stats.audio_bytes += pkt.data.len
+        }
+    }
+}
+
+pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
+    live.ignore_sigpipe()
+    $stats := live.empty_stats()
+    meta := live.empty_meta()
+    $tout := cfg.timeout_ms
+    if tout <= 0 { tout = 10000 }
+
+    low_src := strings.to_lower(&cfg.source_url)
+    src_is_rtmp := strings.has_prefix(&low_src, "rtmp://") || strings.has_prefix(&low_src, "rtmps://")
+    src_is_http := strings.has_prefix(&low_src, "http://") || strings.has_prefix(&low_src, "https://")
+    src_is_srt := strings.has_prefix(&low_src, "srt://")
+    src_is_rtsp := strings.has_prefix(&low_src, "rtsp://")
+    if !src_is_rtmp && !src_is_http && !src_is_srt && !src_is_rtsp {
+        >> errors.new("relay: unsupported live source URL '" + cfg.source_url + "'")
+    }
+
+    $bundle := open_sink_bundle(&cfg.sinks, &meta, tout, cfg.retry.enabled) >>>
+
+    $first_dts := -1
+    $attempt := 0
+    $done := false
+    $next_stat_ms := live.now_ms() + cfg.stats_interval_ms
+
+    while !done {
+        if src_is_rtmp {
+            $rcli := rtmp.open_rtmp_pull(cfg.source_url + "", tout) >>> (err) {
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                dms := live.retry_delay_ms(&cfg.retry, attempt)
+                attempt += 1
+                stats.reconnects += 1
+                time.sleep(dms * 1000000)
+                ->
+            }
+            attempt = 0
+            while true {
+                pkt := rcli.read_packet()
+                if pkt.kind == live.PKT_EOF {
+                    done = true
+                    <-
+                }
+                relay_track_packet(&pkt, $&stats, $&first_dts)
+                _ := push_packet_bundle($&bundle, &pkt, $&stats, &meta, tout) >>> (e) {
+                    _ := e.msg()
+                    done = true
+                    <-
+                }
+                if cfg.stats_interval_ms > 0 {
+                    nowm := live.now_ms()
+                    if nowm >= next_stat_ms {
+                        if cfg.verbose { println("xum live [relay]: " + live.stats_summary(&stats, nowm)) }
+                        next_stat_ms = nowm + cfg.stats_interval_ms
+                    }
+                }
+                if cfg.max_dur_sec > 0.0 && first_dts >= 0 && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header {
+                    if (f64(pkt.dts_ms - first_dts) / 1000.0) >= cfg.max_dur_sec {
+                        done = true
+                        <-
+                    }
+                }
+            }
+            rcli.close()
+        } else if src_is_srt {
+            $scli := srt.open_srt_pull(cfg.source_url + "", tout) >>> (err) {
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                dms := live.retry_delay_ms(&cfg.retry, attempt)
+                attempt += 1
+                stats.reconnects += 1
+                time.sleep(dms * 1000000)
+                ->
+            }
+            attempt = 0
+            while true {
+                pkt := scli.read_packet()
+                if pkt.kind == live.PKT_EOF {
+                    done = true
+                    <-
+                }
+                relay_track_packet(&pkt, $&stats, $&first_dts)
+                _ := push_packet_bundle($&bundle, &pkt, $&stats, &meta, tout) >>> (e) {
+                    _ := e.msg()
+                    done = true
+                    <-
+                }
+                if cfg.stats_interval_ms > 0 {
+                    nowm := live.now_ms()
+                    if nowm >= next_stat_ms {
+                        if cfg.verbose { println("xum live [relay]: " + live.stats_summary(&stats, nowm)) }
+                        next_stat_ms = nowm + cfg.stats_interval_ms
+                    }
+                }
+                if cfg.max_dur_sec > 0.0 && first_dts >= 0 && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header {
+                    if (f64(pkt.dts_ms - first_dts) / 1000.0) >= cfg.max_dur_sec {
+                        done = true
+                        <-
+                    }
+                }
+            }
+            scli.close()
+        } else if src_is_rtsp {
+            $r2cli := rtsp.open_rtsp_pull(cfg.source_url + "", tout) >>> (err) {
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                dms := live.retry_delay_ms(&cfg.retry, attempt)
+                attempt += 1
+                stats.reconnects += 1
+                time.sleep(dms * 1000000)
+                ->
+            }
+            attempt = 0
+            while true {
+                pkt := r2cli.read_packet()
+                if pkt.kind == live.PKT_EOF {
+                    done = true
+                    <-
+                }
+                relay_track_packet(&pkt, $&stats, $&first_dts)
+                _ := push_packet_bundle($&bundle, &pkt, $&stats, &meta, tout) >>> (e) {
+                    _ := e.msg()
+                    done = true
+                    <-
+                }
+                if cfg.stats_interval_ms > 0 {
+                    nowm := live.now_ms()
+                    if nowm >= next_stat_ms {
+                        if cfg.verbose { println("xum live [relay]: " + live.stats_summary(&stats, nowm)) }
+                        next_stat_ms = nowm + cfg.stats_interval_ms
+                    }
+                }
+                if cfg.max_dur_sec > 0.0 && first_dts >= 0 && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header {
+                    if (f64(pkt.dts_ms - first_dts) / 1000.0) >= cfg.max_dur_sec {
+                        done = true
+                        <-
+                    }
+                }
+            }
+            r2cli.close()
+        } else {
+            $hcli := httpflv.open_httpflv_pull(cfg.source_url + "", tout) >>> (err) {
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                dms := live.retry_delay_ms(&cfg.retry, attempt)
+                attempt += 1
+                stats.reconnects += 1
+                time.sleep(dms * 1000000)
+                ->
+            }
+            attempt = 0
+            while true {
+                pkt := hcli.read_packet()
+                if pkt.kind == live.PKT_EOF {
+                    done = true
+                    <-
+                }
+                relay_track_packet(&pkt, $&stats, $&first_dts)
+                _ := push_packet_bundle($&bundle, &pkt, $&stats, &meta, tout) >>> (e) {
+                    _ := e.msg()
+                    done = true
+                    <-
+                }
+                if cfg.stats_interval_ms > 0 {
+                    nowm := live.now_ms()
+                    if nowm >= next_stat_ms {
+                        if cfg.verbose { println("xum live [relay]: " + live.stats_summary(&stats, nowm)) }
+                        next_stat_ms = nowm + cfg.stats_interval_ms
+                    }
+                }
+                if cfg.max_dur_sec > 0.0 && first_dts >= 0 && pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header {
+                    if (f64(pkt.dts_ms - first_dts) / 1000.0) >= cfg.max_dur_sec {
+                        done = true
+                        <-
+                    }
+                }
+            }
+            hcli.close()
+        }
+        if !done && (!cfg.retry.enabled || attempt >= cfg.retry.max_retries) { done = true }
+        else if !done {
+            dms := live.retry_delay_ms(&cfg.retry, attempt)
+            attempt += 1
+            stats.reconnects += 1
+            time.sleep(dms * 1000000)
+        }
+    }
+
+    close_sink_bundle($&bundle)
+    << stats
+}
+
+fn httpflv_server_worker(addr string, hub live.LiveHub, hls_root string, auth_token string, verbose bool) {
+    _ := httpflv.serve_live_http(addr + "", hub, hls_root + "", auth_token + "", 0, verbose) >>> (e) {
+        eprintln("xum serve --http-flv: " + e.msg())
+        <<
+    }
+}
+
+fn https_flv_server_worker(addr string, cert_p string, key_p string, hub live.LiveHub, hls_root string, auth_token string, verbose bool) {
+    _ := httpflv.serve_live_https(addr + "", cert_p + "", key_p + "", hub, hls_root + "", auth_token + "", 0, verbose) >>> (e) {
+        eprintln("xum serve --https-flv: " + e.msg())
+        <<
+    }
+}
+
+fn rtmps_server_worker(ropts rtmp.RtmpServerOptions) {
+    _ := rtmp.serve_rtmps(&ropts) >>> (e) {
+        eprintln("xum serve --rtmps: " + e.msg())
+        <<
+    }
+}
+
+fn clone_rtmp_opts_relay(o &rtmp.RtmpServerOptions) rtmp.RtmpServerOptions {
+    $c := rtmp.default_server_options(o.listen_addr + "", o.out_dir + "")
+    c.record_path = o.record_path + ""
+    c.record_segment_sec = o.record_segment_sec
+    c.write_hls = o.write_hls
+    c.llhls_enabled = o.llhls_enabled
+    c.part_target_ms = o.part_target_ms
+    c.dvr_mode = o.dvr_mode
+    c.dash_enabled = o.dash_enabled
+    c.hls_encrypt = o.hls_encrypt
+    c.hls_key_hex = o.hls_key_hex + ""
+    c.auth_token = o.auth_token + ""
+    c.webhook_publish = o.webhook_publish + ""
+    c.webhook_unpublish = o.webhook_unpublish + ""
+    c.max_sessions = o.max_sessions
+    c.hls_window = o.hls_window
+    c.delete_segments = o.delete_segments
+    c.omit_endlist = o.omit_endlist
+    c.has_hub = o.has_hub
+    c.hub = o.hub
+    c.tls_cert_path = o.tls_cert_path + ""
+    c.tls_key_path = o.tls_key_path + ""
+    c.verbose = o.verbose
+    << c
+}
+
+fn udp_server_worker(uopts udp.UdpServerOptions) {
+    _ := udp.serve_udp_ts(&uopts) >>> (e) {
+        eprintln("xum serve --udp: " + e.msg())
+        <<
+    }
+}
+
+fn srt_server_worker(sopts srt.SrtServerOptions) {
+    _ := srt.serve_srt(&sopts) >>> (e) {
+        eprintln("xum serve --srt: " + e.msg())
+        <<
+    }
+}
+
+fn rtsp_server_worker(ropts rtsp.RtspServerOptions) {
+    _ := rtsp.serve_rtsp(&ropts) >>> (e) {
+        eprintln("xum serve --rtsp: " + e.msg())
+        <<
+    }
+}
+
+fn expand_forward_target(tmpl &string, key &string) string {
+    $t := tmpl + ""
+    idx := strings.index_of(&t, "{stream}")
+    if idx >= 0 {
+        << (t[0:idx] + "") + *key + (t[(idx + 8):t.len] + "")
+    }
+    low := strings.to_lower(&t)
+    if strings.has_prefix(&low, "srt://") {
+        if strings.contains(&t, "streamid=") { << t }
+        if strings.contains(&t, "?") { << t + "&streamid=" + *key }
+        << t + "?streamid=" + *key
+    }
+    if strings.has_prefix(&low, "udp://") {
+        << t
+    }
+    if strings.has_prefix(&low, "rtmp://") || strings.has_prefix(&low, "rtmps://") || strings.has_prefix(&low, "rtsp://") {
+        if strings.has_suffix(&t, "/") { << t + *key }
+        sep := strings.index_of(&t, "://")
+        rest := t[(sep + 3):t.len] + ""
+        parts := strings.split(&rest, "/")
+        if parts.len >= 3 && parts[2].len > 0 {
+            << t
+        }
+        << t + "/" + *key
+    }
+    if strings.has_suffix(&low, ".mp4") || strings.has_suffix(&low, ".m3u8") ||
+       strings.has_suffix(&low, ".flv") || strings.has_suffix(&low, ".ts") {
+        << t
+    }
+    if strings.has_suffix(&t, "/") { << t + *key }
+    << t + "/" + *key
+}
+
+fn build_forward_sink_specs(targets &[]string, key &string) []LiveSinkSpec {
+    $out := []LiveSinkSpec{}
+    for i in 0:targets.len {
+        url := expand_forward_target(&targets[i], key)
+        low := strings.to_lower(&url)
+        $kind := SINK_FMP4
+        if strings.has_prefix(&low, "rtmp://") || strings.has_prefix(&low, "rtmps://") { kind = SINK_RTMP }
+        else if strings.has_prefix(&low, "srt://") { kind = SINK_SRT }
+        else if strings.has_prefix(&low, "rtsp://") { kind = SINK_RTSP }
+        else if strings.has_prefix(&low, "udp://") { kind = SINK_UDP }
+        else if strings.has_suffix(&low, ".m3u8") { kind = SINK_HLS }
+        out.push(LiveSinkSpec{
+            kind: kind, target: url,
+            hls_window: 5, delete_segments: true, omit_endlist: false,
+            llhls_enabled: false, part_target_ms: 300
+        })
+    }
+    << out
+}
+
+fn gateway_stream_forwarder(hub live.LiveHub, key string, targets []string, verbose bool) {
+    specs := build_forward_sink_specs(&targets, &key)
+    if specs.len == 0 { << }
+    meta := live.empty_meta()
+    $stats := live.empty_stats()
+    sub := hub.subscribe(key + "", 128)
+    $bundle := open_sink_bundle(&specs, &meta, 8000, true) >>> (e) {
+        if verbose { eprintln("xum serve --forward [" + key + "]: " + e.msg()) }
+        hub.unsubscribe(key + "", sub.id)
+        <<
+    }
+    if verbose { println("xum serve --forward: restreaming '" + key + "' to " + strconv.itoa(specs.len) + " target(s)") }
+    while true {
+        if hub.is_forward_stopped(key + "") { <- }
+        pkt := sub.recv()
+        if pkt.kind == live.PKT_EOF { <- }
+        if hub.is_forward_stopped(key + "") { <- }
+        _ := push_packet_bundle($&bundle, &pkt, $&stats, &meta, 8000) >>> (e) {
+            _ := e.msg()
+            <-
+        }
+    }
+    close_sink_bundle($&bundle)
+    hub.unsubscribe(key + "", sub.id)
+}
+
+fn gateway_forward_monitor(hub live.LiveHub, targets []string, verbose bool) {
+    $seen := []string{}
+    while true {
+        if hub.is_forward_stopped("__shutdown_forwarder__") { <- }
+        if targets.len > 0 {
+            act := hub.list_active_streams()
+            for i in 0:act.len {
+                k := act[i] + ""
+                if hub.is_forward_stopped(k + "") { -> }
+                $found := false
+                for j in 0:seen.len {
+                    if seen[j] == k {
+                        found = true
+                        <-
+                    }
+                }
+                if !found {
+                    seen.push(k + "")
+                    $tcopy := []string{}
+                    for ti in 0:targets.len { tcopy.push(targets[ti] + "") }
+                    xu gateway_stream_forwarder(hub, k + "", tcopy, verbose)
+                }
+            }
+            $still := []string{}
+            for j in 0:seen.len {
+                if hub.has_active_stream(seen[j] + "") {
+                    still.push(seen[j] + "")
+                }
+            }
+            seen = still
+        }
+        reqs := hub.pop_dynamic_forwards()
+        for ri in 0:reqs.len {
+            rq := &reqs[ri]
+            if hub.has_active_stream(rq.key + "") && rq.target.len > 0 {
+                dyn_t := [rq.target + ""]
+                xu gateway_stream_forwarder(hub, rq.key + "", dyn_t, verbose)
+            }
+        }
+        time.sleep(200 * 1000000)
+    }
+}
+
+fn pull_mkdir_quiet(p string) {
+    os.mkdir_all(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn pull_make_hls_writer(hls_dir string, hls_win int, llhls bool, part_ms int, dvr bool, dash bool, hls_enc bool, hls_key string) live.LiveRollingHls {
+    $w := hls_win
+    if dvr { w = 0 }
+    $hw := live.new_rolling_hls(hls_dir + "", w, !dvr, false)
+    if llhls {
+        hw = live.new_rolling_llhls(hls_dir + "", w, !dvr, false, part_ms)
+    }
+    if dvr { hw.set_dvr_mode(true) }
+    if dash { hw.set_dash_enabled(true) }
+    if hls_enc || hls_key.len > 0 {
+        k16 := live.parse_hex_key16(&hls_key)
+        hw.set_hls_encrypt(&k16, "key.bin")
+    }
+    << hw
+}
+
+fn pull_emit_packet(hub &live.LiveHub, key &string, pkt &live.LivePacket,
+                    hls_w $&live.LiveRollingHls, fmp4_rec $&live.LiveFmp4Recorder,
+                    write_hls bool, do_rec bool) {
+    hub.publish_packet(key + "", pkt)
+    if write_hls {
+        if pkt.kind == live.PKT_VIDEO && pkt.is_key {
+            hls_w.set_daterange_tags(&hub.get_daterange_tags(key + ""))
+        }
+        hr := hls_w.feed_packet(pkt)
+        if hr > 0 {
+            hub.notify_llhls(key + "", hls_w.current_msn(), hls_w.current_part_idx())
+        }
+    }
+    if do_rec {
+        _ := fmp4_rec.feed_packet(pkt)
+    }
+}
+
+fn relay_fire_alert_webhook(url string, event string, key string) {
+    live.post_live_webhook(url + "", event + "", key + "")
+}
+
+fn gateway_pull_stream_worker(hub live.LiveHub, key string, source_url string,
+                               out_dir string, record_path string, record_seg_sec int, write_hls bool,
+                               llhls bool, part_ms int, dvr bool, dash bool,
+                               hls_enc bool, hls_key string, hls_win int, verbose bool) {
+    low := strings.to_lower(&source_url)
+    is_rtmp := strings.has_prefix(&low, "rtmp://") || strings.has_prefix(&low, "rtmps://")
+    is_http := strings.has_prefix(&low, "http://") || strings.has_prefix(&low, "https://")
+    is_srt := strings.has_prefix(&low, "srt://")
+    is_rtsp := strings.has_prefix(&low, "rtsp://")
+    if !is_rtmp && !is_http && !is_srt && !is_rtsp {
+        if verbose { eprintln("xum serve --pull [" + key + "]: unsupported URL " + source_url) }
+        <<
+    }
+
+    $eff_out := out_dir + ""
+    if eff_out.len == 0 { eff_out = "." }
+    pull_mkdir_quiet(eff_out + "")
+    do_rec := record_path.len > 0 || !write_hls
+    $rp := eff_out + "/" + key + ".mp4"
+    if record_path.len > 0 && record_path != "auto" { rp = record_path + "" }
+    $fmp4_rec := live.new_fmp4_recorder(rp + "")
+    if record_seg_sec > 0 { fmp4_rec.set_segment_sec(record_seg_sec) }
+    $hls_w := live.new_rolling_hls(eff_out + "/" + key + "_hls", hls_win, !dvr, false)
+    if write_hls {
+        hls_dir := eff_out + "/" + key + "_hls"
+        pull_mkdir_quiet(hls_dir + "")
+        hls_w = pull_make_hls_writer(hls_dir + "", hls_win, llhls, part_ms, dvr, dash, hls_enc, hls_key + "")
+    }
+
+    sess_id := hub.publish_start_session(key + "")
+    if verbose { println("xum serve --pull: pulling '" + key + "' <- " + source_url) }
+
+    for att in 0:5 {
+        if hub.is_pull_stopped(key + "") || hub.is_kicked(key + "", sess_id) { <- }
+        $got_eof := false
+        $dial_err := false
+        if is_http {
+            $cli := httpflv.open_httpflv_pull(source_url + "", 8000) >>> (e) {
+                if verbose { eprintln("xum serve --pull [" + key + "] retry " + strconv.itoa(att) + ": " + e.msg()) }
+                dial_err = true
+                time.sleep(300 * 1000000)
+                ->
+            }
+            if !dial_err {
+                while true {
+                    if hub.is_pull_stopped(key + "") || hub.is_kicked(key + "", sess_id) {
+                        got_eof = true
+                        <-
+                    }
+                    pkt := cli.read_packet() >>> (e) {
+                        _ := e.msg()
+                        got_eof = true
+                        <-
+                    }
+                    if pkt.kind == live.PKT_EOF {
+                        got_eof = true
+                        <-
+                    }
+                    pull_emit_packet(&hub, &key, &pkt, $&hls_w, $&fmp4_rec, write_hls, do_rec)
+                }
+                cli.close()
+            }
+        } else if is_rtmp {
+            $cli := rtmp.open_rtmp_pull(source_url + "", 8000) >>> (e) {
+                if verbose { eprintln("xum serve --pull [" + key + "] retry " + strconv.itoa(att) + ": " + e.msg()) }
+                dial_err = true
+                time.sleep(300 * 1000000)
+                ->
+            }
+            if !dial_err {
+                while true {
+                    if hub.is_pull_stopped(key + "") || hub.is_kicked(key + "", sess_id) {
+                        got_eof = true
+                        <-
+                    }
+                    pkt := cli.read_packet() >>> (e) {
+                        _ := e.msg()
+                        got_eof = true
+                        <-
+                    }
+                    if pkt.kind == live.PKT_EOF {
+                        got_eof = true
+                        <-
+                    }
+                    pull_emit_packet(&hub, &key, &pkt, $&hls_w, $&fmp4_rec, write_hls, do_rec)
+                }
+                cli.close()
+            }
+        } else if is_srt {
+            $cli := srt.open_srt_pull(source_url + "", 8000) >>> (e) {
+                if verbose { eprintln("xum serve --pull [" + key + "] retry " + strconv.itoa(att) + ": " + e.msg()) }
+                dial_err = true
+                time.sleep(300 * 1000000)
+                ->
+            }
+            if !dial_err {
+                while true {
+                    if hub.is_pull_stopped(key + "") || hub.is_kicked(key + "", sess_id) {
+                        got_eof = true
+                        <-
+                    }
+                    pkt := cli.read_packet() >>> (e) {
+                        _ := e.msg()
+                        got_eof = true
+                        <-
+                    }
+                    if pkt.kind == live.PKT_EOF {
+                        got_eof = true
+                        <-
+                    }
+                    pull_emit_packet(&hub, &key, &pkt, $&hls_w, $&fmp4_rec, write_hls, do_rec)
+                }
+                cli.close()
+            }
+        } else {
+            $cli := rtsp.open_rtsp_pull(source_url + "", 8000) >>> (e) {
+                if verbose { eprintln("xum serve --pull [" + key + "] retry " + strconv.itoa(att) + ": " + e.msg()) }
+                dial_err = true
+                time.sleep(300 * 1000000)
+                ->
+            }
+            if !dial_err {
+                while true {
+                    if hub.is_pull_stopped(key + "") || hub.is_kicked(key + "", sess_id) {
+                        got_eof = true
+                        <-
+                    }
+                    pkt := cli.read_packet() >>> (e) {
+                        _ := e.msg()
+                        got_eof = true
+                        <-
+                    }
+                    if pkt.kind == live.PKT_EOF {
+                        got_eof = true
+                        <-
+                    }
+                    pull_emit_packet(&hub, &key, &pkt, $&hls_w, $&fmp4_rec, write_hls, do_rec)
+                }
+                cli.close()
+            }
+        }
+        if got_eof { <- }
+    }
+
+    if write_hls {
+        hls_w.set_daterange_tags(&hub.get_daterange_tags(key + ""))
+        _ := hls_w.finish()
+    }
+    if do_rec {
+        _ := fmp4_rec.finish()
+    }
+    hub.publish_stop(key + "")
+}
+
+fn monitor_has_str(arr &[]string, s &string) bool {
+    for i in 0:arr.len {
+        if arr[i] == *s { << true }
+    }
+    << false
+}
+
+struct GatewayPullEnv {
+    out_dir string
+    record_path string
+    record_seg_sec int
+    write_hls bool
+    llhls bool
+    part_ms int
+    dvr bool
+    dash bool
+    hls_enc bool
+    hls_key string
+    hls_win int
+    initial_slates []string
+    initial_playouts []string
+    verbose bool
+}
+
+fn add_playout_spec_helper(hub &live.LiveHub, spec &string) {
+    eq := strings.index_of(spec, "=")
+    if eq <= 0 || eq + 1 >= spec.len { << }
+    pk := (*spec)[0:eq] + ""
+    flist := (*spec)[(eq + 1):spec.len] + ""
+    parts := strings.split(&flist, ",")
+    $files := []string{}
+    for fj in 0:parts.len {
+        fp := strings.trim_space(&parts[fj])
+        if fp.len > 0 { files.push(fp + "") }
+    }
+    if files.len == 0 { << }
+    _ := hub.add_playout(pk + "", files, true)
+}
+
+fn clone_gw_pull_env(o &GatewayPullEnv) GatewayPullEnv {
+    $slcopy := []string{}
+    for si in 0:o.initial_slates.len { slcopy.push(o.initial_slates[si] + "") }
+    $plcopy := []string{}
+    for pi in 0:o.initial_playouts.len { plcopy.push(o.initial_playouts[pi] + "") }
+    << GatewayPullEnv{
+        out_dir: o.out_dir + "",
+        record_path: o.record_path + "",
+        record_seg_sec: o.record_seg_sec,
+        write_hls: o.write_hls,
+        llhls: o.llhls,
+        part_ms: o.part_ms,
+        dvr: o.dvr,
+        dash: o.dash,
+        hls_enc: o.hls_enc,
+        hls_key: o.hls_key + "",
+        hls_win: o.hls_win,
+        initial_slates: slcopy,
+        initial_playouts: plcopy,
+        verbose: o.verbose
+    }
+}
+
+fn gateway_pull_and_health_monitor(hub live.LiveHub, initial_pulls []string, alert_url string,
+                                   default_tc_specs string, env GatewayPullEnv) {
+    out_dir := env.out_dir + ""
+    record_path := env.record_path + ""
+    record_seg_sec := env.record_seg_sec
+    write_hls := env.write_hls
+    llhls := env.llhls
+    part_ms := env.part_ms
+    dvr := env.dvr
+    dash := env.dash
+    hls_enc := env.hls_enc
+    hls_key := env.hls_key + ""
+    hls_win := env.hls_win
+    verbose := env.verbose
+    for pi in 0:initial_pulls.len {
+        spec := initial_pulls[pi] + ""
+        eq := strings.index_of(&spec, "=")
+        if eq > 0 && eq + 1 < spec.len {
+            pk := spec[0:eq] + ""
+            pu := spec[(eq + 1):spec.len] + ""
+            _ := hub.add_pull_stream(pk + "", pu + "")
+        } else if spec.len > 0 {
+            _ := hub.add_pull_stream("pull_" + strconv.itoa(pi + 1), spec + "")
+        }
+    }
+    for si in 0:env.initial_slates.len {
+        spec := env.initial_slates[si] + ""
+        eq := strings.index_of(&spec, "=")
+        if eq > 0 && eq + 1 < spec.len {
+            sk := spec[0:eq] + ""
+            stxt := spec[(eq + 1):spec.len] + ""
+            _ := hub.add_slate(sk + "", stxt + "", 320, 180, 15, 350)
+        } else if spec.len > 0 {
+            _ := hub.add_slate(spec + "", "STAND BY", 320, 180, 15, 350)
+        }
+    }
+    for pi in 0:env.initial_playouts.len {
+        spec := env.initial_playouts[pi] + ""
+        add_playout_spec_helper(&hub, &spec)
+    }
+    $seen_tc := []string{}
+    def_specs := parse_transcode_specs(&default_tc_specs)
+    while true {
+        if hub.is_forward_stopped("__shutdown_pull__") { <- }
+        reqs := hub.pop_pull_streams()
+        for ri in 0:reqs.len {
+            rq := &reqs[ri]
+            if rq.key.len > 0 && rq.source.len > 0 {
+                xu gateway_pull_stream_worker(hub, rq.key + "", rq.source + "",
+                                              out_dir + "", record_path + "", record_seg_sec, write_hls,
+                                              llhls, part_ms, dvr, dash, hls_enc, hls_key + "", hls_win, verbose)
+            }
+        }
+        tcs := hub.pop_transcodes()
+        for ti in 0:tcs.len {
+            trq := &tcs[ti]
+            if trq.key.len > 0 && trq.specs.len > 0 {
+                sp_list := parse_transcode_specs(&trq.specs)
+                if !monitor_has_str(&seen_tc, &trq.key) { seen_tc.push(trq.key + "") }
+                for si in 0:sp_list.len {
+                    dkey := trq.key + "_" + sp_list[si].name
+                    if !monitor_has_str(&seen_tc, &dkey) { seen_tc.push(dkey + "") }
+                }
+                xu gateway_transcode_worker(hub, trq.key + "", trq.specs + "", clone_gw_pull_env(&env))
+            }
+        }
+        if def_specs.len > 0 {
+            akeys := hub.active_stream_keys()
+            for ai in 0:akeys.len {
+                ak := akeys[ai] + ""
+                if ak.len > 0 && !monitor_has_str(&seen_tc, &ak) {
+                    seen_tc.push(ak + "")
+                    for si in 0:def_specs.len {
+                        dkey := ak + "_" + def_specs[si].name
+                        if !monitor_has_str(&seen_tc, &dkey) { seen_tc.push(dkey + "") }
+                    }
+                    xu gateway_transcode_worker(hub, ak + "", default_tc_specs + "", clone_gw_pull_env(&env))
+                }
+            }
+        }
+        dreqs := hub.pop_delay_channels()
+        for di in 0:dreqs.len {
+            drq := &dreqs[di]
+            if drq.channel.len > 0 && drq.source.len > 0 {
+                xu gateway_delay_worker(hub, drq.channel + "", drq.source + "", drq.delay_ms, verbose)
+            }
+        }
+        creqs := hub.pop_composes()
+        for ci in 0:creqs.len {
+            crq := &creqs[ci]
+            if crq.output.len > 0 && crq.main_src.len > 0 {
+                rq_c := live.DynamicComposeReq{
+                    id: crq.id, output: crq.output + "", main_src: crq.main_src + "",
+                    sub_src: crq.sub_src + "", layout: crq.layout + "",
+                    width: crq.width, height: crq.height, kbps: crq.kbps
+                }
+                xu gateway_compose_worker(hub, rq_c, clone_gw_pull_env(&env))
+            }
+        }
+        sreqs := hub.pop_slates()
+        for si in 0:sreqs.len {
+            srq := &sreqs[si]
+            if srq.key.len > 0 {
+                rq_s := live.DynamicSlateReq{
+                    id: srq.id, key: srq.key + "", text: srq.text + "",
+                    width: srq.width, height: srq.height, fps: srq.fps, kbps: srq.kbps
+                }
+                xu gateway_slate_worker(hub, rq_s, clone_gw_pull_env(&env))
+            }
+        }
+        preqs := hub.pop_playouts()
+        for pi in 0:preqs.len {
+            prq := &preqs[pi]
+            if prq.key.len > 0 && prq.files.len > 0 {
+                $pf := []string{}
+                for fj in 0:prq.files.len { pf.push(prq.files[fj] + "") }
+                rq_p := live.DynamicPlayoutReq{
+                    id: prq.id, key: prq.key + "", files: pf, loop: prq.loop
+                }
+                xu gateway_playout_worker(hub, rq_p, clone_gw_pull_env(&env))
+            }
+        }
+        oreqs := hub.pop_overlays()
+        for oi in 0:oreqs.len {
+            orq := &oreqs[oi]
+            if orq.output.len > 0 && orq.source.len > 0 {
+                rq_o := live.DynamicOverlayReq{
+                    id: orq.id, output: orq.output + "", source: orq.source + "",
+                    text: orq.text + "", ticker: orq.ticker + "",
+                    logo_path: orq.logo_path + "", logo_pos: orq.logo_pos + "",
+                    show_tc: orq.show_tc, visible: orq.visible,
+                    width: orq.width, height: orq.height, kbps: orq.kbps
+                }
+                xu gateway_overlay_worker(hub, rq_o, clone_gw_pull_env(&env))
+            }
+        }
+        areqs := hub.pop_audio_fxs()
+        for ai in 0:areqs.len {
+            arq := &areqs[ai]
+            if arq.output.len > 0 && arq.source.len > 0 {
+                rq_a := live.DynamicAudioFxReq{
+                    id: arq.id, output: arq.output + "", source: arq.source + "",
+                    gain_db: arq.gain_db, mute: arq.mute, bgm_path: arq.bgm_path + "",
+                    bgm_gain_pct: arq.bgm_gain_pct, bitrate_kbps: arq.bitrate_kbps
+                }
+                xu gateway_audio_fx_worker(hub, rq_a, clone_gw_pull_env(&env))
+            }
+        }
+        rreqs := hub.pop_records()
+        for ri in 0:rreqs.len {
+            rrq := &rreqs[ri]
+            if rrq.key.len > 0 {
+                rq_r := live.DynamicRecordReq{
+                    id: rrq.id, key: rrq.key + "", path: rrq.path + "", segment_sec: rrq.segment_sec
+                }
+                xu gateway_record_worker(hub, rq_r, clone_gw_pull_env(&env))
+            }
+        }
+        adreqs := hub.pop_ad_breaks()
+        for ai in 0:adreqs.len {
+            adrq := &adreqs[ai]
+            if adrq.channel.len > 0 && adrq.ad_file.len > 0 {
+                rq_ad := live.DynamicAdBreakReq{
+                    id: adrq.id, channel: adrq.channel + "", ad_file: adrq.ad_file + "",
+                    return_source: adrq.return_source + "", duration_sec: adrq.duration_sec
+                }
+                xu gateway_ad_break_worker(hub, rq_ad, clone_gw_pull_env(&env))
+            }
+        }
+        dbreqs := hub.pop_dubs()
+        for di in 0:dbreqs.len {
+            dbrq := &dbreqs[di]
+            if dbrq.output.len > 0 && dbrq.video_src.len > 0 {
+                rq_d := live.DynamicDubReq{
+                    id: dbrq.id, output: dbrq.output + "", video_src: dbrq.video_src + "",
+                    audio_a: dbrq.audio_a + "", audio_b: dbrq.audio_b + "",
+                    active_track: dbrq.active_track + ""
+                }
+                xu gateway_dub_worker(hub, rq_d, clone_gw_pull_env(&env))
+            }
+        }
+        vreqs := hub.pop_vfxs()
+        for vi in 0:vreqs.len {
+            vrq := &vreqs[vi]
+            if vrq.output.len > 0 && vrq.source.len > 0 {
+                rq_v := live.DynamicVfxReq{
+                    id: vrq.id, output: vrq.output + "", source: vrq.source + "",
+                    effect: vrq.effect + "", brightness: vrq.brightness,
+                    contrast: vrq.contrast, mosaic_blk: vrq.mosaic_blk,
+                    width: vrq.width, height: vrq.height, kbps: vrq.kbps
+                }
+                xu gateway_vfx_worker(hub, rq_v, clone_gw_pull_env(&env))
+            }
+        }
+        wreqs := hub.pop_watchdogs()
+        for wi in 0:wreqs.len {
+            wrq := &wreqs[wi]
+            if wrq.channel.len > 0 && wrq.primary.len > 0 && wrq.fallback.len > 0 {
+                rq_w := live.DynamicWatchdogReq{
+                    id: wrq.id, channel: wrq.channel + "", primary: wrq.primary + "",
+                    fallback: wrq.fallback + "", check_black: wrq.check_black,
+                    check_freeze: wrq.check_freeze, check_silence: wrq.check_silence,
+                    threshold: wrq.threshold, auto_recover: wrq.auto_recover
+                }
+                xu gateway_watchdog_worker(hub, rq_w, clone_gw_pull_env(&env))
+            }
+        }
+        due_s := hub.pop_due_schedules()
+        for si in 0:due_s.len {
+            sd := &due_s[si]
+            _ := hub.execute_live_action(&sd.action)
+            hub.emit_event("schedule_run", sd.name + "", sd.action + "")
+        }
+        if alert_url.len > 0 {
+            alerts := hub.poll_health_alerts(3000)
+            for ai in 0:alerts.len {
+                a := &alerts[ai]
+                xu relay_fire_alert_webhook(alert_url + "", a.event + "", a.key + "")
+            }
+        }
+        time.sleep(250 * 1000000)
+    }
+}
+
+pub struct LiveGatewayConfig {
+    pub rtmp_opts rtmp.RtmpServerOptions
+    pub rtmps_addr string
+    pub tls_cert_path string
+    pub tls_key_path string
+    pub srt_opts srt.SrtServerOptions
+    pub rtsp_opts rtsp.RtspServerOptions
+    pub udp_opts udp.UdpServerOptions
+    pub httpflv_addr string
+    pub https_flv_addr string
+    pub webhook_auth string
+    pub webhook_alert string
+    pub forward_targets []string
+    pub pull_sources []string
+    pub record_segment_sec int
+    pub default_transcode_specs string
+    pub initial_slates []string
+    pub initial_playouts []string
+    pub sign_secret string
+    pub max_viewers int
+    pub allow_referers []string
+    pub deny_ips []string
+}
+
+pub fn serve_live_gateway_cfg(cfg &LiveGatewayConfig) int {
+    hub := live.new_hub()
+    $eff_tok := cfg.rtmp_opts.auth_token + ""
+    if eff_tok.len == 0 { eff_tok = cfg.srt_opts.auth_token + "" }
+    if eff_tok.len == 0 { eff_tok = cfg.rtsp_opts.auth_token + "" }
+    if eff_tok.len > 0 {
+        hub.set_auth_token(eff_tok + "")
+    }
+    if cfg.webhook_auth.len > 0 {
+        hub.set_webhook_auth(cfg.webhook_auth + "")
+    }
+    if cfg.sign_secret.len > 0 {
+        hub.set_sign_secret(cfg.sign_secret + "")
+    }
+    if cfg.max_viewers > 0 {
+        hub.set_max_viewers(cfg.max_viewers)
+    }
+    for ri in 0:cfg.allow_referers.len {
+        hub.add_allowed_referer(cfg.allow_referers[ri] + "")
+    }
+    for di in 0:cfg.deny_ips.len {
+        hub.add_denied_ip(cfg.deny_ips[di] + "")
+    }
+
+    $eff_out := cfg.rtmp_opts.out_dir + ""
+    if eff_out.len == 0 { eff_out = cfg.srt_opts.out_dir + "" }
+    if eff_out.len == 0 { eff_out = cfg.rtsp_opts.out_dir + "" }
+    if eff_out.len == 0 { eff_out = cfg.udp_opts.out_dir + "" }
+
+    $eff_seg_sec := cfg.record_segment_sec
+    if eff_seg_sec <= 0 { eff_seg_sec = cfg.rtmp_opts.record_segment_sec }
+    $r_eff := rtmp.default_server_options(cfg.rtmp_opts.listen_addr + "", eff_out + "")
+    r_eff.record_path = cfg.rtmp_opts.record_path + ""
+    r_eff.record_segment_sec = eff_seg_sec
+    r_eff.write_hls = cfg.rtmp_opts.write_hls
+    r_eff.llhls_enabled = cfg.rtmp_opts.llhls_enabled
+    r_eff.part_target_ms = cfg.rtmp_opts.part_target_ms
+    r_eff.dvr_mode = cfg.rtmp_opts.dvr_mode
+    r_eff.dash_enabled = cfg.rtmp_opts.dash_enabled
+    r_eff.hls_encrypt = cfg.rtmp_opts.hls_encrypt
+    r_eff.hls_key_hex = cfg.rtmp_opts.hls_key_hex + ""
+    r_eff.auth_token = eff_tok + ""
+    r_eff.webhook_publish = cfg.rtmp_opts.webhook_publish + ""
+    r_eff.webhook_unpublish = cfg.rtmp_opts.webhook_unpublish + ""
+    r_eff.max_sessions = cfg.rtmp_opts.max_sessions
+    r_eff.hls_window = cfg.rtmp_opts.hls_window
+    r_eff.delete_segments = cfg.rtmp_opts.delete_segments
+    r_eff.omit_endlist = cfg.rtmp_opts.omit_endlist
+    r_eff.tls_cert_path = cfg.tls_cert_path + ""
+    r_eff.tls_key_path = cfg.tls_key_path + ""
+    r_eff.verbose = cfg.rtmp_opts.verbose
+    r_eff.has_hub = true
+    r_eff.hub = hub
+
+    $rs_eff := rtmp.default_server_options(cfg.rtmps_addr + "", eff_out + "")
+    rs_eff.record_path = r_eff.record_path + ""
+    rs_eff.record_segment_sec = eff_seg_sec
+    rs_eff.write_hls = r_eff.write_hls
+    rs_eff.llhls_enabled = r_eff.llhls_enabled
+    rs_eff.part_target_ms = r_eff.part_target_ms
+    rs_eff.dvr_mode = r_eff.dvr_mode
+    rs_eff.dash_enabled = r_eff.dash_enabled
+    rs_eff.hls_encrypt = r_eff.hls_encrypt
+    rs_eff.hls_key_hex = r_eff.hls_key_hex + ""
+    rs_eff.auth_token = eff_tok + ""
+    rs_eff.webhook_publish = r_eff.webhook_publish + ""
+    rs_eff.webhook_unpublish = r_eff.webhook_unpublish + ""
+    rs_eff.max_sessions = r_eff.max_sessions
+    rs_eff.hls_window = r_eff.hls_window
+    rs_eff.delete_segments = r_eff.delete_segments
+    rs_eff.omit_endlist = r_eff.omit_endlist
+    rs_eff.tls_cert_path = cfg.tls_cert_path + ""
+    rs_eff.tls_key_path = cfg.tls_key_path + ""
+    rs_eff.verbose = r_eff.verbose
+    rs_eff.has_hub = true
+    rs_eff.hub = hub
+
+    $s_eff := srt.default_srt_server_options(cfg.srt_opts.listen_addr + "", eff_out + "")
+    s_eff.record_path = cfg.srt_opts.record_path + ""
+    s_eff.record_segment_sec = eff_seg_sec
+    s_eff.passphrase = cfg.srt_opts.passphrase + ""
+    s_eff.pbkeylen = cfg.srt_opts.pbkeylen
+    s_eff.write_hls = cfg.srt_opts.write_hls
+    s_eff.llhls_enabled = cfg.srt_opts.llhls_enabled
+    s_eff.part_target_ms = cfg.srt_opts.part_target_ms
+    s_eff.dvr_mode = cfg.srt_opts.dvr_mode
+    s_eff.dash_enabled = cfg.srt_opts.dash_enabled
+    s_eff.hls_encrypt = cfg.srt_opts.hls_encrypt
+    s_eff.hls_key_hex = cfg.srt_opts.hls_key_hex + ""
+    s_eff.auth_token = eff_tok + ""
+    s_eff.webhook_publish = cfg.srt_opts.webhook_publish + ""
+    s_eff.webhook_unpublish = cfg.srt_opts.webhook_unpublish + ""
+    s_eff.max_sessions = cfg.srt_opts.max_sessions
+    s_eff.hls_window = cfg.srt_opts.hls_window
+    s_eff.delete_segments = cfg.srt_opts.delete_segments
+    s_eff.omit_endlist = cfg.srt_opts.omit_endlist
+    s_eff.verbose = cfg.srt_opts.verbose
+    s_eff.has_hub = true
+    s_eff.hub = hub
+
+    $u_eff := rtsp.default_rtsp_server_options(cfg.rtsp_opts.listen_addr + "", eff_out + "")
+    u_eff.record_path = cfg.rtsp_opts.record_path + ""
+    u_eff.record_segment_sec = eff_seg_sec
+    u_eff.write_hls = cfg.rtsp_opts.write_hls
+    u_eff.llhls_enabled = cfg.rtsp_opts.llhls_enabled
+    u_eff.part_target_ms = cfg.rtsp_opts.part_target_ms
+    u_eff.dvr_mode = cfg.rtsp_opts.dvr_mode
+    u_eff.dash_enabled = cfg.rtsp_opts.dash_enabled
+    u_eff.hls_encrypt = cfg.rtsp_opts.hls_encrypt
+    u_eff.hls_key_hex = cfg.rtsp_opts.hls_key_hex + ""
+    u_eff.auth_token = eff_tok + ""
+    u_eff.webhook_publish = cfg.rtsp_opts.webhook_publish + ""
+    u_eff.webhook_unpublish = cfg.rtsp_opts.webhook_unpublish + ""
+    u_eff.max_sessions = cfg.rtsp_opts.max_sessions
+    u_eff.hls_window = cfg.rtsp_opts.hls_window
+    u_eff.delete_segments = cfg.rtsp_opts.delete_segments
+    u_eff.omit_endlist = cfg.rtsp_opts.omit_endlist
+    u_eff.verbose = cfg.rtsp_opts.verbose
+    u_eff.has_hub = true
+    u_eff.hub = hub
+
+    $d_eff := udp.default_udp_server_options(cfg.udp_opts.listen_addr + "", eff_out + "")
+    d_eff.stream_key = cfg.udp_opts.stream_key + ""
+    d_eff.record_path = cfg.udp_opts.record_path + ""
+    d_eff.record_segment_sec = eff_seg_sec
+    d_eff.write_hls = cfg.udp_opts.write_hls
+    d_eff.llhls_enabled = cfg.udp_opts.llhls_enabled
+    d_eff.part_target_ms = cfg.udp_opts.part_target_ms
+    d_eff.dvr_mode = cfg.udp_opts.dvr_mode
+    d_eff.dash_enabled = cfg.udp_opts.dash_enabled
+    d_eff.hls_encrypt = cfg.udp_opts.hls_encrypt
+    d_eff.hls_key_hex = cfg.udp_opts.hls_key_hex + ""
+    d_eff.hls_window = cfg.udp_opts.hls_window
+    d_eff.delete_segments = cfg.udp_opts.delete_segments
+    d_eff.omit_endlist = cfg.udp_opts.omit_endlist
+    d_eff.idle_timeout_ms = cfg.udp_opts.idle_timeout_ms
+    d_eff.max_sessions = cfg.udp_opts.max_sessions
+    d_eff.webhook_publish = cfg.udp_opts.webhook_publish + ""
+    d_eff.webhook_unpublish = cfg.udp_opts.webhook_unpublish + ""
+    d_eff.verbose = cfg.udp_opts.verbose
+    d_eff.has_hub = true
+    d_eff.hub = hub
+
+    _ := pool.set_max_procs(8)
+    verb := r_eff.verbose || s_eff.verbose || u_eff.verbose || d_eff.verbose
+    $fcopy := []string{}
+    for fi in 0:cfg.forward_targets.len { fcopy.push(cfg.forward_targets[fi] + "") }
+    xu gateway_forward_monitor(hub, fcopy, verb)
+    $pcopy := []string{}
+    for pi in 0:cfg.pull_sources.len { pcopy.push(cfg.pull_sources[pi] + "") }
+    $slcopy := []string{}
+    for si in 0:cfg.initial_slates.len { slcopy.push(cfg.initial_slates[si] + "") }
+    $plcopy := []string{}
+    for pi in 0:cfg.initial_playouts.len { plcopy.push(cfg.initial_playouts[pi] + "") }
+    pull_env := GatewayPullEnv{
+        out_dir: eff_out + "",
+        record_path: r_eff.record_path + "",
+        record_seg_sec: eff_seg_sec,
+        write_hls: r_eff.write_hls,
+        llhls: r_eff.llhls_enabled,
+        part_ms: r_eff.part_target_ms,
+        dvr: r_eff.dvr_mode,
+        dash: r_eff.dash_enabled,
+        hls_enc: r_eff.hls_encrypt,
+        hls_key: r_eff.hls_key_hex + "",
+        hls_win: r_eff.hls_window,
+        initial_slates: slcopy,
+        initial_playouts: plcopy,
+        verbose: verb
+    }
+    xu gateway_pull_and_health_monitor(
+        hub, pcopy, cfg.webhook_alert + "",
+        cfg.default_transcode_specs + "", pull_env
+    )
+
+    if cfg.httpflv_addr.len > 0 && (r_eff.listen_addr.len > 0 || rs_eff.listen_addr.len > 0 || s_eff.listen_addr.len > 0 || u_eff.listen_addr.len > 0 || d_eff.listen_addr.len > 0 || cfg.https_flv_addr.len > 0) {
+        xu httpflv_server_worker(cfg.httpflv_addr + "", hub, eff_out + "", eff_tok + "", verb)
+    }
+    if cfg.https_flv_addr.len > 0 && (r_eff.listen_addr.len > 0 || rs_eff.listen_addr.len > 0 || s_eff.listen_addr.len > 0 || u_eff.listen_addr.len > 0 || d_eff.listen_addr.len > 0) {
+        xu https_flv_server_worker(cfg.https_flv_addr + "", cfg.tls_cert_path + "", cfg.tls_key_path + "", hub, eff_out + "", eff_tok + "", verb)
+    }
+
+    if r_eff.listen_addr.len > 0 {
+        if rs_eff.listen_addr.len > 0 { xu rtmps_server_worker(clone_rtmp_opts_relay(&rs_eff)) }
+        if s_eff.listen_addr.len > 0 { xu srt_server_worker(srt.clone_srt_server_options(&s_eff)) }
+        if u_eff.listen_addr.len > 0 { xu rtsp_server_worker(rtsp.clone_rtsp_server_options(&u_eff)) }
+        if d_eff.listen_addr.len > 0 { xu udp_server_worker(udp.clone_udp_server_options(&d_eff)) }
+        _ := rtmp.serve_rtmp(&r_eff) >>>
+        << 0
+    }
+    if rs_eff.listen_addr.len > 0 {
+        if s_eff.listen_addr.len > 0 { xu srt_server_worker(srt.clone_srt_server_options(&s_eff)) }
+        if u_eff.listen_addr.len > 0 { xu rtsp_server_worker(rtsp.clone_rtsp_server_options(&u_eff)) }
+        if d_eff.listen_addr.len > 0 { xu udp_server_worker(udp.clone_udp_server_options(&d_eff)) }
+        _ := rtmp.serve_rtmps(&rs_eff) >>>
+        << 0
+    }
+    if s_eff.listen_addr.len > 0 {
+        if u_eff.listen_addr.len > 0 { xu rtsp_server_worker(rtsp.clone_rtsp_server_options(&u_eff)) }
+        if d_eff.listen_addr.len > 0 { xu udp_server_worker(udp.clone_udp_server_options(&d_eff)) }
+        _ := srt.serve_srt(&s_eff) >>>
+        << 0
+    }
+    if u_eff.listen_addr.len > 0 {
+        if d_eff.listen_addr.len > 0 { xu udp_server_worker(udp.clone_udp_server_options(&d_eff)) }
+        _ := rtsp.serve_rtsp(&u_eff) >>>
+        << 0
+    }
+    if d_eff.listen_addr.len > 0 {
+        _ := udp.serve_udp_ts(&d_eff) >>>
+        << 0
+    }
+    if cfg.https_flv_addr.len > 0 {
+        _ := httpflv.serve_live_https(cfg.https_flv_addr + "", cfg.tls_cert_path + "", cfg.tls_key_path + "", hub, eff_out + "", eff_tok + "", 0, verb) >>>
+        << 0
+    }
+    if cfg.httpflv_addr.len > 0 {
+        _ := httpflv.serve_live_http(cfg.httpflv_addr + "", hub, eff_out + "", eff_tok + "", 0, verb) >>>
+        << 0
+    }
+    if cfg.pull_sources.len > 0 || cfg.webhook_alert.len > 0 || cfg.initial_slates.len > 0 || cfg.initial_playouts.len > 0 {
+        while !hub.is_forward_stopped("__shutdown_pull__") {
+            time.sleep(200 * 1000000)
+        }
+    }
+    << 0
+}
+
+pub fn serve_live_gateway_v2(rtmp_opts &rtmp.RtmpServerOptions, srt_opts &srt.SrtServerOptions,
+                              rtsp_opts &rtsp.RtspServerOptions, httpflv_addr string,
+                              webhook_auth string, forward_targets &[]string) int {
+    $fcopy := []string{}
+    for fi in 0:forward_targets.len { fcopy.push(forward_targets[fi] + "") }
+    cfg := LiveGatewayConfig{
+        rtmp_opts: rtmp.default_server_options(rtmp_opts.listen_addr + "", rtmp_opts.out_dir + ""),
+        rtmps_addr: "",
+        tls_cert_path: rtmp_opts.tls_cert_path + "",
+        tls_key_path: rtmp_opts.tls_key_path + "",
+        srt_opts: srt.clone_srt_server_options(srt_opts),
+        rtsp_opts: rtsp.clone_rtsp_server_options(rtsp_opts),
+        udp_opts: udp.default_udp_server_options("", rtmp_opts.out_dir + ""),
+        httpflv_addr: httpflv_addr + "",
+        https_flv_addr: "",
+        webhook_auth: webhook_auth + "",
+        webhook_alert: "",
+        forward_targets: fcopy,
+        pull_sources: []string{},
+        record_segment_sec: rtmp_opts.record_segment_sec,
+        default_transcode_specs: "",
+        initial_slates: []string{},
+        initial_playouts: []string{},
+        sign_secret: "",
+        max_viewers: 0,
+        allow_referers: []string{},
+        deny_ips: []string{}
+    }
+    $c := cfg
+    c.rtmp_opts.record_path = rtmp_opts.record_path + ""
+    c.rtmp_opts.record_segment_sec = rtmp_opts.record_segment_sec
+    c.rtmp_opts.write_hls = rtmp_opts.write_hls
+    c.rtmp_opts.llhls_enabled = rtmp_opts.llhls_enabled
+    c.rtmp_opts.part_target_ms = rtmp_opts.part_target_ms
+    c.rtmp_opts.dvr_mode = rtmp_opts.dvr_mode
+    c.rtmp_opts.dash_enabled = rtmp_opts.dash_enabled
+    c.rtmp_opts.hls_encrypt = rtmp_opts.hls_encrypt
+    c.rtmp_opts.hls_key_hex = rtmp_opts.hls_key_hex + ""
+    c.rtmp_opts.auth_token = rtmp_opts.auth_token + ""
+    c.rtmp_opts.webhook_publish = rtmp_opts.webhook_publish + ""
+    c.rtmp_opts.webhook_unpublish = rtmp_opts.webhook_unpublish + ""
+    c.rtmp_opts.max_sessions = rtmp_opts.max_sessions
+    c.rtmp_opts.hls_window = rtmp_opts.hls_window
+    c.rtmp_opts.delete_segments = rtmp_opts.delete_segments
+    c.rtmp_opts.omit_endlist = rtmp_opts.omit_endlist
+    c.rtmp_opts.verbose = rtmp_opts.verbose
+    << serve_live_gateway_cfg(&c) >>>
+}
+
+pub fn serve_live_gateway_ex(rtmp_opts &rtmp.RtmpServerOptions, srt_opts &srt.SrtServerOptions,
+                              rtsp_opts &rtsp.RtspServerOptions, httpflv_addr string,
+                              forward_targets &[]string) int {
+    << serve_live_gateway_v2(rtmp_opts, srt_opts, rtsp_opts, httpflv_addr + "", "", forward_targets) >>>
+}
+
+pub fn serve_live_gateway(rtmp_opts &rtmp.RtmpServerOptions, srt_opts &srt.SrtServerOptions, httpflv_addr string) int {
+    u_empty := rtsp.default_rtsp_server_options("", rtmp_opts.out_dir + "")
+    no_fwd := []string{}
+    << serve_live_gateway_ex(rtmp_opts, srt_opts, &u_empty, httpflv_addr + "", &no_fwd) >>>
+}
+
+pub fn serve_live(rtmp_opts &rtmp.RtmpServerOptions, httpflv_addr string) int {
+    s_empty := srt.default_srt_server_options("", rtmp_opts.out_dir + "")
+    << serve_live_gateway(rtmp_opts, &s_empty, httpflv_addr + "") >>>
+}
+
+pub fn live_ctl_request(host_port string, method string, path_query string) string {
+    << httpflv.http_api_request(host_port + "", method + "", path_query + "")
+}

@@ -100,12 +100,21 @@ void   *xum_pvenc_create(int64_t codec_id, int64_t w, int64_t h,
                          int64_t fps_num, int64_t fps_den, int64_t bitrate_bps,
                          int64_t gop, const char *vdat_path);
 int64_t xum_pvenc_feed_rgb24(void *handle, const uint8_t *rgb24, int64_t pts, int64_t dur);
+int64_t xum_pvenc_feed_rgba(void *handle, const uint8_t *rgba, int64_t pts, int64_t dur);
 int64_t xum_pvenc_flush(void *handle);
 int64_t xum_pvenc_extradata_len(void *handle);
 int64_t xum_pvenc_extradata_copy(void *handle, uint8_t *dst, int64_t cap);
 int64_t xum_pvenc_sample_count(void *handle);
 int64_t xum_pvenc_sample_field(void *handle, int64_t idx, int64_t field);
 void    xum_pvenc_destroy(void *handle);
+
+XUM_EXPORT void   *xum_pvenc_create_live(int64_t codec_id, int64_t w, int64_t h,
+                                         int64_t fps_num, int64_t fps_den,
+                                         int64_t bitrate_kbps, int64_t maxrate_kbps,
+                                         int64_t bufsize_kbps, int64_t gop, int64_t zerolatency);
+XUM_EXPORT int64_t xum_pvenc_pop_packet(void *handle, uint8_t *dst, int64_t dst_cap, int64_t *out_meta);
+XUM_EXPORT int64_t xum_pvenc_set_bitrate(void *handle, int64_t bitrate_kbps,
+                                         int64_t maxrate_kbps, int64_t bufsize_kbps);
 
 // ===================== M41 SIMD Pixel Pack & Fused Video Transcode Pipeline ABI =====================
 
@@ -238,5 +247,12 @@ XUM_EXPORT int64_t xum_port_sha256_hex(const uint8_t *data, int64_t len, char *o
 XUM_EXPORT int64_t xum_port_ssim_8x8_rows(const uint8_t *ref_y, const uint8_t *dist_y,
                                           int64_t w, int64_t r0, int64_t r1,
                                           uint8_t *row_res_stride16);
+
+// Cross-platform host capture device enumeration & RGBA frame capture (Linux V4L2/X11/ALSA, Windows GDI/dshow).
+XUM_EXPORT int64_t xum_portable_list_capture_devices(const char *backend, char *buf, int64_t buf_cap);
+XUM_EXPORT int64_t xum_portable_capture_frame_rgba(const char *backend, const char *device,
+                                                   int64_t crop_x, int64_t crop_y,
+                                                   int64_t crop_w, int64_t crop_h,
+                                                   uint8_t *out_rgba, int64_t dst_w, int64_t dst_h);
 
 #endif

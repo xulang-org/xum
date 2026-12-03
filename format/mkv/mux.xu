@@ -143,6 +143,8 @@ fn mkv_codec_id(s &media.StreamInfo) string {
     if s.codec == media.CODEC_VP8 { << "V_VP8" }
     if s.codec == media.CODEC_MPEG2 { << "V_MPEG2" }
     if s.codec == media.CODEC_PRORES { << "V_PRORES" }
+    if s.codec == media.CODEC_PNG { << "V_PNG" }
+    if s.codec == media.CODEC_QTRLE { << "V_QUICKTIME" }
     if s.codec == media.CODEC_AAC { << "A_AAC" }
     if s.codec == media.CODEC_OPUS { << "A_OPUS" }
     if s.codec == media.CODEC_FLAC { << "A_FLAC" }
@@ -827,6 +829,270 @@ fn write_mkv_dual_chapters(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]me
     }
 
     // 6. Emit Cues index for instant player seekability
+    if cue_times.len > 0 {
+        $cues_body := new_ew(cue_times.len * 32)
+        for i in 0:cue_times.len {
+            $ctp := new_ew(24)
+            ctp.put_uint(0xF7, 1)
+            ctp.put_uint(0xF1, cue_positions[i])
+            $cp := new_ew(32)
+            cp.put_uint(0xB3, cue_times[i])
+            cp.put_master(0xB7, &ctp.buf)
+            cues_body.put_master(0xBB, &cp.buf)
+        }
+        $cues_el := new_ew(cues_body.buf.len + 16)
+        cues_el.put_master(0x1C53BB6B, &cues_body.buf)
+        _ := mkv_write_bytes($&mw, &cues_el.buf) >>>
+    }
+
+    _ := flush_mkv_writer($&mw) >>> (err) {
+        close_mkv_writer($&mw)
+        _ := fout.close()
+        >> errors.new(err.msg())
+    }
+    total_written := mw.written
+    close_mkv_writer($&mw)
+    fout.close() >>>
+    << total_written
+}
+
+// WebM / Matroska Alpha-channel muxer (AlphaMode=1 + BlockGroup/BlockAdditions BlockAddID=1).
+pub fn write_mkv_with_alpha(color_src &mmap.Mapping, alpha_src &mmap.Mapping,
+                              color_stream &media.StreamInfo, alpha_stream &media.StreamInfo,
+                              audio_src &mmap.Mapping, has_audio bool, audio_stream &media.StreamInfo,
+                              out_path string, force_webm bool) int {
+    $streams := [media.clone_stream(color_stream)]
+    if has_audio && audio_stream.samples.len > 0 {
+        streams.push(media.clone_stream(audio_stream))
+    }
+    $doctype := "matroska"
+    if force_webm && is_webm_compatible(&streams) { doctype = "webm" }
+
+    $ebml_body := new_ew(64)
+    ebml_body.put_uint(0x4286, 1)
+    ebml_body.put_uint(0x42F7, 1)
+    ebml_body.put_uint(0x42F2, 4)
+    ebml_body.put_uint(0x42F3, 8)
+    ebml_body.put_str(ID_DOCTYPE, doctype + "")
+    ebml_body.put_uint(0x4287, 4)
+    ebml_body.put_uint(0x4285, 2)
+    $ebml_hdr := new_ew(80)
+    ebml_hdr.put_master(ID_EBML, &ebml_body.buf)
+
+    $max_dur_ms := 0
+    for i in 0:streams.len {
+        if streams[i].duration_ms > max_dur_ms { max_dur_ms = streams[i].duration_ms }
+    }
+    $info_body := new_ew(96)
+    info_body.put_uint(ID_TIMESTAMP_SCALE, 1000000)
+    info_body.put_str(0x4D80, "xum 0.3.0")
+    info_body.put_str(0x5741, "xum 0.3.0")
+    if max_dur_ms > 0 { info_body.put_f64(ID_DURATION, f64(max_dur_ms)) }
+    $info_el := new_ew(112)
+    info_el.put_master(ID_INFO, &info_body.buf)
+
+    $tracks_body := new_ew(256)
+    for i in 0:streams.len {
+        s := &streams[i]
+        $te := new_ew(128)
+        te.put_uint(ID_TRACK_NUMBER, i + 1)
+        te.put_uint(0x73C5, i + 1)
+        $tt := 1
+        if s.kind == media.TRACK_AUDIO { tt = 2 }
+        te.put_uint(ID_TRACK_TYPE, tt)
+        te.put_str(ID_CODEC_ID, mkv_codec_id(s))
+        if s.language.len > 0 { te.put_str(ID_LANGUAGE, s.language + "") }
+        if s.extradata.len > 0 {
+            if s.codec == media.CODEC_OPUS {
+                oh := build_opus_head_from_dops(&s.extradata)
+                if oh.len > 0 { te.put_bin(ID_CODEC_PRIVATE, &oh) }
+            } else {
+                te.put_bin(ID_CODEC_PRIVATE, &s.extradata)
+            }
+        }
+        if s.kind == media.TRACK_VIDEO {
+            $vb := new_ew(64)
+            vb.put_uint(ID_PIXEL_WIDTH, s.width)
+            vb.put_uint(ID_PIXEL_HEIGHT, s.height)
+            vb.put_uint(0x53C0, 1) // AlphaMode = 1
+            te.put_master(ID_VIDEO, &vb.buf)
+        } else if s.kind == media.TRACK_AUDIO {
+            $ab := new_ew(32)
+            $sr := s.sample_rate
+            if sr <= 0 { sr = 48000 }
+            $ch := s.channels
+            if ch <= 0 { ch = 2 }
+            ab.put_f64(ID_SAMPLING_FREQ, f64(sr))
+            ab.put_uint(ID_CHANNELS, ch)
+            if s.bits_per_sample > 0 { ab.put_uint(ID_BIT_DEPTH, s.bits_per_sample) }
+            te.put_master(ID_AUDIO, &ab.buf)
+        }
+        tracks_body.put_master(ID_TRACK_ENTRY, &te.buf)
+    }
+    $tracks_el := new_ew(tracks_body.buf.len + 16)
+    tracks_el.put_master(ID_TRACKS, &tracks_body.buf)
+
+    $fout := os.create(out_path + "") >>>
+    $mw := new_mkv_writer(&fout) >>> (err) {
+        _ := fout.close()
+        >> errors.new(err.msg())
+    }
+    _ := mkv_write_bytes($&mw, &ebml_hdr.buf) >>>
+    $seg_hdr := new_ew(16)
+    seg_hdr.put_id(ID_SEGMENT)
+    seg_hdr.put_vint_unknown8()
+    _ := mkv_write_bytes($&mw, &seg_hdr.buf) >>>
+    seg_data_start := mw.written
+    _ := mkv_write_bytes($&mw, &info_el.buf) >>>
+    _ := mkv_write_bytes($&mw, &tracks_el.buf) >>>
+
+    n_str := streams.len
+    $cursors := []int{}
+    $next_ms := []int{}
+    for i in 0:n_str {
+        cursors.push(0)
+        if streams[i].samples.len > 0 {
+            next_ms.push(rational.to_ms(streams[i].samples[0].pts, streams[i].timebase))
+        } else {
+            next_ms.push(0)
+        }
+    }
+
+    $cluster_open := false
+    $cluster_ts := 0
+    $cue_times := []int{}
+    $cue_positions := []int{}
+    $chdr := new_ew(24)
+    $base_c := ffi.null()
+    $base_a := ffi.null()
+    $base_aud := ffi.null()
+    unsafe {
+        base_c = color_src.raw_ptr()
+        base_a = alpha_src.raw_ptr()
+        base_aud = audio_src.raw_ptr()
+    }
+
+    while true {
+        $best_s := -1
+        $best_ms := 0
+        for si in 0:n_str {
+            if cursors[si] < streams[si].samples.len {
+                pts_ms := next_ms[si]
+                if best_s < 0 || pts_ms < best_ms {
+                    best_s = si
+                    best_ms = pts_ms
+                }
+            }
+        }
+        if best_s < 0 { <- }
+        idx := cursors[best_s]
+        ent := streams[best_s].samples[idx]
+        next_i := idx + 1
+        cursors[best_s] = next_i
+        if next_i < streams[best_s].samples.len {
+            next_ms[best_s] = rational.to_ms(streams[best_s].samples[next_i].pts, streams[best_s].timebase)
+        }
+
+        is_vid_key := (streams[best_s].kind == media.TRACK_VIDEO && ent.is_key)
+        need_new_cluster := !cluster_open || (is_vid_key && best_ms - cluster_ts >= 1000) || (best_ms - cluster_ts > 30000) || (best_ms < cluster_ts)
+        if need_new_cluster {
+            cluster_ts = best_ms
+            cluster_open = true
+            if is_vid_key || cue_times.len == 0 {
+                cue_times.push(cluster_ts)
+                cue_positions.push(mw.written - seg_data_start)
+            }
+            chdr.reset()
+            chdr.put_id(ID_CLUSTER)
+            chdr.put_vint_unknown8()
+            chdr.put_uint(ID_CLUSTER_TS, cluster_ts)
+            _ := mkv_write_bytes($&mw, &chdr.buf) >>>
+        }
+
+        $rel := best_ms - cluster_ts
+        if rel < -32768 { rel = -32768 }
+        if rel > 32767 { rel = 32767 }
+
+        if best_s == 0 && idx < alpha_stream.samples.len {
+            aent := alpha_stream.samples[idx]
+            $blk_hdr := new_ew(16)
+            blk_hdr.put_vint(1)
+            blk_hdr.buf.push(u8((rel >> 8) & 255))
+            blk_hdr.buf.push(u8(rel & 255))
+            blk_hdr.buf.push(u8(0))
+            $blk_el_hdr := new_ew(16)
+            blk_el_hdr.put_id(ID_BLOCK)
+            blk_el_hdr.put_vint(blk_hdr.buf.len + ent.size)
+            for k in 0:blk_hdr.buf.len { blk_el_hdr.buf.push(blk_hdr.buf[k]) }
+
+            $add_id_el := new_ew(8)
+            add_id_el.put_uint(0xEE, 1) // BlockAddID = 1
+            $add_data_hdr := new_ew(16)
+            add_data_hdr.put_id(0xA5) // BlockAdditional
+            add_data_hdr.put_vint(aent.size)
+            more_body_len := add_id_el.buf.len + add_data_hdr.buf.len + aent.size
+            $more_hdr := new_ew(16)
+            more_hdr.put_id(0xA6) // BlockMore
+            more_hdr.put_vint(more_body_len)
+            $adds_hdr := new_ew(16)
+            adds_hdr.put_id(0x75A1) // BlockAdditions
+            adds_hdr.put_vint(more_hdr.buf.len + more_body_len)
+
+            dur_ms := rational.to_ms(ent.duration, streams[0].timebase)
+            $extra_el := new_ew(16)
+            if dur_ms > 0 { extra_el.put_uint(ID_BLOCK_DURATION, dur_ms) }
+            if !ent.is_key {
+                // ReferenceBlock = -1 (int8 = 0xFF)
+                extra_el.put_id(ID_REFERENCE_BLOCK)
+                extra_el.put_vint(1)
+                extra_el.buf.push(u8(0xFF))
+            }
+
+            bg_body_len := blk_el_hdr.buf.len + ent.size + adds_hdr.buf.len + more_hdr.buf.len + more_body_len + extra_el.buf.len
+            $bg_hdr := new_ew(16)
+            bg_hdr.put_id(ID_BLOCK_GROUP)
+            bg_hdr.put_vint(bg_body_len)
+
+            _ := mkv_write_bytes($&mw, &bg_hdr.buf) >>>
+            _ := mkv_write_bytes($&mw, &blk_el_hdr.buf) >>>
+            if ent.size > 0 {
+                unsafe { _ := mkv_write_ptr($&mw, ffi.offset(base_c, ent.offset), ent.size) >>> }
+            }
+            _ := mkv_write_bytes($&mw, &adds_hdr.buf) >>>
+            _ := mkv_write_bytes($&mw, &more_hdr.buf) >>>
+            _ := mkv_write_bytes($&mw, &add_id_el.buf) >>>
+            _ := mkv_write_bytes($&mw, &add_data_hdr.buf) >>>
+            if aent.size > 0 {
+                unsafe { _ := mkv_write_ptr($&mw, ffi.offset(base_a, aent.offset), aent.size) >>> }
+            }
+            if extra_el.buf.len > 0 {
+                _ := mkv_write_bytes($&mw, &extra_el.buf) >>>
+            }
+        } else {
+            $sbh := new_ew(8)
+            sbh.put_vint(best_s + 1)
+            sbh.buf.push(u8((rel >> 8) & 255))
+            sbh.buf.push(u8(rel & 255))
+            $flg := 0
+            if ent.is_key { flg = 0x80 }
+            sbh.buf.push(u8(flg))
+            $sb_el := new_ew(16)
+            sb_el.put_id(ID_SIMPLE_BLOCK)
+            sb_el.put_vint(sbh.buf.len + ent.size)
+            for k in 0:sbh.buf.len { sb_el.buf.push(sbh.buf[k]) }
+            _ := mkv_write_bytes($&mw, &sb_el.buf) >>>
+            if ent.size > 0 {
+                unsafe {
+                    if best_s == 0 {
+                        _ := mkv_write_ptr($&mw, ffi.offset(base_c, ent.offset), ent.size) >>>
+                    } else {
+                        _ := mkv_write_ptr($&mw, ffi.offset(base_aud, ent.offset), ent.size) >>>
+                    }
+                }
+            }
+        }
+    }
+
     if cue_times.len > 0 {
         $cues_body := new_ew(cue_times.len * 32)
         for i in 0:cue_times.len {

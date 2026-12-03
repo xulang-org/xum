@@ -114,7 +114,7 @@ def main():
         # Group 1: Discovery (schema, catalog, skill, provider formats)
         cat = json.loads(run_cmd([XUM, "catalog", "--json"], label="1a-catalog").stdout)
         names = {c["name"] for c in cat["commands"]}
-        assert {"deliver", "workflow", "watch", "find", "verify-edit", "job", "cache", "ffmpeg"}.issubset(names), names
+        assert {"deliver", "workflow", "watch", "find", "verify-edit", "job", "cache", "ffmpeg", "live", "serve"}.issubset(names), names
         sch = json.loads(run_cmd([XUM, "schema", "deliver"], label="1b-schema-deliver").stdout)
         assert sch["mcp_tool"] == "xum_deliver", sch
         for fmt_name, root_key in [("openai", "tools"), ("anthropic", "tools"), ("gemini", "functionDeclarations"), ("mcp", "tools")]:

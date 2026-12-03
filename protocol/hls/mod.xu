@@ -19,6 +19,12 @@ pub struct HlsVariant {
     pub video_range string // "SDR" | "PQ" | "HLG"
 }
 
+pub struct HlsPartEntry {
+    pub uri string
+    pub duration f64
+    pub independent bool
+}
+
 fn fmt_f3(v f64) string {
     scaled := int(v * 1000.0 + 0.5)
     rem := scaled % 1000
@@ -88,6 +94,236 @@ pub fn write_media_playlist_opts(path string, init_uri string, seg_uris &[]strin
     }
     os.write(path + "", m3u + "") >>>
     << m3u.len
+}
+
+// Atomically write a live rolling-window HLS Media Playlist via `.tmp` + `os.rename`,
+// optionally including `#EXT-X-KEY:METHOD=AES-128` and `#EXT-X-DATERANGE` tags.
+pub fn write_live_media_playlist_v2(path string, init_uri string, media_seq int,
+                                      seg_uris &[]string, seg_durs &[]f64,
+                                      prog_date_iso string, omit_endlist bool,
+                                      playlist_type string, key_uri string,
+                                      extra_tags &[]string) int {
+    $max_dur := 1.0
+    for i in 0:seg_durs.len {
+        if seg_durs[i] > max_dur { max_dur = seg_durs[i] }
+    }
+    td := ceil_int(max_dur)
+
+    $m3u := "#EXTM3U\n"
+    m3u = m3u + "#EXT-X-VERSION:7\n"
+    m3u = m3u + "#EXT-X-TARGETDURATION:" + strconv.itoa(td) + "\n"
+    m3u = m3u + "#EXT-X-MEDIA-SEQUENCE:" + strconv.itoa(media_seq) + "\n"
+    if playlist_type.len > 0 {
+        m3u = m3u + "#EXT-X-PLAYLIST-TYPE:" + playlist_type + "\n"
+    }
+    m3u = m3u + "#EXT-X-INDEPENDENT-SEGMENTS\n"
+    m3u = m3u + "#EXT-X-MAP:URI=\"" + init_uri + "\"\n"
+    if key_uri.len > 0 {
+        m3u = m3u + "#EXT-X-KEY:METHOD=AES-128,URI=\"" + key_uri + "\"\n"
+    }
+    if prog_date_iso.len > 0 {
+        m3u = m3u + "#EXT-X-PROGRAM-DATE-TIME:" + prog_date_iso + "\n"
+    } else if extra_tags.len > 0 {
+        m3u = m3u + "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00.000Z\n"
+    }
+    for k in 0:extra_tags.len {
+        if extra_tags[k].len > 0 {
+            m3u = m3u + extra_tags[k] + "\n"
+        }
+    }
+    for i in 0:seg_uris.len {
+        $d := 1.0
+        if i < seg_durs.len && seg_durs[i] > 0.001 { d = seg_durs[i] }
+        m3u = m3u + "#EXTINF:" + fmt_f3(d) + ",\n"
+        m3u = m3u + seg_uris[i] + "\n"
+    }
+    if !omit_endlist {
+        m3u = m3u + "#EXT-X-ENDLIST\n"
+    }
+    tmp_path := path + ".tmp"
+    os.write(tmp_path + "", m3u + "") >>>
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        _ := err.msg()
+        os.write(path + "", m3u + "") >>>
+        << m3u.len
+    }
+    << m3u.len
+}
+
+pub fn write_live_media_playlist_enc(path string, init_uri string, media_seq int,
+                                       seg_uris &[]string, seg_durs &[]f64,
+                                       prog_date_iso string, omit_endlist bool,
+                                       playlist_type string, key_uri string) int {
+    no_extra := []string{}
+    << write_live_media_playlist_v2(path + "", init_uri + "", media_seq, seg_uris, seg_durs,
+                                    prog_date_iso + "", omit_endlist, playlist_type + "",
+                                    key_uri + "", &no_extra) >>>
+}
+
+pub fn write_live_media_playlist_ex(path string, init_uri string, media_seq int,
+                                      seg_uris &[]string, seg_durs &[]f64,
+                                      prog_date_iso string, omit_endlist bool,
+                                      playlist_type string) int {
+    << write_live_media_playlist_enc(path + "", init_uri + "", media_seq, seg_uris, seg_durs, prog_date_iso + "", omit_endlist, playlist_type + "", "") >>>
+}
+
+pub fn write_live_media_playlist(path string, init_uri string, media_seq int,
+                                   seg_uris &[]string, seg_durs &[]f64,
+                                   prog_date_iso string, omit_endlist bool) int {
+    << write_live_media_playlist_ex(path + "", init_uri + "", media_seq, seg_uris, seg_durs, prog_date_iso + "", omit_endlist, "") >>>
+}
+
+// Atomically write an RFC 8216bis Low-Latency HLS (LL-HLS) Media Playlist with PART + PRELOAD-HINT + DATERANGE.
+pub fn write_llhls_media_playlist_v2(path string, init_uri string, media_seq int,
+                                       seg_uris &[]string, seg_durs &[]f64,
+                                       parts &[]HlsPartEntry, part_target_sec f64,
+                                       preload_uri string, omit_endlist bool,
+                                       playlist_type string, key_uri string,
+                                       extra_tags &[]string) int {
+    $pt := part_target_sec
+    if pt <= 0.05 { pt = 0.333 }
+    $max_dur := 1.0
+    for i in 0:seg_durs.len {
+        if seg_durs[i] > max_dur { max_dur = seg_durs[i] }
+    }
+    td := ceil_int(max_dur)
+    hold_back := pt * 3.0
+
+    $m3u := "#EXTM3U\n"
+    m3u = m3u + "#EXT-X-VERSION:7\n"
+    m3u = m3u + "#EXT-X-TARGETDURATION:" + strconv.itoa(td) + "\n"
+    m3u = m3u + "#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=" + fmt_f3(hold_back) + "\n"
+    m3u = m3u + "#EXT-X-PART-INF:PART-TARGET=" + fmt_f3(pt) + "\n"
+    m3u = m3u + "#EXT-X-MEDIA-SEQUENCE:" + strconv.itoa(media_seq) + "\n"
+    if playlist_type.len > 0 {
+        m3u = m3u + "#EXT-X-PLAYLIST-TYPE:" + playlist_type + "\n"
+    }
+    m3u = m3u + "#EXT-X-INDEPENDENT-SEGMENTS\n"
+    m3u = m3u + "#EXT-X-MAP:URI=\"" + init_uri + "\"\n"
+    if key_uri.len > 0 {
+        m3u = m3u + "#EXT-X-KEY:METHOD=AES-128,URI=\"" + key_uri + "\"\n"
+    }
+    if extra_tags.len > 0 {
+        m3u = m3u + "#EXT-X-PROGRAM-DATE-TIME:1970-01-01T00:00:00.000Z\n"
+        for k in 0:extra_tags.len {
+            if extra_tags[k].len > 0 {
+                m3u = m3u + extra_tags[k] + "\n"
+            }
+        }
+    }
+
+    for i in 0:seg_uris.len {
+        $d := 1.0
+        if i < seg_durs.len && seg_durs[i] > 0.001 { d = seg_durs[i] }
+        m3u = m3u + "#EXTINF:" + fmt_f3(d) + ",\n"
+        m3u = m3u + seg_uris[i] + "\n"
+    }
+    for j in 0:parts.len {
+        p := &parts[j]
+        $pd := p.duration
+        if pd <= 0.001 { pd = pt }
+        $ind := ""
+        if p.independent { ind = ",INDEPENDENT=YES" }
+        m3u = m3u + "#EXT-X-PART:DURATION=" + fmt_f3(pd) + ",URI=\"" + p.uri + "\"" + ind + "\n"
+    }
+    if omit_endlist && preload_uri.len > 0 {
+        m3u = m3u + "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"" + preload_uri + "\"\n"
+    }
+    if !omit_endlist {
+        m3u = m3u + "#EXT-X-ENDLIST\n"
+    }
+
+    tmp_path := path + ".tmp"
+    os.write(tmp_path + "", m3u + "") >>>
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        _ := err.msg()
+        os.write(path + "", m3u + "") >>>
+        << m3u.len
+    }
+    << m3u.len
+}
+
+pub fn write_llhls_media_playlist_enc(path string, init_uri string, media_seq int,
+                                        seg_uris &[]string, seg_durs &[]f64,
+                                        parts &[]HlsPartEntry, part_target_sec f64,
+                                        preload_uri string, omit_endlist bool,
+                                        playlist_type string, key_uri string) int {
+    no_extra := []string{}
+    << write_llhls_media_playlist_v2(path + "", init_uri + "", media_seq, seg_uris, seg_durs,
+                                     parts, part_target_sec, preload_uri + "", omit_endlist,
+                                     playlist_type + "", key_uri + "", &no_extra) >>>
+}
+
+pub fn write_llhls_media_playlist_ex(path string, init_uri string, media_seq int,
+                                       seg_uris &[]string, seg_durs &[]f64,
+                                       parts &[]HlsPartEntry, part_target_sec f64,
+                                       preload_uri string, omit_endlist bool,
+                                       playlist_type string) int {
+    << write_llhls_media_playlist_enc(path + "", init_uri + "", media_seq, seg_uris, seg_durs, parts, part_target_sec, preload_uri + "", omit_endlist, playlist_type + "", "") >>>
+}
+
+pub fn write_llhls_media_playlist(path string, init_uri string, media_seq int,
+                                    seg_uris &[]string, seg_durs &[]f64,
+                                    parts &[]HlsPartEntry, part_target_sec f64,
+                                    preload_uri string, omit_endlist bool) int {
+    << write_llhls_media_playlist_ex(path + "", init_uri + "", media_seq, seg_uris, seg_durs, parts, part_target_sec, preload_uri + "", omit_endlist, "") >>>
+}
+
+// Atomically write an ISO/IEC 23009-1 MPEG-DASH MPD (dynamic while live, static on finish).
+pub fn write_live_dash_mpd(path string, init_uri string, media_seq int,
+                               seg_nums &[]int, seg_durs &[]f64,
+                               width int, height int, vcodec_str string,
+                               has_audio bool, omit_endlist bool) int {
+    $vc := vcodec_str + ""
+    if vc.len == 0 { vc = "avc1.64001f" }
+    $codecs := vc
+    if has_audio { codecs = codecs + ",mp4a.40.2" }
+    $w := width
+    $h := height
+    if w <= 0 { w = 640 }
+    if h <= 0 { h = 360 }
+
+    $start_num := media_seq + 1
+    if seg_nums.len > 0 && seg_nums[0] > 0 { start_num = seg_nums[0] }
+
+    $tot_ms := 0
+    $timeline := ""
+    $t_cur := 0
+    for i in 0:seg_durs.len {
+        $d_ms := int(seg_durs[i] * 1000.0 + 0.5)
+        if d_ms <= 0 { d_ms = 1000 }
+        timeline = timeline + "<S t=\"" + strconv.itoa(t_cur) + "\" d=\"" + strconv.itoa(d_ms) + "\"/>"
+        t_cur += d_ms
+        tot_ms += d_ms
+    }
+    tot_sec := f64(tot_ms) / 1000.0
+
+    $mpd_hdr := "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" "
+    if omit_endlist {
+        mpd_hdr = mpd_hdr + "type=\"dynamic\" minimumUpdatePeriod=\"PT1.000S\" availabilityStartTime=\"1970-01-01T00:00:00Z\" minBufferTime=\"PT1.500S\">\n"
+    } else {
+        mpd_hdr = mpd_hdr + "type=\"static\" mediaPresentationDuration=\"PT" + fmt_f3(tot_sec) + "S\" minBufferTime=\"PT1.500S\">\n"
+    }
+    $body := mpd_hdr +
+             "  <Period id=\"0\" start=\"PT0S\">\n" +
+             "    <AdaptationSet id=\"0\" mimeType=\"video/mp4\" codecs=\"" + codecs + "\" startWithSAP=\"1\">\n" +
+             "      <SegmentTemplate timescale=\"1000\" initialization=\"" + init_uri + "\" media=\"seg_\$Number\$.m4s\" startNumber=\"" + strconv.itoa(start_num) + "\">\n" +
+             "        <SegmentTimeline>" + timeline + "</SegmentTimeline>\n" +
+             "      </SegmentTemplate>\n" +
+             "      <Representation id=\"v0\" bandwidth=\"800000\" width=\"" + strconv.itoa(w) + "\" height=\"" + strconv.itoa(h) + "\"/>\n" +
+             "    </AdaptationSet>\n" +
+             "  </Period>\n" +
+             "</MPD>\n"
+
+    tmp_path := path + ".tmp"
+    os.write(tmp_path + "", body + "") >>>
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        _ := err.msg()
+        os.write(path + "", body + "") >>>
+        << body.len
+    }
+    << body.len
 }
 
 pub fn write_media_playlist(path string, init_uri string, seg_uris &[]string, seg_durs &[]f64) int {

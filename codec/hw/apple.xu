@@ -2,7 +2,9 @@
 
 #errors
 #ffi
+#ffi/dl
 #strconv
+#time
 platform #"github.com/xulang-org/xum/core/platform"
 
 // Dynamic FFI front-end for libxum_apple_media.dylib
@@ -129,9 +131,19 @@ const SYM_DEC_SET_MIN_PTS = 111
 const SYM_APPLE_SAVE_IMG = 112
 const SYM_DEC_CREATE_LUMA_TINY = 113
 const SYM_VT_ENABLED = 114
-const SYM_LAST = 114
+const SYM_CAPTURE_LIST = 115
+const SYM_CAPTURE_SCREEN_RGBA = 116
+const SYM_LIVE_ENC_CREATE = 117
+const SYM_LIVE_ENC_FEED_RGBA = 118
+const SYM_LIVE_ENC_FLUSH = 119
+const SYM_LIVE_ENC_POP_PACKET = 120
+const SYM_LIVE_ENC_SET_BITRATE = 121
+const SYM_LIVE_ENC_EXTRA_LEN = 122
+const SYM_LIVE_ENC_EXTRA_COPY = 123
+const SYM_LIVE_ENC_DESTROY = 124
+const SYM_LAST = 124
 
-const APPLE_SYM_NAMES [115]string = [115]string{
+const APPLE_SYM_NAMES [125]string = [125]string{
     "xum_apple_available",
     "xum_apple_device_name",
     "xum_pipe_create",
@@ -246,7 +258,17 @@ const APPLE_SYM_NAMES [115]string = [115]string{
     "xum_dec_set_min_pts",
     "xum_apple_save_rgb24_image",
     "xum_dec_create_luma_tiny",
-    "xum_apple_vt_enabled"
+    "xum_apple_vt_enabled",
+    "xum_apple_list_capture_devices",
+    "xum_apple_capture_screen_rgba",
+    "xum_apple_live_enc_create",
+    "xum_apple_live_enc_feed_rgba",
+    "xum_apple_live_enc_flush",
+    "xum_apple_live_enc_pop_packet",
+    "xum_apple_live_enc_set_bitrate",
+    "xum_apple_live_enc_extra_len",
+    "xum_apple_live_enc_extra_copy",
+    "xum_apple_live_enc_destroy"
 }
 
 @repr("C")
@@ -450,15 +472,20 @@ extern "C" fn c_nle_sample_count(fn_ptr c_ptr, h c_ptr) int = dynamic
 extern "C" fn c_nle_sample_field(fn_ptr c_ptr, h c_ptr, idx int, field int) int = dynamic
 extern "C" fn c_nle_stat(fn_ptr c_ptr, h c_ptr, key int) int = dynamic
 extern "C" fn c_nle_destroy(fn_ptr c_ptr, h c_ptr) = dynamic
+extern "C" fn c_capture_list(fn_ptr c_ptr, buf c_ptr, buf_cap int) int = dynamic
+extern "C" fn c_capture_screen_rgba(fn_ptr c_ptr, disp_idx int, crop_x int, crop_y int, crop_w int, crop_h int, out_rgba c_ptr, dst_w int, dst_h int) int = dynamic
+extern "C" fn c_live_enc_create(fn_ptr c_ptr, codec_id int, w int, h int, fps_num int, fps_den int, bitrate_kbps int, maxrate_kbps int, bufsize_kbps int, gop int, realtime int) c_ptr = dynamic
+extern "C" fn c_live_enc_feed_rgba(fn_ptr c_ptr, h c_ptr, rgba c_ptr, pts_ms int, force_key int) int = dynamic
+extern "C" fn c_live_enc_flush(fn_ptr c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_live_enc_pop_packet(fn_ptr c_ptr, h c_ptr, dst c_ptr, dst_cap int, out_meta c_ptr) int = dynamic
+extern "C" fn c_live_enc_set_bitrate(fn_ptr c_ptr, h c_ptr, bitrate_kbps int, maxrate_kbps int, bufsize_kbps int) int = dynamic
+extern "C" fn c_live_enc_extra_len(fn_ptr c_ptr, h c_ptr) int = dynamic
+extern "C" fn c_live_enc_extra_copy(fn_ptr c_ptr, h c_ptr, dst c_ptr, cap int) int = dynamic
+extern "C" fn c_live_enc_destroy(fn_ptr c_ptr, h c_ptr) = dynamic
 
 fn state_blob() c_ptr {
     unsafe {
-        $p := ffi.process_get(SLOT_XUM_APPLE)
-        if !ffi.is_null(p) { << p }
-        p = ffi.calloc(2048)
-        if ffi.is_null(p) { << ffi.null() }
-        ffi.process_set(SLOT_XUM_APPLE, p)
-        << p
+        << dl.atomic_get_or_alloc_ptr(ffi.process_ptr(SLOT_XUM_APPLE), 2048)
     }
 }
 
@@ -487,25 +514,34 @@ fn ensure_loaded() bool {
     unsafe {
         p := state_blob()
         if ffi.is_null(p) { << false }
-        if ffi.read_i64(p, OFF_LOADED) == 1 { << true }
-        if ffi.read_i64(p, OFF_LOADED) == -1 { << false }
+        loaded_ptr := c_ptr(int(p) + OFF_LOADED)
+        while true {
+            st := atomic_load(loaded_ptr)
+            if st == 1 { << true }
+            if st == -1 { << false }
+            if st == 2 {
+                time.sleep(1000000)
+                ->
+            }
+            if atomic_cas(loaded_ptr, 0, 2) { <- }
+        }
         lib := open_bridge_lib()
         if ffi.is_null(lib) {
-            ffi.write_i64(p, OFF_LOADED, -1)
+            atomic_store(loaded_ptr, -1)
             << false
         }
         for i in 0:SYM_LAST + 1 {
             nm := APPLE_SYM_NAMES[i]
             f := ffi.dlsym(lib, &nm)
             if ffi.is_null(f) {
-                ffi.dlclose(lib)
-                ffi.write_i64(p, OFF_LOADED, -1)
+                _ := ffi.dlclose(lib)
+                atomic_store(loaded_ptr, -1)
                 << false
             }
             ffi.write_ptr(p, OFF_SYMS + i * 8, f)
         }
         ffi.write_ptr(p, OFF_LIB, lib)
-        ffi.write_i64(p, OFF_LOADED, 1)
+        atomic_store(loaded_ptr, 1)
         << true
     }
 }
@@ -529,6 +565,36 @@ pub fn apple_device_name() string {
         s := ffi.string_n(buf, n)
         ffi.free(buf)
         << s
+    }
+}
+
+pub fn apple_list_capture_devices() string {
+    if !ensure_loaded() { << "" }
+    unsafe {
+        buf := ffi.calloc(8192)
+        if ffi.is_null(buf) { << "" }
+        n := c_capture_list(sym(SYM_CAPTURE_LIST), buf, 8192)
+        $s := ""
+        if n > 0 { s = ffi.string_n(buf, n) }
+        ffi.free(buf)
+        << s
+    }
+}
+
+pub fn apple_capture_screen_rgba(display_idx int, crop_x int, crop_y int, crop_w int, crop_h int, out_rgba $&[]u8, dst_w int, dst_h int) int {
+    if !ensure_loaded() { << -1 }
+    if dst_w <= 0 || dst_h <= 0 { << -1 }
+    need := dst_w * dst_h * 4
+    if out_rgba.len < need {
+        out_rgba.resize_zero(need)
+    }
+    unsafe {
+        << c_capture_screen_rgba(
+            sym(SYM_CAPTURE_SCREEN_RGBA),
+            display_idx, crop_x, crop_y, crop_w, crop_h,
+            ffi.bytes_mut_ptr(out_rgba),
+            dst_w, dst_h
+        )
     }
 }
 
@@ -1841,3 +1907,100 @@ pub fn (n $&NlePipe) close() {
 }
 
 fn (n $&NlePipe) drop() { n.close() }
+
+pub struct AppleLivePacket {
+    pub valid bool
+    pub pts_ms int
+    pub dts_ms int
+    pub is_key bool
+    pub dur_ms int
+    pub data []u8
+}
+
+pub struct AppleLiveEncoder {
+    handle c_ptr
+    pub active bool
+    pub width int
+    pub height int
+}
+
+pub fn apple_live_enc_create(codec_id int, w int, h int, fps_num int, fps_den int,
+                               bitrate_kbps int, maxrate_kbps int, bufsize_kbps int,
+                               gop_frames int, realtime bool) AppleLiveEncoder {
+    if !ensure_loaded() { >> errors.new("hw/apple: bridge unavailable") }
+    $rt := 0
+    if realtime { rt = 1 }
+    $hp := ffi.null()
+    unsafe {
+        hp = c_live_enc_create(sym(SYM_LIVE_ENC_CREATE), codec_id, w, h,
+                               fps_num, fps_den, bitrate_kbps, maxrate_kbps, bufsize_kbps,
+                               gop_frames, rt)
+    }
+    if ffi.is_null(hp) { >> errors.new("hw/apple: failed to create live encoder") }
+    << AppleLiveEncoder{handle: hp, active: true, width: w, height: h}
+}
+
+pub fn (e &AppleLiveEncoder) feed_rgba(rgba &[]u8, pts_ms int, force_key bool) int {
+    if !e.active { << -1 }
+    $fk := 0
+    if force_key { fk = 1 }
+    unsafe { << c_live_enc_feed_rgba(sym(SYM_LIVE_ENC_FEED_RGBA), e.handle, ffi.bytes_ptr(rgba), pts_ms, fk) }
+}
+
+pub fn (e &AppleLiveEncoder) flush() int {
+    if !e.active { << -1 }
+    unsafe { << c_live_enc_flush(sym(SYM_LIVE_ENC_FLUSH), e.handle) }
+}
+
+pub fn (e &AppleLiveEncoder) set_bitrate(bitrate_kbps int, maxrate_kbps int, bufsize_kbps int) int {
+    if !e.active { << -1 }
+    unsafe { << c_live_enc_set_bitrate(sym(SYM_LIVE_ENC_SET_BITRATE), e.handle, bitrate_kbps, maxrate_kbps, bufsize_kbps) }
+}
+
+pub fn (e &AppleLiveEncoder) pop_packet() AppleLivePacket {
+    $empty := AppleLivePacket{valid: false, pts_ms: 0, dts_ms: 0, is_key: false, dur_ms: 0, data: []u8{}}
+    if !e.active { << empty }
+    $cap := 1048576
+    $buf := []u8{}
+    buf.resize_zero(cap)
+    $meta := []int{}
+    meta.push(0) meta.push(0) meta.push(0) meta.push(0)
+    $n := 0
+    unsafe {
+        n = c_live_enc_pop_packet(sym(SYM_LIVE_ENC_POP_PACKET), e.handle,
+                                  ffi.bytes_mut_ptr($&buf), cap, ffi.int_mut_ptr($&meta))
+    }
+    if n <= 0 { << empty }
+    $out := []u8{}
+    out.reserve(n)
+    for i in 0:n { out.push(buf[i]) }
+    << AppleLivePacket{
+        valid: true,
+        pts_ms: meta[0],
+        dts_ms: meta[1],
+        is_key: meta[2] != 0,
+        dur_ms: meta[3],
+        data: out
+    }
+}
+
+pub fn (e &AppleLiveEncoder) extradata() []u8 {
+    if !e.active { << []u8{} }
+    $sz := 0
+    unsafe { sz = c_live_enc_extra_len(sym(SYM_LIVE_ENC_EXTRA_LEN), e.handle) }
+    if sz <= 0 { << []u8{} }
+    $out := []u8{}
+    out.resize_zero(sz)
+    unsafe { _ := c_live_enc_extra_copy(sym(SYM_LIVE_ENC_EXTRA_COPY), e.handle, ffi.bytes_mut_ptr($&out), sz) }
+    << out
+}
+
+pub fn (e $&AppleLiveEncoder) close() {
+    if !e.active { << }
+    h := e.handle
+    e.handle = ffi.null()
+    e.active = false
+    if !ffi.is_null(h) { unsafe { c_live_enc_destroy(sym(SYM_LIVE_ENC_DESTROY), h) } }
+}
+
+fn (e $&AppleLiveEncoder) drop() { e.close() }

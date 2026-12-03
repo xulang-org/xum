@@ -1,0 +1,1715 @@
+@"github.com/xulang-org/xum/protocol/live"
+
+#crypto/aes
+#crypto/cipher
+#ffi
+#os
+#os/signal
+#strconv
+#strings
+#time
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+rational #"github.com/xulang-org/xum/core/rational"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+cmaf #"github.com/xulang-org/xum/format/cmaf"
+hls #"github.com/xulang-org/xum/protocol/hls"
+
+pub const PKT_VIDEO = 1
+pub const PKT_AUDIO = 2
+pub const PKT_META = 3
+pub const PKT_EOF = 4
+
+pub const CODEC_UNKNOWN = 0
+pub const CODEC_H264 = 1
+pub const CODEC_HEVC = 2
+pub const CODEC_AV1 = 3
+pub const CODEC_AAC = 10
+pub const CODEC_OPUS = 11
+
+pub fn codec_name(c int) string {
+    if c == CODEC_H264 { << "h264" }
+    if c == CODEC_HEVC { << "hevc" }
+    if c == CODEC_AV1 { << "av1" }
+    if c == CODEC_AAC { << "aac" }
+    if c == CODEC_OPUS { << "opus" }
+    << "unknown"
+}
+
+pub struct LivePacket {
+    pub kind int
+    pub codec int
+    pub is_key bool
+    pub is_seq_header bool
+    pub dts_ms int
+    pub cts_ms int
+    pub data []u8
+}
+
+pub struct LiveStreamMeta {
+    pub width int
+    pub height int
+    pub fps f64
+    pub video_codec int
+    pub audio_codec int
+    pub audio_rate int
+    pub audio_ch int
+}
+
+pub struct LiveStats {
+    pub started_ms int
+    pub video_pkts int
+    pub audio_pkts int
+    pub video_bytes int
+    pub audio_bytes int
+    pub dropped_video int
+    pub dropped_audio int
+    pub reconnects int
+    pub gop_count int
+    pub last_dts_ms int
+}
+
+pub struct RetryPolicy {
+    pub enabled bool
+    pub max_retries int
+    pub base_delay_ms int
+    pub max_delay_ms int
+}
+
+pub fn now_ms() int {
+    << time.now() / 1000000
+}
+
+pub fn ignore_sigpipe() {
+    _ := signal.ignore(signal.SIGPIPE) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+pub fn empty_packet() LivePacket {
+    << LivePacket{
+        kind: 0,
+        codec: CODEC_UNKNOWN,
+        is_key: false,
+        is_seq_header: false,
+        dts_ms: 0,
+        cts_ms: 0,
+        data: []u8{}
+    }
+}
+
+pub fn clone_bytes(src &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(src.len)
+    for i in 0:src.len {
+        out.push(src[i])
+    }
+    << out
+}
+
+pub fn clone_packet(p &LivePacket) LivePacket {
+    << LivePacket{
+        kind: p.kind,
+        codec: p.codec,
+        is_key: p.is_key,
+        is_seq_header: p.is_seq_header,
+        dts_ms: p.dts_ms,
+        cts_ms: p.cts_ms,
+        data: clone_bytes(&p.data)
+    }
+}
+
+pub fn empty_meta() LiveStreamMeta {
+    << LiveStreamMeta{
+        width: 1280,
+        height: 720,
+        fps: 30.0,
+        video_codec: CODEC_H264,
+        audio_codec: CODEC_AAC,
+        audio_rate: 48000,
+        audio_ch: 2
+    }
+}
+
+pub fn empty_stats() LiveStats {
+    << LiveStats{
+        started_ms: now_ms(),
+        video_pkts: 0,
+        audio_pkts: 0,
+        video_bytes: 0,
+        audio_bytes: 0,
+        dropped_video: 0,
+        dropped_audio: 0,
+        reconnects: 0,
+        gop_count: 0,
+        last_dts_ms: 0
+    }
+}
+
+pub fn default_retry_policy() RetryPolicy {
+    << RetryPolicy{
+        enabled: false,
+        max_retries: 8,
+        base_delay_ms: 500,
+        max_delay_ms: 16000
+    }
+}
+
+pub fn retry_delay_ms(p &RetryPolicy, attempt int) int {
+    $base := p.base_delay_ms
+    if base <= 0 { base = 500 }
+    $cap_ms := p.max_delay_ms
+    if cap_ms < base { cap_ms = base }
+    $d := base
+    $a := attempt
+    if a < 0 { a = 0 }
+    if a > 12 { a = 12 }
+    for _ in 0:a {
+        if d >= cap_ms { <- }
+        d = d * 2
+    }
+    if d > cap_ms { d = cap_ms }
+    << d
+}
+
+pub fn stats_summary(s &LiveStats, cur_ms int) string {
+    $el_ms := cur_ms - s.started_ms
+    if el_ms <= 0 { el_ms = 1 }
+    fps_x10 := (s.video_pkts * 10000) / el_ms
+    total_bytes := s.video_bytes + s.audio_bytes
+    kbps := (total_bytes * 8) / el_ms
+    << "vpkts=" + strconv.itoa(s.video_pkts) +
+       " apkts=" + strconv.itoa(s.audio_pkts) +
+       " fps=" + strconv.itoa(fps_x10 / 10) + "." + strconv.itoa(fps_x10 % 10) +
+       " kbps=" + strconv.itoa(kbps) +
+       " drop_v=" + strconv.itoa(s.dropped_video) +
+       " drop_a=" + strconv.itoa(s.dropped_audio) +
+       " reconnects=" + strconv.itoa(s.reconnects)
+}
+
+pub fn stats_json(s &LiveStats, key string, cur_ms int, viewers int) string {
+    $el_ms := cur_ms - s.started_ms
+    if el_ms <= 0 { el_ms = 1 }
+    fps_x10 := (s.video_pkts * 10000) / el_ms
+    total_bytes := s.video_bytes + s.audio_bytes
+    kbps := (total_bytes * 8) / el_ms
+    << "{\"stream\":\"" + key + "\"" +
+       ",\"viewers\":" + strconv.itoa(viewers) +
+       ",\"video_pkts\":" + strconv.itoa(s.video_pkts) +
+       ",\"audio_pkts\":" + strconv.itoa(s.audio_pkts) +
+       ",\"bytes\":" + strconv.itoa(total_bytes) +
+       ",\"fps\":" + strconv.itoa(fps_x10 / 10) + "." + strconv.itoa(fps_x10 % 10) +
+       ",\"kbps\":" + strconv.itoa(kbps) +
+       ",\"dropped_video\":" + strconv.itoa(s.dropped_video) +
+       ",\"dropped_audio\":" + strconv.itoa(s.dropped_audio) +
+       ",\"reconnects\":" + strconv.itoa(s.reconnects) +
+       ",\"gops\":" + strconv.itoa(s.gop_count) + "}"
+}
+
+fn push_fourcc(out $&[]u8, s string) {
+    for i in 0:4 {
+        if i < s.len { out.push(u8(s[i] & 255)) } else { out.push(u8(32)) }
+    }
+}
+
+fn push_i24_be(out $&[]u8, v int) {
+    out.push(u8((v >> 16) & 255))
+    out.push(u8((v >> 8) & 255))
+    out.push(u8(v & 255))
+}
+
+fn read_i24_be(buf &[]u8, pos int) int {
+    b0 := int(buf[pos])
+    b1 := int(buf[pos + 1])
+    b2 := int(buf[pos + 2])
+    $v := (b0 << 16) | (b1 << 8) | b2
+    if (b0 & 0x80) != 0 { v = v - 16777216 }
+    << v
+}
+
+fn match_fourcc(buf &[]u8, pos int, s string) bool {
+    if pos + 4 > buf.len || s.len < 4 { << false }
+    << int(buf[pos]) == s[0] &&
+       int(buf[pos + 1]) == s[1] &&
+       int(buf[pos + 2]) == s[2] &&
+       int(buf[pos + 3]) == s[3]
+}
+
+// 13-byte FLV file header + PreviousTagSize0.
+pub fn build_flv_header(has_video bool, has_audio bool) []u8 {
+    $flags := 0
+    if has_audio { flags = flags | 4 }
+    if has_video { flags = flags | 1 }
+    $out := []u8{}
+    out.reserve(13)
+    out.push(u8(70))  // 'F'
+    out.push(u8(76))  // 'L'
+    out.push(u8(86))  // 'V'
+    out.push(u8(1))   // version 1
+    out.push(u8(flags))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(9))   // header size = 9
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))   // PreviousTagSize0 = 0
+    << out
+}
+
+// 11-byte FLV Tag Header + payload + 4-byte PreviousTagSize.
+pub fn build_flv_tag(tag_type int, ts_ms int, payload &[]u8) []u8 {
+    $ts := ts_ms
+    if ts < 0 { ts = 0 }
+    sz := payload.len
+    total := 11 + sz
+    $out := []u8{}
+    out.reserve(total + 4)
+    out.push(u8(tag_type & 255))
+    out.push(u8((sz >> 16) & 255))
+    out.push(u8((sz >> 8) & 255))
+    out.push(u8(sz & 255))
+    out.push(u8((ts >> 16) & 255))
+    out.push(u8((ts >> 8) & 255))
+    out.push(u8(ts & 255))
+    out.push(u8((ts >> 24) & 255))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    for i in 0:sz {
+        out.push(payload[i])
+    }
+    out.push(u8((total >> 24) & 255))
+    out.push(u8((total >> 16) & 255))
+    out.push(u8((total >> 8) & 255))
+    out.push(u8(total & 255))
+    << out
+}
+
+// Convert LivePacket into FLV / Enhanced RTMP payload bytes (video msg=9 or audio msg=8).
+pub fn packet_to_flv_payload(pkt &LivePacket) []u8 {
+    $out := []u8{}
+    if pkt.kind == PKT_VIDEO {
+        $ft := 2
+        if pkt.is_key || pkt.is_seq_header { ft = 1 }
+        if pkt.codec == CODEC_HEVC || pkt.codec == CODEC_AV1 {
+            $fcc := "hvc1"
+            if pkt.codec == CODEC_AV1 { fcc = "av01" }
+            if pkt.is_seq_header {
+                out.reserve(5 + pkt.data.len)
+                out.push(u8(0x80 | (ft << 4) | 0))
+                push_fourcc($&out, fcc)
+            } else {
+                out.reserve(8 + pkt.data.len)
+                out.push(u8(0x80 | (ft << 4) | 1))
+                push_fourcc($&out, fcc)
+                push_i24_be($&out, pkt.cts_ms)
+            }
+            for i in 0:pkt.data.len { out.push(pkt.data[i]) }
+            << out
+        }
+        // Standard FLV AVC (H.264)
+        out.reserve(5 + pkt.data.len)
+        out.push(u8((ft << 4) | 7))
+        if pkt.is_seq_header {
+            out.push(u8(0))
+            push_i24_be($&out, 0)
+        } else {
+            out.push(u8(1))
+            push_i24_be($&out, pkt.cts_ms)
+        }
+        for i in 0:pkt.data.len { out.push(pkt.data[i]) }
+        << out
+    }
+    if pkt.kind == PKT_AUDIO {
+        if pkt.codec == CODEC_OPUS {
+            // Enhanced RTMP ExAudio (SoundFormat=9)
+            out.reserve(5 + pkt.data.len)
+            if pkt.is_seq_header {
+                out.push(u8(0x90 | 0))
+            } else {
+                out.push(u8(0x90 | 1))
+            }
+            push_fourcc($&out, "Opus")
+            for i in 0:pkt.data.len { out.push(pkt.data[i]) }
+            << out
+        }
+        // Standard AAC (SoundFormat=10)
+        out.reserve(2 + pkt.data.len)
+        out.push(u8(0xAF))
+        if pkt.is_seq_header { out.push(u8(0)) } else { out.push(u8(1)) }
+        for i in 0:pkt.data.len { out.push(pkt.data[i]) }
+        << out
+    }
+    << clone_bytes(&pkt.data)
+}
+
+// Parse FLV / Enhanced RTMP payload bytes (tag_type 9=video, 8=audio) into LivePacket.
+pub fn flv_payload_to_packet(tag_type int, ts_ms int, payload &[]u8) LivePacket {
+    $pkt := empty_packet()
+    pkt.dts_ms = ts_ms
+    if tag_type == 9 && payload.len >= 2 {
+        pkt.kind = PKT_VIDEO
+        b0 := int(payload[0])
+        is_ex := (b0 & 0x80) != 0
+        if is_ex && payload.len >= 5 {
+            ft := (b0 >> 4) & 7
+            pt := b0 & 15
+            pkt.is_key = (ft == 1)
+            if match_fourcc(payload, 1, "hvc1") {
+                pkt.codec = CODEC_HEVC
+            } else if match_fourcc(payload, 1, "av01") {
+                pkt.codec = CODEC_AV1
+            } else if match_fourcc(payload, 1, "avc1") {
+                pkt.codec = CODEC_H264
+            } else {
+                pkt.codec = CODEC_HEVC
+            }
+            if pt == 0 {
+                pkt.is_seq_header = true
+                $d := []u8{}
+                d.reserve(payload.len - 5)
+                for i in 5:payload.len { d.push(payload[i]) }
+                pkt.data = d
+                << pkt
+            } else if pt == 1 && payload.len >= 8 {
+                pkt.cts_ms = read_i24_be(payload, 5)
+                $d := []u8{}
+                d.reserve(payload.len - 8)
+                for i in 8:payload.len { d.push(payload[i]) }
+                pkt.data = d
+                << pkt
+            } else if pt == 3 && payload.len >= 5 {
+                $d := []u8{}
+                d.reserve(payload.len - 5)
+                for i in 5:payload.len { d.push(payload[i]) }
+                pkt.data = d
+                << pkt
+            }
+            << pkt
+        }
+        if payload.len >= 5 {
+            ft := (b0 >> 4) & 15
+            cid := b0 & 15
+            pt := int(payload[1])
+            pkt.is_key = (ft == 1)
+            if cid == 12 { pkt.codec = CODEC_HEVC } else { pkt.codec = CODEC_H264 }
+            if pt == 0 {
+                pkt.is_seq_header = true
+                $d := []u8{}
+                d.reserve(payload.len - 5)
+                for i in 5:payload.len { d.push(payload[i]) }
+                pkt.data = d
+                << pkt
+            } else if pt == 1 {
+                pkt.cts_ms = read_i24_be(payload, 2)
+                $d := []u8{}
+                d.reserve(payload.len - 5)
+                for i in 5:payload.len { d.push(payload[i]) }
+                pkt.data = d
+                << pkt
+            }
+        }
+        << pkt
+    }
+    if tag_type == 8 && payload.len >= 2 {
+        pkt.kind = PKT_AUDIO
+        b0 := int(payload[0])
+        sfmt := (b0 >> 4) & 15
+        if sfmt == 9 && payload.len >= 5 {
+            pt := b0 & 15
+            pkt.codec = CODEC_OPUS
+            pkt.is_seq_header = (pt == 0)
+            pkt.is_key = true
+            $d := []u8{}
+            d.reserve(payload.len - 5)
+            for i in 5:payload.len { d.push(payload[i]) }
+            pkt.data = d
+            << pkt
+        }
+        if sfmt == 10 {
+            apt := int(payload[1])
+            pkt.codec = CODEC_AAC
+            pkt.is_seq_header = (apt == 0)
+            pkt.is_key = true
+            $d := []u8{}
+            d.reserve(payload.len - 2)
+            for i in 2:payload.len { d.push(payload[i]) }
+            pkt.data = d
+            << pkt
+        }
+    }
+    << pkt
+}
+
+fn aac_sr_from_asc(asc &[]u8) int {
+    if asc.len < 2 { << 48000 }
+    sr_idx := ((int(asc[0]) & 7) << 1) | ((int(asc[1]) >> 7) & 1)
+    if sr_idx == 0 { << 96000 }
+    if sr_idx == 1 { << 88200 }
+    if sr_idx == 2 { << 64000 }
+    if sr_idx == 3 { << 48000 }
+    if sr_idx == 4 { << 44100 }
+    if sr_idx == 5 { << 32000 }
+    if sr_idx == 6 { << 24000 }
+    if sr_idx == 7 { << 22050 }
+    if sr_idx == 8 { << 16000 }
+    if sr_idx == 9 { << 12000 }
+    if sr_idx == 10 { << 11025 }
+    if sr_idx == 11 { << 8000 }
+    << 48000
+}
+
+fn aac_ch_from_asc(asc &[]u8) int {
+    if asc.len < 2 { << 2 }
+    ch := (int(asc[1]) >> 3) & 15
+    if ch <= 0 || ch > 8 { << 2 }
+    << ch
+}
+
+fn build_audio_stream_info(acodec int, a_extra &[]u8) media.StreamInfo {
+    $s := media.empty_stream(2)
+    s.kind = media.TRACK_AUDIO
+    if acodec == CODEC_OPUS {
+        s.codec = media.CODEC_OPUS
+        s.codec_tag = "Opus"
+        s.sample_rate = 48000
+        s.channels = 2
+    } else {
+        s.codec = media.CODEC_AAC
+        s.codec_tag = "mp4a"
+        s.sample_rate = aac_sr_from_asc(a_extra)
+        s.channels = aac_ch_from_asc(a_extra)
+    }
+    // Live audio timestamps are in ms so CMAF track timescale 1000 aligns 1:1 with video
+    s.timebase = rational.make(1, 1000)
+    s.language = "und"
+    s.extradata = clone_bytes(a_extra)
+    << s
+}
+
+fn build_video_stream_info(vcodec int, v_extra &[]u8, fallback_w int, fallback_h int) media.StreamInfo {
+    $s := media.empty_stream(1)
+    s.kind = media.TRACK_VIDEO
+    if vcodec == CODEC_HEVC {
+        s.codec = media.CODEC_HEVC
+        s.codec_tag = "hvc1"
+        s.extradata_box = "hvcC"
+    } else if vcodec == CODEC_AV1 {
+        s.codec = media.CODEC_AV1
+        s.codec_tag = "av01"
+        s.extradata_box = "av1C"
+    } else {
+        s.codec = media.CODEC_H264
+        s.codec_tag = "avc1"
+        s.extradata_box = "avcC"
+    }
+    s.timebase = rational.make(1, 1000)
+    s.color = color.bt709()
+    s.language = "und"
+    s.extradata = clone_bytes(v_extra)
+    if vcodec == CODEC_HEVC && s.extradata.len > 0 {
+        bitstream.parse_hvcc(&s.extradata, $&s)
+    } else if vcodec == CODEC_H264 && s.extradata.len > 0 {
+        bitstream.parse_avcc(&s.extradata, $&s)
+    }
+    if s.width <= 0 { s.width = fallback_w }
+    if s.height <= 0 { s.height = fallback_h }
+    if s.width <= 0 { s.width = 1280 }
+    if s.height <= 0 { s.height = 720 }
+    << s
+}
+
+fn rm_quiet_file(p string) {
+    _ := os.remove(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn mkdir_quiet(p string) {
+    os.mkdir_all(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn pad2_iso(v int) string {
+    if v < 10 { << "0" + strconv.itoa(v) }
+    << strconv.itoa(v)
+}
+
+fn pad3_iso(v int) string {
+    if v < 10 { << "00" + strconv.itoa(v) }
+    if v < 100 { << "0" + strconv.itoa(v) }
+    << strconv.itoa(v)
+}
+
+pub fn format_utc_iso_ms(epoch_ms int) string {
+    $ms := epoch_ms
+    if ms < 0 { ms = 0 }
+    days := ms / 86400000
+    rem_ms := ms % 86400000
+    sec := rem_ms / 1000
+    msec := rem_ms % 1000
+    hh := sec / 3600
+    mm := (sec % 3600) / 60
+    ss := sec % 60
+    z := days + 719468
+    era := z / 146097
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    $yr := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    dd := doy - (153 * mp + 2) / 5 + 1
+    $mo := mp + 3
+    if mp >= 10 { mo = mp - 9 }
+    if mo <= 2 { yr += 1 }
+    << strconv.itoa(yr) + "-" + pad2_iso(mo) + "-" + pad2_iso(dd) + "T" +
+       pad2_iso(hh) + ":" + pad2_iso(mm) + ":" + pad2_iso(ss) + "." + pad3_iso(msec) + "Z"
+}
+
+pub struct LiveCueEvent {
+    pub id string
+    pub cue_type string
+    pub start_iso string
+    pub pts_ms int
+    pub duration_sec f64
+    pub data string
+}
+
+fn amf0_push_str(b $&[]u8, s string) {
+    $n := s.len
+    if n > 65535 { n = 65535 }
+    b.push(u8((n >> 8) & 255))
+    b.push(u8(n & 255))
+    for i in 0:n { b.push(u8(s[i] & 255)) }
+}
+
+fn amf0_push_f64(b $&[]u8, v f64) {
+    b.push(u8(0x00))
+    unsafe {
+        tmp := ffi.malloc(8)
+        ffi.write_f64(tmp, 0, v)
+        $i := 7
+        while i >= 0 {
+            b.push(ffi.read_u8(tmp, i))
+            i -= 1
+        }
+        ffi.free(tmp)
+    }
+}
+
+pub fn encode_amf0_on_cue_point(ev &LiveCueEvent) []u8 {
+    $b := []u8{}
+    b.push(u8(0x02))
+    amf0_push_str($&b, "onCuePoint")
+    b.push(u8(0x03))
+    amf0_push_str($&b, "name")
+    b.push(u8(0x02))
+    amf0_push_str($&b, ev.id + "")
+    amf0_push_str($&b, "type")
+    b.push(u8(0x02))
+    amf0_push_str($&b, ev.cue_type + "")
+    amf0_push_str($&b, "id")
+    b.push(u8(0x02))
+    amf0_push_str($&b, ev.id + "")
+    amf0_push_str($&b, "data")
+    b.push(u8(0x02))
+    amf0_push_str($&b, ev.data + "")
+    amf0_push_str($&b, "time")
+    amf0_push_f64($&b, f64(ev.pts_ms) / 1000.0)
+    amf0_push_str($&b, "duration")
+    amf0_push_f64($&b, ev.duration_sec)
+    b.push(u8(0x00))
+    b.push(u8(0x00))
+    b.push(u8(0x09))
+    << b
+}
+
+fn sanitize_hls_attr(s string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 34 || c == 10 || c == 13 { out = out + "_" }
+        else { out = out + s[i:(i + 1)] }
+    }
+    << out
+}
+
+pub fn format_hls_daterange(ev &LiveCueEvent) string {
+    $dur := ev.duration_sec
+    if dur < 0.0 { dur = 0.0 }
+    d_x1000 := int(dur * 1000.0 + 0.5)
+    dur_s := strconv.itoa(d_x1000 / 1000) + "." + pad3_iso(d_x1000 % 1000)
+    $st_iso := ev.start_iso + ""
+    if st_iso.len == 0 { st_iso = "1970-01-01T00:00:00.000Z" }
+    $tag := "#EXT-X-DATERANGE:ID=\"" + sanitize_hls_attr(ev.id + "") +
+            "\",START-DATE=\"" + sanitize_hls_attr(st_iso) +
+            "\",PLANNED-DURATION=" + dur_s +
+            ",X-CUE-TYPE=\"" + sanitize_hls_attr(ev.cue_type + "") + "\""
+    if ev.data.len > 0 {
+        tag = tag + ",X-CUE-DATA=\"" + sanitize_hls_attr(ev.data + "") + "\""
+    }
+    if ev.cue_type == "ad" || ev.cue_type == "scte35_splice_out" {
+        tag = tag + ",SCTE35-OUT=0xFC301100000000000000FFF00506FE00000000"
+    } else if ev.cue_type == "scte35_splice_in" {
+        tag = tag + ",SCTE35-IN=0xFC301100000000000000FFF00506FE00000001"
+    }
+    << tag
+}
+
+fn write_pl_quiet_ex(path string, media_seq int, seg_uris &[]string, seg_durs &[]f64, omit bool, pl_type string, key_uri string, extra_tags &[]string) {
+    _ := hls.write_live_media_playlist_v2(path + "", "init.mp4", media_seq, seg_uris, seg_durs, "", omit, pl_type + "", key_uri + "", extra_tags) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn write_llhls_pl_quiet_ex(path string, media_seq int, seg_uris &[]string, seg_durs &[]f64, parts &[]hls.HlsPartEntry, part_target_sec f64, preload_uri string, omit bool, pl_type string, key_uri string, extra_tags &[]string) {
+    _ := hls.write_llhls_media_playlist_v2(path + "", "init.mp4", media_seq, seg_uris, seg_durs, parts, part_target_sec, preload_uri, omit, pl_type + "", key_uri + "", extra_tags) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn live_hex_nib(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+pub fn parse_hex_key16(hex_s &string) []u8 {
+    s := strings.trim_space(hex_s)
+    $out := []u8{}
+    $i := 0
+    while i + 1 < s.len && out.len < 16 {
+        hi := live_hex_nib(int(s[i]))
+        lo := live_hex_nib(int(s[i + 1]))
+        if hi >= 0 && lo >= 0 {
+            out.push(u8((hi << 4) | lo))
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    if out.len == 16 { << out }
+    $seed := now_ms()
+    $gen := []u8{}
+    for k in 0:16 {
+        v := ((seed >> ((k % 4) * 8)) + k * 73 + 0x5A) & 255
+        gen.push(u8(v))
+    }
+    << gen
+}
+
+fn live_bytes_to_str(b &[]u8) string {
+    if b.len == 0 { << "" }
+    $s := make_string(b.len)
+    for i in 0:b.len { s[i] = int(b[i]) }
+    << s
+}
+
+fn live_str_to_bytes(s &string) []u8 {
+    $out := []u8{}
+    out.reserve(s.len)
+    for i in 0:s.len { out.push(u8(s[i] & 255)) }
+    << out
+}
+
+pub fn encrypt_hls_segment_aes128(plain &[]u8, key16 &[]u8, media_seq int) []u8 {
+    if key16.len != 16 { << clone_bytes(plain) }
+    $iv := make_string(16)
+    $v := media_seq
+    if v < 0 { v = 0 }
+    for j in 0:8 {
+        sh := (7 - j) * 8
+        iv[8 + j] = (v >> sh) & 255
+    }
+    key_str := live_bytes_to_str(key16)
+    c := aes.new_cipher(&key_str) >>> (e) {
+        _ := e.msg()
+        << clone_bytes(plain)
+    }
+    plain_str := live_bytes_to_str(plain)
+    enc := cipher.encrypt_cbc_pkcs7(&c, &iv, &plain_str) >>> (e) {
+        _ := e.msg()
+        << clone_bytes(plain)
+    }
+    << live_str_to_bytes(&enc)
+}
+
+fn write_live_atomic_bytes(data &[]u8, path string) int {
+    raw := live_bytes_to_str(data)
+    tmp_path := path + ".tmp"
+    os.write(tmp_path + "", raw + "") >>> (e) {
+        _ := e.msg()
+        << -1
+    }
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        _ := err.msg()
+        os.write(path + "", raw + "") >>> (e2) {
+            _ := e2.msg()
+            << -1
+        }
+        << data.len
+    }
+    << data.len
+}
+
+pub struct LiveRollingHls {
+    pub out_dir string
+    pub playlist_name string
+    pub window_size int
+    pub delete_segments bool
+    pub omit_endlist bool
+    pub dvr_mode bool
+    pub dash_enabled bool
+    pub hls_encrypt bool
+    pub hls_key []u8
+    pub hls_key_uri string
+    pub min_seg_ms int
+    pub init_written bool
+    pub key_written bool
+    pub vcodec int
+    pub width int
+    pub height int
+    pub v_extra []u8
+    pub has_audio bool
+    pub acodec int
+    pub a_extra []u8
+    pub seq_num int
+    pub media_seq int
+    pub seg_uris []string
+    pub seg_nums []int
+    pub seg_durs []f64
+    pub gop_payloads [][]u8
+    pub gop_samples []media.SampleEntry
+    pub gop_start_dts_ms int
+    pub last_dts_ms int
+    pub gop_a_payloads [][]u8
+    pub gop_a_samples []media.SampleEntry
+    pub gop_a_start_dts_ms int
+    pub last_a_dts_ms int
+    pub segments_written int
+    pub llhls_enabled bool
+    pub part_target_ms int
+    pub part_index int
+    pub part_start_dts_ms int
+    pub part_payloads [][]u8
+    pub part_samples []media.SampleEntry
+    pub part_a_payloads [][]u8
+    pub part_a_samples []media.SampleEntry
+    pub part_a_start_dts_ms int
+    pub part_has_key bool
+    pub parts []hls.HlsPartEntry
+    pub part_segs []int
+    pub parts_written int
+    pub daterange_tags []string
+}
+
+pub fn new_rolling_hls(out_dir string, window_size int, delete_segments bool, omit_endlist bool) LiveRollingHls {
+    $ws := window_size
+    if ws < 0 { ws = 5 }
+    << LiveRollingHls{
+        out_dir: out_dir + "",
+        playlist_name: "live.m3u8",
+        window_size: ws,
+        delete_segments: delete_segments,
+        omit_endlist: omit_endlist,
+        dvr_mode: false,
+        dash_enabled: false,
+        hls_encrypt: false,
+        hls_key: []u8{},
+        hls_key_uri: "key.bin",
+        min_seg_ms: 500,
+        init_written: false,
+        key_written: false,
+        vcodec: CODEC_H264,
+        width: 1280,
+        height: 720,
+        v_extra: []u8{},
+        has_audio: false,
+        acodec: CODEC_UNKNOWN,
+        a_extra: []u8{},
+        seq_num: 1,
+        media_seq: 0,
+        seg_uris: []string{},
+        seg_nums: []int{},
+        seg_durs: []f64{},
+        gop_payloads: [][]u8{},
+        gop_samples: []media.SampleEntry{},
+        gop_start_dts_ms: 0,
+        last_dts_ms: 0,
+        gop_a_payloads: [][]u8{},
+        gop_a_samples: []media.SampleEntry{},
+        gop_a_start_dts_ms: 0,
+        last_a_dts_ms: 0,
+        segments_written: 0,
+        llhls_enabled: false,
+        part_target_ms: 300,
+        part_index: 0,
+        part_start_dts_ms: 0,
+        part_payloads: [][]u8{},
+        part_samples: []media.SampleEntry{},
+        part_a_payloads: [][]u8{},
+        part_a_samples: []media.SampleEntry{},
+        part_a_start_dts_ms: 0,
+        part_has_key: false,
+        parts: []hls.HlsPartEntry{},
+        part_segs: []int{},
+        parts_written: 0,
+        daterange_tags: []string{}
+    }
+}
+
+pub fn new_rolling_llhls(out_dir string, window_size int, delete_segments bool, omit_endlist bool, part_target_ms int) LiveRollingHls {
+    $h := new_rolling_hls(out_dir, window_size, delete_segments, omit_endlist)
+    h.llhls_enabled = true
+    $pt := part_target_ms
+    if pt <= 0 { pt = 300 }
+    if pt < 50 { pt = 50 }
+    h.part_target_ms = pt
+    << h
+}
+
+pub fn (h $&LiveRollingHls) set_dvr_mode(enabled bool) {
+    h.dvr_mode = enabled
+    if enabled {
+        h.window_size = 0
+        h.delete_segments = false
+    }
+}
+
+pub fn (h $&LiveRollingHls) set_dash_enabled(enabled bool) {
+    h.dash_enabled = enabled
+}
+
+pub fn (h $&LiveRollingHls) set_daterange_tags(tags &[]string) {
+    $out := []string{}
+    for i in 0:tags.len { out.push(tags[i] + "") }
+    h.daterange_tags = out
+}
+
+pub fn (h $&LiveRollingHls) set_hls_encrypt(key16 &[]u8, key_uri string) {
+    if key16.len == 16 {
+        h.hls_encrypt = true
+        h.hls_key = clone_bytes(key16)
+        if key_uri.len > 0 { h.hls_key_uri = key_uri + "" }
+        else { h.hls_key_uri = "key.bin" }
+        h.key_written = false
+    }
+}
+
+pub fn (h &LiveRollingHls) current_msn() int {
+    << h.media_seq + h.seg_uris.len
+}
+
+pub fn (h &LiveRollingHls) current_part_idx() int {
+    << h.part_index - 1
+}
+
+fn (h $&LiveRollingHls) write_current_playlist(final_flush bool) {
+    $omit := true
+    if final_flush && !h.omit_endlist { omit = false }
+    pl_path := h.out_dir + "/" + h.playlist_name
+    $pl_type := ""
+    if h.dvr_mode { pl_type = "EVENT" }
+    $kuri := ""
+    if h.hls_encrypt { kuri = h.hls_key_uri + "" }
+    if !h.llhls_enabled {
+        write_pl_quiet_ex(pl_path, h.media_seq, &h.seg_uris, &h.seg_durs, omit, pl_type, kuri, &h.daterange_tags)
+    } else {
+        $preload := ""
+        if !final_flush {
+            preload = "part_" + strconv.itoa(h.seq_num) + "_" + strconv.itoa(h.part_index) + ".m4s"
+        }
+        pt_sec := f64(h.part_target_ms) / 1000.0
+        write_llhls_pl_quiet_ex(pl_path, h.media_seq, &h.seg_uris, &h.seg_durs, &h.parts, pt_sec, preload, omit, pl_type, kuri, &h.daterange_tags)
+    }
+    if h.dash_enabled && h.seg_nums.len > 0 {
+        $vstr := "avc1.64001f"
+        if h.vcodec == CODEC_HEVC { vstr = "hvc1.1.6.L93.B0" }
+        _ := hls.write_live_dash_mpd(h.out_dir + "/live.mpd", "init.mp4", h.media_seq,
+                                      &h.seg_nums, &h.seg_durs, h.width, h.height, vstr, h.has_audio, omit) >>> (e) {
+            _ := e.msg()
+            <<
+        }
+    }
+}
+
+fn (h $&LiveRollingHls) prune_parts(min_keep_seq int) {
+    if h.parts.len == 0 { << }
+    $start_idx := 0
+    if h.parts.len > 16 {
+        start_idx = h.parts.len - 16
+    }
+    $kept := []hls.HlsPartEntry{}
+    $kept_segs := []int{}
+    for i in 0:h.parts.len {
+        if i >= start_idx && h.part_segs[i] >= min_keep_seq {
+            kept.push(hls.HlsPartEntry{
+                uri: h.parts[i].uri + "",
+                duration: h.parts[i].duration,
+                independent: h.parts[i].independent
+            })
+            kept_segs.push(h.part_segs[i])
+        } else if h.delete_segments {
+            rm_quiet_file(h.out_dir + "/" + h.parts[i].uri)
+        }
+    }
+    h.parts = kept
+    h.part_segs = kept_segs
+}
+
+fn (h $&LiveRollingHls) flush_part(end_dts_ms int, write_pl bool) int {
+    if !h.llhls_enabled || h.part_samples.len == 0 { << 0 }
+    if !h.ensure_init() {
+        h.part_payloads = [][]u8{}
+        h.part_samples = []media.SampleEntry{}
+        h.part_a_payloads = [][]u8{}
+        h.part_a_samples = []media.SampleEntry{}
+        h.part_has_key = false
+        << 0
+    }
+    last_i := h.part_samples.len - 1
+    $tail_dur := end_dts_ms - h.part_samples[last_i].dts
+    if tail_dur <= 0 || tail_dur > 5000 { tail_dur = 33 }
+    h.part_samples[last_i].duration = tail_dur
+    if h.part_a_samples.len > 0 {
+        la := h.part_a_samples.len - 1
+        $at := end_dts_ms - h.part_a_samples[la].dts
+        if at <= 0 || at > 500 { at = 21 }
+        h.part_a_samples[la].duration = at
+    }
+
+    $ptotal_ms := 0
+    for i in 0:h.part_samples.len {
+        ptotal_ms += h.part_samples[i].duration
+    }
+    if ptotal_ms <= 0 { ptotal_ms = h.part_target_ms }
+
+    pname := "part_" + strconv.itoa(h.seq_num) + "_" + strconv.itoa(h.part_index) + ".m4s"
+    part_path := h.out_dir + "/" + pname
+    frag_seq := h.seq_num * 100 + h.part_index + 1
+    if h.hls_encrypt && h.hls_key.len == 16 {
+        raw_part := cmaf.build_cmaf_segment_av_bytes(&h.part_payloads, &h.part_samples, h.part_start_dts_ms,
+                                                     &h.part_a_payloads, &h.part_a_samples, h.part_a_start_dts_ms,
+                                                     h.has_audio, frag_seq) >>> (e) {
+            _ := e.msg()
+            h.part_payloads = [][]u8{}
+            h.part_samples = []media.SampleEntry{}
+            h.part_a_payloads = [][]u8{}
+            h.part_a_samples = []media.SampleEntry{}
+            h.part_has_key = false
+            << -1
+        }
+        enc_part := encrypt_hls_segment_aes128(&raw_part, &h.hls_key, h.seq_num - 1)
+        _ := write_live_atomic_bytes(&enc_part, part_path)
+    } else {
+        _ := cmaf.write_cmaf_segment_av_mem(&h.part_payloads, &h.part_samples, h.part_start_dts_ms,
+                                             &h.part_a_payloads, &h.part_a_samples, h.part_a_start_dts_ms,
+                                             h.has_audio, frag_seq, part_path) >>> (e) {
+            _ := e.msg()
+            h.part_payloads = [][]u8{}
+            h.part_samples = []media.SampleEntry{}
+            h.part_a_payloads = [][]u8{}
+            h.part_a_samples = []media.SampleEntry{}
+            h.part_has_key = false
+            << -1
+        }
+    }
+    h.parts.push(hls.HlsPartEntry{
+        uri: pname,
+        duration: f64(ptotal_ms) / 1000.0,
+        independent: h.part_has_key
+    })
+    h.part_segs.push(h.seq_num)
+    h.part_index += 1
+    h.parts_written += 1
+    h.part_payloads = [][]u8{}
+    h.part_samples = []media.SampleEntry{}
+    h.part_a_payloads = [][]u8{}
+    h.part_a_samples = []media.SampleEntry{}
+    h.part_has_key = false
+    if h.parts.len > 16 {
+        h.prune_parts(h.seq_num - 1)
+    }
+    if write_pl {
+        h.write_current_playlist(false)
+    }
+    << 2
+}
+
+fn (h $&LiveRollingHls) ensure_init() bool {
+    if h.init_written { << true }
+    if h.v_extra.len == 0 { << false }
+    mkdir_quiet(h.out_dir + "")
+    vinfo := build_video_stream_info(h.vcodec, &h.v_extra, h.width, h.height)
+    h.width = vinfo.width
+    h.height = vinfo.height
+    ainfo := build_audio_stream_info(h.acodec, &h.a_extra)
+    init_path := h.out_dir + "/init.mp4"
+    _ := cmaf.write_cmaf_init_av(&vinfo, &ainfo, h.has_audio, init_path) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    if h.hls_encrypt && h.hls_key.len == 16 && !h.key_written {
+        key_path := h.out_dir + "/" + h.hls_key_uri
+        _ := write_live_atomic_bytes(&h.hls_key, key_path)
+        h.key_written = true
+    }
+    h.init_written = true
+    << true
+}
+
+fn (h $&LiveRollingHls) flush_gop(end_dts_ms int, final_flush bool) int {
+    if h.gop_samples.len == 0 { << 0 }
+    if !h.ensure_init() {
+        h.gop_payloads = [][]u8{}
+        h.gop_samples = []media.SampleEntry{}
+        h.gop_a_payloads = [][]u8{}
+        h.gop_a_samples = []media.SampleEntry{}
+        h.part_payloads = [][]u8{}
+        h.part_samples = []media.SampleEntry{}
+        h.part_a_payloads = [][]u8{}
+        h.part_a_samples = []media.SampleEntry{}
+        h.part_has_key = false
+        << 0
+    }
+    if h.llhls_enabled && h.part_samples.len > 0 {
+        _ := h.flush_part(end_dts_ms, false)
+    }
+    last_i := h.gop_samples.len - 1
+    $tail_dur := end_dts_ms - h.gop_samples[last_i].dts
+    if tail_dur <= 0 || tail_dur > 5000 { tail_dur = 33 }
+    h.gop_samples[last_i].duration = tail_dur
+    if h.gop_a_samples.len > 0 {
+        la := h.gop_a_samples.len - 1
+        $at := end_dts_ms - h.gop_a_samples[la].dts
+        if at <= 0 || at > 500 { at = 21 }
+        h.gop_a_samples[la].duration = at
+    }
+
+    $total_ms := 0
+    for i in 0:h.gop_samples.len {
+        total_ms += h.gop_samples[i].duration
+    }
+    if total_ms <= 0 { total_ms = 1000 }
+
+    cur_seg_num := h.seq_num
+    sname := "seg_" + strconv.itoa(cur_seg_num) + ".m4s"
+    seg_path := h.out_dir + "/" + sname
+    if h.hls_encrypt && h.hls_key.len == 16 {
+        raw_seg := cmaf.build_cmaf_segment_av_bytes(&h.gop_payloads, &h.gop_samples, h.gop_start_dts_ms,
+                                                    &h.gop_a_payloads, &h.gop_a_samples, h.gop_a_start_dts_ms,
+                                                    h.has_audio, cur_seg_num) >>> (e) {
+            _ := e.msg()
+            h.gop_payloads = [][]u8{}
+            h.gop_samples = []media.SampleEntry{}
+            h.gop_a_payloads = [][]u8{}
+            h.gop_a_samples = []media.SampleEntry{}
+            << -1
+        }
+        enc_seg := encrypt_hls_segment_aes128(&raw_seg, &h.hls_key, cur_seg_num - 1)
+        _ := write_live_atomic_bytes(&enc_seg, seg_path)
+    } else {
+        _ := cmaf.write_cmaf_segment_av_mem(&h.gop_payloads, &h.gop_samples, h.gop_start_dts_ms,
+                                             &h.gop_a_payloads, &h.gop_a_samples, h.gop_a_start_dts_ms,
+                                             h.has_audio, cur_seg_num, seg_path) >>> (e) {
+            _ := e.msg()
+            h.gop_payloads = [][]u8{}
+            h.gop_samples = []media.SampleEntry{}
+            h.gop_a_payloads = [][]u8{}
+            h.gop_a_samples = []media.SampleEntry{}
+            << -1
+        }
+    }
+    h.seq_num += 1
+    h.part_index = 0
+    h.segments_written += 1
+    h.seg_uris.push(sname)
+    h.seg_nums.push(cur_seg_num)
+    h.seg_durs.push(f64(total_ms) / 1000.0)
+
+    if !h.dvr_mode && h.window_size > 0 && h.seg_uris.len > h.window_size {
+        drop_n := h.seg_uris.len - h.window_size
+        $new_uris := []string{}
+        $new_nums := []int{}
+        $new_durs := []f64{}
+        for i in 0:h.seg_uris.len {
+            if i < drop_n {
+                if h.delete_segments {
+                    rm_quiet_file(h.out_dir + "/" + h.seg_uris[i])
+                }
+            } else {
+                new_uris.push(h.seg_uris[i] + "")
+                new_nums.push(h.seg_nums[i])
+                new_durs.push(h.seg_durs[i])
+            }
+        }
+        h.seg_uris = new_uris
+        h.seg_nums = new_nums
+        h.seg_durs = new_durs
+        h.media_seq += drop_n
+    }
+    if h.llhls_enabled {
+        h.prune_parts(h.seq_num - 1)
+    }
+
+    h.write_current_playlist(final_flush)
+    h.gop_payloads = [][]u8{}
+    h.gop_samples = []media.SampleEntry{}
+    h.gop_a_payloads = [][]u8{}
+    h.gop_a_samples = []media.SampleEntry{}
+    << 1
+}
+
+pub fn (h $&LiveRollingHls) feed_packet(pkt &LivePacket) int {
+    if pkt.kind == PKT_AUDIO {
+        if pkt.is_seq_header {
+            if !h.init_written && pkt.data.len > 0 {
+                if pkt.codec != CODEC_UNKNOWN { h.acodec = pkt.codec } else { h.acodec = CODEC_AAC }
+                h.a_extra = clone_bytes(&pkt.data)
+                h.has_audio = true
+            }
+            << 0
+        }
+        if !h.has_audio || pkt.data.len == 0 { << 0 }
+        $adts := pkt.dts_ms
+        if adts < 0 { adts = h.last_a_dts_ms }
+        if h.gop_a_samples.len > 0 {
+            pa := h.gop_a_samples.len - 1
+            $adt := adts - h.gop_a_samples[pa].dts
+            if adt <= 0 || adt > 500 { adt = 21 }
+            h.gop_a_samples[pa].duration = adt
+        } else {
+            h.gop_a_start_dts_ms = adts
+        }
+        h.gop_a_payloads.push(clone_bytes(&pkt.data))
+        h.gop_a_samples.push(media.SampleEntry{
+            offset: 0, size: pkt.data.len, pts: adts, dts: adts, duration: 21, is_key: true
+        })
+        if h.llhls_enabled {
+            if h.part_a_samples.len > 0 {
+                ppa := h.part_a_samples.len - 1
+                $padt := adts - h.part_a_samples[ppa].dts
+                if padt <= 0 || padt > 500 { padt = 21 }
+                h.part_a_samples[ppa].duration = padt
+            } else {
+                h.part_a_start_dts_ms = adts
+            }
+            h.part_a_payloads.push(clone_bytes(&pkt.data))
+            h.part_a_samples.push(media.SampleEntry{
+                offset: 0, size: pkt.data.len, pts: adts, dts: adts, duration: 21, is_key: true
+            })
+        }
+        h.last_a_dts_ms = adts
+        << 0
+    }
+    if pkt.kind != PKT_VIDEO { << 0 }
+    if pkt.is_seq_header {
+        if pkt.codec != CODEC_UNKNOWN { h.vcodec = pkt.codec }
+        h.v_extra = clone_bytes(&pkt.data)
+        << 0
+    }
+    if pkt.data.len == 0 { << 0 }
+    if pkt.codec != CODEC_UNKNOWN { h.vcodec = pkt.codec }
+
+    $flushed := 0
+    $dts := pkt.dts_ms
+    if dts < 0 { dts = h.last_dts_ms }
+
+    if h.gop_samples.len > 0 {
+        prev_i := h.gop_samples.len - 1
+        $dt := dts - h.gop_samples[prev_i].dts
+        if dt <= 0 || dt > 5000 { dt = 33 }
+        h.gop_samples[prev_i].duration = dt
+        if h.llhls_enabled && h.part_samples.len > 0 {
+            h.part_samples[h.part_samples.len - 1].duration = dt
+        }
+        acc := dts - h.gop_start_dts_ms
+        if pkt.is_key && acc >= h.min_seg_ms {
+            res := h.flush_gop(dts, false)
+            if res > 0 { flushed = 1 }
+        } else if h.llhls_enabled && h.part_samples.len > 0 {
+            pacc := dts - h.part_start_dts_ms
+            if pacc >= h.part_target_ms {
+                pres := h.flush_part(dts, true)
+                if pres > 0 { flushed = 2 }
+            }
+        }
+    }
+
+    if h.gop_samples.len == 0 {
+        h.gop_start_dts_ms = dts
+    }
+    h.gop_payloads.push(clone_bytes(&pkt.data))
+    h.gop_samples.push(media.SampleEntry{
+        offset: 0,
+        size: pkt.data.len,
+        pts: dts + pkt.cts_ms,
+        dts: dts,
+        duration: 33,
+        is_key: pkt.is_key
+    })
+    if h.llhls_enabled {
+        if h.part_samples.len == 0 {
+            h.part_start_dts_ms = dts
+            h.part_has_key = false
+        }
+        if pkt.is_key { h.part_has_key = true }
+        h.part_payloads.push(clone_bytes(&pkt.data))
+        h.part_samples.push(media.SampleEntry{
+            offset: 0,
+            size: pkt.data.len,
+            pts: dts + pkt.cts_ms,
+            dts: dts,
+            duration: 33,
+            is_key: pkt.is_key
+        })
+    }
+    h.last_dts_ms = dts
+    << flushed
+}
+
+pub fn (h $&LiveRollingHls) finish() int {
+    if h.gop_samples.len > 0 {
+        _ := h.flush_gop(h.last_dts_ms + 33, true)
+    } else if h.init_written && h.seg_uris.len > 0 && !h.omit_endlist {
+        h.write_current_playlist(true)
+    }
+    << h.segments_written
+}
+
+// Crash-safe progressive fragmented MP4 recorder (`ftyp+moov` + `moof+mdat` per GOP).
+pub struct LiveFmp4Recorder {
+    pub out_path string
+    pub base_out_path string
+    pub segment_sec int
+    pub seg_idx int
+    pub seg_start_dts_ms int
+    pub segments_rotated int
+    pub init_written bool
+    pub vcodec int
+    pub width int
+    pub height int
+    pub v_extra []u8
+    pub has_audio bool
+    pub acodec int
+    pub a_extra []u8
+    pub seq_num int
+    pub gop_payloads [][]u8
+    pub gop_samples []media.SampleEntry
+    pub gop_a_payloads [][]u8
+    pub gop_a_samples []media.SampleEntry
+    pub has_base_dts bool
+    pub base_dts_ms int
+    pub gop_start_dts_ms int
+    pub last_dts_ms int
+    pub gop_a_start_dts_ms int
+    pub last_a_dts_ms int
+    pub video_frames int
+    pub audio_frames int
+    pub frags_written int
+}
+
+pub fn format_rec_seg_path(base &string, idx int) string {
+    $num := strconv.itoa(idx)
+    while num.len < 4 { num = "0" + num }
+    low := strings.to_lower(base)
+    if strings.has_suffix(&low, ".mp4") && base.len > 4 {
+        << base[0:(base.len - 4)] + "_" + num + ".mp4"
+    }
+    << *base + "_" + num + ".mp4"
+}
+
+pub fn new_fmp4_recorder(out_path string) LiveFmp4Recorder {
+    << LiveFmp4Recorder{
+        out_path: out_path + "",
+        base_out_path: out_path + "",
+        segment_sec: 0,
+        seg_idx: 1,
+        seg_start_dts_ms: 0,
+        segments_rotated: 0,
+        init_written: false,
+        vcodec: CODEC_H264,
+        width: 1280,
+        height: 720,
+        v_extra: []u8{},
+        has_audio: false,
+        acodec: CODEC_UNKNOWN,
+        a_extra: []u8{},
+        seq_num: 1,
+        gop_payloads: [][]u8{},
+        gop_samples: []media.SampleEntry{},
+        gop_a_payloads: [][]u8{},
+        gop_a_samples: []media.SampleEntry{},
+        has_base_dts: false,
+        base_dts_ms: 0,
+        gop_start_dts_ms: 0,
+        last_dts_ms: 0,
+        gop_a_start_dts_ms: 0,
+        last_a_dts_ms: 0,
+        video_frames: 0,
+        audio_frames: 0,
+        frags_written: 0
+    }
+}
+
+pub fn (r $&LiveFmp4Recorder) set_segment_sec(sec int) {
+    if sec <= 0 {
+        r.segment_sec = 0
+        <<
+    }
+    r.segment_sec = sec
+    r.seg_idx = 1
+    r.seg_start_dts_ms = 0
+    r.out_path = format_rec_seg_path(&r.base_out_path, 1)
+}
+
+fn (r $&LiveFmp4Recorder) ensure_init() bool {
+    if r.init_written { << true }
+    if r.v_extra.len == 0 { << false }
+    vinfo := build_video_stream_info(r.vcodec, &r.v_extra, r.width, r.height)
+    r.width = vinfo.width
+    r.height = vinfo.height
+    ainfo := build_audio_stream_info(r.acodec, &r.a_extra)
+    _ := cmaf.write_cmaf_init_av(&vinfo, &ainfo, r.has_audio, r.out_path + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    r.init_written = true
+    << true
+}
+
+fn (r $&LiveFmp4Recorder) flush_frag(end_dts_ms int) int {
+    if r.gop_samples.len == 0 { << 0 }
+    if !r.ensure_init() {
+        r.gop_payloads = [][]u8{}
+        r.gop_samples = []media.SampleEntry{}
+        r.gop_a_payloads = [][]u8{}
+        r.gop_a_samples = []media.SampleEntry{}
+        << 0
+    }
+    last_i := r.gop_samples.len - 1
+    $tail_dur := end_dts_ms - r.gop_samples[last_i].dts
+    if tail_dur <= 0 || tail_dur > 5000 { tail_dur = 33 }
+    r.gop_samples[last_i].duration = tail_dur
+    if r.gop_a_samples.len > 0 {
+        la := r.gop_a_samples.len - 1
+        $at := end_dts_ms - r.gop_a_samples[la].dts
+        if at <= 0 || at > 500 { at = 21 }
+        r.gop_a_samples[la].duration = at
+    }
+
+    _ := cmaf.append_cmaf_fragment_av(r.out_path + "",
+                                      &r.gop_payloads, &r.gop_samples, r.gop_start_dts_ms,
+                                      &r.gop_a_payloads, &r.gop_a_samples, r.gop_a_start_dts_ms,
+                                      r.has_audio, r.seq_num) >>> (e) {
+        _ := e.msg()
+        r.gop_payloads = [][]u8{}
+        r.gop_samples = []media.SampleEntry{}
+        r.gop_a_payloads = [][]u8{}
+        r.gop_a_samples = []media.SampleEntry{}
+        << -1
+    }
+    r.seq_num += 1
+    r.frags_written += 1
+    r.gop_payloads = [][]u8{}
+    r.gop_samples = []media.SampleEntry{}
+    r.gop_a_payloads = [][]u8{}
+    r.gop_a_samples = []media.SampleEntry{}
+    << 1
+}
+
+pub fn (r $&LiveFmp4Recorder) feed_packet(pkt &LivePacket) int {
+    if pkt.kind == PKT_AUDIO {
+        if pkt.is_seq_header {
+            if !r.init_written && pkt.data.len > 0 {
+                if pkt.codec != CODEC_UNKNOWN { r.acodec = pkt.codec } else { r.acodec = CODEC_AAC }
+                r.a_extra = clone_bytes(&pkt.data)
+                r.has_audio = true
+            }
+            << 0
+        }
+        r.audio_frames += 1
+        if !r.has_audio || pkt.data.len == 0 { << 0 }
+        $adts := pkt.dts_ms
+        if adts < 0 { adts = 0 }
+        if !r.has_base_dts {
+            r.has_base_dts = true
+            r.base_dts_ms = adts
+        }
+        adts = adts - r.base_dts_ms
+        if adts < 0 { adts = 0 }
+        if r.gop_a_samples.len > 0 {
+            pa := r.gop_a_samples.len - 1
+            $adt := adts - r.gop_a_samples[pa].dts
+            if adt <= 0 || adt > 500 { adt = 21 }
+            r.gop_a_samples[pa].duration = adt
+        } else {
+            r.gop_a_start_dts_ms = adts
+        }
+        r.gop_a_payloads.push(clone_bytes(&pkt.data))
+        r.gop_a_samples.push(media.SampleEntry{
+            offset: 0, size: pkt.data.len, pts: adts, dts: adts, duration: 21, is_key: true
+        })
+        r.last_a_dts_ms = adts
+        << 0
+    }
+    if pkt.kind != PKT_VIDEO { << 0 }
+    if pkt.is_seq_header {
+        if pkt.codec != CODEC_UNKNOWN { r.vcodec = pkt.codec }
+        r.v_extra = clone_bytes(&pkt.data)
+        << 0
+    }
+    if pkt.data.len == 0 { << 0 }
+    if pkt.codec != CODEC_UNKNOWN { r.vcodec = pkt.codec }
+
+    $flushed := 0
+    $dts := pkt.dts_ms
+    if dts < 0 { dts = 0 }
+    if !r.has_base_dts {
+        r.has_base_dts = true
+        r.base_dts_ms = dts
+    }
+    dts = dts - r.base_dts_ms
+    if dts < 0 { dts = 0 }
+    if r.video_frames > 0 && dts <= r.last_dts_ms { dts = r.last_dts_ms + 1 }
+    if r.gop_samples.len > 0 {
+        prev_i := r.gop_samples.len - 1
+        $dt := dts - r.gop_samples[prev_i].dts
+        if dt <= 0 || dt > 5000 { dt = 33 }
+        r.gop_samples[prev_i].duration = dt
+        acc := dts - r.gop_start_dts_ms
+        if pkt.is_key && (acc >= 400 || r.gop_samples.len >= 24) {
+            res := r.flush_frag(dts)
+            if res > 0 { flushed = 1 }
+            if r.segment_sec > 0 && res > 0 && (dts - r.seg_start_dts_ms) >= r.segment_sec * 1000 {
+                r.seg_idx += 1
+                r.segments_rotated += 1
+                r.out_path = format_rec_seg_path(&r.base_out_path, r.seg_idx)
+                r.init_written = false
+                r.seq_num = 1
+                r.base_dts_ms = pkt.dts_ms
+                r.seg_start_dts_ms = 0
+                r.last_dts_ms = 0
+                r.last_a_dts_ms = 0
+                dts = 0
+            }
+        }
+    }
+    if r.gop_samples.len == 0 {
+        r.gop_start_dts_ms = dts
+    }
+    r.gop_payloads.push(clone_bytes(&pkt.data))
+    r.gop_samples.push(media.SampleEntry{
+        offset: 0,
+        size: pkt.data.len,
+        pts: dts + pkt.cts_ms,
+        dts: dts,
+        duration: 33,
+        is_key: pkt.is_key
+    })
+    r.last_dts_ms = dts
+    r.video_frames += 1
+    << flushed
+}
+
+pub fn (r $&LiveFmp4Recorder) finish() int {
+    if r.gop_samples.len > 0 {
+        _ := r.flush_frag(r.last_dts_ms + 33)
+    }
+    << r.frags_written
+}
+
+// In-memory progressive / WebSocket-MSE fragmented MP4 stream muxer (`ftyp+moov` + `moof+mdat` chunks).
+pub struct LiveFmp4StreamMuxer {
+    pub init_sent bool
+    pub vcodec int
+    pub width int
+    pub height int
+    pub v_extra []u8
+    pub has_audio bool
+    pub acodec int
+    pub a_extra []u8
+    pub seq_num int
+    pub gop_payloads [][]u8
+    pub gop_samples []media.SampleEntry
+    pub gop_a_payloads [][]u8
+    pub gop_a_samples []media.SampleEntry
+    pub has_base_dts bool
+    pub base_dts_ms int
+    pub gop_start_dts_ms int
+    pub last_dts_ms int
+    pub gop_a_start_dts_ms int
+    pub last_a_dts_ms int
+    pub video_frames int
+}
+
+pub fn new_live_fmp4_muxer() LiveFmp4StreamMuxer {
+    << LiveFmp4StreamMuxer{
+        init_sent: false,
+        vcodec: CODEC_H264,
+        width: 1280,
+        height: 720,
+        v_extra: []u8{},
+        has_audio: false,
+        acodec: CODEC_UNKNOWN,
+        a_extra: []u8{},
+        seq_num: 1,
+        gop_payloads: [][]u8{},
+        gop_samples: []media.SampleEntry{},
+        gop_a_payloads: [][]u8{},
+        gop_a_samples: []media.SampleEntry{},
+        has_base_dts: false,
+        base_dts_ms: 0,
+        gop_start_dts_ms: 0,
+        last_dts_ms: 0,
+        gop_a_start_dts_ms: 0,
+        last_a_dts_ms: 0,
+        video_frames: 0
+    }
+}
+
+fn (m $&LiveFmp4StreamMuxer) flush_chunk(end_dts_ms int) []u8 {
+    if m.gop_samples.len == 0 || m.v_extra.len == 0 {
+        m.gop_payloads = [][]u8{}
+        m.gop_samples = []media.SampleEntry{}
+        m.gop_a_payloads = [][]u8{}
+        m.gop_a_samples = []media.SampleEntry{}
+        << []u8{}
+    }
+    last_i := m.gop_samples.len - 1
+    $tail_dur := end_dts_ms - m.gop_samples[last_i].dts
+    if tail_dur <= 0 || tail_dur > 5000 { tail_dur = 33 }
+    m.gop_samples[last_i].duration = tail_dur
+    if m.gop_a_samples.len > 0 {
+        la := m.gop_a_samples.len - 1
+        $at := end_dts_ms - m.gop_a_samples[la].dts
+        if at <= 0 || at > 500 { at = 21 }
+        m.gop_a_samples[la].duration = at
+    }
+    $out := []u8{}
+    if !m.init_sent {
+        vinfo := build_video_stream_info(m.vcodec, &m.v_extra, m.width, m.height)
+        m.width = vinfo.width
+        m.height = vinfo.height
+        ainfo := build_audio_stream_info(m.acodec, &m.a_extra)
+        init_b := cmaf.build_cmaf_init_av_bytes(&vinfo, &ainfo, m.has_audio)
+        out.reserve(init_b.len + 4096)
+        for i in 0:init_b.len { out.push(init_b[i]) }
+        m.init_sent = true
+    }
+    frag := cmaf.build_cmaf_fragment_av_bytes(
+        &m.gop_payloads, &m.gop_samples, m.gop_start_dts_ms,
+        &m.gop_a_payloads, &m.gop_a_samples, m.gop_a_start_dts_ms,
+        m.has_audio, m.seq_num
+    ) >>> (e) {
+        _ := e.msg()
+        m.gop_payloads = [][]u8{}
+        m.gop_samples = []media.SampleEntry{}
+        m.gop_a_payloads = [][]u8{}
+        m.gop_a_samples = []media.SampleEntry{}
+        << out
+    }
+    for i in 0:frag.len { out.push(frag[i]) }
+    m.seq_num += 1
+    m.gop_payloads = [][]u8{}
+    m.gop_samples = []media.SampleEntry{}
+    m.gop_a_payloads = [][]u8{}
+    m.gop_a_samples = []media.SampleEntry{}
+    << out
+}
+
+pub fn (m $&LiveFmp4StreamMuxer) feed_packet(pkt &LivePacket) []u8 {
+    if pkt.kind == PKT_AUDIO {
+        if pkt.is_seq_header {
+            if !m.init_sent && pkt.data.len > 0 {
+                if pkt.codec != CODEC_UNKNOWN { m.acodec = pkt.codec } else { m.acodec = CODEC_AAC }
+                m.a_extra = clone_bytes(&pkt.data)
+                m.has_audio = true
+            }
+            << []u8{}
+        }
+        if !m.has_audio || pkt.data.len == 0 { << []u8{} }
+        $adts := pkt.dts_ms
+        if adts < 0 { adts = 0 }
+        if !m.has_base_dts {
+            m.has_base_dts = true
+            m.base_dts_ms = adts
+        }
+        adts = adts - m.base_dts_ms
+        if adts < 0 { adts = 0 }
+        if m.gop_a_samples.len > 0 {
+            pa := m.gop_a_samples.len - 1
+            $adt := adts - m.gop_a_samples[pa].dts
+            if adt <= 0 || adt > 500 { adt = 21 }
+            m.gop_a_samples[pa].duration = adt
+        } else {
+            m.gop_a_start_dts_ms = adts
+        }
+        m.gop_a_payloads.push(clone_bytes(&pkt.data))
+        m.gop_a_samples.push(media.SampleEntry{
+            offset: 0, size: pkt.data.len, pts: adts, dts: adts, duration: 21, is_key: true
+        })
+        m.last_a_dts_ms = adts
+        << []u8{}
+    }
+    if pkt.kind != PKT_VIDEO { << []u8{} }
+    if pkt.is_seq_header {
+        if pkt.codec != CODEC_UNKNOWN { m.vcodec = pkt.codec }
+        m.v_extra = clone_bytes(&pkt.data)
+        << []u8{}
+    }
+    if pkt.data.len == 0 { << []u8{} }
+    if pkt.codec != CODEC_UNKNOWN { m.vcodec = pkt.codec }
+
+    $out := []u8{}
+    $dts := pkt.dts_ms
+    if dts < 0 { dts = 0 }
+    if !m.has_base_dts {
+        m.has_base_dts = true
+        m.base_dts_ms = dts
+    }
+    dts = dts - m.base_dts_ms
+    if dts < 0 { dts = 0 }
+    if m.video_frames > 0 && dts <= m.last_dts_ms { dts = m.last_dts_ms + 1 }
+    if m.gop_samples.len > 0 {
+        prev_i := m.gop_samples.len - 1
+        $dt := dts - m.gop_samples[prev_i].dts
+        if dt <= 0 || dt > 5000 { dt = 33 }
+        m.gop_samples[prev_i].duration = dt
+        acc := dts - m.gop_start_dts_ms
+        if pkt.is_key || acc >= 250 || m.gop_samples.len >= 12 {
+            out = m.flush_chunk(dts)
+        }
+    }
+    if m.gop_samples.len == 0 {
+        m.gop_start_dts_ms = dts
+    }
+    m.gop_payloads.push(clone_bytes(&pkt.data))
+    m.gop_samples.push(media.SampleEntry{
+        offset: 0,
+        size: pkt.data.len,
+        pts: dts + pkt.cts_ms,
+        dts: dts,
+        duration: 33,
+        is_key: pkt.is_key
+    })
+    m.last_dts_ms = dts
+    m.video_frames += 1
+    << out
+}
+
+pub fn (m $&LiveFmp4StreamMuxer) flush() []u8 {
+    if m.gop_samples.len > 0 {
+        << m.flush_chunk(m.last_dts_ms + 33)
+    }
+    << []u8{}
+}

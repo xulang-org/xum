@@ -1,0 +1,188 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#errors
+#strconv
+#strings
+#time
+platform #"github.com/xulang-org/xum/core/platform"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+fn parse_cap_int_or(s &string, def int) int {
+    t := strings.trim_space(s)
+    if t.len == 0 { << def }
+    << strconv.atoi(t) >>> (err) { << def }
+}
+
+fn is_capture_img_out(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_suffix(&low, ".png") || strings.has_suffix(&low, ".jpg") ||
+       strings.has_suffix(&low, ".jpeg")
+}
+
+fn parse_capture_device_target(raw &string, cap_fmt &string, disp_idx $&int, dev_out $&string,
+                               off_x $&int, off_y $&int) {
+    t := strings.trim_space(raw)
+    *disp_idx = 0
+    *dev_out = t + ""
+    if *cap_fmt == "x11grab" {
+        plus := strings.index_of(&t, "+")
+        if plus >= 0 {
+            *dev_out = t[0:plus] + ""
+            coords := t[(plus + 1):t.len] + ""
+            comma := strings.index_of(&coords, ",")
+            if comma >= 0 {
+                xs := coords[0:comma] + ""
+                ys := coords[(comma + 1):coords.len] + ""
+                if *off_x == 0 { *off_x = parse_cap_int_or(&xs, 0) }
+                if *off_y == 0 { *off_y = parse_cap_int_or(&ys, 0) }
+            }
+        }
+        <<
+    }
+    $vpart := t + ""
+    col := strings.index_of(&t, ":")
+    if col > 0 {
+        vpart = strings.trim_space(&(t[0:col] + ""))
+    }
+    *dev_out = vpart + ""
+    low_v := strings.to_lower(&vpart)
+    if strings.has_prefix(&low_v, "capture screen ") {
+        num_s := vpart[15:vpart.len] + ""
+        idx := parse_cap_int_or(&num_s, 0)
+        if idx >= 0 { *disp_idx = idx }
+        <<
+    }
+    if vpart.len > 0 {
+        idx := parse_cap_int_or(&vpart, -1)
+        if idx >= 0 {
+            *disp_idx = idx
+        }
+    }
+}
+
+pub fn execute_capture_plan(plan $&FfPlan) int {
+    if plan.list_devices {
+        $cap_lbl := plan.capture_fmt + ""
+        if cap_lbl.len == 0 { cap_lbl = "avfoundation" }
+        compat_log(plan, "xum --ffmpeg [capture:" + cap_lbl + "]: capture backends (avfoundation, v4l2, x11grab, gdigrab, dshow)")
+        $txt := ""
+        if (plan.capture_fmt == "avfoundation" || plan.capture_fmt.len == 0) && platform.is_macos() {
+            txt = hw.apple_list_capture_devices()
+        }
+        if txt.len == 0 {
+            txt = hw.portable_list_capture_devices(plan.capture_fmt + "")
+        }
+        if txt.len == 0 {
+            compat_log(plan, "xum --ffmpeg [capture:" + cap_lbl + "]: no hardware devices reported (use `-f lavfi -i testsrc=...`)")
+            << 0
+        }
+        norm := strings.replace_all(&txt, "\r", "")
+        lines := strings.split(&norm, "\n")
+        for i in 0:lines.len {
+            ln := lines[i] + ""
+            if ln.len > 0 {
+                compat_log(plan, ln)
+            }
+        }
+        << 0
+    }
+
+    if plan.inputs.len == 0 {
+        >> errors.new("xum --ffmpeg [capture:" + plan.capture_fmt + "]: missing capture input `-i`")
+    }
+    out := plan.output_path + ""
+    if out.len == 0 {
+        >> errors.new("xum --ffmpeg [capture:" + plan.capture_fmt + "]: missing output path")
+    }
+
+    $dw := plan.spec.dst_width
+    $dh := plan.spec.dst_height
+    if dw <= 0 || dh <= 0 {
+        if plan.inputs[0].width > 0 && plan.inputs[0].height > 0 {
+            dw = plan.inputs[0].width
+            dh = plan.inputs[0].height
+        } else {
+            dw = 1280
+            dh = 720
+        }
+    }
+    dw = (dw / 2) * 2
+    dh = (dh / 2) * 2
+    if dw < 2 { dw = 2 }
+    if dh < 2 { dh = 2 }
+
+    $fps := 15.0
+    if plan.fps_target > 0 {
+        fps = f64(plan.fps_target)
+    } else if plan.inputs[0].fps > 0.0 {
+        fps = plan.inputs[0].fps
+    }
+    if fps < 1.0 { fps = 1.0 }
+
+    $dur_ms := plan.spec.trim_duration_ms
+    if dur_ms <= 0 && plan.inputs[0].t_ms > 0 { dur_ms = plan.inputs[0].t_ms }
+    if dur_ms <= 0 { dur_ms = 3000 }
+
+    $nframes := int((f64(dur_ms) / 1000.0) * fps + 0.5)
+    if plan.vframes > 0 { nframes = plan.vframes }
+    if is_capture_img_out(&out) && plan.vframes <= 0 { nframes = 1 }
+    if nframes < 1 { nframes = 1 }
+
+    $disp_idx := 0
+    $dev_str := ""
+    $crop_x := plan.spec.crop_x
+    $crop_y := plan.spec.crop_y
+    crop_w := plan.spec.crop_w
+    crop_h := plan.spec.crop_h
+    parse_capture_device_target(&plan.inputs[0].path, &plan.capture_fmt, $&disp_idx, $&dev_str, $&crop_x, $&crop_y)
+
+    $sleep_ns := int(1000000000.0 / fps)
+    if sleep_ns < 1000000 { sleep_ns = 1000000 }
+
+    $frames := [][]u8{}
+    frames.reserve(nframes)
+    use_apple := (plan.capture_fmt == "avfoundation" && platform.is_macos())
+    for fi in 0:nframes {
+        $rgba := []u8{}
+        rgba.resize_zero(dw * dh * 4)
+        $rc := -3
+        if use_apple {
+            rc = hw.apple_capture_screen_rgba(disp_idx, crop_x, crop_y, crop_w, crop_h, $&rgba, dw, dh)
+        } else {
+            rc = hw.portable_capture_frame_rgba(plan.capture_fmt + "", dev_str + "", crop_x, crop_y, crop_w, crop_h, $&rgba, dw, dh)
+        }
+        if rc == -2 {
+            >> errors.new("xum --ffmpeg [capture:" + plan.capture_fmt + "]: Screen Recording / display capture permission denied or unavailable (grant access in System Settings -> Privacy & Security -> Screen Recording, or use `-f lavfi -i testsrc=...`)")
+        }
+        if rc != 0 {
+            >> errors.new("xum --ffmpeg [capture:" + plan.capture_fmt + "]: host device capture failed (code " + strconv.itoa(rc) + "; use `-f lavfi -i testsrc=...` in headless environments)")
+        }
+        frames.push(rgba)
+        if fi + 1 < nframes {
+            time.sleep(sleep_ns)
+        }
+    }
+
+    low_out := strings.to_lower(&out)
+    if strings.has_suffix(&low_out, ".png") {
+        wn := hw.portable_img_save_png_rgba32(out + "", &frames[0], dw, dh)
+        if wn <= 0 {
+            >> errors.new("xum --ffmpeg [capture]: failed saving PNG screenshot -> " + out)
+        }
+        compat_log(plan, "xum --ffmpeg [capture]: saved PNG " + strconv.itoa(dw) + "x" + strconv.itoa(dh) + " -> " + out)
+        << 0
+    }
+    if strings.has_suffix(&low_out, ".jpg") || strings.has_suffix(&low_out, ".jpeg") {
+        $rgb := []u8{}
+        rgb.resize_zero(dw * dh * 3)
+        _ := hw.portable_rgba32_to_rgb24(&frames[0], $&rgb, dw * dh)
+        wn := hw.portable_img_save_jpeg_rgb24(out + "", &rgb, dw, dh, 90)
+        if wn <= 0 {
+            >> errors.new("xum --ffmpeg [capture]: failed saving JPEG screenshot -> " + out)
+        }
+        compat_log(plan, "xum --ffmpeg [capture]: saved JPEG " + strconv.itoa(dw) + "x" + strconv.itoa(dh) + " -> " + out)
+        << 0
+    }
+
+    << encode_rgba_frames_to_video_p4(plan, &frames, dw, dh, fps, false) >>>
+}

@@ -33,9 +33,14 @@ APPLE_MEDIA_SRCS = [
     HERE / "videotoolbox" / "xum_metal_nle.m",
     HERE / "videotoolbox" / "xum_metal_decode.m",
     HERE / "videotoolbox" / "xum_apple_shared.m",
+    HERE / "videotoolbox" / "xum_apple_capture.m",
+    HERE / "videotoolbox" / "xum_apple_live_enc.m",
 ]
 APPLE_MEDIA_FRAMEWORKS = [
     "Foundation",
+    "AVFoundation",
+    "CoreAudio",
+    "ScreenCaptureKit",
     "Metal",
     "VideoToolbox",
     "CoreMedia",
@@ -69,6 +74,7 @@ PORTABLE_DIR = HERE / "portable"
 PORTABLE_SRC = PORTABLE_DIR / "xum_portable_media.c"
 PORTABLE_VIDEO_SRC = PORTABLE_DIR / "xum_portable_video.c"
 PORTABLE_IMG_SRC = PORTABLE_DIR / "xum_portable_img.c"
+PORTABLE_CAPTURE_SRC = PORTABLE_DIR / "xum_portable_capture.c"
 AI_DIR = HERE / "ai"
 ONNX_SRC = AI_DIR / "xum_onnx_bridge.c"
 
@@ -228,6 +234,7 @@ def build_macos(out_dir: Path):
     require_file(PORTABLE_SRC, "portable media bridge")
     require_file(PORTABLE_VIDEO_SRC, "portable video codec bridge")
     require_file(PORTABLE_IMG_SRC, "portable image codec bridge")
+    require_file(PORTABLE_CAPTURE_SRC, "portable capture bridge")
 
     def _build_portable_mac(staged: Path, _stage_dir: Path):
         cmd = [
@@ -238,6 +245,7 @@ def build_macos(out_dir: Path):
             str(PORTABLE_SRC),
             str(PORTABLE_VIDEO_SRC),
             str(PORTABLE_IMG_SRC),
+            str(PORTABLE_CAPTURE_SRC),
             "-lpthread", "-lm",
             "-o", str(staged),
         ]
@@ -317,6 +325,7 @@ def build_linux(out_dir: Path):
     require_file(PORTABLE_SRC, "portable media bridge")
     require_file(PORTABLE_VIDEO_SRC, "portable video codec bridge")
     require_file(PORTABLE_IMG_SRC, "portable image codec bridge")
+    require_file(PORTABLE_CAPTURE_SRC, "portable capture bridge")
 
     def _build_portable_linux(staged: Path, _stage_dir: Path):
         cmd = [
@@ -325,6 +334,7 @@ def build_linux(out_dir: Path):
             str(PORTABLE_SRC),
             str(PORTABLE_VIDEO_SRC),
             str(PORTABLE_IMG_SRC),
+            str(PORTABLE_CAPTURE_SRC),
             "-ldl", "-lpthread", "-lm",
             "-o", str(staged),
         ]
@@ -460,7 +470,8 @@ def build_windows(out_dir: Path):
     require_file(PORTABLE_SRC, "portable media bridge")
     require_file(PORTABLE_VIDEO_SRC, "portable video codec bridge")
     require_file(PORTABLE_IMG_SRC, "portable image codec bridge")
-    _compile_win_dll([PORTABLE_SRC, PORTABLE_VIDEO_SRC, PORTABLE_IMG_SRC], "xum_portable_media.dll", extra_libs=["-lm"])
+    require_file(PORTABLE_CAPTURE_SRC, "portable capture bridge")
+    _compile_win_dll([PORTABLE_SRC, PORTABLE_VIDEO_SRC, PORTABLE_IMG_SRC, PORTABLE_CAPTURE_SRC], "xum_portable_media.dll", extra_libs=["-lgdi32", "-luser32", "-lwinmm", "-lm"])
 
     # 2. xum_onnx_bridge.dll
     require_file(ONNX_SRC, "ONNX AI bridge")

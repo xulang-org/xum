@@ -1304,6 +1304,11 @@ XUM_EXPORT void *xum_aenc_create(int64_t codec_id, int64_t sample_rate, int64_t 
         sfmt = XUM_AV_SAMPLE_FMT_FLTP;
         flags = 0;
         def_fs = 1536;
+    } else if (codec_id == XUM_ACODEC_EAC3) {
+        enc_name = "eac3";
+        sfmt = XUM_AV_SAMPLE_FMT_FLTP;
+        flags = 0;
+        def_fs = 1536;
     } else if (codec_id == XUM_ACODEC_VORBIS) {
         enc_name = "libvorbis";
         sfmt = XUM_AV_SAMPLE_FMT_FLTP;

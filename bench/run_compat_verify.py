@@ -909,10 +909,21 @@ def main():
         ffmpeg_decode_check(out_prks)
         assert ffprobe_dims_and_streams(out_prks)["streams"][0]["codec_name"] == "prores"
 
-        # 5. .avif rejected cleanly & --strict rejects unsupported filter and pix_fmt=yuva420p
-        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-t", "0.5", os.path.join(tmp, "bad.avif")], expect_rc=2, label="p1-avif-reject")
-        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-vf", "perspective=0:0:10:0:0:10:10:10", os.path.join(tmp, "bad_rot.mp4")], expect_rc=2, label="p1-strict-unsup-vf")
-        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", os.path.join(tmp, "bad_alpha.webm")], expect_rc=2, label="p1-strict-alpha")
+        # 5. Wave 7/10 .avif, -vf perspective & VP9 WebM alpha succeed; --strict rejects unsupported filter & non-alpha codec yuva420p
+        out_avif = os.path.join(tmp, "p1_out.avif")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-vframes", "1", out_avif], label="p1-avif-still")
+        with open(out_avif, "rb") as af:
+            avif_hdr = af.read(32)
+            assert b"ftypavif" in avif_hdr, avif_hdr
+        out_persp = os.path.join(tmp, "p1_persp.mp4")
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-t", "0.5", "-vf", "perspective=0:0:640:0:0:360:640:360", out_persp], label="p1-persp-vf")
+        ffmpeg_decode_check(out_persp)
+        out_vp9_alpha = os.path.join(tmp, "p1_vp9_alpha.webm")
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-t", "0.5", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", out_vp9_alpha], label="p1-vp9-alpha")
+        ffmpeg_decode_check(out_vp9_alpha)
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-vf", "nonexistent_vf_xyz=1", os.path.join(tmp, "bad_vf.mp4")], expect_rc=2, label="p1-strict-unsup-vf")
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-c:v", "libx264", "-pix_fmt", "yuva420p", os.path.join(tmp, "bad_alpha.mp4")], expect_rc=2, label="p1-strict-alpha")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-crf", "bad_num", os.path.join(tmp, "bad_crf.mp4")], expect_rc=2, label="p1-invalid-crf")
 
         # 6. Spectral RMS ground-truth check for highpass, lowpass & acompressor
         def wav_rms(wpath):

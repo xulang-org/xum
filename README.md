@@ -1,16 +1,17 @@
 # `xum` — GPU-First Multi-Core Media & AI Engine in Xu
 
-`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.3.1`, built with [Xu](https://xulang.org) `v0.16.7`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
+`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.4.0`, built with [Xu](https://xulang.org) `v0.16.7`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
 [CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
 
 ## Highlights
 
-- **Zero-Copy Containers & Inspection**: Pure-Xu MP4/MOV/fMP4 (faststart), MKV/WebM, MPEG-TS, FLV, AVI, Ogg, and CMAF/HLS/DASH; sub-10 ms `probe`, `inspect`, `bitrate`, `hash`, `remux`, `concat`, `split`, `loop`, `tag`, `fix`, `mux`, and `tracks`.
+- **Zero-Copy Containers & Inspection**: Pure-Xu MP4/MOV/fMP4 (faststart), MKV/WebM, MPEG-TS/M2TS, FLV, AVI, Ogg, AIFF, CAF, AVIF, and CMAF/HLS/DASH; sub-10 ms `probe`, `inspect`, `bitrate`, `hash`, `remux`, `concat`, `split`, `loop`, `tag`, `fix`, `mux`, and `tracks`.
 - **GPU-First Single-Pass Video & VFX**: Zero-copy Metal + VideoToolbox filter fusion (`run`, `fx` with 76 VFX / 66 presets, 10-bit HDR10 `P010` BT.2020/PQ, 3D LUTs, CoreText CJK captions/banners, `compose`, `compare`, `layout`, `grid`, `timeline`, `stabilize`, `fps --mode flow`, `reverse`, `timelapse`, and `package` ABR CMAF/HLS/DASH), plus cross-platform Portable C11/SIMD (`libavcodec` + HW offload) fallbacks across macOS, Linux, and Windows.
+- **Live Broadcast Gateway & MCR Studio**: Real-time low-latency `xum live` ingest/capture/relay/ABR LL-HLS, `xum live ctl` MCR remote control, multi-protocol `push`/`pull`, and `xum serve` gateway (`RTMP`/`RTMPS`/`SRT`/`RTSP`/`UDP`/`HTTP-FLV`/`WS-FLV`/`WS-fMP4`/`LL-HLS`/`DASH`, Live Studio 9.0, SCTE-35 SSAI, EPG/XMLTV, Prometheus `/metrics`).
 - **Broadcast Audio DSP**: Pure-Xu ITU-R BS.1770-4 / EBU R128 `loudness`, `silence`, STFT `enhance`, `master`, `voice` de-esser, `podcast` cross-gate, `mix` auto-ducking, WSOLA `speed`/`pitch`, `beats`, `key`, `stems`, `spatial`, `waveform`, and `spectrogram`.
 - **AI & Vision**: Apple ANE (`ocr`, `auto-reframe`, `auto-redact`, `bg-matte`, `audio-events`, `coreml`, `smart-thumb`, `digest`), cross-platform ONNX Runtime (`onnx`), Tesseract OCR, and offline Whisper ASR (`transcribe`, `text-edit`).
-- **Drop-In FFmpeg / FFprobe Compatibility**: `xum --ffmpeg` (including `-filter_complex` DAGs) and `xum --ffprobe` (JSON/CSV/Flat), plus `--explain`, `--dry-run`, and `--emit-workflow`.
+- **Drop-In FFmpeg / FFprobe Compatibility**: `xum --ffmpeg` (multi-branch `-filter_complex` DAGs, 12 BSFs, native capture, `-f tee`, introspection) and `xum --ffprobe` (JSON/CSV/Flat), plus `--explain`, `--dry-run`, and `--emit-workflow`.
 - **Agent-Native Runtime & MCP 2.0**: `deliver`, `workflow`, `watch`, `find`, `job`, `verify-edit`, and a 3-profile MCP 2.0 server (`agent`: 19 / `core`: 36 / `full`: 158 tools, stdio & HTTP).
 
 ## Install
@@ -27,7 +28,7 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
 ```
 
-Or download `xum-v0.3.1-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), keep `xum.exe` alongside `native/`, and add the folder to `PATH`.
+Or download `xum-v0.4.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), keep `xum.exe` alongside `native/`, and add the folder to `PATH`.
 
 ### Platform Support
 
@@ -53,6 +54,8 @@ xum remux input.mp4 faststart.mp4     # Zero-copy faststart MP4 / MKV / TS remux
 xum run 4k_hdr.mp4 -o 1080p.mp4 --resize 1080p --hdr sdr --tonemap bt2390 --vcodec hevc
 xum enhance talk.mp4 -o clean.mp4 --preset podcast
 xum --ffmpeg -i in.mp4 -vf scale=1280:-2 -c:v libx264 out.mp4
+xum serve --rtmp 127.0.0.1:1935 --srt 127.0.0.1:9000 --http-flv 127.0.0.1:8080 --ll-hls
+xum live --in lavfi:testsrc2 --size 1280x720 --fps 30 --audio --out rtmp://127.0.0.1:1935/live/main
 xum serve --mcp --profile agent       # MCP 2.0 server (agent: 19 / core: 36 / full: 158)
 ```
 
@@ -83,7 +86,7 @@ python3 bench/run_ffmpeg_benchmark.py --binary v0.2.1=./xum --with-ffmpeg --repo
 
 ## Build from Source
 
-Requires the Xu SDK matching [xu.xun](xu.xun) (`v0.16.3`), a host C/ObjC toolchain, and Python 3.
+Requires the Xu SDK matching [xu.xun](xu.xun) (`v0.16.7`), a host C/ObjC toolchain, and Python 3.
 
 ```sh
 make build          # Build native bridges + xum binary

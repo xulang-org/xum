@@ -291,6 +291,12 @@ fn resolve_portable_target(vcodec &string, caps int) PortableCodecTarget {
         }
         << PortableCodecTarget{codec: media.CODEC_MPEG2, tag: "mp4v", extradata_box: ""}
     }
+    if vc == "prores" || vc == "prores_ks" || vc == "prores_aw" {
+        if caps == 0 {
+            >> errors.new("xum portable: ProRes encoder (prores_ks) unavailable")
+        }
+        << PortableCodecTarget{codec: media.CODEC_PRORES, tag: "apcn", extradata_box: ""}
+    }
     if vc == "hevc" || vc == "h265" || vc == "x265" || vc == "" || vc == "auto" {
         if has_hevc {
             << PortableCodecTarget{codec: media.CODEC_HEVC, tag: "hvc1", extradata_box: "hvcC"}
@@ -306,7 +312,7 @@ fn resolve_portable_target(vcodec &string, caps int) PortableCodecTarget {
         }
         >> errors.new("xum portable: no video encoder available in portable bridge")
     }
-    >> errors.new("xum portable: unsupported video codec '" + *vcodec + "' (use h264, hevc, av1, vp9, vp8, or mpeg2)")
+    >> errors.new("xum portable: unsupported video codec '" + *vcodec + "' (use h264, hevc, av1, vp9, vp8, mpeg2, or prores)")
 }
 
 fn check_portable_decode_cap(codec int, caps int) int {
@@ -1062,7 +1068,8 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
     $enc_extra := []u8{}
     $enc_samples := []media.SampleEntry{}
 
-    if spec.sub_cues_text.len > 0 {
+    if spec.sub_cues_text.len > 0 || setup.target.codec == media.CODEC_PRORES {
+        if setup.target.codec == media.CODEC_PRORES { enc_name = "prores_ks" }
         $pvdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, setup.dw, setup.dh) >>>
         $br_bps := pipe_cfg.bitrate_bps
         if br_bps <= 0 { br_bps = 2500000 }
@@ -1075,9 +1082,11 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
         $pts_tmp := 0
         $loop_err := ""
         $cue_cursor := 0
+        $raw_dec := 0
         n_cues := spec.sub_cues_text.len
         $fnum := setup.fps_num
         if fnum <= 0 { fnum = 30 }
+        trim_end_ms := spec.trim_start_ms + spec.trim_duration_ms
         unsafe {
             base_ptr := in_map.raw_ptr()
             for i in feed_start:feed_end {
@@ -1086,7 +1095,10 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
                 _ := pvdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
                 while pvdec.ready() > 0 {
                     if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
-                    t_ms := eff_trim_start_ms + (frames_decoded * 1000 * setup.fps_den) / fnum
+                    t_ms := eff_trim_start_ms + (raw_dec * 1000 * setup.fps_den) / fnum
+                    raw_dec += 1
+                    if has_trim && spec.trim_start_ms > eff_trim_start_ms && t_ms < spec.trim_start_ms { -> }
+                    if has_trim && spec.trim_duration_ms > 0 && t_ms >= trim_end_ms { <- }
                     while cue_cursor < n_cues && spec.sub_cues_end[cue_cursor] <= t_ms { cue_cursor += 1 }
                     for ci in cue_cursor:n_cues {
                         if spec.sub_cues_start[ci] > t_ms { <- }
@@ -1095,7 +1107,7 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
                         }
                     }
                     if pvenc.feed_rgb24(&rgb_buf, frames_decoded * setup.fps_den, setup.fps_den) < 0 {
-                        loop_err = "portable cue encoder failed"
+                        loop_err = "portable frame encoder failed"
                         <-
                     }
                     frames_decoded += 1
@@ -1108,14 +1120,17 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
             _ := pvdec.flush()
             while pvdec.ready() > 0 {
                 if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
-                t_ms := eff_trim_start_ms + (frames_decoded * 1000 * setup.fps_den) / fnum
+                t_ms := eff_trim_start_ms + (raw_dec * 1000 * setup.fps_den) / fnum
+                raw_dec += 1
+                if has_trim && spec.trim_start_ms > eff_trim_start_ms && t_ms < spec.trim_start_ms { -> }
+                if has_trim && spec.trim_duration_ms > 0 && t_ms >= trim_end_ms { <- }
                 for ci in 0:n_cues {
                     if t_ms >= spec.sub_cues_start[ci] && t_ms <= spec.sub_cues_end[ci] {
                         burn_portable_cue_rgb24($&rgb_buf, setup.dw, setup.dh, &spec.sub_cues_text[ci])
                     }
                 }
                 if pvenc.feed_rgb24(&rgb_buf, frames_decoded * setup.fps_den, setup.fps_den) < 0 {
-                    loop_err = "portable cue encoder failed"
+                    loop_err = "portable frame encoder failed"
                     <-
                 }
                 frames_decoded += 1
@@ -1190,6 +1205,10 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
     out_v.width = setup.dw
     out_v.height = setup.dh
     out_v.color = color.bt709()
+    if setup.target.codec == media.CODEC_PRORES {
+        out_v.color.bit_depth = 10
+        out_v.color.chroma_subsampling = "4:2:2"
+    }
     out_v.language = vs.language + ""
     out_v.extradata = enc_extra
     out_v.samples = enc_samples
@@ -1522,6 +1541,11 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
     setup := resolve_portable_setup(&info, spec) >>> (err) {
         close_map_p($&in_map)
         >> errors.new(err.msg())
+    }
+    if setup.target.codec == media.CODEC_PRORES {
+        close_map_p($&in_map)
+        base := run_portable_transcode(spec) >>>
+        << PortableParallelReport{base: base, workers: 1, total_chunks: 1, resumed_chunks: 0, encoded_chunks: 1}
     }
     vidx := setup.vidx
     vs := &info.streams[vidx]

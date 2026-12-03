@@ -161,13 +161,16 @@ def main() -> int:
         assert isinstance(hj, dict)
         print(f"  PASS {'hash --json':32s} -> OK")
 
-        # 3. All 5 Zero-Copy Container Muxers + concat/split/loop
+        # 3. Zero-Copy Container Muxers (MP4/MKV/TS/M2TS/FLV/AVI + AIFF/CAF) + concat/split/loop
         for lbl, cmd, outp in [
             ("remux MP4 faststart", [xum, "remux", str(clip_a), str(td / "r.mp4")], td / "r.mp4"),
             ("remux MKV", [xum, "remux", str(clip_a), str(td / "r.mkv")], td / "r.mkv"),
             ("remux MPEG-TS", [xum, "remux", str(clip_a), str(td / "r.ts")], td / "r.ts"),
+            ("remux Blu-ray M2TS", [xum, "remux", str(clip_a), str(td / "r.m2ts")], td / "r.m2ts"),
             ("--ffmpeg FLV remux", [xum, "--ffmpeg", "-i", str(clip_a), "-c", "copy", str(td / "r.flv")], td / "r.flv"),
             ("--ffmpeg AVI remux", [xum, "--ffmpeg", "-i", str(clip_a), "-c", "copy", str(td / "r.avi")], td / "r.avi"),
+            ("--ffmpeg AIFF PCM", [xum, "--ffmpeg", "-i", str(audio_wav), str(td / "r.aiff")], td / "r.aiff"),
+            ("--ffmpeg CAF PCM", [xum, "--ffmpeg", "-i", str(audio_wav), str(td / "r.caf")], td / "r.caf"),
             ("concat zero-copy", [xum, "concat", str(clip_a), str(clip_b), "-o", str(td / "cat.mp4")], td / "cat.mp4"),
             ("loop --count 2", [xum, "loop", str(clip_a), "--count", "2", "-o", str(td / "loop.mp4")], td / "loop.mp4"),
         ]:
@@ -288,6 +291,30 @@ def main() -> int:
                         os.environ.pop("XUM_FORCE_PORTABLE", None)
                     else:
                         os.environ["XUM_FORCE_PORTABLE"] = old_env
+
+        # 6. Live Broadcast Engine (`xum live` fMP4 + Multi-Rendition ABR LL-HLS)
+        if has_video:
+            live_mp4 = td / "live_ingest.mp4"
+            run_cmd([
+                xum, "live", "--in", "lavfi:testsrc2", "--size", "320x180",
+                "--fps", "15", "--vb", "600", "--gop", "15",
+                "--duration", "1.0", "--audio", "--osd", "XUM E2E", "--timecode",
+                "--out", str(live_mp4),
+            ])
+            verify_media(ffmpeg, ffprobe, live_mp4, "live ingest -> fMP4")
+
+            abr_dir = td / "live_abr"
+            run_cmd([
+                xum, "live", "--in", "lavfi:testsrc2", "--size", "320x180",
+                "--fps", "15", "--gop", "15", "--duration", "1.2",
+                "--abr", str(abr_dir), "--ladder", "180p:320x180:500,90p:160x90:250",
+                "--ll-hls",
+            ])
+            master_m3u8 = abr_dir / "master.m3u8"
+            assert master_m3u8.is_file() and "#EXT-X-STREAM-INF" in master_m3u8.read_text(encoding="utf-8"), (
+                f"Expected ABR master.m3u8 in {abr_dir}"
+            )
+            print(f"  PASS {'live --abr LL-HLS':32s} -> master.m3u8 ({master_m3u8.stat().st_size} B)")
 
     print("=== ALL CROSS-PLATFORM E2E MEDIA CHECKS PASSED ===")
     return 0

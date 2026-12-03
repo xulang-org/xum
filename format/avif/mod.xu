@@ -1,0 +1,346 @@
+@"github.com/xulang-org/xum/format/avif"
+
+#errors
+#os
+#os/mmap
+
+// 100% Pure-Xu AVIF (ISO/IEC 23000-22 MIAF / HEIF AV1) Still Image Reader & Writer.
+
+fn put_be16_av(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn put_be32_av(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn put_fourcc_av(b $&[]u8, s string) {
+    for i in 0:4 {
+        if i < s.len { b.push(u8(s[i] & 255)) } else { b.push(u8(32)) }
+    }
+}
+
+fn wrap_box_av(kind string, body &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(8 + body.len)
+    put_be32_av($&out, 8 + body.len)
+    put_fourcc_av($&out, kind)
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn wrap_fullbox_av(kind string, ver int, flags int, body &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(12 + body.len)
+    put_be32_av($&out, 12 + body.len)
+    put_fourcc_av($&out, kind)
+    out.push(u8(ver & 255))
+    out.push(u8((flags >> 16) & 255))
+    out.push(u8((flags >> 8) & 255))
+    out.push(u8(flags & 255))
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn append_bytes_av(dst $&[]u8, src &[]u8) {
+    for i in 0:src.len { dst.push(src[i]) }
+}
+
+fn build_meta_box_av(ftyp_len int, width int, height int, av1c &[]u8, payload_len int) []u8 {
+    // 1. hdlr (pict)
+    $hdlr_b := []u8{}
+    put_be32_av($&hdlr_b, 0) // pre_defined
+    put_fourcc_av($&hdlr_b, "pict")
+    for _ in 0:12 { hdlr_b.push(u8(0)) }
+    hdlr_b.push(u8(0))
+    hdlr_box := wrap_fullbox_av("hdlr", 0, 0, &hdlr_b)
+
+    // 2. pitm (primary item ID = 1)
+    $pitm_b := []u8{}
+    put_be16_av($&pitm_b, 1)
+    pitm_box := wrap_fullbox_av("pitm", 0, 0, &pitm_b)
+
+    // 3. iinf (1 infe v2 item ID=1 'av01')
+    $infe_b := []u8{}
+    put_be16_av($&infe_b, 1) // item_ID
+    put_be16_av($&infe_b, 0) // protection index
+    put_fourcc_av($&infe_b, "av01")
+    nm := "Image"
+    for i in 0:nm.len { infe_b.push(u8(nm[i] & 255)) }
+    infe_b.push(u8(0))
+    infe_box := wrap_fullbox_av("infe", 2, 0, &infe_b)
+    $iinf_b := []u8{}
+    put_be16_av($&iinf_b, 1)
+    append_bytes_av($&iinf_b, &infe_box)
+    iinf_box := wrap_fullbox_av("iinf", 0, 0, &iinf_b)
+
+    // 4. iprp (ipco: ispe + pixi + av1C + colr, ipma)
+    $ispe_b := []u8{}
+    put_be32_av($&ispe_b, width)
+    put_be32_av($&ispe_b, height)
+    ispe_box := wrap_fullbox_av("ispe", 0, 0, &ispe_b)
+
+    $pixi_b := []u8{}
+    pixi_b.push(u8(3))
+    pixi_b.push(u8(8)) pixi_b.push(u8(8)) pixi_b.push(u8(8))
+    pixi_box := wrap_fullbox_av("pixi", 0, 0, &pixi_b)
+
+    $av1c_use := []u8{}
+    if av1c.len >= 4 {
+        for i in 0:av1c.len { av1c_use.push(av1c[i]) }
+    } else {
+        av1c_use.push(u8(0x81))
+        av1c_use.push(u8(0x04))
+        av1c_use.push(u8(0x0C))
+        av1c_use.push(u8(0x00))
+    }
+    av1c_box := wrap_box_av("av1C", &av1c_use)
+
+    $colr_b := []u8{}
+    put_fourcc_av($&colr_b, "nclx")
+    put_be16_av($&colr_b, 1) // BT.709 primaries
+    put_be16_av($&colr_b, 1) // BT.709 transfer
+    put_be16_av($&colr_b, 1) // BT.709 matrix
+    colr_b.push(u8(0))       // limited range
+    colr_box := wrap_box_av("colr", &colr_b)
+
+    $ipco_b := []u8{}
+    append_bytes_av($&ipco_b, &ispe_box)
+    append_bytes_av($&ipco_b, &pixi_box)
+    append_bytes_av($&ipco_b, &av1c_box)
+    append_bytes_av($&ipco_b, &colr_box)
+    ipco_box := wrap_box_av("ipco", &ipco_b)
+
+    $ipma_b := []u8{}
+    put_be32_av($&ipma_b, 1) // entry_count = 1
+    put_be16_av($&ipma_b, 1) // item_ID = 1
+    ipma_b.push(u8(4))       // association_count = 4
+    ipma_b.push(u8(1))       // ispe
+    ipma_b.push(u8(2))       // pixi
+    ipma_b.push(u8(0x83))    // av1C (essential)
+    ipma_b.push(u8(4))       // colr
+    ipma_box := wrap_fullbox_av("ipma", 0, 0, &ipma_b)
+
+    $iprp_b := []u8{}
+    append_bytes_av($&iprp_b, &ipco_box)
+    append_bytes_av($&iprp_b, &ipma_box)
+    iprp_box := wrap_box_av("iprp", &iprp_b)
+
+    // iloc box has fixed size 30 bytes (12 fullbox header + 18 body)
+    iloc_total := 30
+    meta_total := 12 + hdlr_box.len + pitm_box.len + iloc_total + iinf_box.len + iprp_box.len
+    mdat_payload_off := ftyp_len + meta_total + 8
+
+    $iloc_b := []u8{}
+    iloc_b.push(u8(0x44)) // offset_size=4, length_size=4
+    iloc_b.push(u8(0x00)) // base_offset_size=0, reserved=0
+    put_be16_av($&iloc_b, 1) // item_count = 1
+    put_be16_av($&iloc_b, 1) // item_ID = 1
+    put_be16_av($&iloc_b, 0) // data_reference_index = 0
+    put_be16_av($&iloc_b, 1) // extent_count = 1
+    put_be32_av($&iloc_b, mdat_payload_off)
+    put_be32_av($&iloc_b, payload_len)
+    iloc_box := wrap_fullbox_av("iloc", 0, 0, &iloc_b)
+
+    $meta_b := []u8{}
+    append_bytes_av($&meta_b, &hdlr_box)
+    append_bytes_av($&meta_b, &pitm_box)
+    append_bytes_av($&meta_b, &iloc_box)
+    append_bytes_av($&meta_b, &iinf_box)
+    append_bytes_av($&meta_b, &iprp_box)
+    << wrap_fullbox_av("meta", 0, 0, &meta_b)
+}
+
+pub fn write_avif_from_av1_obus(av1_frame &[]u8, av1c &[]u8, width int, height int, out_path string) int {
+    $ftyp_b := []u8{}
+    put_fourcc_av($&ftyp_b, "avif")
+    put_be32_av($&ftyp_b, 0)
+    put_fourcc_av($&ftyp_b, "avif")
+    put_fourcc_av($&ftyp_b, "mif1")
+    put_fourcc_av($&ftyp_b, "miaf")
+    put_fourcc_av($&ftyp_b, "MA1B")
+    ftyp_box := wrap_box_av("ftyp", &ftyp_b)
+
+    meta_box := build_meta_box_av(ftyp_box.len, width, height, av1c, av1_frame.len)
+    mdat_box := wrap_box_av("mdat", av1_frame)
+
+    $file_b := []u8{}
+    file_b.reserve(ftyp_box.len + meta_box.len + mdat_box.len)
+    append_bytes_av($&file_b, &ftyp_box)
+    append_bytes_av($&file_b, &meta_box)
+    append_bytes_av($&file_b, &mdat_box)
+
+    $s := make_string(file_b.len)
+    for i in 0:file_b.len { s[i] = int(file_b[i]) & 255 }
+    os.write(out_path + "", s + "") >>>
+    << file_b.len
+}
+
+fn rd_u8_av(m &mmap.Mapping, off int) int {
+    s := m.string_at(off, 1) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    if s.len == 0 { << 0 }
+    << s[0] & 255
+}
+
+fn rd_u16_av(m &mmap.Mapping, off int) int {
+    << m.u16_be(off) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn rd_u32_av(m &mmap.Mapping, off int) int {
+    << m.u32_be(off) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn rd_uint_n_av(m &mmap.Mapping, off int, nbytes int) int {
+    if nbytes <= 0 { << 0 }
+    $v := 0
+    for i in 0:nbytes {
+        v = (v << 8) | rd_u8_av(m, off + i)
+    }
+    << v
+}
+
+pub fn extract_avif_primary_item(m &mmap.Mapping, out_w $&int, out_h $&int, out_off $&int, out_len $&int, out_av1c $&[]u8) bool {
+    sz := m.len()
+    $pos := 0
+    $pitm_id := 1
+    $best_off := 0
+    $best_len := 0
+    $meta_start := -1
+    $meta_end := 0
+    while pos + 8 <= sz {
+        bsz := rd_u32_av(m, pos)
+        btag := m.string_at(pos + 4, 4) >>> (e) {
+            _ := e.msg()
+            <-
+        }
+        if bsz < 8 || pos + bsz > sz { <- }
+        if btag == "meta" {
+            meta_start = pos + 12
+            meta_end = pos + bsz
+            <-
+        }
+        pos += bsz
+    }
+    if meta_start < 0 || meta_start >= meta_end { << false }
+
+    $mp := meta_start
+    while mp + 8 <= meta_end {
+        csz := rd_u32_av(m, mp)
+        ctag := m.string_at(mp + 4, 4) >>> (e) {
+            _ := e.msg()
+            <-
+        }
+        if csz < 8 || mp + csz > meta_end { <- }
+        cend := mp + csz
+        if ctag == "pitm" && csz >= 14 {
+            ver := rd_u8_av(m, mp + 8)
+            if ver == 0 { pitm_id = rd_u16_av(m, mp + 12) }
+            else if csz >= 16 { pitm_id = rd_u32_av(m, mp + 12) }
+        } else if ctag == "iloc" && csz >= 16 {
+            ver := rd_u8_av(m, mp + 8)
+            b0 := rd_u8_av(m, mp + 12)
+            b1 := rd_u8_av(m, mp + 13)
+            off_sz := (b0 >> 4) & 0xF
+            len_sz := b0 & 0xF
+            base_sz := (b1 >> 4) & 0xF
+            $idx_s := 0
+            if ver == 1 || ver == 2 { idx_s = b1 & 0xF }
+            $lp := mp + 14
+            $cnt := 0
+            if ver < 2 {
+                if lp + 2 <= cend { cnt = rd_u16_av(m, lp) lp += 2 }
+            } else {
+                if lp + 4 <= cend { cnt = rd_u32_av(m, lp) lp += 4 }
+            }
+            for _ in 0:cnt {
+                if lp + 4 > cend { <- }
+                $iid := 0
+                if ver < 2 { iid = rd_u16_av(m, lp) lp += 2 }
+                else { iid = rd_u32_av(m, lp) lp += 4 }
+                if ver == 1 || ver == 2 {
+                    if lp + 2 > cend { <- }
+                    lp += 2
+                }
+                if lp + 2 + base_sz + 2 > cend { <- }
+                lp += 2 // data_reference_index
+                base_off := rd_uint_n_av(m, lp, base_sz)
+                lp += base_sz
+                ext_cnt := rd_u16_av(m, lp)
+                lp += 2
+                for ei in 0:ext_cnt {
+                    if lp + idx_s + off_sz + len_sz > cend { <- }
+                    lp += idx_s
+                    eoff := rd_uint_n_av(m, lp, off_sz)
+                    lp += off_sz
+                    elen := rd_uint_n_av(m, lp, len_sz)
+                    lp += len_sz
+                    if iid == pitm_id && ei == 0 && elen > 0 {
+                        best_off = base_off + eoff
+                        best_len = elen
+                    }
+                }
+            }
+        } else if ctag == "iprp" {
+            $rp := mp + 8
+            while rp + 8 <= cend {
+                rsz := rd_u32_av(m, rp)
+                rtag := m.string_at(rp + 4, 4) >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+                if rsz < 8 || rp + rsz > cend { <- }
+                if rtag == "ipco" {
+                    $pp := rp + 8
+                    pend := rp + rsz
+                    while pp + 8 <= pend {
+                        psz := rd_u32_av(m, pp)
+                        ptag := m.string_at(pp + 4, 4) >>> (e) {
+                            _ := e.msg()
+                            <-
+                        }
+                        if psz < 8 || pp + psz > pend { <- }
+                        if ptag == "ispe" && psz >= 20 {
+                            w := rd_u32_av(m, pp + 12)
+                            h := rd_u32_av(m, pp + 16)
+                            if w > 0 && h > 0 {
+                                *out_w = w
+                                *out_h = h
+                            }
+                        } else if ptag == "av1C" && psz >= 12 {
+                            $c := []u8{}
+                            for k in 8:psz {
+                                c.push(u8(rd_u8_av(m, pp + k)))
+                            }
+                            if out_av1c.len == 0 {
+                                for k in 0:c.len { out_av1c.push(c[k]) }
+                            }
+                        }
+                        pp += psz
+                    }
+                }
+                rp += rsz
+            }
+        }
+        mp += csz
+    }
+
+    if best_off > 0 && best_len > 0 && best_off + best_len <= sz {
+        *out_off = best_off
+        *out_len = best_len
+        << true
+    }
+    << false
+}

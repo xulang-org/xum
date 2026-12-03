@@ -1,0 +1,244 @@
+@"github.com/xulang-org/xum/format/caf"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+wav #"github.com/xulang-org/xum/format/wav"
+
+// 100% Pure-Xu Apple Core Audio Format (.caf) Reader & Writer.
+
+fn rd_u8_caf(m &mmap.Mapping, off int) int {
+    s := m.string_at(off, 1) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    if s.len == 0 { << 0 }
+    << s[0] & 255
+}
+
+fn rd_u32_be_caf(m &mmap.Mapping, off int) int {
+    << m.u32_be(off) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+pub fn decode_be_f64(m &mmap.Mapping, off int) f64 {
+    hi := rd_u32_be_caf(m, off)
+    lo := rd_u32_be_caf(m, off + 4)
+    sign := (hi >> 31) & 1
+    exp := (hi >> 20) & 0x7FF
+    mant_hi := hi & 0xFFFFF
+    if exp == 0 && mant_hi == 0 && lo == 0 { << 0.0 }
+    if exp == 0 || exp == 0x7FF { << 0.0 }
+    mant := (1.0 + (f64(mant_hi) * 4294967296.0 + f64(lo)) / math.pow_f64(2.0, 52.0))
+    $v := mant * math.pow_f64(2.0, f64(exp - 1023))
+    if sign != 0 { v = 0.0 - v }
+    << v
+}
+
+fn put_be16_caf(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn put_be32_caf(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn put_be64_caf(b $&[]u8, v int) {
+    put_be32_caf(b, (v >> 32) & 0xFFFFFFFF)
+    put_be32_caf(b, v & 0xFFFFFFFF)
+}
+
+fn put_fourcc_caf(b $&[]u8, tag string) {
+    for i in 0:4 {
+        if i < tag.len { b.push(u8(tag[i] & 255)) } else { b.push(u8(32)) }
+    }
+}
+
+fn encode_be_f64(b $&[]u8, val f64) {
+    if val <= 0.0 {
+        for _ in 0:8 { b.push(u8(0)) }
+        <<
+    }
+    $v := val
+    $e := 0
+    for _ in 0:64 {
+        if v < 2.0 { <- }
+        v = v / 2.0
+        e += 1
+    }
+    for _ in 0:64 {
+        if v >= 1.0 { <- }
+        v = v * 2.0
+        e -= 1
+    }
+    exp := 1023 + e
+    frac := v - 1.0
+    scaled_hi := frac * 1048576.0 // 2^20
+    mhi := int(scaled_hi)
+    mlo := int((scaled_hi - f64(mhi)) * 4294967296.0 + 0.5)
+    hi_w := ((exp & 0x7FF) << 20) | (mhi & 0xFFFFF)
+    put_be32_caf(b, hi_w)
+    put_be32_caf(b, mlo)
+}
+
+fn rd_str_caf(m &mmap.Mapping, off int, n int) string {
+    << m.string_at(off, n) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn read_caf_file(path string) wav.WavAudio {
+    $m := mmap.open(path + "") >>>
+    sz := m.len()
+    if sz < 52 {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("caf: file too small")
+        }
+        >> errors.new("caf: file too small")
+    }
+    caff := rd_str_caf(&m, 0, 4)
+    if caff != "caff" {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("caf: not a Core Audio Format file")
+        }
+        >> errors.new("caf: not a Core Audio Format file")
+    }
+
+    $sr := 0
+    $ch := 0
+    $bps := 0
+    $fmt_id := ""
+    $fmt_flags := 0
+    $data_off := -1
+    $data_sz := 0
+    $pos := 8
+    while pos + 12 <= sz {
+        ctype := rd_str_caf(&m, pos, 4)
+        if ctype.len < 4 { <- }
+        c_hi := rd_u32_be_caf(&m, pos + 4)
+        c_lo := rd_u32_be_caf(&m, pos + 8)
+        $csz := (c_hi << 32) | c_lo
+        body := pos + 12
+        if csz < 0 || body + csz > sz { csz = sz - body }
+        if ctype == "desc" && csz >= 32 {
+            sr = int(decode_be_f64(&m, body) + 0.5)
+            fmt_id = rd_str_caf(&m, body + 8, 4)
+            fmt_flags = rd_u32_be_caf(&m, body + 12)
+            ch = rd_u32_be_caf(&m, body + 24)
+            bps = rd_u32_be_caf(&m, body + 28)
+        } else if ctype == "data" && csz >= 4 {
+            data_off = body + 4
+            data_sz = csz - 4
+            if data_off + data_sz > sz { data_sz = sz - data_off }
+            <-
+        }
+        pos = body + csz
+    }
+
+    if ch <= 0 || sr <= 0 || data_off < 0 || fmt_id != "lpcm" {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("caf: unsupported or missing desc/data chunk (fmt=" + fmt_id + ")")
+        }
+        >> errors.new("caf: unsupported or missing desc/data chunk (fmt=" + fmt_id + ")")
+    }
+
+    is_le := (fmt_flags & 2) != 0
+    $out := []f32{}
+    if bps == 16 && data_sz >= 2 {
+        cnt := data_sz / 2
+        out.reserve(cnt)
+        inv := 1.0 / 32768.0
+        for i in 0:cnt {
+            o := data_off + i * 2
+            $s := 0
+            if is_le { s = rd_u8_caf(&m, o) | (rd_u8_caf(&m, o + 1) << 8) }
+            else { s = (rd_u8_caf(&m, o) << 8) | rd_u8_caf(&m, o + 1) }
+            if s >= 32768 { s -= 65536 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else if bps == 24 && data_sz >= 3 {
+        cnt := data_sz / 3
+        out.reserve(cnt)
+        inv := 1.0 / 8388608.0
+        for i in 0:cnt {
+            o := data_off + i * 3
+            $s := 0
+            if is_le { s = rd_u8_caf(&m, o) | (rd_u8_caf(&m, o + 1) << 8) | (rd_u8_caf(&m, o + 2) << 16) }
+            else { s = (rd_u8_caf(&m, o) << 16) | (rd_u8_caf(&m, o + 1) << 8) | rd_u8_caf(&m, o + 2) }
+            if s >= 8388608 { s -= 16777216 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("caf: unsupported lpcm bit depth bps=" + strconv.itoa(bps))
+        }
+        >> errors.new("caf: unsupported lpcm bit depth bps=" + strconv.itoa(bps))
+    }
+
+    m.close() >>> (e) {
+        _ := e.msg()
+        << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: 1, samples_f32: out}
+    }
+    << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: 1, samples_f32: out}
+}
+
+pub fn write_caf_pcm16(path string, sr int, channels int, samples &[]f32) int {
+    $ch := channels
+    if ch <= 0 { ch = 2 }
+    $s_rate := sr
+    if s_rate <= 0 { s_rate = 48000 }
+    data_payload := samples.len * 2
+    data_chunk_sz := 4 + data_payload
+
+    $b := []u8{}
+    b.reserve(8 + 44 + 12 + data_chunk_sz)
+    // File header: 'caff' + version=1 + flags=0
+    put_fourcc_caf($&b, "caff")
+    put_be16_caf($&b, 1)
+    put_be16_caf($&b, 0)
+
+    // Audio Description chunk ('desc', size 32)
+    put_fourcc_caf($&b, "desc")
+    put_be64_caf($&b, 32)
+    encode_be_f64($&b, f64(s_rate))
+    put_fourcc_caf($&b, "lpcm")
+    put_be32_caf($&b, 0)         // formatFlags: 0 = big-endian signed int
+    put_be32_caf($&b, ch * 2)    // bytesPerPacket
+    put_be32_caf($&b, 1)         // framesPerPacket
+    put_be32_caf($&b, ch)        // channelsPerFrame
+    put_be32_caf($&b, 16)        // bitsPerChannel
+
+    // Audio Data chunk ('data')
+    put_fourcc_caf($&b, "data")
+    put_be64_caf($&b, data_chunk_sz)
+    put_be32_caf($&b, 0) // editCount = 0
+    for i in 0:samples.len {
+        $v := f64(samples[i])
+        if v > 1.0 { v = 1.0 }
+        if v < -1.0 { v = -1.0 }
+        $iv := int(v * 32767.0)
+        if iv < -32768 { iv = -32768 }
+        if iv > 32767 { iv = 32767 }
+        if iv < 0 { iv += 65536 }
+        b.push(u8((iv >> 8) & 255))
+        b.push(u8(iv & 255))
+    }
+
+    $out := make_string(b.len)
+    for i in 0:b.len { out[i] = int(b[i]) & 255 }
+    os.write(path + "", out + "") >>>
+    << b.len
+}
