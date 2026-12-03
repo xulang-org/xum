@@ -828,6 +828,62 @@ fn decode_raw_flac_mapping(m &mmap.Mapping) DecodedAudio {
     << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
 }
 
+pub fn decode_mapping_audio_f32(m &mmap.Mapping, info &media.ContainerInfo) DecodedAudio {
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            aidx = i
+            <-
+        }
+    }
+    if aidx < 0 {
+        >> errors.new("dsp/loudness: input has no audio stream")
+    }
+    au := &info.streams[aidx]
+    $ch := au.channels
+    if ch <= 0 { ch = 2 }
+    $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>>
+
+    max_f := 8192
+    $cap_floats := (au.samples.len * 1024 + 8192) * ch
+    if cap_floats < 16384 { cap_floats = 16384 }
+    $pcm := []f32{}
+    pcm.resize_zero(cap_floats)
+    $used := 0
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(max_f * ch * 4)
+        for i in 0:au.samples.len {
+            ent := au.samples[i]
+            if ent.size <= 0 { -> }
+            nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
+            if nf > 0 {
+                cnt := nf * ch
+                if used + cnt > pcm.len {
+                    $ncap := pcm.len * 2
+                    if ncap < used + cnt { ncap = used + cnt + 16384 }
+                    pcm.resize_zero(ncap)
+                }
+                ffi.memcpy(ffi.offset(ffi.f32_mut_ptr($&pcm), used * 4), tmp, cnt * 4)
+                used += cnt
+            }
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    if used < pcm.len {
+        $exact := []f32{}
+        exact.resize_zero(used)
+        if used > 0 {
+            unsafe {
+                ffi.memcpy(ffi.f32_mut_ptr($&exact), ffi.f32_ptr(&pcm), used * 4)
+            }
+        }
+        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: exact}
+    }
+    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
 pub fn decode_file_audio_f32(path string) DecodedAudio {
     low := strings.to_lower(&path)
     if strings.has_suffix(&low, ".wav") {
@@ -881,47 +937,14 @@ pub fn decode_file_audio_f32(path string) DecodedAudio {
         m.close() >>> (e2) { >> errors.new(err.msg()) }
         >> errors.new(err.msg())
     }
-    $aidx := -1
-    for i in 0:info.streams.len {
-        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
-            aidx = i
-            <-
-        }
-    }
-    if aidx < 0 {
-        m.close() >>> (e2) { >> errors.new("dsp/loudness: input has no audio stream") }
-        >> errors.new("dsp/loudness: input has no audio stream")
-    }
-    au := &info.streams[aidx]
-    $ch := au.channels
-    if ch <= 0 { ch = 2 }
-    $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>> (err) {
+    da := decode_mapping_audio_f32(&m, &info) >>> (err) {
         m.close() >>> (e2) { >> errors.new(err.msg()) }
         >> errors.new(err.msg())
     }
-
-    max_f := 8192
-    $pcm := []f32{}
-    pcm.reserve(au.samples.len * 1024 * ch)
-    unsafe {
-        base := m.raw_ptr()
-        tmp := ffi.malloc(max_f * ch * 4)
-        for i in 0:au.samples.len {
-            ent := au.samples[i]
-            if ent.size <= 0 { -> }
-            nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
-            if nf > 0 {
-                cnt := nf * ch
-                for k in 0:cnt { pcm.push(ffi.read_f32(tmp, k * 4)) }
-            }
-        }
-        ffi.free(tmp)
-    }
-    dec.close()
     m.close() >>> (e2) {
-        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+        << da
     }
-    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+    << da
 }
 
 // Fast PTS Range-Seeking Audio Decoder: skips decoding packets outside [start_sec - 0.25 .. start_sec + dur_sec + 0.15]!

@@ -368,6 +368,7 @@ typedef struct {
     void *av_pkt;
     void *av_frame;
     int32_t src_sr;
+    int32_t actual_sr;
     float *resample_tmp;
     int32_t resample_cap;
 
@@ -421,8 +422,16 @@ XUM_EXPORT void *xum_adec_create(int64_t codec, int64_t src_sr, int64_t channels
         return (void *)d;
     }
 
+#ifdef __APPLE__
+    static int g_at_dec_unavailable = -1;
+    if (g_at_dec_unavailable < 0) {
+        const char *fp = getenv("XUM_FORCE_PORTABLE");
+        g_at_dec_unavailable = (fp && fp[0] == '1') ? 1 : 0;
+    }
+#endif
     if (codec == XUM_ACODEC_AAC) {
 #ifdef __APPLE__
+        if (!g_at_dec_unavailable) {
         XumAudioDecoder *d = (XumAudioDecoder *)calloc(1, sizeof(XumAudioDecoder));
         if (!d) return NULL;
         d->codec = XUM_ACODEC_AAC;
@@ -478,7 +487,9 @@ XUM_EXPORT void *xum_adec_create(int64_t codec, int64_t src_sr, int64_t channels
             return (void *)d;
         }
         free(d);
+        g_at_dec_unavailable = 1;
         /* AudioToolbox unavailable (e.g. headless/CI/sandboxed XPC): fall through to libavcodec */
+        }
 #endif
     }
 
@@ -597,11 +608,14 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
     int32_t fmt = av_rd_i32(frame, OFF_AV_FRM_FORMAT);
     if (nb <= 0 || cap_frames <= 0) return 0;
 
-    int64_t actual_sr = 0;
-    if (g_av_aud.av_opt_get_int(d->av_ctx, "ar", 0, &actual_sr) != 0 || actual_sr <= 0) {
-        actual_sr = d->src_sr;
+    int64_t actual_sr = d->actual_sr;
+    if (actual_sr <= 0) {
+        if (g_av_aud.av_opt_get_int(d->av_ctx, "ar", 0, &actual_sr) != 0 || actual_sr <= 0) {
+            actual_sr = d->src_sr;
+        }
+        if (actual_sr <= 0) actual_sr = 48000;
+        d->actual_sr = (int32_t)actual_sr;
     }
-    if (actual_sr <= 0) actual_sr = 48000;
 
     int need_resample = (actual_sr != d->out_sr);
     int32_t ch = d->channels;
@@ -621,12 +635,23 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
     }
 
     if (fmt == XUM_AV_SAMPLE_FMT_FLTP) {
-        for (int32_t c = 0; c < ch; c++) {
-            const float *pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
-            if (!pl) pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
-            if (!pl) return 0;
+        if (ch == 2) {
+            const float *pl0 = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
+            const float *pl1 = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA + sizeof(void *));
+            if (!pl0) return 0;
+            if (!pl1) pl1 = pl0;
             for (int64_t i = 0; i < src_take; i++) {
-                inter[i * ch + c] = pl[i];
+                inter[i * 2] = pl0[i];
+                inter[i * 2 + 1] = pl1[i];
+            }
+        } else {
+            for (int32_t c = 0; c < ch; c++) {
+                const float *pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
+                if (!pl) pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
+                if (!pl) return 0;
+                for (int64_t i = 0; i < src_take; i++) {
+                    inter[i * ch + c] = pl[i];
+                }
             }
         }
     } else if (fmt == XUM_AV_SAMPLE_FMT_FLT) {
@@ -936,9 +961,15 @@ XUM_EXPORT void *xum_aac_enc_create(int64_t sample_rate, int64_t channels, int64
     outDesc.mChannelsPerFrame = (UInt32)ch;
     outDesc.mFramesPerPacket = 1024;
 
+    static int g_at_enc_unavailable = -1;
+    if (g_at_enc_unavailable < 0) {
+        const char *fp = getenv("XUM_FORCE_PORTABLE");
+        g_at_enc_unavailable = (fp && fp[0] == '1') ? 1 : 0;
+    }
     AudioConverterRef conv = NULL;
-    OSStatus st = AudioConverterNew(&inDesc, &outDesc, &conv);
+    OSStatus st = g_at_enc_unavailable ? -1 : AudioConverterNew(&inDesc, &outDesc, &conv);
     if (st != noErr || !conv) {
+        g_at_enc_unavailable = 1;
         /* AudioToolbox unavailable (headless/CI/sandboxed XPC): fallback to dynamic libavcodec AAC */
         int64_t fb_br = (bitrate_bps > 0) ? bitrate_bps : (ch == 1 ? 96000 : 128000);
         if (ch == 1) {
@@ -1096,6 +1127,7 @@ XUM_EXPORT void *xum_aac_enc_create(int64_t sample_rate, int64_t channels, int64
         g_av_aud.free_context(&ctx);
         return NULL;
     }
+    (void)g_av_aud.av_opt_set(ctx, "aac_coder", "fast", 1); /* AV_OPT_SEARCH_CHILDREN */
 
     // Locate sample_fmt int32 field between "ar" and "frame_size" offsets (initialized to -1 = NONE)
     const void *o_ar = g_av_aud.av_opt_find(ctx, "ar", NULL, 0, 0);
@@ -1198,11 +1230,21 @@ XUM_EXPORT int64_t xum_aac_enc_encode_f32(void *handle, const float *pcm_f32, in
             if (g_av_aud.av_frame_make_writable(e->frame) < 0) return -2;
         }
 
-        for (int32_t c = 0; c < e->channels; c++) {
-            float *dst_c = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
-            if (!dst_c) return -2;
+        if (e->channels == 2) {
+            float *dst0 = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA);
+            float *dst1 = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA + sizeof(void *));
+            if (!dst0 || !dst1) return -2;
             for (int64_t i = 0; i < n_frames; i++) {
-                dst_c[i] = pcm_f32[i * e->channels + c];
+                dst0[i] = pcm_f32[i * 2];
+                dst1[i] = pcm_f32[i * 2 + 1];
+            }
+        } else {
+            for (int32_t c = 0; c < e->channels; c++) {
+                float *dst_c = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
+                if (!dst_c) return -2;
+                for (int64_t i = 0; i < n_frames; i++) {
+                    dst_c[i] = pcm_f32[i * e->channels + c];
+                }
             }
         }
         av_wr_i64(e->frame, OFF_AV_FRM_PTS, e->next_pts);
@@ -1344,6 +1386,9 @@ XUM_EXPORT void *xum_aenc_create(int64_t codec_id, int64_t sample_rate, int64_t 
     if (flags != 0) {
         (void)g_av_aud.av_opt_set_int(ctx, "flags", flags, 0);
     }
+    if (codec_id == XUM_ACODEC_AAC) {
+        (void)g_av_aud.av_opt_set(ctx, "aac_coder", "fast", 1); /* AV_OPT_SEARCH_CHILDREN */
+    }
     (void)g_av_aud.av_opt_set_int(ctx, "strict", -2, 0);
 
     const void *o_ar = g_av_aud.av_opt_find(ctx, "ar", NULL, 0, 0);
@@ -1447,11 +1492,21 @@ XUM_EXPORT int64_t xum_aenc_encode_f32(void *handle, const float *pcm_f32, int64
         }
 
         if (e->sample_fmt == XUM_AV_SAMPLE_FMT_FLTP) {
-            for (int32_t c = 0; c < e->channels; c++) {
-                float *dst_c = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
-                if (!dst_c) return -2;
+            if (e->channels == 2) {
+                float *dst0 = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA);
+                float *dst1 = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA + sizeof(void *));
+                if (!dst0 || !dst1) return -2;
                 for (int64_t i = 0; i < n_frames; i++) {
-                    dst_c[i] = pcm_f32[i * e->channels + c];
+                    dst0[i] = pcm_f32[i * 2];
+                    dst1[i] = pcm_f32[i * 2 + 1];
+                }
+            } else {
+                for (int32_t c = 0; c < e->channels; c++) {
+                    float *dst_c = (float *)av_rd_ptr(e->frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
+                    if (!dst_c) return -2;
+                    for (int64_t i = 0; i < n_frames; i++) {
+                        dst_c[i] = pcm_f32[i * e->channels + c];
+                    }
                 }
             }
         } else if (e->sample_fmt == XUM_AV_SAMPLE_FMT_S16P) {

@@ -844,15 +844,44 @@ void xum_port_plane_crop_scale_u8_mt(const uint8_t *src, int32_t src_w, int32_t 
         return;
     }
 
-    int64_t  stack_x0[4096];
-    int64_t  stack_x1[4096];
-    uint16_t stack_fx[4096];
-    int64_t  *x0_tbl = stack_x0;
-    int64_t  *x1_tbl = stack_x1;
-    uint16_t *fx_tbl = stack_fx;
-    int heap_tbl = 0;
+    typedef struct {
+        int32_t cx, cw, dst_w;
+        int64_t x0[4096];
+        int64_t x1[4096];
+        uint16_t fx[4096];
+    } XumPlaneScaleTblCache;
+    static _Thread_local XumPlaneScaleTblCache tls_sc[2];
+    static _Thread_local int tls_sc_valid[2] = {0, 0};
+    static _Thread_local int tls_sc_next = 0;
 
-    if (dst_w > 4096) {
+    int64_t  *x0_tbl = NULL;
+    int64_t  *x1_tbl = NULL;
+    uint16_t *fx_tbl = NULL;
+    int heap_tbl = 0;
+    int cache_hit = 0;
+
+    if (dst_w <= 4096) {
+        for (int ci = 0; ci < 2; ci++) {
+            if (tls_sc_valid[ci] && tls_sc[ci].cx == cx && tls_sc[ci].cw == cw && tls_sc[ci].dst_w == dst_w) {
+                x0_tbl = tls_sc[ci].x0;
+                x1_tbl = tls_sc[ci].x1;
+                fx_tbl = tls_sc[ci].fx;
+                cache_hit = 1;
+                break;
+            }
+        }
+        if (!cache_hit) {
+            int slot = tls_sc_next;
+            tls_sc_next ^= 1;
+            tls_sc[slot].cx = cx;
+            tls_sc[slot].cw = cw;
+            tls_sc[slot].dst_w = dst_w;
+            tls_sc_valid[slot] = 1;
+            x0_tbl = tls_sc[slot].x0;
+            x1_tbl = tls_sc[slot].x1;
+            fx_tbl = tls_sc[slot].fx;
+        }
+    } else {
         x0_tbl = (int64_t *)malloc((size_t)dst_w * sizeof(int64_t));
         x1_tbl = (int64_t *)malloc((size_t)dst_w * sizeof(int64_t));
         fx_tbl = (uint16_t *)malloc((size_t)dst_w * sizeof(uint16_t));
@@ -865,20 +894,21 @@ void xum_port_plane_crop_scale_u8_mt(const uint8_t *src, int32_t src_w, int32_t 
         heap_tbl = 1;
     }
 
-    const double scale_x = (double)cw / (double)dst_w;
-    const double min_sx = (double)cx;
-    const double max_sx = (double)(cx + cw - 1);
-    const int64_t max_xi = (int64_t)cx + (int64_t)cw - 1;
-
-    for (int32_t dx = 0; dx < dst_w; dx++) {
-        double sx = min_sx + ((double)dx + 0.5) * scale_x - 0.5;
-        if (sx < min_sx) sx = min_sx;
-        if (sx > max_sx) sx = max_sx;
-        int64_t x0 = (int64_t)sx;
-        int64_t x1 = (x0 < max_xi) ? (x0 + 1) : x0;
-        x0_tbl[dx] = x0;
-        x1_tbl[dx] = x1;
-        fx_tbl[dx] = (uint16_t)((sx - (double)x0) * 256.0 + 0.5);
+    if (!cache_hit) {
+        const double scale_x = (double)cw / (double)dst_w;
+        const double min_sx = (double)cx;
+        const double max_sx = (double)(cx + cw - 1);
+        const int64_t max_xi = (int64_t)cx + (int64_t)cw - 1;
+        for (int32_t dx = 0; dx < dst_w; dx++) {
+            double sx = min_sx + ((double)dx + 0.5) * scale_x - 0.5;
+            if (sx < min_sx) sx = min_sx;
+            if (sx > max_sx) sx = max_sx;
+            int64_t x0 = (int64_t)sx;
+            int64_t x1 = (x0 < max_xi) ? (x0 + 1) : x0;
+            x0_tbl[dx] = x0;
+            x1_tbl[dx] = x1;
+            fx_tbl[dx] = (uint16_t)((sx - (double)x0) * 256.0 + 0.5);
+        }
     }
 
     XumResampleCtx rctx;
@@ -2279,25 +2309,35 @@ typedef struct {
 static void init_cos4_vig(float vignette, int64_t w, int64_t h,
                           uint16_t vig_q12[4096], float *vig_x2,
                           float *out_half_h, float *out_dy_scale) {
+    static _Thread_local int tls_vig_valid = 0;
+    static _Thread_local float tls_vig_val = -1.0f;
+    static _Thread_local uint16_t tls_vig_q12[4096];
+
     const float half_w = 0.5f * (float)w;
     const float half_h = 0.5f * (float)h;
     float dmax2 = half_w * half_w + half_h * half_h;
     if (dmax2 < 1.0f) dmax2 = 1.0f;
     const float scale_t = 4095.0f / dmax2;
-    const float angle = 0.7853981633974483f * vignette;
 
-    for (int k = 0; k < 4096; k++) {
-        float t = (float)k * (1.0f / 4095.0f);
-        float ang = angle * sqrtf(t);
-        if (ang > 1.5707963f) ang = 1.5707963f;
-        float c = cosf(ang);
-        float v = c * c;
-        v = v * v;
-        int32_t q = (int32_t)(v * 4096.0f + 0.5f);
-        if (q < 0) q = 0;
-        if (q > 4096) q = 4096;
-        vig_q12[k] = (uint16_t)q;
+    if (!tls_vig_valid || tls_vig_val != vignette) {
+        const float angle = 0.7853981633974483f * vignette;
+        for (int k = 0; k < 4096; k++) {
+            float t = (float)k * (1.0f / 4095.0f);
+            float ang = angle * sqrtf(t);
+            if (ang > 1.5707963f) ang = 1.5707963f;
+            float c = cosf(ang);
+            float v = c * c;
+            v = v * v;
+            int32_t q = (int32_t)(v * 4096.0f + 0.5f);
+            if (q < 0) q = 0;
+            if (q > 4096) q = 4096;
+            tls_vig_q12[k] = (uint16_t)q;
+        }
+        tls_vig_val = vignette;
+        tls_vig_valid = 1;
     }
+    memcpy(vig_q12, tls_vig_q12, sizeof(tls_vig_q12));
+
     for (int64_t x = 0; x < w; x++) {
         float dx = ((float)x + 0.5f) - half_w;
         vig_x2[x] = dx * dx * scale_t;
@@ -2431,8 +2471,10 @@ static void uv_lut_vig_rows(int64_t y_start, int64_t y_end, void *vctx) {
             const int32_t vf_q12 = (int32_t)vig_q12[vi];
             const int32_t su = (int32_t)lut[ru[x]] - 128;
             const int32_t sv = (int32_t)lut[rv[x]] - 128;
-            const int32_t du_o = (su * vf_q12 + ((su >= 0) ? 2048 : -2048)) / 4096;
-            const int32_t dv_o = (sv * vf_q12 + ((sv >= 0) ? 2048 : -2048)) / 4096;
+            const int32_t pu = su * vf_q12;
+            const int32_t pv = sv * vf_q12;
+            const int32_t du_o = (pu >= 0) ? ((pu + 2048) >> 12) : -((-pu + 2048) >> 12);
+            const int32_t dv_o = (pv >= 0) ? ((pv + 2048) >> 12) : -((-pv + 2048) >> 12);
             ru[x] = clamp_range_i32(128 + du_o, lo, hi);
             rv[x] = clamp_range_i32(128 + dv_o, lo, hi);
         }
