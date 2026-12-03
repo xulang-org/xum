@@ -986,14 +986,25 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
         mp3_hdr_byte = (2 << 4) | (ridx << 2) | (1 << 1) | st_bit
     }
 
+    $v_tb_den := 0
+    $a_tb_den := 0
+    if has_v && streams[v_idx].timebase.is_valid() && streams[v_idx].timebase.num == 1 && streams[v_idx].timebase.den > 0 {
+        v_tb_den = streams[v_idx].timebase.den
+    }
+    if has_a && streams[a_idx].timebase.is_valid() && streams[a_idx].timebase.num == 1 && streams[a_idx].timebase.den > 0 {
+        a_tb_den = streams[a_idx].timebase.den
+    }
+
     $v_dts := 0
     $a_dts := 0
     if vn > 0 {
-        v_dts = rational.to_ms(streams[v_idx].samples[0].dts, streams[v_idx].timebase)
+        if v_tb_den > 0 { v_dts = (streams[v_idx].samples[0].dts * 1000) / v_tb_den }
+        else { v_dts = rational.to_ms(streams[v_idx].samples[0].dts, streams[v_idx].timebase) }
         if v_dts < 0 { v_dts = 0 }
     }
     if an > 0 {
-        a_dts = rational.to_ms(streams[a_idx].samples[0].dts, streams[a_idx].timebase)
+        if a_tb_den > 0 { a_dts = (streams[a_idx].samples[0].dts * 1000) / a_tb_den }
+        else { a_dts = rational.to_ms(streams[a_idx].samples[0].dts, streams[a_idx].timebase) }
         if a_dts < 0 { a_dts = 0 }
     }
 
@@ -1017,7 +1028,8 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 cur_dts := v_dts
                 vi += 1
                 if vi < vn {
-                    v_dts = rational.to_ms(vs.samples[vi].dts, vs.timebase)
+                    if v_tb_den > 0 { v_dts = (vs.samples[vi].dts * 1000) / v_tb_den }
+                    else { v_dts = rational.to_ms(vs.samples[vi].dts, vs.timebase) }
                     if v_dts < 0 { v_dts = 0 }
                 }
                 $src_ptr := v_base
@@ -1025,7 +1037,9 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 if v_sid == 1 { src_ptr = a_base src_lim = a_len }
                 if ent.size <= 0 || 5 + ent.size > 0xFFFFFF || ent.offset < 0 || ent.offset + ent.size > src_lim { -> }
 
-                $pts_ms := rational.to_ms(ent.pts, vs.timebase)
+                $pts_ms := 0
+                if v_tb_den > 0 { pts_ms = (ent.pts * 1000) / v_tb_den }
+                else { pts_ms = rational.to_ms(ent.pts, vs.timebase) }
                 if pts_ms < 0 { pts_ms = 0 }
                 $cts_ms := pts_ms - cur_dts
                 if cts_ms < -8388608 { cts_ms = -8388608 }
@@ -1037,36 +1051,55 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 if vs.codec == media.CODEC_HEVC { cid = 12 }
 
                 dsz := 5 + ent.size
-                flv_put_tag_hdr_ptr(hdr_scratch, TAG_VIDEO, dsz, cur_dts)
-                ffi.write_u8(hdr_scratch, 11, u8((ft << 4) | cid))
-                ffi.write_u8(hdr_scratch, 12, u8(0x01))
-                c24 := cts_ms & 0xFFFFFF
-                ffi.write_u8(hdr_scratch, 13, u8((c24 >> 16) & 0xff))
-                ffi.write_u8(hdr_scratch, 14, u8((c24 >> 8) & 0xff))
-                ffi.write_u8(hdr_scratch, 15, u8(c24 & 0xff))
-
-                total_written += flv_write_ptr($&fw, hdr_scratch, 16) >>> (err) {
-                    ffi.free(hdr_scratch)
-                    close_flv_writer($&fw)
-                    close_file_quiet($&fout)
-                    >> errors.new(err.msg())
-                }
-                total_written += flv_write_ptr($&fw, ffi.offset(src_ptr, ent.offset), ent.size) >>> (err) {
-                    ffi.free(hdr_scratch)
-                    close_flv_writer($&fw)
-                    close_file_quiet($&fout)
-                    >> errors.new(err.msg())
-                }
                 prev_sz := 11 + dsz
-                ffi.write_u8(hdr_scratch, 0, u8((prev_sz >> 24) & 0xff))
-                ffi.write_u8(hdr_scratch, 1, u8((prev_sz >> 16) & 0xff))
-                ffi.write_u8(hdr_scratch, 2, u8((prev_sz >> 8) & 0xff))
-                ffi.write_u8(hdr_scratch, 3, u8(prev_sz & 0xff))
-                total_written += flv_write_ptr($&fw, hdr_scratch, 4) >>> (err) {
-                    ffi.free(hdr_scratch)
-                    close_flv_writer($&fw)
-                    close_file_quiet($&fout)
-                    >> errors.new(err.msg())
+                tot_tag := 16 + ent.size + 4
+                if !ffi.is_null(fw.buf) && fw.len + tot_tag <= fw.cap {
+                    dst_p := ffi.offset(fw.buf, fw.len)
+                    flv_put_tag_hdr_ptr(dst_p, TAG_VIDEO, dsz, cur_dts)
+                    ffi.write_u8(dst_p, 11, u8((ft << 4) | cid))
+                    ffi.write_u8(dst_p, 12, u8(0x01))
+                    c24 := cts_ms & 0xFFFFFF
+                    ffi.write_u8(dst_p, 13, u8((c24 >> 16) & 0xff))
+                    ffi.write_u8(dst_p, 14, u8((c24 >> 8) & 0xff))
+                    ffi.write_u8(dst_p, 15, u8(c24 & 0xff))
+                    ffi.memcpy(ffi.offset(dst_p, 16), ffi.offset(src_ptr, ent.offset), ent.size)
+                    tr_off := 16 + ent.size
+                    ffi.write_u8(dst_p, tr_off, u8((prev_sz >> 24) & 0xff))
+                    ffi.write_u8(dst_p, tr_off + 1, u8((prev_sz >> 16) & 0xff))
+                    ffi.write_u8(dst_p, tr_off + 2, u8((prev_sz >> 8) & 0xff))
+                    ffi.write_u8(dst_p, tr_off + 3, u8(prev_sz & 0xff))
+                    fw.len += tot_tag
+                    total_written += tot_tag
+                } else {
+                    flv_put_tag_hdr_ptr(hdr_scratch, TAG_VIDEO, dsz, cur_dts)
+                    ffi.write_u8(hdr_scratch, 11, u8((ft << 4) | cid))
+                    ffi.write_u8(hdr_scratch, 12, u8(0x01))
+                    c24 := cts_ms & 0xFFFFFF
+                    ffi.write_u8(hdr_scratch, 13, u8((c24 >> 16) & 0xff))
+                    ffi.write_u8(hdr_scratch, 14, u8((c24 >> 8) & 0xff))
+                    ffi.write_u8(hdr_scratch, 15, u8(c24 & 0xff))
+                    total_written += flv_write_ptr($&fw, hdr_scratch, 16) >>> (err) {
+                        ffi.free(hdr_scratch)
+                        close_flv_writer($&fw)
+                        close_file_quiet($&fout)
+                        >> errors.new(err.msg())
+                    }
+                    total_written += flv_write_ptr($&fw, ffi.offset(src_ptr, ent.offset), ent.size) >>> (err) {
+                        ffi.free(hdr_scratch)
+                        close_flv_writer($&fw)
+                        close_file_quiet($&fout)
+                        >> errors.new(err.msg())
+                    }
+                    ffi.write_u8(hdr_scratch, 0, u8((prev_sz >> 24) & 0xff))
+                    ffi.write_u8(hdr_scratch, 1, u8((prev_sz >> 16) & 0xff))
+                    ffi.write_u8(hdr_scratch, 2, u8((prev_sz >> 8) & 0xff))
+                    ffi.write_u8(hdr_scratch, 3, u8(prev_sz & 0xff))
+                    total_written += flv_write_ptr($&fw, hdr_scratch, 4) >>> (err) {
+                        ffi.free(hdr_scratch)
+                        close_flv_writer($&fw)
+                        close_file_quiet($&fout)
+                        >> errors.new(err.msg())
+                    }
                 }
             } else {
                 au := &streams[a_idx]
@@ -1074,7 +1107,8 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 cur_dts := a_dts
                 ai += 1
                 if ai < an {
-                    a_dts = rational.to_ms(au.samples[ai].dts, au.timebase)
+                    if a_tb_den > 0 { a_dts = (au.samples[ai].dts * 1000) / a_tb_den }
+                    else { a_dts = rational.to_ms(au.samples[ai].dts, au.timebase) }
                     if a_dts < 0 { a_dts = 0 }
                 }
                 $ahdr_len := 2
@@ -1085,36 +1119,56 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 if ent.size <= 0 || ahdr_len + ent.size > 0xFFFFFF || ent.offset < 0 || ent.offset + ent.size > src_lim { -> }
 
                 dsz := ahdr_len + ent.size
-                flv_put_tag_hdr_ptr(hdr_scratch, TAG_AUDIO, dsz, cur_dts)
-                if au.codec == media.CODEC_MP3 {
-                    ffi.write_u8(hdr_scratch, 11, u8(mp3_hdr_byte))
-                } else {
-                    ffi.write_u8(hdr_scratch, 11, u8(0xAF))
-                    ffi.write_u8(hdr_scratch, 12, u8(0x01))
-                }
-                hlen := 11 + ahdr_len
-                total_written += flv_write_ptr($&fw, hdr_scratch, hlen) >>> (err) {
-                    ffi.free(hdr_scratch)
-                    close_flv_writer($&fw)
-                    close_file_quiet($&fout)
-                    >> errors.new(err.msg())
-                }
-                total_written += flv_write_ptr($&fw, ffi.offset(src_ptr, ent.offset), ent.size) >>> (err) {
-                    ffi.free(hdr_scratch)
-                    close_flv_writer($&fw)
-                    close_file_quiet($&fout)
-                    >> errors.new(err.msg())
-                }
                 prev_sz := 11 + dsz
-                ffi.write_u8(hdr_scratch, 0, u8((prev_sz >> 24) & 0xff))
-                ffi.write_u8(hdr_scratch, 1, u8((prev_sz >> 16) & 0xff))
-                ffi.write_u8(hdr_scratch, 2, u8((prev_sz >> 8) & 0xff))
-                ffi.write_u8(hdr_scratch, 3, u8(prev_sz & 0xff))
-                total_written += flv_write_ptr($&fw, hdr_scratch, 4) >>> (err) {
-                    ffi.free(hdr_scratch)
-                    close_flv_writer($&fw)
-                    close_file_quiet($&fout)
-                    >> errors.new(err.msg())
+                hlen := 11 + ahdr_len
+                tot_tag := hlen + ent.size + 4
+                if !ffi.is_null(fw.buf) && fw.len + tot_tag <= fw.cap {
+                    dst_p := ffi.offset(fw.buf, fw.len)
+                    flv_put_tag_hdr_ptr(dst_p, TAG_AUDIO, dsz, cur_dts)
+                    if au.codec == media.CODEC_MP3 {
+                        ffi.write_u8(dst_p, 11, u8(mp3_hdr_byte))
+                    } else {
+                        ffi.write_u8(dst_p, 11, u8(0xAF))
+                        ffi.write_u8(dst_p, 12, u8(0x01))
+                    }
+                    ffi.memcpy(ffi.offset(dst_p, hlen), ffi.offset(src_ptr, ent.offset), ent.size)
+                    tr_off := hlen + ent.size
+                    ffi.write_u8(dst_p, tr_off, u8((prev_sz >> 24) & 0xff))
+                    ffi.write_u8(dst_p, tr_off + 1, u8((prev_sz >> 16) & 0xff))
+                    ffi.write_u8(dst_p, tr_off + 2, u8((prev_sz >> 8) & 0xff))
+                    ffi.write_u8(dst_p, tr_off + 3, u8(prev_sz & 0xff))
+                    fw.len += tot_tag
+                    total_written += tot_tag
+                } else {
+                    flv_put_tag_hdr_ptr(hdr_scratch, TAG_AUDIO, dsz, cur_dts)
+                    if au.codec == media.CODEC_MP3 {
+                        ffi.write_u8(hdr_scratch, 11, u8(mp3_hdr_byte))
+                    } else {
+                        ffi.write_u8(hdr_scratch, 11, u8(0xAF))
+                        ffi.write_u8(hdr_scratch, 12, u8(0x01))
+                    }
+                    total_written += flv_write_ptr($&fw, hdr_scratch, hlen) >>> (err) {
+                        ffi.free(hdr_scratch)
+                        close_flv_writer($&fw)
+                        close_file_quiet($&fout)
+                        >> errors.new(err.msg())
+                    }
+                    total_written += flv_write_ptr($&fw, ffi.offset(src_ptr, ent.offset), ent.size) >>> (err) {
+                        ffi.free(hdr_scratch)
+                        close_flv_writer($&fw)
+                        close_file_quiet($&fout)
+                        >> errors.new(err.msg())
+                    }
+                    ffi.write_u8(hdr_scratch, 0, u8((prev_sz >> 24) & 0xff))
+                    ffi.write_u8(hdr_scratch, 1, u8((prev_sz >> 16) & 0xff))
+                    ffi.write_u8(hdr_scratch, 2, u8((prev_sz >> 8) & 0xff))
+                    ffi.write_u8(hdr_scratch, 3, u8(prev_sz & 0xff))
+                    total_written += flv_write_ptr($&fw, hdr_scratch, 4) >>> (err) {
+                        ffi.free(hdr_scratch)
+                        close_flv_writer($&fw)
+                        close_file_quiet($&fout)
+                        >> errors.new(err.msg())
+                    }
                 }
             }
         }

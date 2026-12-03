@@ -121,10 +121,10 @@ fn clone_audio_trimmed(src &media.StreamInfo, dur_sec f64) media.StreamInfo {
     << as_copy
 }
 
-fn grid_fit_tile_rgb(src &[]u8, sw int, sh int, cw int, ch int, fit_id int) []u8 {
-    if sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 { << []u8{} }
+fn grid_fit_tile_rgb_into(src &[]u8, sw int, sh int, cw int, ch int, fit_id int, dst $&[]u8, scratch $&[]u8, zero_row &[]u8) bool {
+    if sw <= 0 || sh <= 0 || cw <= 0 || ch <= 0 { << false }
     if fit_id == 0 || sw * ch == cw * sh {
-        << hw.portable_rgb24_resize(src, sw, sh, cw, ch)
+        << hw.portable_rgb24_resize_into(src, sw, sh, dst, cw, ch)
     }
     if fit_id == 2 {
         // contain / letterbox
@@ -137,23 +137,31 @@ fn grid_fit_tile_rgb(src &[]u8, sw int, sh int, cw int, ch int, fit_id int) []u8
             tw = (ch * sw) / sh
             if tw < 2 { tw = 2 }
         }
-        scaled := hw.portable_rgb24_resize(src, sw, sh, tw, th)
-        $box := []u8{}
-        box.resize_zero(cw * ch * 3)
+        if !hw.portable_rgb24_resize_into(src, sw, sh, scratch, tw, th) { << false }
+        need := cw * ch * 3
+        if dst.len < need { dst.resize_zero(need) }
+        row_bytes := cw * 3
         ox := (cw - tw) / 2
         oy := (ch - th) / 2
-        if scaled.len >= tw * th * 3 {
-            unsafe {
-                for y in 0:th {
+        unsafe {
+            if zero_row.len >= row_bytes {
+                for y in 0:ch {
                     ffi.memcpy(
-                        ffi.offset(ffi.bytes_mut_ptr($&box), ((oy + y) * cw + ox) * 3),
-                        ffi.offset(ffi.bytes_ptr(&scaled), y * tw * 3),
-                        tw * 3
+                        ffi.offset(ffi.bytes_mut_ptr(dst), y * row_bytes),
+                        ffi.bytes_ptr(zero_row),
+                        row_bytes
                     )
                 }
             }
+            for y in 0:th {
+                ffi.memcpy(
+                    ffi.offset(ffi.bytes_mut_ptr(dst), ((oy + y) * cw + ox) * 3),
+                    ffi.offset(ffi.bytes_ptr(scratch), y * tw * 3),
+                    tw * 3
+                )
+            }
         }
-        << box
+        << true
     }
     // cover (center-crop to aspect ratio then resize)
     $crop_w := sw
@@ -169,7 +177,7 @@ fn grid_fit_tile_rgb(src &[]u8, sw int, sh int, cw int, ch int, fit_id int) []u8
     }
     cx := (sw - crop_w) / 2
     cy := (sh - crop_h) / 2
-    << hw.portable_rgb24_crop_scale(src, sw, sh, cx, cy, crop_w, crop_h, cw, ch)
+    << hw.portable_rgb24_crop_scale_into(src, sw, sh, cx, cy, crop_w, crop_h, dst, cw, ch)
 }
 
 pub fn run_grid(opts &GridOptions) GridReport {
@@ -392,12 +400,14 @@ pub fn run_grid(opts &GridOptions) GridReport {
     } else {
         $decs := []hw.PortableVideoDecoder{}
         $raw_bufs := [][]u8{}
+        $direct_fit := []bool{}
         for i in 0:srcs.len {
             vi := srcs[i].vidx
             vs := &srcs[i].info.streams[vi]
+            is_direct := (fit_id == 0 || (fit_id != 2 && vs.width * cell_h == cell_w * vs.height)) && cell_w <= vs.width && cell_h <= vs.height
             $dw := vs.width
             $dh := vs.height
-            if fit_id == 0 { dw = cell_w dh = cell_h }
+            if is_direct { dw = cell_w dh = cell_h }
             dec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
                 close_decs_gr($&decs)
                 cleanup_srcs_gr($&srcs)
@@ -407,6 +417,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
             $rb := []u8{}
             rb.resize_zero(dw * dh * 3)
             raw_bufs.push(rb)
+            direct_fit.push(is_direct)
         }
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 2800000 }
@@ -416,20 +427,42 @@ pub fn run_grid(opts &GridOptions) GridReport {
             >> errors.new(err.msg())
         }
         nbytes := out_w * out_h * 3
+        row_stride := out_w * 3
         $base_bg := []u8{}
         base_bg.resize_zero(nbytes)
-        for pi in 0:(out_w * out_h) {
-            base_bg[pi * 3] = u8(14)
-            base_bg[pi * 3 + 1] = u8(18)
-            base_bg[pi * 3 + 2] = u8(26)
+        for xi in 0:out_w {
+            base_bg[xi * 3] = u8(14)
+            base_bg[xi * 3 + 1] = u8(18)
+            base_bg[xi * 3 + 2] = u8(26)
+        }
+        unsafe {
+            for yi in 1:out_h {
+                ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&base_bg), yi * row_stride), ffi.bytes_ptr(&base_bg), row_stride)
+            }
         }
         $canvas := []u8{}
         canvas.resize_zero(nbytes)
+        $tile_rgb := []u8{}
+        tile_rgb.resize_zero(cell_w * cell_h * 3)
+        $fit_scratch := []u8{}
+        $zero_row := []u8{}
+        if fit_id == 2 {
+            fit_scratch.resize_zero(cell_w * cell_h * 3)
+            zero_row.resize_zero(cell_w * 3)
+        }
+        full_cover := gap == 0 && off_x == 0 && off_y == 0 && srcs.len == cols * rows
+        if full_cover {
+            unsafe {
+                ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
+            }
+        }
         $pts_tmp := 0
         $loop_err := ""
         unsafe {
             for fi in 0:min_frames {
-                ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
+                if !full_cover {
+                    ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
+                }
                 $all_ok := true
                 for ci in 0:srcs.len {
                     vi := srcs[ci].vidx
@@ -455,7 +488,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
                     row_i := ci / cols
                     tx := off_x + col_i * (cell_w + gap)
                     ty := off_y + row_i * (cell_h + gap)
-                    if fit_id == 0 {
+                    if direct_fit[ci] {
                         for y in 0:cell_h {
                             ffi.memcpy(
                                 ffi.offset(ffi.bytes_mut_ptr($&canvas), ((ty + y) * out_w + tx) * 3),
@@ -463,16 +496,13 @@ pub fn run_grid(opts &GridOptions) GridReport {
                                 cell_w * 3
                             )
                         }
-                    } else {
-                        tile_rgb := grid_fit_tile_rgb(&raw_bufs[ci], vs.width, vs.height, cell_w, cell_h, fit_id)
-                        if tile_rgb.len >= cell_w * cell_h * 3 {
-                            for y in 0:cell_h {
-                                ffi.memcpy(
-                                    ffi.offset(ffi.bytes_mut_ptr($&canvas), ((ty + y) * out_w + tx) * 3),
-                                    ffi.offset(ffi.bytes_ptr(&tile_rgb), y * cell_w * 3),
-                                    cell_w * 3
-                                )
-                            }
+                    } else if grid_fit_tile_rgb_into(&raw_bufs[ci], vs.width, vs.height, cell_w, cell_h, fit_id, $&tile_rgb, $&fit_scratch, &zero_row) {
+                        for y in 0:cell_h {
+                            ffi.memcpy(
+                                ffi.offset(ffi.bytes_mut_ptr($&canvas), ((ty + y) * out_w + tx) * 3),
+                                ffi.offset(ffi.bytes_ptr(&tile_rgb), y * cell_w * 3),
+                                cell_w * 3
+                            )
                         }
                     }
                 }

@@ -225,6 +225,11 @@ XUM_INTERNAL void xum_port_rgb24_to_yuv420p_mt(const uint8_t *src_rgb, int32_t w
                                                uint8_t *u_p, int32_t u_stride,
                                                uint8_t *v_p, int32_t v_stride);
 
+XUM_INTERNAL void xum_port_rgba32_to_yuv420p_mt(const uint8_t *src_rgba, int32_t w, int32_t h,
+                                                uint8_t *y_p, int32_t y_stride,
+                                                uint8_t *u_p, int32_t u_stride,
+                                                uint8_t *v_p, int32_t v_stride);
+
 // M42 internal cross-TU helpers inside libxum_portable_media
 XUM_INTERNAL int64_t xum_port_y8_grade_fx_mt(uint8_t *y_p, int32_t y_stride, int32_t w, int32_t h,
                                              int full_range,

@@ -120,6 +120,10 @@ XUM_EXPORT int64_t xum_pvenc_set_bitrate(void *handle, int64_t bitrate_kbps,
 
 XUM_EXPORT int64_t xum_port_rgb24_to_rgba32(const uint8_t *src_rgb, uint8_t *dst_rgba, int64_t num_pixels);
 XUM_EXPORT int64_t xum_port_rgba32_to_rgb24(const uint8_t *src_rgba, uint8_t *dst_rgb, int64_t num_pixels);
+// SIMD linear blend: if b_rgb != NULL, dst[i] = (a[i]*(256-wb_q8) + b[i]*wb_q8) >> 8;
+// if b_rgb == NULL, dst[i] = (a[i]*wb_q8) >> 8 (fast cinema fade-to-black).
+XUM_EXPORT int64_t xum_port_rgb24_lerp(const uint8_t *a_rgb, const uint8_t *b_rgb,
+                                       uint8_t *dst_rgb, int64_t nbytes, int64_t wb_q8);
 
 typedef struct {
     int64_t src_codec;

@@ -578,6 +578,45 @@ pub fn write_mkv_dual(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]media.S
     << write_mkv_dual_chapters(src0, src1, streams, stream_src, out_path, force_webm, &empty_ch) >>>
 }
 
+fn mkv_ts_ms_fast(ts int, tb_den int, tb rational.Rational) int {
+    if tb_den > 0 { << (ts * 1000) / tb_den }
+    << rational.to_ms(ts, tb)
+}
+
+unsafe fn mkv_put_vint_ptr(dst c_ptr, pos int, v int) int {
+    if v < 0x7f {
+        ffi.write_u8(dst, pos, u8(0x80 | v))
+        << pos + 1
+    }
+    if v < 0x3fff {
+        ffi.write_u8(dst, pos, u8(0x40 | ((v >> 8) & 0x3f)))
+        ffi.write_u8(dst, pos + 1, u8(v & 255))
+        << pos + 2
+    }
+    if v < 0x1fffff {
+        ffi.write_u8(dst, pos, u8(0x20 | ((v >> 16) & 0x1f)))
+        ffi.write_u8(dst, pos + 1, u8((v >> 8) & 255))
+        ffi.write_u8(dst, pos + 2, u8(v & 255))
+        << pos + 3
+    }
+    if v < 0x0fffffff {
+        ffi.write_u8(dst, pos, u8(0x10 | ((v >> 24) & 0x0f)))
+        ffi.write_u8(dst, pos + 1, u8((v >> 16) & 255))
+        ffi.write_u8(dst, pos + 2, u8((v >> 8) & 255))
+        ffi.write_u8(dst, pos + 3, u8(v & 255))
+        << pos + 4
+    }
+    ffi.write_u8(dst, pos, u8(0x01))
+    ffi.write_u8(dst, pos + 1, u8((v >> 48) & 255))
+    ffi.write_u8(dst, pos + 2, u8((v >> 40) & 255))
+    ffi.write_u8(dst, pos + 3, u8((v >> 32) & 255))
+    ffi.write_u8(dst, pos + 4, u8((v >> 24) & 255))
+    ffi.write_u8(dst, pos + 5, u8((v >> 16) & 255))
+    ffi.write_u8(dst, pos + 6, u8((v >> 8) & 255))
+    ffi.write_u8(dst, pos + 7, u8(v & 255))
+    << pos + 8
+}
+
 fn write_mkv_dual_chapters(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]media.StreamInfo, stream_src &[]int, out_path string, force_webm bool, chapters &[]media.ChapterEntry) int {
     if streams.len == 0 {
         >> errors.new("mkv mux: no streams selected")
@@ -702,16 +741,23 @@ fn write_mkv_dual_chapters(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]me
         _ := mkv_write_bytes($&mw, &chaps_el) >>>
     }
 
-    // 5. Interleave frames in timestamp order into Clusters with O(1) cached next_ms & reusable header scratch
+    // 5. Interleave frames in timestamp order into Clusters with zero per-packet heap allocations
     n_str := streams.len
     $cursors := []int{}
     $next_ms := []int{}
+    $tb_dens := []int{}
     cursors.reserve(n_str)
     next_ms.reserve(n_str)
+    tb_dens.reserve(n_str)
     for i in 0:n_str {
         cursors.push(0)
+        $fd := 0
+        if streams[i].timebase.is_valid() && streams[i].timebase.num == 1 && streams[i].timebase.den > 0 {
+            fd = streams[i].timebase.den
+        }
+        tb_dens.push(fd)
         if streams[i].samples.len > 0 {
-            next_ms.push(rational.to_ms(streams[i].samples[0].pts, streams[i].timebase))
+            next_ms.push(mkv_ts_ms_fast(streams[i].samples[0].pts, fd, streams[i].timebase))
         } else {
             next_ms.push(0)
         }
@@ -721,14 +767,13 @@ fn write_mkv_dual_chapters(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]me
     $cluster_ts := 0
     $cue_times := []int{}
     $cue_positions := []int{}
-    $chdr := new_ew(24)
-    $sbh := new_ew(8)
-    $sb_el := new_ew(16)
     $base0 := ffi.null()
     $base1 := ffi.null()
+    $sb_scratch := ffi.null()
     unsafe {
         base0 = src0.raw_ptr()
         base1 = src1.raw_ptr()
+        sb_scratch = ffi.malloc(32)
     }
 
     while true {
@@ -749,7 +794,7 @@ fn write_mkv_dual_chapters(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]me
         next_i := idx + 1
         cursors[best_s] = next_i
         if next_i < streams[best_s].samples.len {
-            next_ms[best_s] = rational.to_ms(streams[best_s].samples[next_i].pts, streams[best_s].timebase)
+            next_ms[best_s] = mkv_ts_ms_fast(streams[best_s].samples[next_i].pts, tb_dens[best_s], streams[best_s].timebase)
         }
 
         is_vid_key := (streams[best_s].kind == media.TRACK_VIDEO && ent.is_key)
@@ -761,71 +806,112 @@ fn write_mkv_dual_chapters(src0 &mmap.Mapping, src1 &mmap.Mapping, streams &[]me
                 cue_times.push(cluster_ts)
                 cue_positions.push(mw.written - seg_data_start)
             }
-            chdr.reset()
+            $chdr := new_ew(24)
             chdr.put_id(ID_CLUSTER)
             chdr.put_vint_unknown8()
             chdr.put_uint(ID_CLUSTER_TS, cluster_ts)
-            _ := mkv_write_bytes($&mw, &chdr.buf) >>>
+            _ := mkv_write_bytes($&mw, &chdr.buf) >>> (err) {
+                unsafe { if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) } }
+                >> errors.new(err.msg())
+            }
         }
 
         $rel := best_ms - cluster_ts
         if rel < -32768 { rel = -32768 }
         if rel > 32767 { rel = 32767 }
 
-        sbh.reset()
-        sbh.put_vint(best_s + 1)
-        sbh.buf.push(u8((rel >> 8) & 255))
-        sbh.buf.push(u8(rel & 255))
         if streams[best_s].kind == media.TRACK_SUBTITLE {
+            $sbh := new_ew(8)
+            sbh.put_vint(best_s + 1)
+            sbh.buf.push(u8((rel >> 8) & 255))
+            sbh.buf.push(u8(rel & 255))
             sbh.buf.push(u8(0))
             $blk_hdr := new_ew(16)
             blk_hdr.put_id(ID_BLOCK)
             blk_hdr.put_vint(sbh.buf.len + ent.size)
             for k in 0:sbh.buf.len { blk_hdr.buf.push(sbh.buf[k]) }
-            dur_ms := rational.to_ms(ent.duration, streams[best_s].timebase)
+            dur_ms := mkv_ts_ms_fast(ent.duration, tb_dens[best_s], streams[best_s].timebase)
             $dur_el := new_ew(16)
             if dur_ms > 0 { dur_el.put_uint(ID_BLOCK_DURATION, dur_ms) }
             $bg_hdr := new_ew(16)
             bg_hdr.put_id(ID_BLOCK_GROUP)
             bg_hdr.put_vint(blk_hdr.buf.len + ent.size + dur_el.buf.len)
-            _ := mkv_write_bytes($&mw, &bg_hdr.buf) >>>
-            _ := mkv_write_bytes($&mw, &blk_hdr.buf) >>>
+            _ := mkv_write_bytes($&mw, &bg_hdr.buf) >>> (err) {
+                unsafe { if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) } }
+                >> errors.new(err.msg())
+            }
+            _ := mkv_write_bytes($&mw, &blk_hdr.buf) >>> (err) {
+                unsafe { if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) } }
+                >> errors.new(err.msg())
+            }
             if ent.size > 0 {
                 $sid := 0
                 if best_s < stream_src.len { sid = stream_src[best_s] }
                 unsafe {
                     if sid == 1 {
-                        _ := mkv_write_ptr($&mw, ffi.offset(base1, ent.offset), ent.size) >>>
+                        _ := mkv_write_ptr($&mw, ffi.offset(base1, ent.offset), ent.size) >>> (err) {
+                            if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) }
+                            >> errors.new(err.msg())
+                        }
                     } else {
-                        _ := mkv_write_ptr($&mw, ffi.offset(base0, ent.offset), ent.size) >>>
+                        _ := mkv_write_ptr($&mw, ffi.offset(base0, ent.offset), ent.size) >>> (err) {
+                            if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) }
+                            >> errors.new(err.msg())
+                        }
                     }
                 }
             }
             if dur_el.buf.len > 0 {
-                _ := mkv_write_bytes($&mw, &dur_el.buf) >>>
+                _ := mkv_write_bytes($&mw, &dur_el.buf) >>> (err) {
+                    unsafe { if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) } }
+                    >> errors.new(err.msg())
+                }
             }
         } else {
             $flg := 0
             if ent.is_key { flg = 0x80 }
-            sbh.buf.push(u8(flg))
-
-            sb_el.reset()
-            sb_el.put_id(ID_SIMPLE_BLOCK)
-            sb_el.put_vint(sbh.buf.len + ent.size)
-            for k in 0:sbh.buf.len { sb_el.buf.push(sbh.buf[k]) }
-            _ := mkv_write_bytes($&mw, &sb_el.buf) >>>
-            if ent.size > 0 {
-                $sid := 0
-                if best_s < stream_src.len { sid = stream_src[best_s] }
-                unsafe {
-                    if sid == 1 {
-                        _ := mkv_write_ptr($&mw, ffi.offset(base1, ent.offset), ent.size) >>>
-                    } else {
-                        _ := mkv_write_ptr($&mw, ffi.offset(base0, ent.offset), ent.size) >>>
+            tr_num := best_s + 1
+            $tr_vlen := 1
+            if tr_num >= 0x7f { tr_vlen = 2 }
+            sb_body_len := tr_vlen + 3 + ent.size
+            $sid := 0
+            if best_s < stream_src.len { sid = stream_src[best_s] }
+            unsafe {
+                ffi.write_u8(sb_scratch, 0, u8(ID_SIMPLE_BLOCK & 255))
+                $hp := mkv_put_vint_ptr(sb_scratch, 1, sb_body_len)
+                hp = mkv_put_vint_ptr(sb_scratch, hp, tr_num)
+                ffi.write_u8(sb_scratch, hp, u8((rel >> 8) & 255))
+                ffi.write_u8(sb_scratch, hp + 1, u8(rel & 255))
+                ffi.write_u8(sb_scratch, hp + 2, u8(flg))
+                hlen := hp + 3
+                $src_p := base0
+                if sid == 1 { src_p = base1 }
+                tot_pkt := hlen + ent.size
+                if !ffi.is_null(mw.buf) && mw.len + tot_pkt <= mw.cap {
+                    dst_p := ffi.offset(mw.buf, mw.len)
+                    ffi.memcpy(dst_p, sb_scratch, hlen)
+                    if ent.size > 0 {
+                        ffi.memcpy(ffi.offset(dst_p, hlen), ffi.offset(src_p, ent.offset), ent.size)
+                    }
+                    mw.len += tot_pkt
+                    mw.written += tot_pkt
+                } else {
+                    _ := mkv_write_ptr($&mw, sb_scratch, hlen) >>> (err) {
+                        if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) }
+                        >> errors.new(err.msg())
+                    }
+                    if ent.size > 0 {
+                        _ := mkv_write_ptr($&mw, ffi.offset(src_p, ent.offset), ent.size) >>> (err) {
+                            if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) }
+                            >> errors.new(err.msg())
+                        }
                     }
                 }
             }
         }
+    }
+    unsafe {
+        if !ffi.is_null(sb_scratch) { ffi.free(sb_scratch) }
     }
 
     // 6. Emit Cues index for instant player seekability
