@@ -149,19 +149,26 @@ pub fn encode_pcm_to_opus(pcm_in &[]f32, sr int, channels int, adat_path string,
 
 pub fn encode_pcm_to_aac(pcm_in &[]f32, sr int, channels int, adat_path string,
                          bitrate_kbps int, target_lufs f64, track_id int) EncodedAudioTrack {
+    if channels <= 0 || sr <= 0 { >> errors.new("dsp/audio_enc: invalid audio stream parameters") }
     $ch := channels
-    $pcm := copy_pcm_f32(pcm_in, channels, sr, $&ch, false) >>>
     if ch <= 0 { ch = 1 }
-    n_frames := pcm.len / ch
+    $n_frames := pcm_in.len / ch
+    if n_frames == 0 { >> errors.new("dsp/audio_enc: 0 audio frames to encode") }
 
     $in_lufs := -70.0
     $gain_db := 0.0
+    $pcm_mod := []f32{}
+    $use_mod := false
     if target_lufs < 0.0 {
+        pcm_mod = copy_pcm_f32(pcm_in, channels, sr, $&ch, false) >>>
+        if ch <= 0 { ch = 1 }
+        n_frames = pcm_mod.len / ch
         $meter := loudness.new_r128_meter(sr, ch)
-        meter.feed_f32_slice(&pcm, n_frames)
+        meter.feed_f32_slice(&pcm_mod, n_frames)
         rep := meter.finalize(adat_path + "", 0.0)
         in_lufs = rep.integrated_lufs
-        gain_db = loudness.apply_loudnorm_gain($&pcm, in_lufs, target_lufs)
+        gain_db = loudness.apply_loudnorm_gain($&pcm_mod, in_lufs, target_lufs)
+        use_mod = true
     }
 
     $bps := bitrate_kbps * 1000
@@ -174,13 +181,17 @@ pub fn encode_pcm_to_aac(pcm_in &[]f32, sr int, channels int, adat_path string,
     frame_sz := 1024
     frame_floats := frame_sz * ch
     $samples := []media.SampleEntry{}
+    $adat_cap := (n_frames / frame_sz + 8) * 512
+    if adat_cap < 16384 { adat_cap = 16384 }
     $adat_bytes := []u8{}
-    adat_bytes.reserve((n_frames / frame_sz + 4) * 384)
+    adat_bytes.resize_zero(adat_cap)
     $offset := 0
     $pts := 0
     $enc_err := ""
 
     unsafe {
+        $src_ptr := ffi.f32_ptr(pcm_in)
+        if use_mod { src_ptr = ffi.f32_ptr(&pcm_mod) }
         in_buf := ffi.calloc(frame_floats * 4)
         out_buf := ffi.malloc(8192)
         $pos := 0
@@ -191,20 +202,31 @@ pub fn encode_pcm_to_aac(pcm_in &[]f32, sr int, channels int, adat_path string,
                 take = n_frames - pos
                 if take > frame_sz { take = frame_sz }
             }
-            copy_n := take * ch
-            for k in 0:copy_n {
-                ffi.write_f32(in_buf, k * 4, pcm[pos * ch + k])
+            $feed_ptr := in_buf
+            if take == frame_sz {
+                feed_ptr = ffi.offset(src_ptr, pos * ch * 4)
+            } else {
+                copy_bytes := take * ch * 4
+                if copy_bytes > 0 {
+                    ffi.memcpy(in_buf, ffi.offset(src_ptr, pos * ch * 4), copy_bytes)
+                }
+                rem_bytes := frame_floats * 4 - copy_bytes
+                if rem_bytes > 0 {
+                    ffi.memset(ffi.offset(in_buf, copy_bytes), 0, rem_bytes)
+                }
             }
-            if copy_n < frame_floats {
-                for k in copy_n:frame_floats { ffi.write_f32(in_buf, k * 4, f32(0.0)) }
-            }
-            nbytes := enc.encode_f32_ptr(in_buf, frame_sz, out_buf, 8192)
+            nbytes := enc.encode_f32_ptr(feed_ptr, frame_sz, out_buf, 8192)
             if nbytes < 0 {
                 enc_err = "AudioToolbox AAC encode failed (" + strconv.itoa(nbytes) + ")"
                 <-
             }
             if nbytes > 0 {
-                for b in 0:nbytes { adat_bytes.push(ffi.read_u8(out_buf, b)) }
+                if offset + nbytes > adat_bytes.len {
+                    $ncap := adat_bytes.len * 2
+                    if ncap < offset + nbytes { ncap = offset + nbytes + 8192 }
+                    adat_bytes.resize_zero(ncap)
+                }
+                ffi.memcpy(ffi.offset(ffi.bytes_mut_ptr($&adat_bytes), offset), out_buf, nbytes)
                 samples.push(media.SampleEntry{
                     offset: offset,
                     size: nbytes,
@@ -224,8 +246,12 @@ pub fn encode_pcm_to_aac(pcm_in &[]f32, sr int, channels int, adat_path string,
 
     enc.close()
     if enc_err.len > 0 { >> errors.new("dsp/audio_enc: " + enc_err) }
-    $out_str := make_string(adat_bytes.len)
-    for b in 0:adat_bytes.len { out_str[b] = int(adat_bytes[b]) }
+    $out_str := ""
+    unsafe {
+        if offset > 0 {
+            out_str = ffi.string_n(ffi.bytes_ptr(&adat_bytes), offset)
+        }
+    }
     os.write(adat_path + "", out_str + "") >>>
 
     $st := media.empty_stream(track_id)
@@ -323,7 +349,7 @@ pub fn encode_pcm_generic(pcm_in &[]f32, sr int, channels int, adat_path string,
                 ffi.write_f32(in_buf, k * 4, pcm[pos * ch + k])
             }
             $feed_frames := take
-            if codec == media.CODEC_AC3 || codec == media.CODEC_AAC || codec == media.CODEC_MP3 {
+            if codec == media.CODEC_AC3 || codec == media.CODEC_EAC3 || codec == media.CODEC_AAC || codec == media.CODEC_MP3 {
                 if copy_n < frame_floats {
                     for k in copy_n:frame_floats { ffi.write_f32(in_buf, k * 4, f32(0.0)) }
                 }
@@ -425,6 +451,9 @@ pub fn encode_pcm_audio(pcm_in &[]f32, sr int, channels int, adat_path string,
     }
     if low == "ac3" {
         << encode_pcm_generic(pcm_in, sr, channels, adat_path + "", media.CODEC_AC3, "ac3", "ac-3", "", bitrate_kbps, target_lufs, track_id) >>>
+    }
+    if low == "eac3" || low == "ec3" {
+        << encode_pcm_generic(pcm_in, sr, channels, adat_path + "", media.CODEC_EAC3, "eac3", "ec-3", "", bitrate_kbps, target_lufs, track_id) >>>
     }
     if low == "vorbis" || low == "libvorbis" {
         << encode_pcm_generic(pcm_in, sr, channels, adat_path + "", media.CODEC_VORBIS, "vorbis", "mp4a", "", bitrate_kbps, target_lufs, track_id) >>>

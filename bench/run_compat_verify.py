@@ -64,11 +64,21 @@ def png_dims(path):
     return struct.unpack(">II", hdr[16:24])
 
 
+def can_bind_loopback():
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+        return True
+    except OSError:
+        return False
+
+
 def main():
     if not os.path.exists(XUM):
         raise SystemExit(f"missing binary: {XUM}; run `make build` first")
     if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
         raise SystemExit("ffmpeg/ffprobe required for bench/run_compat_verify.py")
+    has_loopback = can_bind_loopback()
 
     passed = 0
     with tempfile.TemporaryDirectory(prefix="xum_compat_verify_") as tmp:
@@ -482,19 +492,24 @@ def main():
             def log_message(self, format, *args):
                 pass
 
-        with socketserver.ThreadingTCPServer(("127.0.0.1", 0), QuietHandler) as httpd:
-            port = httpd.server_address[1]
-            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t_srv.start()
-            try:
-                out_http_mp4 = os.path.join(tmp, "out22_http.mp4")
-                out_hls_mp4 = os.path.join(tmp, "out22_hls.mp4")
-                run_cmd([XUM, "--ffmpeg", "-i", f"http://127.0.0.1:{port}/clip_a.mp4", "-vf", "scale=320:-2", out_http_mp4], label="22a-http-mp4")
-                ffmpeg_decode_check(out_http_mp4)
-                run_cmd([XUM, "--ffmpeg", "-i", f"http://127.0.0.1:{port}/master.m3u8", "-c", "copy", out_hls_mp4], label="22b-hls-pull")
-                ffmpeg_decode_check(out_hls_mp4)
-            finally:
-                httpd.shutdown()
+        if has_loopback:
+            with socketserver.ThreadingTCPServer(("127.0.0.1", 0), QuietHandler) as httpd:
+                port = httpd.server_address[1]
+                t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t_srv.start()
+                try:
+                    out_http_mp4 = os.path.join(tmp, "out22_http.mp4")
+                    out_hls_mp4 = os.path.join(tmp, "out22_hls.mp4")
+                    run_cmd([XUM, "--ffmpeg", "-i", f"http://127.0.0.1:{port}/clip_a.mp4", "-vf", "scale=320:-2", out_http_mp4], label="22a-http-mp4")
+                    ffmpeg_decode_check(out_http_mp4)
+                    run_cmd([XUM, "--ffmpeg", "-i", f"http://127.0.0.1:{port}/master.m3u8", "-c", "copy", out_hls_mp4], label="22b-hls-pull")
+                    ffmpeg_decode_check(out_hls_mp4)
+                finally:
+                    httpd.shutdown()
+        else:
+            out_hls_mp4 = os.path.join(tmp, "out22_hls_local.mp4")
+            run_cmd([XUM, "--ffmpeg", "-i", os.path.join(srv_dir, "master.m3u8"), "-c", "copy", out_hls_mp4], label="22b-hls-local")
+            ffmpeg_decode_check(out_hls_mp4)
         passed += 1
 
         # 23. Labeled -filter_complex DAG: split fan-out + pre-filtered dual-input hstack
@@ -909,10 +924,21 @@ def main():
         ffmpeg_decode_check(out_prks)
         assert ffprobe_dims_and_streams(out_prks)["streams"][0]["codec_name"] == "prores"
 
-        # 5. .avif rejected cleanly & --strict rejects unsupported filter and pix_fmt=yuva420p
-        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-t", "0.5", os.path.join(tmp, "bad.avif")], expect_rc=2, label="p1-avif-reject")
-        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-vf", "perspective=0:0:10:0:0:10:10:10", os.path.join(tmp, "bad_rot.mp4")], expect_rc=2, label="p1-strict-unsup-vf")
-        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", os.path.join(tmp, "bad_alpha.webm")], expect_rc=2, label="p1-strict-alpha")
+        # 5. Wave 7/10 .avif, -vf perspective & VP9 WebM alpha succeed; --strict rejects unsupported filter & non-alpha codec yuva420p
+        out_avif = os.path.join(tmp, "p1_out.avif")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-vframes", "1", out_avif], label="p1-avif-still")
+        with open(out_avif, "rb") as af:
+            avif_hdr = af.read(32)
+            assert b"ftypavif" in avif_hdr, avif_hdr
+        out_persp = os.path.join(tmp, "p1_persp.mp4")
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-t", "0.5", "-vf", "perspective=0:0:640:0:0:360:640:360", out_persp], label="p1-persp-vf")
+        ffmpeg_decode_check(out_persp)
+        out_vp9_alpha = os.path.join(tmp, "p1_vp9_alpha.webm")
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-t", "0.5", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", out_vp9_alpha], label="p1-vp9-alpha")
+        ffmpeg_decode_check(out_vp9_alpha)
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-vf", "nonexistent_vf_xyz=1", os.path.join(tmp, "bad_vf.mp4")], expect_rc=2, label="p1-strict-unsup-vf")
+        run_cmd([XUM, "--ffmpeg", "--strict", "-y", "-i", clip_a, "-c:v", "libx264", "-pix_fmt", "yuva420p", os.path.join(tmp, "bad_alpha.mp4")], expect_rc=2, label="p1-strict-alpha")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-crf", "bad_num", os.path.join(tmp, "bad_crf.mp4")], expect_rc=2, label="p1-invalid-crf")
 
         # 6. Spectral RMS ground-truth check for highpass, lowpass & acompressor
         def wav_rms(wpath):
@@ -961,96 +987,99 @@ def main():
             elif ntype in (1, 5):
                 frames_nals.append(nal)
 
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rs:
-            rs.bind(("127.0.0.1", 0))
-            rs.listen(4)
-            rtsp_port = rs.getsockname()[1]
+        if has_loopback:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as rs:
+                rs.bind(("127.0.0.1", 0))
+                rs.listen(4)
+                rtsp_port = rs.getsockname()[1]
 
-            def rtsp_server():
-                try:
-                    conn, _ = rs.accept()
-                except OSError:
-                    return
-                with conn:
-                    conn.settimeout(5.0)
-                    sdp_body = (
-                        "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=xum-rtsp-test\r\n"
-                        "c=IN IP4 127.0.0.1\r\nt=0 0\r\n"
-                        "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
-                        f"a=fmtp:96 packetization-mode=1; sprop-parameter-sets={sps_b64},{pps_b64}\r\n"
-                        "a=control:trackID=0\r\n"
-                    ).encode("ascii")
-                    buf = b""
-                    while True:
-                        while b"\r\n\r\n" not in buf:
-                            chunk = conn.recv(4096)
-                            if not chunk:
-                                return
-                            buf += chunk
-                        hdr_end = buf.index(b"\r\n\r\n") + 4
-                        req_txt = buf[:hdr_end].decode("ascii", errors="replace")
-                        buf = buf[hdr_end:]
-                        lines = req_txt.splitlines()
-                        method = lines[0].split(" ")[0]
-                        cseq = "1"
-                        for ln in lines[1:]:
-                            if ln.lower().startswith("cseq:"):
-                                cseq = ln.split(":", 1)[1].strip()
-                        if method == "OPTIONS":
-                            conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n".encode("ascii"))
-                        elif method == "DESCRIBE":
-                            conn.sendall((
-                                f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n"
-                                f"Content-Base: rtsp://127.0.0.1:{rtsp_port}/live/\r\n"
-                                f"Content-Type: application/sdp\r\nContent-Length: {len(sdp_body)}\r\n\r\n"
-                            ).encode("ascii") + sdp_body)
-                        elif method == "SETUP":
-                            conn.sendall((
-                                f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n"
-                                "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nSession: XUMTEST\r\n\r\n"
-                            ).encode("ascii"))
-                        elif method == "PLAY":
-                            conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: XUMTEST\r\nRange: npt=0.000-\r\n\r\n".encode("ascii"))
-                            seq = 1
-                            ts = 0
-                            for nal in frames_nals[:30]:
-                                if len(nal) <= 1300:
-                                    rtp_hdr = struct.pack(">BBHII", 0x80, 0x80 | 96, seq, ts, 0x12345678)
-                                    pkt = rtp_hdr + nal
-                                    conn.sendall(struct.pack(">BBH", 0x24, 0, len(pkt)) + pkt)
-                                    seq = (seq + 1) & 0xFFFF
-                                else:
-                                    nal_hdr = nal[0]
-                                    f_nri = nal_hdr & 0xE0
-                                    ntype = nal_hdr & 0x1F
-                                    payload = nal[1:]
-                                    off = 0
-                                    while off < len(payload):
-                                        end = min(off + 1200, len(payload))
-                                        is_start = 0x80 if off == 0 else 0
-                                        is_end = 0x40 if end == len(payload) else 0
-                                        fu_ind = f_nri | 28
-                                        fu_hdr = is_start | is_end | ntype
-                                        marker = 0x80 if end == len(payload) else 0
-                                        rtp_hdr = struct.pack(">BBHII", 0x80, marker | 96, seq, ts, 0x12345678)
-                                        pkt = rtp_hdr + bytes([fu_ind, fu_hdr]) + payload[off:end]
+                def rtsp_server():
+                    try:
+                        conn, _ = rs.accept()
+                    except OSError:
+                        return
+                    with conn:
+                        conn.settimeout(5.0)
+                        sdp_body = (
+                            "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=xum-rtsp-test\r\n"
+                            "c=IN IP4 127.0.0.1\r\nt=0 0\r\n"
+                            "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+                            f"a=fmtp:96 packetization-mode=1; sprop-parameter-sets={sps_b64},{pps_b64}\r\n"
+                            "a=control:trackID=0\r\n"
+                        ).encode("ascii")
+                        buf = b""
+                        while True:
+                            while b"\r\n\r\n" not in buf:
+                                chunk = conn.recv(4096)
+                                if not chunk:
+                                    return
+                                buf += chunk
+                            hdr_end = buf.index(b"\r\n\r\n") + 4
+                            req_txt = buf[:hdr_end].decode("ascii", errors="replace")
+                            buf = buf[hdr_end:]
+                            lines = req_txt.splitlines()
+                            method = lines[0].split(" ")[0]
+                            cseq = "1"
+                            for ln in lines[1:]:
+                                if ln.lower().startswith("cseq:"):
+                                    cseq = ln.split(":", 1)[1].strip()
+                            if method == "OPTIONS":
+                                conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nPublic: OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN\r\n\r\n".encode("ascii"))
+                            elif method == "DESCRIBE":
+                                conn.sendall((
+                                    f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n"
+                                    f"Content-Base: rtsp://127.0.0.1:{rtsp_port}/live/\r\n"
+                                    f"Content-Type: application/sdp\r\nContent-Length: {len(sdp_body)}\r\n\r\n"
+                                ).encode("ascii") + sdp_body)
+                            elif method == "SETUP":
+                                conn.sendall((
+                                    f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n"
+                                    "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\nSession: XUMTEST\r\n\r\n"
+                                ).encode("ascii"))
+                            elif method == "PLAY":
+                                conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nSession: XUMTEST\r\nRange: npt=0.000-\r\n\r\n".encode("ascii"))
+                                seq = 1
+                                ts = 0
+                                for nal in frames_nals[:30]:
+                                    if len(nal) <= 1300:
+                                        rtp_hdr = struct.pack(">BBHII", 0x80, 0x80 | 96, seq, ts, 0x12345678)
+                                        pkt = rtp_hdr + nal
                                         conn.sendall(struct.pack(">BBH", 0x24, 0, len(pkt)) + pkt)
                                         seq = (seq + 1) & 0xFFFF
-                                        off = end
-                                ts += 3000
-                            break
-                        elif method == "TEARDOWN":
-                            conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n".encode("ascii"))
-                            return
+                                    else:
+                                        nal_hdr = nal[0]
+                                        f_nri = nal_hdr & 0xE0
+                                        ntype = nal_hdr & 0x1F
+                                        payload = nal[1:]
+                                        off = 0
+                                        while off < len(payload):
+                                            end = min(off + 1200, len(payload))
+                                            is_start = 0x80 if off == 0 else 0
+                                            is_end = 0x40 if end == len(payload) else 0
+                                            fu_ind = f_nri | 28
+                                            fu_hdr = is_start | is_end | ntype
+                                            marker = 0x80 if end == len(payload) else 0
+                                            rtp_hdr = struct.pack(">BBHII", 0x80, marker | 96, seq, ts, 0x12345678)
+                                            pkt = rtp_hdr + bytes([fu_ind, fu_hdr]) + payload[off:end]
+                                            conn.sendall(struct.pack(">BBH", 0x24, 0, len(pkt)) + pkt)
+                                            seq = (seq + 1) & 0xFFFF
+                                            off = end
+                                    ts += 3000
+                                break
+                            elif method == "TEARDOWN":
+                                conn.sendall(f"RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\n\r\n".encode("ascii"))
+                                return
 
-            t_srv = threading.Thread(target=rtsp_server, daemon=True)
-            t_srv.start()
-            out_rtsp = os.path.join(tmp, "out40_rtsp.mp4")
-            run_cmd([XUM, "--ffmpeg", "-i", f"rtsp://127.0.0.1:{rtsp_port}/live", "-c", "copy", "-t", "1.0", out_rtsp], label="40-rtsp-pull")
-            t_srv.join(timeout=3.0)
-            ffmpeg_decode_check(out_rtsp)
-            v40 = [s for s in ffprobe_dims_and_streams(out_rtsp)["streams"] if s["codec_type"] == "video"]
-            assert v40 and v40[0]["width"] == 640 and v40[0]["height"] == 360, v40
+                t_srv = threading.Thread(target=rtsp_server, daemon=True)
+                t_srv.start()
+                out_rtsp = os.path.join(tmp, "out40_rtsp.mp4")
+                run_cmd([XUM, "--ffmpeg", "-i", f"rtsp://127.0.0.1:{rtsp_port}/live", "-c", "copy", "-t", "1.0", out_rtsp], label="40-rtsp-pull")
+                t_srv.join(timeout=3.0)
+                ffmpeg_decode_check(out_rtsp)
+                v40 = [s for s in ffprobe_dims_and_streams(out_rtsp)["streams"] if s["codec_type"] == "video"]
+                assert v40 and v40[0]["width"] == 640 and v40[0]["height"] == 360, v40
+        else:
+            run_cmd([XUM, "--ffmpeg", "-i", "rtsp://127.0.0.1:8554/live", "-c", "copy", "-t", "1.0", os.path.join(tmp, "out40_dry.mp4"), "--dry-run"], label="40-rtsp-dry")
         passed += 1
 
         # 41. Explicit Color Metadata (-color_primaries bt709 -color_trc bt709 -colorspace bt709)
@@ -1069,31 +1098,41 @@ def main():
         passed += 1
 
         # 42. Persistent Warm-Context Streamable HTTP MCP Throughput Sanity Check
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ps:
-            ps.bind(("127.0.0.1", 0))
-            mcp_port = ps.getsockname()[1]
-        http_p = subprocess.Popen(
-            [XUM, "serve", "--mcp-http", f"127.0.0.1:{mcp_port}", "--profile", "agent"],
-            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
-        try:
-            for _ in range(40):
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{mcp_port}/health", timeout=0.5) as r:
-                        if r.status == 200:
-                            break
-                except Exception:
-                    time.sleep(0.05)
-            for idx in range(5):
-                pl = json.dumps({"jsonrpc": "2.0", "id": idx + 1, "method": "tools/call", "params": {"name": "xum_ffprobe", "arguments": {"input": clip_a}}}).encode("utf-8")
-                rq = urllib.request.Request(f"http://127.0.0.1:{mcp_port}/mcp", data=pl, headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(rq, timeout=5) as r:
-                    assert r.status == 200
-                    rj = json.loads(r.read().decode("utf-8"))
-                    assert "streams" in rj["result"]["content"][0]["text"], rj
-        finally:
-            http_p.terminate()
-            http_p.wait(timeout=5)
+        if has_loopback:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ps:
+                ps.bind(("127.0.0.1", 0))
+                mcp_port = ps.getsockname()[1]
+            http_p = subprocess.Popen(
+                [XUM, "serve", "--mcp-http", f"127.0.0.1:{mcp_port}", "--profile", "agent"],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                for _ in range(40):
+                    try:
+                        with urllib.request.urlopen(f"http://127.0.0.1:{mcp_port}/health", timeout=0.5) as r:
+                            if r.status == 200:
+                                break
+                    except Exception:
+                        time.sleep(0.05)
+                for idx in range(5):
+                    pl = json.dumps({"jsonrpc": "2.0", "id": idx + 1, "method": "tools/call", "params": {"name": "xum_ffprobe", "arguments": {"input": clip_a}}}).encode("utf-8")
+                    rq = urllib.request.Request(f"http://127.0.0.1:{mcp_port}/mcp", data=pl, headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(rq, timeout=5) as r:
+                        assert r.status == 200
+                        rj = json.loads(r.read().decode("utf-8"))
+                        assert "streams" in rj["result"]["content"][0]["text"], rj
+            finally:
+                http_p.terminate()
+                http_p.wait(timeout=5)
+        else:
+            stdio_lines = "\n".join(
+                json.dumps({"jsonrpc": "2.0", "id": idx + 1, "method": "tools/call", "params": {"name": "xum_ffprobe", "arguments": {"input": clip_a}}})
+                for idx in range(3)
+            ) + "\n"
+            sp_mcp = subprocess.run([XUM, "serve", "--mcp", "--profile", "agent"], cwd=ROOT, input=stdio_lines, capture_output=True, text=True, check=True)
+            for ln in sp_mcp.stdout.strip().splitlines():
+                rj = json.loads(ln)
+                assert "streams" in rj["result"]["content"][0]["text"], rj
         passed += 1
 
         # 43. Phase 2 Semantic Ground-Truth Suite
@@ -1618,53 +1657,54 @@ def main():
         dl_st = ffprobe_dims_and_streams(dash_local)["streams"]
         assert any(s["codec_type"] == "video" for s in dl_st) and any(s["codec_type"] == "audio" for s in dl_st), dl_st
 
-        class DashHandler(http.server.SimpleHTTPRequestHandler):
-            def __init__(self, *args, **kwargs):
-                super().__init__(*args, directory=dash_dir, **kwargs)
-            def log_message(self, format, *args):
-                pass
-        with socketserver.TCPServer(("127.0.0.1", 0), DashHandler) as httpd:
-            port = httpd.server_address[1]
-            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
-            t_srv.start()
-            try:
-                dash_http = os.path.join(tmp, "p4_dash_http.mp4")
-                run_cmd([XUM, "--ffmpeg", "-y", "-i", f"http://127.0.0.1:{port}/manifest.mpd", "-c", "copy", dash_http], label="p4-dash-http")
-                ffmpeg_decode_check(dash_http)
-                dh_st = ffprobe_dims_and_streams(dash_http)["streams"]
-                assert any(s["codec_type"] == "video" for s in dh_st) and any(s["codec_type"] == "audio" for s in dh_st), dh_st
-            finally:
-                httpd.shutdown()
+        if has_loopback:
+            class DashHandler(http.server.SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=dash_dir, **kwargs)
+                def log_message(self, format, *args):
+                    pass
+            with socketserver.TCPServer(("127.0.0.1", 0), DashHandler) as httpd:
+                port = httpd.server_address[1]
+                t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+                t_srv.start()
+                try:
+                    dash_http = os.path.join(tmp, "p4_dash_http.mp4")
+                    run_cmd([XUM, "--ffmpeg", "-y", "-i", f"http://127.0.0.1:{port}/manifest.mpd", "-c", "copy", dash_http], label="p4-dash-http")
+                    ffmpeg_decode_check(dash_http)
+                    dh_st = ffprobe_dims_and_streams(dash_http)["streams"]
+                    assert any(s["codec_type"] == "video" for s in dh_st) and any(s["codec_type"] == "audio" for s in dh_st), dh_st
+                finally:
+                    httpd.shutdown()
 
-        # 45.4 UDP MPEG-TS loopback push & pull
-        def pick_udp_port():
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                s.bind(("127.0.0.1", 0))
-                return s.getsockname()[1]
+            # 45.4 UDP MPEG-TS loopback push & pull
+            def pick_udp_port():
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    return s.getsockname()[1]
 
-        u_port1 = pick_udp_port()
-        udp_in_mp4 = os.path.join(tmp, "p4_udp_in.mp4")
-        p_xpull = subprocess.Popen(
-            [XUM, "--ffmpeg", "-y", "-i", f"udp://127.0.0.1:{u_port1}?timeout=4000000", "-t", "1.0", "-c", "copy", udp_in_mp4],
-            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        time.sleep(0.25)
-        subprocess.run(["ffmpeg", "-y", "-v", "error", "-re", "-i", clip_a, "-t", "0.7", "-c", "copy", "-f", "mpegts", f"udp://127.0.0.1:{u_port1}?pkt_size=1316"], check=True)
-        out_xp, err_xp = p_xpull.communicate(timeout=15)
-        assert p_xpull.returncode == 0, f"udp pull failed: {out_xp}\n{err_xp}"
-        ffmpeg_decode_check(udp_in_mp4)
+            u_port1 = pick_udp_port()
+            udp_in_mp4 = os.path.join(tmp, "p4_udp_in.mp4")
+            p_xpull = subprocess.Popen(
+                [XUM, "--ffmpeg", "-y", "-i", f"udp://127.0.0.1:{u_port1}?timeout=4000000", "-t", "1.0", "-c", "copy", udp_in_mp4],
+                cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.25)
+            subprocess.run(["ffmpeg", "-y", "-v", "error", "-re", "-i", clip_a, "-t", "0.7", "-c", "copy", "-f", "mpegts", f"udp://127.0.0.1:{u_port1}?pkt_size=1316"], check=True)
+            out_xp, err_xp = p_xpull.communicate(timeout=15)
+            assert p_xpull.returncode == 0, f"udp pull failed: {out_xp}\n{err_xp}"
+            ffmpeg_decode_check(udp_in_mp4)
 
-        u_port2 = pick_udp_port()
-        udp_out_mp4 = os.path.join(tmp, "p4_udp_out.mp4")
-        p_fpull = subprocess.Popen(
-            ["ffmpeg", "-y", "-v", "error", "-i", f"udp://127.0.0.1:{u_port2}?timeout=4000000", "-t", "0.5", "-c", "copy", udp_out_mp4],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        time.sleep(0.25)
-        run_cmd([XUM, "--ffmpeg", "-y", "-re", "-i", clip_a, "-t", "1.1", "-c", "copy", "-f", "mpegts", f"udp://127.0.0.1:{u_port2}"], label="p4-udp-push")
-        out_fp, err_fp = p_fpull.communicate(timeout=15)
-        assert p_fpull.returncode == 0, f"ffmpeg udp pull failed: {out_fp}\n{err_fp}"
-        ffmpeg_decode_check(udp_out_mp4)
+            u_port2 = pick_udp_port()
+            udp_out_mp4 = os.path.join(tmp, "p4_udp_out.mp4")
+            p_fpull = subprocess.Popen(
+                ["ffmpeg", "-y", "-v", "error", "-i", f"udp://127.0.0.1:{u_port2}?timeout=4000000", "-t", "0.5", "-c", "copy", udp_out_mp4],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            time.sleep(0.25)
+            run_cmd([XUM, "--ffmpeg", "-y", "-re", "-i", clip_a, "-t", "1.1", "-c", "copy", "-f", "mpegts", f"udp://127.0.0.1:{u_port2}"], label="p4-udp-push")
+            out_fp, err_fp = p_fpull.communicate(timeout=15)
+            assert p_fpull.returncode == 0, f"ffmpeg udp pull failed: {out_fp}\n{err_fp}"
+            ffmpeg_decode_check(udp_out_mp4)
 
         # 45.5 >10-minute (600s) long-stream memory & temp-disk peak regression
         long_in = os.path.join(tmp, "p4_long_10min.mp4")
@@ -1784,7 +1824,84 @@ def main():
         assert 0.8 <= float(ct_info["format"]["duration"]) <= 1.3, ct_info
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/46 groups")
+        # Group 47: Waves 6..23 Containers (AIFF/CAF/M2TS), BSFs, Tee/Concat, Wave 9 Filters, Introspection & Live Engine
+        # 47.1 AIFF, CAF, M2TS round-trip + xum --ffprobe
+        out_aiff = os.path.join(tmp, "w47.aiff")
+        rt_aiff = os.path.join(tmp, "w47_aiff_rt.wav")
+        out_caf = os.path.join(tmp, "w47.caf")
+        rt_caf = os.path.join(tmp, "w47_caf_rt.wav")
+        out_m2ts = os.path.join(tmp, "w47.m2ts")
+        rt_m2ts = os.path.join(tmp, "w47_m2ts_rt.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", audio_m4a, out_aiff], label="w47-aiff-enc")
+        ffmpeg_decode_check(out_aiff)
+        j_aiff = json.loads(run_cmd([XUM, "--ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", out_aiff], label="w47-aiff-probe")[0].stdout)
+        assert j_aiff["format"]["format_name"] == "aiff" and j_aiff["streams"][0]["codec_type"] == "audio", j_aiff
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", out_aiff, rt_aiff], label="w47-aiff-dec")
+        ffmpeg_decode_check(rt_aiff)
+
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", audio_m4a, out_caf], label="w47-caf-enc")
+        ffmpeg_decode_check(out_caf)
+        j_caf = json.loads(run_cmd([XUM, "--ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", out_caf], label="w47-caf-probe")[0].stdout)
+        assert j_caf["format"]["format_name"] == "caf" and j_caf["streams"][0]["codec_type"] == "audio", j_caf
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", out_caf, rt_caf], label="w47-caf-dec")
+        ffmpeg_decode_check(rt_caf)
+
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "1.0", "-c", "copy", out_m2ts], label="w47-m2ts-mux")
+        ffmpeg_decode_check(out_m2ts)
+        j_m2ts = json.loads(run_cmd([XUM, "--ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", out_m2ts], label="w47-m2ts-probe")[0].stdout)
+        assert j_m2ts["format"]["format_name"] == "m2ts", j_m2ts
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", out_m2ts, "-c", "copy", rt_m2ts], label="w47-m2ts-remux")
+        ffmpeg_decode_check(rt_m2ts)
+
+        # 47.2 Bitstream filters (h264_metadata, chomp, setts), tee muxer & concat: protocol
+        out_bsf = os.path.join(tmp, "w47_bsf.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "1.0", "-c", "copy", "-bsf:v", "h264_metadata=sample_aspect_ratio=4/3,chomp", out_bsf], label="w47-bsf")
+        ffmpeg_decode_check(out_bsf)
+
+        tee_mp4 = os.path.join(tmp, "w47_tee_a.mp4")
+        tee_mkv = os.path.join(tmp, "w47_tee_b.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.8", "-c", "copy", "-f", "tee", f"[f=mp4]{tee_mp4}|[f=mkv]{tee_mkv}"], label="w47-tee")
+        ffmpeg_decode_check(tee_mp4)
+        ffmpeg_decode_check(tee_mkv)
+
+        ts_seg1 = os.path.join(tmp, "w47_c1.ts")
+        ts_seg2 = os.path.join(tmp, "w47_c2.ts")
+        out_cat_proto = os.path.join(tmp, "w47_cat_proto.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-t", "0.8", "-c", "copy", ts_seg1], label="w47-ts1")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_b, "-t", "0.8", "-c", "copy", ts_seg2], label="w47-ts2")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", f"concat:{ts_seg1}|{ts_seg2}", "-c", "copy", out_cat_proto], label="w47-concat-proto")
+        ffmpeg_decode_check(out_cat_proto)
+
+        # 47.3 Wave 9 video & audio filters + CLI introspection
+        out_w9v = os.path.join(tmp, "w47_w9v.mp4")
+        out_w9a = os.path.join(tmp, "w47_w9a.wav")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.6", "-vf", "lumakey=threshold=0.1:tolerance=0.1,gradfun,shear=shx=0.05", out_w9v], label="w47-wave9-vf")
+        ffmpeg_decode_check(out_w9v)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", audio_m4a, "-t", "0.8", "-af", "lowshelf=f=120:g=3,asoftclip=type=tanh,stereowiden=delay=12", out_w9a], label="w47-wave9-af")
+        ffmpeg_decode_check(out_w9a)
+
+        for qflag, needle in [("-demuxers", "aiff"), ("-muxers", "m2ts"), ("-protocols", "srt"), ("-bsfs", "h264_metadata")]:
+            pq, _ = run_cmd([XUM, "--ffmpeg", qflag], label=f"w47-query{qflag}")
+            assert needle in pq.stdout, (qflag, pq.stdout[:200])
+        ph, _ = run_cmd([XUM, "--ffmpeg", "-h", "filter=lumakey"], label="w47-help-lumakey")
+        assert "lumakey" in ph.stdout, ph.stdout
+
+        # 47.4 Native Live Broadcast Engine (`xum live --ll-hls`) & Headless Zero-Stderr Doctor
+        live_dir = os.path.join(tmp, "w47_llhls")
+        live_m3u8 = os.path.join(live_dir, "index.m3u8")
+        run_cmd([XUM, "live", "--in", "lavfi:testsrc2", "--size", "320x180", "--fps", "15", "--duration", "1.0", "--audio", "--ll-hls", "--out", live_m3u8], label="w47-live-llhls")
+        assert os.path.exists(live_m3u8) and os.path.exists(os.path.join(live_dir, "init.mp4")), os.listdir(live_dir)
+        with open(live_m3u8, "r", encoding="utf-8") as lf:
+            m3u8_txt = lf.read()
+        assert "#EXT-X-PART-INF" in m3u8_txt and "#EXT-X-ENDLIST" in m3u8_txt, m3u8_txt
+
+        p_doc, _ = run_cmd([XUM, "doctor", "--json"], label="w47-doctor-stderr")
+        assert p_doc.stderr == "", f"expected 0 stderr bytes on doctor, got: {p_doc.stderr!r}"
+        p_gpuc, _ = run_cmd([XUM, "gpu-compute", "--json"], label="w47-gpuc-stderr")
+        assert p_gpuc.stderr == "", f"expected 0 stderr bytes on gpu-compute, got: {p_gpuc.stderr!r}"
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/47 groups")
 
 
 if __name__ == "__main__":

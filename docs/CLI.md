@@ -1,4 +1,4 @@
-# `xum` CLI Help & User Guide (`v0.3.1`)
+# `xum` CLI Help & User Guide (`v0.3.2`)
 
 `xum` is a GPU-first, zero-GC, AOT-compiled multimedia & AI engine written in [Xu](https://xulang.org) with native cross-platform bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
@@ -15,8 +15,8 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 Install a specific version or custom directory:
 
 ```sh
-XUM_VERSION=v0.3.1 XUM_BIN_DIR="$HOME/.local/bin" \
-  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.1/install.sh | sh
+XUM_VERSION=v0.3.2 XUM_BIN_DIR="$HOME/.local/bin" \
+  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.2/install.sh | sh
 ```
 
 ### Windows (`x64`, PowerShell One-Line Installer)
@@ -27,7 +27,7 @@ irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
 
 Or manually:
 
-1. Download `xum-v0.3.1-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
+1. Download `xum-v0.3.2-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
 2. Extract the archive keeping `xum.exe` and the `native\` directory together.
 3. Add the extracted directory to your `PATH`, then run `xum.exe --version`.
 
@@ -287,8 +287,8 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 
 ### 5.2 Zero-Copy Containers & Lossless Editing
 
-- **`remux`** — Zero-copy container remux between MP4, MOV, MKV, WebM, and MPEG-TS.
-  - Usage: `xum remux <input> <output> [--format mp4|mkv|webm|ts] [--no-video] [--no-audio] [--track ID] [--start TIME] [--duration TIME] [--json]`
+- **`remux`** — Zero-copy container remux between MP4, fMP4, MOV, MKV, WebM, TS, M2TS, FLV, AVI, and Ogg.
+  - Usage: `xum remux <input> <output> [--format mp4|fmp4|mov|mkv|webm|ts|m2ts|flv|avi|ogg] [--no-video] [--no-audio] [--track ID] [--start TIME] [--duration TIME] [--json]`
   - Example: `xum remux input.mp4 faststart.mp4`
 - **`concat`** — Zero-copy multi-clip concatenation into a faststart MP4.
   - Usage: `xum concat <in1> <in2> [...] -o <output.mp4> [--json]`
@@ -401,11 +401,17 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 - **`package`** — 1-decode multi-rendition ABR CMAF + HLS (and optional DASH MPD) packager.
   - Usage: `xum package <input> -o <out_dir> [--ladder 1080p:5M,720p:2.5M,480p:1M] [--seg-sec 2.0] [--dash|--no-dash] [--vcodec hevc|h264] [--hdr auto|sdr|preserve] [--tonemap bt2390|aces|hable|reinhard] [--no-audio] [--json]`
   - Example: `xum package 4k.mp4 -o ./abr --ladder 1080p:6M,720p:3M,480p:1.2M --seg-sec 2.0 --dash`
-- **`pull`** — Pull HTTP or HLS/CMAF streams into a faststart MP4.
-  - Usage: `xum pull <http_url|m3u8> -o <output.mp4> [--json]`
-  - Example: `xum pull http://127.0.0.1:8080/master.m3u8 -o saved.mp4`
-- **`push`** — Push a local media file to an RTMP 1.0 server (with optional `--realtime` pacing).
-  - Usage: `xum push <input> <rtmp://host[:port]/app/stream> [--realtime|-re] [--json]`
+- **`live`** — Low-latency real-time live ingest, screen/camera capture, looped file playout, multi-protocol relay, and ABR LL-HLS packager.
+  - Usage: `xum live [--in|-i <lavfi:...|capture:...|file|url>] [--out|-o <target> ...] [--abr <dir> --ladder name:WxH:kbps,...] [--size|-s WxH] [--fps N] [--vb kbps] [--gop N] [--codec h264|hevc] [--duration|-t S] [--realtime|-re] [--loop] [--ll-hls] [--hls-dvr] [--audio] [--audio-file wav] [--osd text] [--timecode] [--ticker text] [--logo png]`
+  - Example: `xum live --in lavfi:testsrc2 --size 1280x720 --fps 30 --vb 2000 --audio --ll-hls --out ./live/index.m3u8`
+- **`live ctl`** *(help topic: `live-ctl`)* — Remote Master Control Room (MCR) CLI client for live telemetry, seamless channel switching, QC, schedules, and EPG.
+  - Usage: `xum live ctl [--server|-s host:port] [--token|-t tok] <stats|switch|report|qc|audio-qc|gop|schedule|schedules|epg|scene-run|policy|sign> [args...]`
+  - Example: `xum live ctl --server 127.0.0.1:8080 switch pgm camA camB`
+- **`pull`** — Pull HTTP/HLS/CMAF, HTTP-FLV, RTMP(S), SRT, RTSP(S), RTP/SDP, or UDP streams into MP4 or MPEG-TS.
+  - Usage: `xum pull <stream_url|m3u8|sdp> -o <output.mp4|ts> [--duration|-t S] [--timeout-ms MS] [--json]`
+  - Example: `xum pull http://127.0.0.1:8080/master.m3u8 -o saved.mp4 --duration 5`
+- **`push`** — Push a local media file over RTMP(S), SRT, RTSP(S), RTP (+SDP), or UDP with optional `--realtime` pacing.
+  - Usage: `xum push <input> <stream_url> [--realtime|-re] [--sdp-file out.sdp] [--json]`
   - Example: `xum push input.mp4 rtmp://127.0.0.1:1935/live/stream --realtime`
 - **`batch`** — M:N parallel directory batch transcode/pipeline processor with skip & resume.
   - Usage: `xum batch <in_dir> -o <out_dir> [--pipeline job.xun] [--workers|-w N] [--skip-existing] [--suffix S] [--ext .mp4] [--out-ext .mp4] [run flags] [--json]`
@@ -560,9 +566,9 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 - **`skill`** — Print compact agent skill prompt instructions for a given MCP tool profile.
   - Usage: `xum skill [--profile agent|core|full] [--json]`
   - Example: `xum skill --profile agent`
-- **`serve`** — Run MCP 2.0 server (`stdio` or HTTP), Byte-Range HTTP/HLS server, or RTMP ingest.
-  - Usage: `xum serve [--mcp [--profile agent|core|full] | --mcp-http 127.0.0.1:8788 | --http <dir> --addr 127.0.0.1:8080 | --port 8080 | --rtmp 127.0.0.1:1935 --out-dir <dir> [--record out.mp4] [--max-sessions N] [--hls]]`
-  - Example: `xum serve --mcp --profile agent`
+- **`serve`** — Run MCP 2.0 server (`stdio` or HTTP), Byte-Range HTTP server, or multi-protocol Live Broadcast Gateway & MCR Studio (`RTMP`/`RTMPS`/`SRT`/`RTSP`/`UDP`/`HTTP-FLV`/`LL-HLS`/`DASH`).
+  - Usage: `xum serve [--mcp [--profile agent|core|full] | --mcp-http 127.0.0.1:8788 | --http <dir> --addr 127.0.0.1:8080 | --rtmp <addr> [--rtmps <addr>] [--srt <addr>] [--rtsp <addr>] [--udp <addr>] [--http-flv <addr>] [--out-dir <dir>] [--ll-hls] [--hls-dvr] [--dash] [--record [out.mp4]] [--transcode specs] [--forward url] [--pull key=url] [--slate spec] [--playout spec]]`
+  - Example: `xum serve --rtmp 127.0.0.1:1935 --srt 127.0.0.1:9000 --http-flv 127.0.0.1:8080 --ll-hls --dash --out-dir ./live`
 - **`studio`** — Launch the zero-dependency interactive local Web Media Studio & REST API.
   - Usage: `xum studio [dir] [--dir D] [--addr 127.0.0.1:8787] [--port 8787] [--max-requests N]`
   - Example: `xum studio ./media --port 8787`
@@ -586,7 +592,7 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 
 ## 6. Building from Source & Running Benchmarks
 
-Requires **Xu SDK `v0.16.3`** (pinned in `xu.xun`) and a host C/ObjC compiler (`clang` on macOS, `gcc`/`clang` on Linux, MinGW-w64 `gcc` on Windows).
+Requires **Xu SDK `v0.16.7`** (pinned in `xu.xun`) and a host C/ObjC compiler (`clang` on macOS, `gcc`/`clang` on Linux, MinGW-w64 `gcc` on Windows).
 
 ```sh
 # Build host native bridges + xum binary

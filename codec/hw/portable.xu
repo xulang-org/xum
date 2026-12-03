@@ -5,6 +5,7 @@
 #ffi/dl
 #simd
 #strconv
+#time
 platform #"github.com/xulang-org/xum/core/platform"
 
 // Cross-Platform Portable GPU/Codec/Pixel Bridge dynamic FFI front-end
@@ -104,9 +105,16 @@ const PSYM_PORT_SSIM_8X8_ROWS = 57
 const PSYM_PVDEC_SET_FPS_FILTER = 58
 const PSYM_PORT_GIF_SAVE_MT = 59
 const PSYM_PVDEC_SET_COLOR_MATRIX = 60
-const PSYM_LAST = 60
+const PSYM_PVENC_FEED_RGBA = 61
+const PSYM_CAPTURE_LIST = 62
+const PSYM_CAPTURE_FRAME_RGBA = 63
+const PSYM_PVENC_CREATE_LIVE = 64
+const PSYM_PVENC_POP_PACKET = 65
+const PSYM_PVENC_SET_BITRATE = 66
+const PSYM_PORT_RGB24_LERP = 67
+const PSYM_LAST = 67
 
-const PORT_SYM_NAMES [61]string = [61]string{
+const PORT_SYM_NAMES [68]string = [68]string{
     "xum_port_available",
     "xum_port_hw_caps",
     "xum_port_gpu_name",
@@ -167,7 +175,14 @@ const PORT_SYM_NAMES [61]string = [61]string{
     "xum_port_ssim_8x8_rows",
     "xum_pvdec_set_fps_filter",
     "xum_port_gif_save_frames_mt",
-    "xum_pvdec_set_color_matrix"
+    "xum_pvdec_set_color_matrix",
+    "xum_pvenc_feed_rgba",
+    "xum_portable_list_capture_devices",
+    "xum_portable_capture_frame_rgba",
+    "xum_pvenc_create_live",
+    "xum_pvenc_pop_packet",
+    "xum_pvenc_set_bitrate",
+    "xum_port_rgb24_lerp"
 }
 
 extern "C" fn c_port_available(fn_ptr c_ptr) int = dynamic
@@ -207,6 +222,7 @@ extern "C" fn c_pvenc_create(fn_ptr c_ptr, codec_id int, w int, h int,
                              fps_num int, fps_den int, bitrate_bps int,
                              gop int, vdat_path c_ptr) c_ptr = dynamic
 extern "C" fn c_pvenc_feed_rgb24(fn_ptr c_ptr, handle c_ptr, rgb24 c_ptr, pts int, dur int) int = dynamic
+extern "C" fn c_pvenc_feed_rgba(fn_ptr c_ptr, handle c_ptr, rgba c_ptr, pts int, dur int) int = dynamic
 extern "C" fn c_pvenc_flush(fn_ptr c_ptr, handle c_ptr) int = dynamic
 extern "C" fn c_pvenc_extradata_len(fn_ptr c_ptr, handle c_ptr) int = dynamic
 extern "C" fn c_pvenc_extradata_copy(fn_ptr c_ptr, handle c_ptr, dst c_ptr, cap int) int = dynamic
@@ -294,6 +310,20 @@ extern "C" fn c_port_ssim_8x8_rows(fn_ptr c_ptr, ref_y c_ptr, dist_y c_ptr,
                                    w int, r0 int, r1 int, row_res c_ptr) int = dynamic
 extern "C" fn c_port_gif_save_mt(fn_ptr c_ptr, out_path c_ptr, frames c_ptr, n_frames int, w int, h int,
                                  delay_cs int, dither int, out_pal_colors c_ptr) int = dynamic
+extern "C" fn c_port_capture_list(fn_ptr c_ptr, backend c_ptr, buf c_ptr, cap int) int = dynamic
+extern "C" fn c_port_capture_frame_rgba(fn_ptr c_ptr, backend c_ptr, device c_ptr,
+                                        crop_x int, crop_y int, crop_w int, crop_h int,
+                                        out_rgba c_ptr, dst_w int, dst_h int) int = dynamic
+extern "C" fn c_pvenc_create_live(fn_ptr c_ptr, codec_id int, w int, h int,
+                                  fps_num int, fps_den int, bitrate_kbps int,
+                                  maxrate_kbps int, bufsize_kbps int,
+                                  gop int, zerolatency int) c_ptr = dynamic
+extern "C" fn c_pvenc_pop_packet(fn_ptr c_ptr, handle c_ptr, dst c_ptr,
+                                 dst_cap int, out_meta c_ptr) int = dynamic
+extern "C" fn c_pvenc_set_bitrate(fn_ptr c_ptr, handle c_ptr, bitrate_kbps int,
+                                  maxrate_kbps int, bufsize_kbps int) int = dynamic
+extern "C" fn c_port_rgb24_lerp(fn_ptr c_ptr, a_rgb c_ptr, b_rgb c_ptr,
+                                dst_rgb c_ptr, nbytes int, wb_q8 int) int = dynamic
 
 fn port_sym_names() []string {
     $names := []string{}
@@ -321,28 +351,36 @@ fn port_ensure_loaded() bool {
     unsafe {
         p := port_state_blob()
         if ffi.is_null(p) { << false }
-        cur := ffi.read_i64(p, PORT_OFF_LOADED)
-        if cur == 1 { << true }
-        if cur == -1 { << false }
+        loaded_ptr := c_ptr(int(p) + PORT_OFF_LOADED)
+        while true {
+            cur := atomic_load(loaded_ptr)
+            if cur == 1 { << true }
+            if cur == -1 { << false }
+            if cur == 2 {
+                time.sleep(1000000)
+                ->
+            }
+            if atomic_cas(loaded_ptr, 0, 2) { <- }
+        }
 
         cands := platform.native_lib_candidates("XUM_PORTABLE_LIB", "xum_portable_media")
         $lib := dl.open_any(&cands, true)
         if !lib.is_valid() {
-            ffi.write_i64(p, PORT_OFF_LOADED, -1)
+            atomic_store(loaded_ptr, -1)
             << false
         }
         names := port_sym_names()
         syms := lib.resolve_all(&names) >>> (err) {
             _ := err
             lib.close()
-            ffi.write_i64(p, PORT_OFF_LOADED, -1)
+            atomic_store(loaded_ptr, -1)
             << false
         }
         for k in 0:syms.len {
             ffi.write_ptr(p, PORT_OFF_SYMS + k * 8, syms[k])
         }
         ffi.write_ptr(p, PORT_OFF_LIB, lib.raw())
-        ffi.write_i64(p, PORT_OFF_LOADED, 1)
+        atomic_store(loaded_ptr, 1)
         << true
     }
 }
@@ -393,22 +431,26 @@ pub fn portable_probe_json() string {
     }
 }
 
-pub fn portable_rgb24_resize(src &[]u8, src_w int, src_h int, dst_w int, dst_h int) []u8 {
-    if !port_ensure_loaded() { << []u8{} }
-    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 { << []u8{} }
-    if src.len < src_w * src_h * 3 { << []u8{} }
+pub fn portable_rgb24_resize_into(src &[]u8, src_w int, src_h int, dst $&[]u8, dst_w int, dst_h int) bool {
+    if !port_ensure_loaded() { << false }
+    if src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0 { << false }
+    if src.len < src_w * src_h * 3 { << false }
     nbytes := dst_w * dst_h * 3
-    $dst := []u8{}
-    dst.resize_zero(nbytes)
+    if dst.len < nbytes { dst.resize_zero(nbytes) }
     $rc := -1
     unsafe {
         rc = c_port_rgb24_resize(
             port_sym(PSYM_RGB24_RESIZE),
             ffi.bytes_ptr(src), src_w, src_h,
-            ffi.bytes_mut_ptr($&dst), dst_w, dst_h
+            ffi.bytes_mut_ptr(dst), dst_w, dst_h
         )
     }
-    if rc < 0 { << []u8{} }
+    << rc >= 0
+}
+
+pub fn portable_rgb24_resize(src &[]u8, src_w int, src_h int, dst_w int, dst_h int) []u8 {
+    $dst := []u8{}
+    if !portable_rgb24_resize_into(src, src_w, src_h, $&dst, dst_w, dst_h) { << []u8{} }
     << dst
 }
 
@@ -457,26 +499,73 @@ pub fn portable_rgb24_to_nv12(rgb &[]u8, w int, h int, out_y $&[]u8, out_uv $&[]
     }
 }
 
-pub fn portable_rgb24_crop_scale(src &[]u8, src_w int, src_h int,
-                                   cx int, cy int, cw int, ch int,
-                                   dst_w int, dst_h int) []u8 {
-    if !port_ensure_loaded() { << []u8{} }
-    if src_w <= 0 || src_h <= 0 || cw <= 0 || ch <= 0 || dst_w <= 0 || dst_h <= 0 { << []u8{} }
-    if src.len < src_w * src_h * 3 { << []u8{} }
+pub fn portable_rgb24_crop_scale_into(src &[]u8, src_w int, src_h int,
+                                        cx int, cy int, cw int, ch int,
+                                        dst $&[]u8, dst_w int, dst_h int) bool {
+    if !port_ensure_loaded() { << false }
+    if src_w <= 0 || src_h <= 0 || cw <= 0 || ch <= 0 || dst_w <= 0 || dst_h <= 0 { << false }
+    if src.len < src_w * src_h * 3 { << false }
     nbytes := dst_w * dst_h * 3
-    $dst := []u8{}
-    dst.resize_zero(nbytes)
+    if dst.len < nbytes { dst.resize_zero(nbytes) }
     $rc := -1
     unsafe {
         rc = c_port_rgb24_crop_scale(
             port_sym(PSYM_RGB24_CROP_SCALE),
             ffi.bytes_ptr(src), src_w, src_h,
             cx, cy, cw, ch,
-            ffi.bytes_mut_ptr($&dst), dst_w, dst_h
+            ffi.bytes_mut_ptr(dst), dst_w, dst_h
         )
     }
-    if rc < 0 { << []u8{} }
+    << rc >= 0
+}
+
+pub fn portable_rgb24_crop_scale(src &[]u8, src_w int, src_h int,
+                                   cx int, cy int, cw int, ch int,
+                                   dst_w int, dst_h int) []u8 {
+    $dst := []u8{}
+    if !portable_rgb24_crop_scale_into(src, src_w, src_h, cx, cy, cw, ch, $&dst, dst_w, dst_h) { << []u8{} }
     << dst
+}
+
+pub fn portable_rgb24_lerp_into(a &[]u8, b &[]u8, dst $&[]u8, nbytes int, wb_q8 int) bool {
+    if nbytes <= 0 || a.len < nbytes || b.len < nbytes { << false }
+    if dst.len < nbytes { dst.resize_zero(nbytes) }
+    if port_ensure_loaded() {
+        fn_l := port_sym(PSYM_PORT_RGB24_LERP)
+        if !ffi.is_null(fn_l) {
+            unsafe {
+                << c_port_rgb24_lerp(fn_l, ffi.bytes_ptr(a), ffi.bytes_ptr(b), ffi.bytes_mut_ptr(dst), nbytes, wb_q8) == 0
+            }
+        }
+    }
+    $wb := wb_q8
+    if wb < 0 { wb = 0 }
+    if wb > 256 { wb = 256 }
+    wa := 256 - wb
+    for i in 0:nbytes {
+        dst[i] = u8((int(a[i]) * wa + int(b[i]) * wb) >> 8)
+    }
+    << true
+}
+
+pub fn portable_rgb24_scale_u8_inplace(rgb $&[]u8, nbytes int, scale_q8 int) bool {
+    if nbytes <= 0 || rgb.len < nbytes { << false }
+    if port_ensure_loaded() {
+        fn_l := port_sym(PSYM_PORT_RGB24_LERP)
+        if !ffi.is_null(fn_l) {
+            unsafe {
+                p := ffi.bytes_mut_ptr(rgb)
+                << c_port_rgb24_lerp(fn_l, p, ffi.null(), p, nbytes, scale_q8) == 0
+            }
+        }
+    }
+    $sc := scale_q8
+    if sc < 0 { sc = 0 }
+    if sc > 256 { sc = 256 }
+    for i in 0:nbytes {
+        rgb[i] = u8((int(rgb[i]) * sc) >> 8)
+    }
+    << true
 }
 
 pub fn portable_rgb24_grade_fx(rgb $&[]u8, w int, h int,
@@ -930,6 +1019,19 @@ pub fn (e &PortableVideoEncoder) feed_rgb24(rgb &[]u8, pts int, dur int) int {
     }
 }
 
+pub fn (e &PortableVideoEncoder) feed_rgba(rgba &[]u8, pts int, dur int) int {
+    if !e.active || ffi.is_null(e.handle) { << -1 }
+    if rgba.len == 0 { << -1 }
+    unsafe {
+        << c_pvenc_feed_rgba(
+            port_sym(PSYM_PVENC_FEED_RGBA),
+            e.handle,
+            ffi.bytes_ptr(rgba),
+            pts, dur
+        )
+    }
+}
+
 pub fn (e &PortableVideoEncoder) flush() int {
     if !e.active || ffi.is_null(e.handle) { << -1 }
     unsafe { << c_pvenc_flush(port_sym(PSYM_PVENC_FLUSH), e.handle) }
@@ -1323,3 +1425,141 @@ pub unsafe fn portable_gif_save_frames_mt(out_path string, frames_ptrs c_ptr, n_
     ffi.free(cp)
     << rc
 }
+
+pub fn portable_list_capture_devices(backend string) string {
+    if !port_ensure_loaded() { << "" }
+    unsafe {
+        cb := ffi.cstring(&backend)
+        buf := ffi.calloc(8192)
+        $res := ""
+        if !ffi.is_null(cb) && !ffi.is_null(buf) {
+            n := c_port_capture_list(port_sym(PSYM_CAPTURE_LIST), cb, buf, 8192)
+            if n > 0 { res = ffi.string_n(buf, n) }
+        }
+        if !ffi.is_null(cb) { ffi.free(cb) }
+        if !ffi.is_null(buf) { ffi.free(buf) }
+        << res
+    }
+}
+
+pub fn portable_capture_frame_rgba(backend string, device string,
+                                       crop_x int, crop_y int, crop_w int, crop_h int,
+                                       out_rgba $&[]u8, dst_w int, dst_h int) int {
+    if !port_ensure_loaded() { << -1 }
+    if dst_w <= 0 || dst_h <= 0 { << -1 }
+    need := dst_w * dst_h * 4
+    if out_rgba.len < need {
+        out_rgba.resize_zero(need)
+    }
+    unsafe {
+        cb := ffi.cstring(&backend)
+        cd := ffi.cstring(&device)
+        $rc := -1
+        if !ffi.is_null(cb) && !ffi.is_null(cd) {
+            rc = c_port_capture_frame_rgba(
+                port_sym(PSYM_CAPTURE_FRAME_RGBA),
+                cb, cd, crop_x, crop_y, crop_w, crop_h,
+                ffi.bytes_mut_ptr(out_rgba),
+                dst_w, dst_h
+            )
+        }
+        if !ffi.is_null(cb) { ffi.free(cb) }
+        if !ffi.is_null(cd) { ffi.free(cd) }
+        << rc
+    }
+}
+
+pub struct LiveEncPacket {
+    pub valid bool
+    pub pts int
+    pub dts int
+    pub is_key bool
+    pub dur int
+    pub data []u8
+}
+
+pub struct PortableLiveEncoder {
+    handle c_ptr
+    pub active bool
+    pub width int
+    pub height int
+}
+
+pub fn portable_live_enc_create(codec_id int, w int, h int, fps_num int, fps_den int,
+                                  bitrate_kbps int, maxrate_kbps int, bufsize_kbps int,
+                                  gop int, zerolatency bool) PortableLiveEncoder {
+    if !port_ensure_loaded() { >> errors.new("portable: bridge unavailable") }
+    $zl := 0
+    if zerolatency { zl = 1 }
+    $hp := ffi.null()
+    unsafe {
+        hp = c_pvenc_create_live(port_sym(PSYM_PVENC_CREATE_LIVE),
+                                 codec_id, w, h, fps_num, fps_den,
+                                 bitrate_kbps, maxrate_kbps, bufsize_kbps, gop, zl)
+    }
+    if ffi.is_null(hp) { >> errors.new("portable: failed to create live encoder") }
+    << PortableLiveEncoder{handle: hp, active: true, width: w, height: h}
+}
+
+pub fn (e &PortableLiveEncoder) feed_rgba(rgba &[]u8, pts int, dur int) int {
+    if !e.active { << -1 }
+    unsafe { << c_pvenc_feed_rgba(port_sym(PSYM_PVENC_FEED_RGBA), e.handle, ffi.bytes_ptr(rgba), pts, dur) }
+}
+
+pub fn (e &PortableLiveEncoder) flush() int {
+    if !e.active { << -1 }
+    unsafe { << c_pvenc_flush(port_sym(PSYM_PVENC_FLUSH), e.handle) }
+}
+
+pub fn (e &PortableLiveEncoder) set_bitrate(bitrate_kbps int, maxrate_kbps int, bufsize_kbps int) int {
+    if !e.active { << -1 }
+    unsafe { << c_pvenc_set_bitrate(port_sym(PSYM_PVENC_SET_BITRATE), e.handle, bitrate_kbps, maxrate_kbps, bufsize_kbps) }
+}
+
+pub fn (e &PortableLiveEncoder) pop_packet() LiveEncPacket {
+    $empty := LiveEncPacket{valid: false, pts: 0, dts: 0, is_key: false, dur: 0, data: []u8{}}
+    if !e.active { << empty }
+    $cap := 1048576
+    $buf := []u8{}
+    buf.resize_zero(cap)
+    $meta := []int{}
+    meta.push(0) meta.push(0) meta.push(0) meta.push(0)
+    $n := 0
+    unsafe {
+        n = c_pvenc_pop_packet(port_sym(PSYM_PVENC_POP_PACKET), e.handle,
+                               ffi.bytes_mut_ptr($&buf), cap, ffi.int_mut_ptr($&meta))
+    }
+    if n <= 0 { << empty }
+    $out := []u8{}
+    out.reserve(n)
+    for i in 0:n { out.push(buf[i]) }
+    << LiveEncPacket{
+        valid: true,
+        pts: meta[0],
+        dts: meta[1],
+        is_key: meta[2] != 0,
+        dur: meta[3],
+        data: out
+    }
+}
+
+pub fn (e &PortableLiveEncoder) extradata() []u8 {
+    if !e.active { << []u8{} }
+    $sz := 0
+    unsafe { sz = c_pvenc_extradata_len(port_sym(PSYM_PVENC_EXTRA_LEN), e.handle) }
+    if sz <= 0 { << []u8{} }
+    $out := []u8{}
+    out.resize_zero(sz)
+    unsafe { _ := c_pvenc_extradata_copy(port_sym(PSYM_PVENC_EXTRA_COPY), e.handle, ffi.bytes_mut_ptr($&out), sz) }
+    << out
+}
+
+pub fn (e $&PortableLiveEncoder) close() {
+    if !e.active { << }
+    h := e.handle
+    e.handle = ffi.null()
+    e.active = false
+    if !ffi.is_null(h) { unsafe { c_pvenc_destroy(port_sym(PSYM_PVENC_DESTROY), h) } }
+}
+
+fn (e $&PortableLiveEncoder) drop() { e.close() }

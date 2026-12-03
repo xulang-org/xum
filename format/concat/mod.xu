@@ -1,8 +1,10 @@
 @"github.com/xulang-org/xum/format/concat"
 
 #errors
+#os
 #os/mmap
 #strconv
+#strings
 rational #"github.com/xulang-org/xum/core/rational"
 media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
@@ -13,6 +15,8 @@ mp4 #"github.com/xulang-org/xum/format/mp4"
 // probes all clips via `#os/mmap`, validates codec/geometry compatibility, aligns per-track
 // timelines (preserving B-frame reorder offsets across clip boundaries), and streams payloads
 // zero-copy into a Faststart MP4 with O(1) open file descriptors!
+// Non-ISOBMFF inputs (MPEG-TS, M2TS, MKV, FLV, AVI) are transparently normalized to
+// temporary MP4s before stitching and cleaned up on all exit paths.
 
 pub struct ConcatReport {
     pub inputs int
@@ -28,14 +32,70 @@ fn rescale_safe(v int, a rational.Rational, b rational.Rational, def int) int {
     << rational.rescale(v, a, b) >>> (err) { << def }
 }
 
+fn rm_concat_tmps(paths &[]string) {
+    for i in 0:paths.len {
+        os.remove(paths[i] + "") >>> (err) {
+            _ := err.msg()
+            ->
+        }
+    }
+}
+
+fn is_isobmff_fmt(fmt_name &string) bool {
+    << *fmt_name == "mp4" || *fmt_name == "mov" || *fmt_name == "3gp" || *fmt_name == "3g2"
+}
+
+fn is_non_mp4_output(out_path &string) bool {
+    p := strings.to_lower(out_path)
+    << strings.has_suffix(&p, ".ts") || strings.has_suffix(&p, ".m2ts") ||
+       strings.has_suffix(&p, ".mts") || strings.has_suffix(&p, ".mkv") ||
+       strings.has_suffix(&p, ".webm") || strings.has_suffix(&p, ".flv") ||
+       strings.has_suffix(&p, ".avi") || strings.has_suffix(&p, ".ogg")
+}
+
 pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
     t0 := now_ns()
     if input_paths.len < 2 {
         >> errors.new("xum concat: requires at least 2 input files")
     }
 
+    $eff_paths := []string{}
+    $tmp_files := []string{}
+    pid_str := strconv.itoa(os.getpid())
+    for fi in 0:input_paths.len {
+        src_p := input_paths[fi] + ""
+        info0 := detect.probe_file(src_p + "") >>> (err) {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(err.msg())
+        }
+        if is_isobmff_fmt(&info0.format_name) {
+            eff_paths.push(src_p + "")
+        } else {
+            tmp_mp4 := out_path + ".xum_cat_in_" + pid_str + "_" + strconv.itoa(fi) + ".mp4"
+            _ := detect.remux_file(&detect.RemuxOptions{
+                input_path: src_p + "",
+                output_path: tmp_mp4 + "",
+                output_format: "mp4",
+                no_video: false,
+                no_audio: false,
+                no_sub: true,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }) >>> (err) {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new(err.msg())
+            }
+            tmp_files.push(tmp_mp4 + "")
+            eff_paths.push(tmp_mp4 + "")
+        }
+    }
+
     // Probe first file to establish canonical track layout
-    first := detect.probe_file(input_paths[0] + "") >>>
+    first := detect.probe_file(eff_paths[0] + "") >>> (err) {
+        rm_concat_tmps(&tmp_files)
+        >> errors.new(err.msg())
+    }
     $out_streams := []media.StreamInfo{}
     $sample_fids := [][]int{}
     $dts_cursors := []int{}
@@ -66,12 +126,16 @@ pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
         }
     }
     if out_streams.len == 0 {
+        rm_concat_tmps(&tmp_files)
         >> errors.new("xum concat: first input has no video or audio streams")
     }
 
     $total_samples := 0
-    for fi in 0:input_paths.len {
-        info := detect.probe_file(input_paths[fi] + "") >>>
+    for fi in 0:eff_paths.len {
+        info := detect.probe_file(eff_paths[fi] + "") >>> (err) {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(err.msg())
+        }
         // Match each canonical output stream by kind
         $v_matched := false
         $a_matched := false
@@ -96,6 +160,7 @@ pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
             src := &info.streams[src_idx]
             if want_kind == media.TRACK_VIDEO {
                 if src.codec != ref_v_codec || src.width != ref_w || src.height != ref_h {
+                    rm_concat_tmps(&tmp_files)
                     >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " video stream (" +
                         media.codec_name(src.codec) + " " + strconv.itoa(src.width) + "x" + strconv.itoa(src.height) +
                         ") does not match clip #1 (" + media.codec_name(ref_v_codec) + " " +
@@ -103,6 +168,7 @@ pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
                 }
             } else if want_kind == media.TRACK_AUDIO {
                 if src.codec != ref_a_codec {
+                    rm_concat_tmps(&tmp_files)
                     >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " audio codec mismatch")
                 }
             }
@@ -120,11 +186,24 @@ pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
                 rel_pts := rescale_safe(e.pts - clip_base_dts, src_tb, dst_tb, rel_dts)
                 $dur := rescale_safe(e.duration, src_tb, dst_tb, 1)
                 if dur <= 0 { dur = 1 }
+                $new_dts := cur + rel_dts
+                $new_pts := cur + rel_pts
+                if out_streams[oi].samples.len > 0 {
+                    prev_s := out_streams[oi].samples[out_streams[oi].samples.len - 1]
+                    if new_dts <= prev_s.dts {
+                        $step := prev_s.duration
+                        if step <= 0 { step = 1 }
+                        min_dts := prev_s.dts + step
+                        delta := min_dts - new_dts
+                        new_dts = min_dts
+                        new_pts += delta
+                    }
+                }
                 out_streams[oi].samples.push(media.SampleEntry{
                     offset: e.offset,
                     size: e.size,
-                    pts: cur + rel_pts,
-                    dts: cur + rel_dts,
+                    pts: new_pts,
+                    dts: new_dts,
                     duration: dur,
                     is_key: e.is_key
                 })
@@ -132,7 +211,27 @@ pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
                 clip_dur += dur
                 total_samples += 1
             }
-            dts_cursors[oi] = cur + clip_dur
+            $next_cur := cur + clip_dur
+            if fi + 1 < eff_paths.len && out_streams[oi].samples.len > 0 {
+                tail_idx := out_streams[oi].samples.len - 1
+                tail := out_streams[oi].samples[tail_idx]
+                $tail_step := tail.duration
+                if tail_step <= 0 { tail_step = 1 }
+                tail_end := tail.dts + tail_step
+                if tail_end > next_cur { next_cur = tail_end }
+                $max_pts := out_streams[oi].samples[0].pts
+                for pi in 1:out_streams[oi].samples.len {
+                    if out_streams[oi].samples[pi].pts > max_pts {
+                        max_pts = out_streams[oi].samples[pi].pts
+                    }
+                }
+                pts_end := max_pts + tail_step
+                if pts_end > next_cur { next_cur = pts_end }
+                if next_cur > cur + clip_dur {
+                    out_streams[oi].samples[tail_idx].duration += (next_cur - (cur + clip_dur))
+                }
+            }
+            dts_cursors[oi] = next_cur
         }
     }
 
@@ -144,7 +243,34 @@ pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
         if out_streams[oi].duration_ms > max_dur_ms { max_dur_ms = out_streams[oi].duration_ms }
     }
 
-    out_bytes := mp4.write_faststart_multi(input_paths, &sample_fids, &out_streams, out_path + "") >>>
+    $stitch_out := out_path + ""
+    if is_non_mp4_output(&out_path) {
+        stitch_out = out_path + ".xum_cat_out_" + pid_str + ".mp4"
+        tmp_files.push(stitch_out + "")
+    }
+
+    $out_bytes := mp4.write_faststart_multi(&eff_paths, &sample_fids, &out_streams, stitch_out + "") >>> (err) {
+        rm_concat_tmps(&tmp_files)
+        >> errors.new(err.msg())
+    }
+    if stitch_out != out_path {
+        rep := detect.remux_file(&detect.RemuxOptions{
+            input_path: stitch_out + "",
+            output_path: out_path + "",
+            output_format: "",
+            no_video: false,
+            no_audio: false,
+            no_sub: true,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }) >>> (err) {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(err.msg())
+        }
+        out_bytes = rep.output_bytes
+    }
+    rm_concat_tmps(&tmp_files)
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
 
     << ConcatReport{

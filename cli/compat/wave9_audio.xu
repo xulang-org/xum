@@ -1,0 +1,548 @@
+@"github.com/xulang-org/xum/cli/compat"
+
+#math
+#strconv
+#strings
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+fn w9a_abs_f(v f64) f64 {
+    if v < 0.0 { << 0.0 - v }
+    << v
+}
+
+fn w9a_clamp_i(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn w9a_clamp_f(v f64, lo f64, hi f64) f64 {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn w9a_split_kv(body &string, keys $&[]string, vals $&[]string) {
+    if body.len == 0 { << }
+    kvs := split_top_level(body, 58)
+    for i in 0:kvs.len {
+        $k := ""
+        $v := ""
+        if split_first_eq(&kvs[i], $&k, $&v) {
+            kl := strings.to_lower(&k)
+            keys.push(strings.trim_space(&kl))
+            vals.push(strip_quotes(&v))
+        } else {
+            tr := strings.trim_space(&kvs[i])
+            if tr.len > 0 {
+                keys.push("_" + strconv.itoa(i))
+                vals.push(strip_quotes(&tr))
+            }
+        }
+    }
+}
+
+fn apply_biquad_df2t(pcm $&[]f32, ch int, b0_in f64, b1_in f64, b2_in f64,
+                     a0_in f64, a1_in f64, a2_in f64) {
+    if ch <= 0 || pcm.len < ch { << }
+    $a0 := a0_in
+    if w9a_abs_f(a0) < 1e-12 { << }
+    b0 := b0_in / a0
+    b1 := b1_in / a0
+    b2 := b2_in / a0
+    a1 := a1_in / a0
+    a2 := a2_in / a0
+    nf := pcm.len / ch
+    $z1 := []f64{}
+    $z2 := []f64{}
+    for c in 0:ch {
+        z1.push(0.0)
+        z2.push(0.0)
+    }
+    for fi in 0:nf {
+        off := fi * ch
+        for c in 0:ch {
+            x := f64(pcm[off + c])
+            $y := b0 * x + z1[c]
+            z1[c] = b1 * x - a1 * y + z2[c]
+            z2[c] = b2 * x - a2 * y
+            if y > 1.0 { y = 1.0 }
+            else if y < -1.0 { y = -1.0 }
+            pcm[off + c] = f32(y)
+        }
+    }
+}
+
+fn shelf_alpha(w0 f64, a_amp f64, wt &string, w_val f64) f64 {
+    sw := math.sin(w0)
+    $s_q := 0.70710678
+    if *wt == "q" || *wt == "s" {
+        if *wt == "s" {
+            // S slope -> alpha = sin(w0)/2 * sqrt((A + 1/A)*(1/S - 1) + 2)
+            $s := w_val
+            if s < 0.05 { s = 0.05 }
+            $inv_a := 1.0
+            if a_amp > 1e-6 { inv_a = 1.0 / a_amp }
+            term := (a_amp + inv_a) * (1.0 / s - 1.0) + 2.0
+            if term > 0.0 {
+                << (sw * 0.5) * math.sqrt(term)
+            }
+        }
+        if w_val > 0.05 { s_q = w_val }
+    } else if *wt == "o" || *wt == "octave" {
+        if w_val > 0.01 {
+            s_q = 1.0 / (2.0 * math.sinh(0.34657359 * w_val * w0 / sw))
+        }
+    } else if *wt == "h" || *wt == "hz" {
+        if w_val > 1.0 && w0 > 1e-5 {
+            // Convert BW Hz roughly to Q
+            s_q = w0 / (w_val * 0.0001)
+            if s_q < 0.1 { s_q = 0.1 }
+        }
+    }
+    if s_q < 0.05 { s_q = 0.05 }
+    << sw / (2.0 * s_q)
+}
+
+fn apply_pcm_shelf_eq(pcm $&[]f32, sr int, ch int, is_high bool, body &string) {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 { << }
+    $freq := 100.0
+    if is_high { freq = 3000.0 }
+    $gain_db := 0.0
+    $wt := "q"
+    $wv := 0.5
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "f" || *k == "frequency" { freq = cfmt.parse_f64(v) }
+        else if *k == "g" || *k == "gain" { gain_db = cfmt.parse_f64(v) }
+        else if *k == "t" || *k == "width_type" { wt = strings.to_lower(v) }
+        else if *k == "w" || *k == "width" { wv = cfmt.parse_f64(v) }
+    }
+    if freq < 1.0 { freq = 1.0 }
+    if freq > f64(sr) * 0.49 { freq = f64(sr) * 0.49 }
+    a_amp := math.pow_f64(10.0, gain_db / 40.0)
+    w0 := 2.0 * 3.141592653589793 * freq / f64(sr)
+    cw0 := math.cos(w0)
+    alp := shelf_alpha(w0, a_amp, &wt, wv)
+    $sqa := 2.0 * math.sqrt(a_amp) * alp
+    if !is_high {
+        b0 := a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cw0 + sqa)
+        b1 := 2.0 * a_amp * ((a_amp - 1.0) - (a_amp + 1.0) * cw0)
+        b2 := a_amp * ((a_amp + 1.0) - (a_amp - 1.0) * cw0 - sqa)
+        a0 := (a_amp + 1.0) + (a_amp - 1.0) * cw0 + sqa
+        a1 := -2.0 * ((a_amp - 1.0) + (a_amp + 1.0) * cw0)
+        a2 := (a_amp + 1.0) + (a_amp - 1.0) * cw0 - sqa
+        apply_biquad_df2t(pcm, ch, b0, b1, b2, a0, a1, a2)
+    } else {
+        b0 := a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cw0 + sqa)
+        b1 := -2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cw0)
+        b2 := a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cw0 - sqa)
+        a0 := (a_amp + 1.0) - (a_amp - 1.0) * cw0 + sqa
+        a1 := 2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cw0)
+        a2 := (a_amp + 1.0) - (a_amp - 1.0) * cw0 - sqa
+        apply_biquad_df2t(pcm, ch, b0, b1, b2, a0, a1, a2)
+    }
+}
+
+fn apply_pcm_peaking_eq(pcm $&[]f32, sr int, ch int, freq_in f64, gain_db f64, q_in f64) {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 || w9a_abs_f(gain_db) < 0.001 { << }
+    $freq := freq_in
+    if freq < 1.0 { freq = 1.0 }
+    if freq > f64(sr) * 0.49 { freq = f64(sr) * 0.49 }
+    $q := q_in
+    if q < 0.1 { q = 0.1 }
+    a_amp := math.pow_f64(10.0, gain_db / 40.0)
+    w0 := 2.0 * 3.141592653589793 * freq / f64(sr)
+    alp := math.sin(w0) / (2.0 * q)
+    cw0 := math.cos(w0)
+    $inv_a := 1.0
+    if a_amp > 1e-6 { inv_a = 1.0 / a_amp }
+    b0 := 1.0 + alp * a_amp
+    b1 := -2.0 * cw0
+    b2 := 1.0 - alp * a_amp
+    a0 := 1.0 + alp * inv_a
+    a1 := -2.0 * cw0
+    a2 := 1.0 - alp * inv_a
+    apply_biquad_df2t(pcm, ch, b0, b1, b2, a0, a1, a2)
+}
+
+fn apply_pcm_biquad_filter(pcm $&[]f32, ch int, body &string) {
+    $b0 := 1.0 $b1 := 0.0 $b2 := 0.0
+    $a0 := 1.0 $a1 := 0.0 $a2 := 0.0
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "b0" || *k == "_0" { b0 = cfmt.parse_f64(v) }
+        else if *k == "b1" || *k == "_1" { b1 = cfmt.parse_f64(v) }
+        else if *k == "b2" || *k == "_2" { b2 = cfmt.parse_f64(v) }
+        else if *k == "a0" || *k == "_3" { a0 = cfmt.parse_f64(v) }
+        else if *k == "a1" || *k == "_4" { a1 = cfmt.parse_f64(v) }
+        else if *k == "a2" || *k == "_5" { a2 = cfmt.parse_f64(v) }
+    }
+    apply_biquad_df2t(pcm, ch, b0, b1, b2, a0, a1, a2)
+}
+
+fn apply_pcm_asoftclip(pcm $&[]f32, body &string) {
+    if pcm.len == 0 { << }
+    $ctype := "tanh"
+    $thresh := 1.0
+    $out_g := 1.0
+    $param := 1.0
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "type" || *k == "_0" { ctype = strings.to_lower(v) }
+        else if *k == "threshold" { thresh = cfmt.parse_f64(v) }
+        else if *k == "output" { out_g = cfmt.parse_f64(v) }
+        else if *k == "param" { param = cfmt.parse_f64(v) }
+    }
+    if thresh <= 0.0001 { thresh = 1.0 }
+    if param <= 0.0001 { param = 1.0 }
+    pi_2 := 3.141592653589793 * 0.5
+    inv_pi2 := 2.0 / 3.141592653589793
+
+    for i in 0:pcm.len {
+        s := f64(pcm[i])
+        $x := s / thresh
+        $y := x
+        if ctype == "hard" {
+            y = w9a_clamp_f(x, -1.0, 1.0)
+        } else if ctype == "atan" {
+            y = inv_pi2 * math.atan(x * param)
+        } else if ctype == "cubic" {
+            if w9a_abs_f(x) >= 1.5 {
+                if x > 0.0 { y = 1.0 } else { y = -1.0 }
+            } else {
+                y = x - (x * x * x) * (4.0 / 27.0)
+            }
+        } else if ctype == "exp" {
+            ax := w9a_abs_f(x)
+            $sgn := 1.0
+            if x < 0.0 { sgn = -1.0 }
+            y = sgn * (1.0 - math.exp(-ax * param))
+        } else if ctype == "alg" {
+            y = x / math.sqrt(param + x * x)
+        } else if ctype == "quintic" {
+            if w9a_abs_f(x) >= 1.25 {
+                if x > 0.0 { y = 1.0 } else { y = -1.0 }
+            } else {
+                y = x - 0.16384 * math.pow_f64(x, 5.0)
+            }
+        } else if ctype == "sin" {
+            if w9a_abs_f(x) >= pi_2 {
+                if x > 0.0 { y = 1.0 } else { y = -1.0 }
+            } else {
+                y = math.sin(x)
+            }
+        } else {
+            // tanh default
+            y = math.tanh(x * param)
+        }
+        v := w9a_clamp_f(y * thresh * out_g, -1.0, 1.0)
+        pcm[i] = f32(v)
+    }
+}
+
+fn apply_pcm_acrusher(pcm $&[]f32, ch int, body &string) {
+    if ch <= 0 || pcm.len == 0 { << }
+    $lvl_in := 1.0 $lvl_out := 1.0 $bits := 8.0 $mix := 0.5 $samples := 1.0
+    $is_log := false
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "level_in" || *k == "_0" { lvl_in = cfmt.parse_f64(v) }
+        else if *k == "level_out" || *k == "_1" { lvl_out = cfmt.parse_f64(v) }
+        else if *k == "bits" || *k == "_2" { bits = cfmt.parse_f64(v) }
+        else if *k == "mix" || *k == "_3" { mix = w9a_clamp_f(cfmt.parse_f64(v), 0.0, 1.0) }
+        else if *k == "mode" { is_log = (strings.to_lower(v) == "log") }
+        else if *k == "samples" { samples = cfmt.parse_f64(v) }
+    }
+    bits = w9a_clamp_f(bits, 1.0, 24.0)
+    levels := math.pow_f64(2.0, bits)
+    $hold_n := int(samples + 0.5)
+    if hold_n < 1 { hold_n = 1 }
+    nf := pcm.len / ch
+    $held := []f64{}
+    for c in 0:ch { held.push(0.0) }
+    for fi in 0:nf {
+        off := fi * ch
+        take_new := ((fi % hold_n) == 0)
+        for c in 0:ch {
+            dry := f64(pcm[off + c])
+            $s := dry * lvl_in
+            if take_new {
+                if is_log {
+                    ax := w9a_abs_f(s)
+                    if ax < 1e-9 { held[c] = 0.0 }
+                    else {
+                        $sgn := 1.0
+                        if s < 0.0 { sgn = -1.0 }
+                        q := math.round((math.log(ax) / math.log(2.0)) * bits) / bits
+                        held[c] = sgn * math.pow_f64(2.0, q)
+                    }
+                } else {
+                    held[c] = math.round(s * levels) / levels
+                }
+            }
+            wet := held[c] * lvl_out
+            out := dry * (1.0 - mix) + wet * mix
+            pcm[off + c] = f32(w9a_clamp_f(out, -1.0, 1.0))
+        }
+    }
+}
+
+fn apply_pcm_crystalizer(pcm $&[]f32, ch int, body &string) {
+    if ch <= 0 || pcm.len == 0 { << }
+    $intensity := 2.0
+    $clip := true
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "i" || *k == "_0" { intensity = cfmt.parse_f64(v) }
+        else if *k == "c" || *k == "_1" {
+            lv := strings.to_lower(v)
+            clip = (lv != "0" && lv != "false")
+        }
+    }
+    nf := pcm.len / ch
+    $prev := []f64{}
+    for c in 0:ch { prev.push(0.0) }
+    for fi in 0:nf {
+        off := fi * ch
+        for c in 0:ch {
+            cur := f64(pcm[off + c])
+            $out := cur + (cur - prev[c]) * intensity
+            prev[c] = cur
+            if clip { out = w9a_clamp_f(out, -1.0, 1.0) }
+            pcm[off + c] = f32(out)
+        }
+    }
+}
+
+fn apply_pcm_stereowiden(pcm $&[]f32, sr int, ch int, body &string) {
+    if sr <= 0 || ch < 2 || pcm.len == 0 { << }
+    $delay_ms := 20.0
+    $fb := 0.3
+    $cf := 0.3
+    $dry := 0.8
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "delay" || *k == "_0" { delay_ms = w9a_clamp_f(cfmt.parse_f64(v), 1.0, 100.0) }
+        else if *k == "feedback" || *k == "_1" { fb = w9a_clamp_f(cfmt.parse_f64(v), 0.0, 0.9) }
+        else if *k == "crossfeed" || *k == "_2" { cf = w9a_clamp_f(cfmt.parse_f64(v), 0.0, 0.8) }
+        else if *k == "drymix" || *k == "_3" { dry = w9a_clamp_f(cfmt.parse_f64(v), 0.0, 1.0) }
+    }
+    $len_d := int((delay_ms * f64(sr)) / 1000.0 + 0.5)
+    if len_d < 1 { len_d = 1 }
+    $buf_l := []f64{}
+    $buf_r := []f64{}
+    buf_l.reserve(len_d)
+    buf_r.reserve(len_d)
+    for i in 0:len_d {
+        buf_l.push(0.0)
+        buf_r.push(0.0)
+    }
+    $pos := 0
+    $ch_d := ch
+    if ch_d < 2 { ch_d = 2 }
+    nf := pcm.len / ch_d
+    for fi in 0:nf {
+        off := fi * ch
+        il := f64(pcm[off])
+        ir := f64(pcm[off + 1])
+        dl := buf_l[pos]
+        dr := buf_r[pos]
+        out_l := dry * il - cf * ir - dr
+        out_r := dry * ir - cf * il - dl
+        buf_l[pos] = fb * il + cf * ir
+        buf_r[pos] = fb * ir + cf * il
+        pos += 1
+        if pos >= len_d { pos = 0 }
+        pcm[off] = f32(w9a_clamp_f(out_l, -1.0, 1.0))
+        pcm[off + 1] = f32(w9a_clamp_f(out_r, -1.0, 1.0))
+    }
+}
+
+fn apply_pcm_crossfeed(pcm $&[]f32, sr int, ch int, body &string) {
+    if sr <= 0 || ch < 2 || pcm.len == 0 { << }
+    $strength := 0.2
+    $range := 0.5
+    $lvl_in := 0.9
+    $lvl_out := 1.0
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if *k == "strength" || *k == "_0" { strength = w9a_clamp_f(cfmt.parse_f64(v), 0.0, 1.0) }
+        else if *k == "range" || *k == "_1" { range = w9a_clamp_f(cfmt.parse_f64(v), 0.0, 1.0) }
+        else if *k == "level_in" { lvl_in = cfmt.parse_f64(v) }
+        else if *k == "level_out" { lvl_out = cfmt.parse_f64(v) }
+    }
+    fc := 700.0 + (1.0 - range) * 1400.0
+    $alpha := 1.0 - math.exp(-2.0 * 3.141592653589793 * fc / f64(sr))
+    $lp_l := 0.0
+    $lp_r := 0.0
+    mix := strength * 0.5
+    $ch_d := ch
+    if ch_d < 2 { ch_d = 2 }
+    nf := pcm.len / ch_d
+    for fi in 0:nf {
+        off := fi * ch
+        il := f64(pcm[off]) * lvl_in
+        ir := f64(pcm[off + 1]) * lvl_in
+        lp_l = lp_l + alpha * (il - lp_l)
+        lp_r = lp_r + alpha * (ir - lp_r)
+        out_l := (il * (1.0 - mix) + lp_r * mix) * lvl_out
+        out_r := (ir * (1.0 - mix) + lp_l * mix) * lvl_out
+        pcm[off] = f32(w9a_clamp_f(out_l, -1.0, 1.0))
+        pcm[off + 1] = f32(w9a_clamp_f(out_r, -1.0, 1.0))
+    }
+}
+
+fn apply_pcm_superequalizer(pcm $&[]f32, sr int, ch int, body &string) {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 { << }
+    freqs := [18]f64{65.0, 92.0, 131.0, 185.0, 262.0, 370.0, 523.0, 740.0, 1047.0,
+                     1480.0, 2093.0, 2960.0, 4186.0, 5920.0, 8372.0, 11840.0, 16744.0, 20000.0}
+    $gains := [18]f64{}
+    for i in 0:18 { gains[i] = 1.0 }
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        k := &keys[i]
+        v := &vals[i]
+        if strings.has_suffix(k, "b") && k.len >= 2 {
+            idx_s := k[0:(k.len - 1)] + ""
+            b_idx := atoi_or(&idx_s, 0) - 1
+            if b_idx >= 0 && b_idx < 18 {
+                gains[b_idx] = w9a_clamp_f(cfmt.parse_f64(v), 0.0001, 20.0)
+            }
+        }
+    }
+    for bi in 0:18 {
+        g := gains[bi]
+        if w9a_abs_f(g - 1.0) > 0.001 && freqs[bi] < f64(sr) * 0.49 {
+            db := 20.0 * math.log(g) / math.log(10.0)
+            apply_pcm_peaking_eq(pcm, sr, ch, freqs[bi], db, 2.0)
+        }
+    }
+}
+
+fn apply_pcm_firequalizer(pcm $&[]f32, sr int, ch int, body &string) {
+    if sr <= 0 || ch <= 0 || pcm.len == 0 { << }
+    $raw := body + ""
+    $keys := []string{} $vals := []string{}
+    w9a_split_kv(body, $&keys, $&vals)
+    for i in 0:keys.len {
+        if keys[i] == "gain_entry" || keys[i] == "_0" {
+            raw = vals[i] + ""
+            <-
+        }
+    }
+    // Parse all `entry(freq, gain_db)` occurrences
+    $ef := []f64{}
+    $eg := []f64{}
+    $pos := 0
+    low := strings.to_lower(&raw)
+    while pos < low.len {
+        if pos + 6 <= low.len && low[pos:(pos + 6)] == "entry(" {
+            $close := -1
+            for k in (pos + 6):low.len {
+                if (low[k] & 255) == 41 { close = k <- }
+            }
+            if close < 0 { <- }
+            inner := low[(pos + 6):close] + ""
+            comma := strings.index_of(&inner, ",")
+            if comma > 0 && comma + 1 < inner.len {
+                fs := inner[0:comma] + ""
+                gs := inner[(comma + 1):inner.len] + ""
+                fv := cfmt.parse_f64(&fs)
+                gv := cfmt.parse_f64(&gs)
+                if fv > 0.0 {
+                    ef.push(fv)
+                    eg.push(gv)
+                }
+            }
+            pos = close + 1
+        } else {
+            pos += 1
+        }
+    }
+    if ef.len == 0 { << }
+    // Sort points by frequency
+    for i in 0:ef.len {
+        for j in (i + 1):ef.len {
+            if ef[j] < ef[i] {
+                tf := ef[i] ef[i] = ef[j] ef[j] = tf
+                tg := eg[i] eg[i] = eg[j] eg[j] = tg
+            }
+        }
+    }
+    if ef.len == 1 {
+        if w9a_abs_f(eg[0]) > 0.01 {
+            gain_lin := math.pow_f64(10.0, eg[0] / 20.0)
+            for k in 0:pcm.len {
+                pcm[k] = f32(w9a_clamp_f(f64(pcm[k]) * gain_lin, -1.0, 1.0))
+            }
+        }
+        <<
+    }
+    // Apply lowshelf at first point, peaking EQ at interior points, highshelf at last point
+    $lo_spec := "f=" + cfmt.format_f2(ef[0]) + ":g=" + cfmt.format_f2(eg[0]) + ":w=0.7"
+    apply_pcm_shelf_eq(pcm, sr, ch, false, &lo_spec)
+    for i in 1:(ef.len - 1) {
+        apply_pcm_peaking_eq(pcm, sr, ch, ef[i], eg[i], 1.4)
+    }
+    last_i := ef.len - 1
+    $hi_spec := "f=" + cfmt.format_f2(ef[last_i]) + ":g=" + cfmt.format_f2(eg[last_i]) + ":w=0.7"
+    apply_pcm_shelf_eq(pcm, sr, ch, true, &hi_spec)
+}
+
+pub fn apply_wave9_afilters_pcm(pcm $&[]f32, sr int, ch int, filters &[]string) {
+    if filters.len == 0 || sr <= 0 || ch <= 0 || pcm.len == 0 { << }
+    for fi in 0:filters.len {
+        spec := &filters[fi]
+        bar := strings.index_of(spec, "|")
+        $name := spec + ""
+        $body := ""
+        if bar >= 0 {
+            name = spec[0:bar] + ""
+            if bar + 1 < spec.len { body = spec[(bar + 1):spec.len] + "" }
+        }
+        if name == "lowshelf" {
+            apply_pcm_shelf_eq(pcm, sr, ch, false, &body)
+        } else if name == "highshelf" {
+            apply_pcm_shelf_eq(pcm, sr, ch, true, &body)
+        } else if name == "biquad" {
+            apply_pcm_biquad_filter(pcm, ch, &body)
+        } else if name == "asoftclip" {
+            apply_pcm_asoftclip(pcm, &body)
+        } else if name == "acrusher" {
+            apply_pcm_acrusher(pcm, ch, &body)
+        } else if name == "crystalizer" {
+            apply_pcm_crystalizer(pcm, ch, &body)
+        } else if name == "stereowiden" {
+            apply_pcm_stereowiden(pcm, sr, ch, &body)
+        } else if name == "crossfeed" {
+            apply_pcm_crossfeed(pcm, sr, ch, &body)
+        } else if name == "superequalizer" {
+            apply_pcm_superequalizer(pcm, sr, ch, &body)
+        } else if name == "firequalizer" {
+            apply_pcm_firequalizer(pcm, sr, ch, &body)
+        }
+    }
+}

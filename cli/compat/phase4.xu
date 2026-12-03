@@ -12,6 +12,11 @@ media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
 webp #"github.com/xulang-org/xum/format/webp"
 apng #"github.com/xulang-org/xum/format/apng"
+avif #"github.com/xulang-org/xum/format/avif"
+mkv #"github.com/xulang-org/xum/format/mkv"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
 hw #"github.com/xulang-org/xum/codec/hw"
 overlay #"github.com/xulang-org/xum/gpu_filter/overlay"
 cfmt #"github.com/xulang-org/xum/cli/fmt"
@@ -23,7 +28,7 @@ cfmt #"github.com/xulang-org/xum/cli/fmt"
 fn is_alpha_pix_fmt_p4(pf &string) bool {
     l := strings.to_lower(pf)
     << l == "rgba" || l == "argb" || l == "bgra" || l == "abgr" ||
-       l == "yuva420p" || l == "yuva422p" || l == "yuva444p"
+       l == "yuva420p" || l == "yuva422p" || l == "yuva444p" || l == "yuva444p10le"
 }
 
 fn clamp_i_p4(v int, lo int, hi int) int {
@@ -1699,6 +1704,10 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, prev_rgba &[]u8, sw 
                              plan.geq_is_yuv, t_cur, f_idx)
     }
 
+    if plan.wave9_vfilters.len > 0 {
+        cur = apply_wave9_vfilters_rgba(&cur, $&cw_cur, $&ch_cur, f_idx, &plan.wave9_vfilters)
+    }
+
     if plan.tblend_mode.len > 0 && prev_rgba.len == cw_cur * ch_cur * 4 {
         apply_blend_mode_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.tblend_mode, plan.tblend_opacity)
     }
@@ -2406,8 +2415,209 @@ pub fn execute_dyn_expr_video(plan $&FfPlan) int {
     << encode_rgba_frames_to_video_p4(plan, &frames, dw, dh, fps_f, has_alpha) >>>
 }
 
+fn rgba_alpha_to_gray_rgb24_p4(rgba &[]u8, w int, h int) []u8 {
+    npix := w * h
+    $out := []u8{}
+    out.resize_zero(npix * 3)
+    for i in 0:npix {
+        si := i * 4
+        di := i * 3
+        if si + 3 < rgba.len {
+            a := rgba[si + 3]
+            out[di] = a
+            out[di + 1] = a
+            out[di + 2] = a
+        }
+    }
+    << out
+}
+
+fn try_decode_audio_p4(p string) loudness.DecodedAudio {
+    << loudness.decode_file_audio_f32(p + "") >>> (err) {
+        _ := err.msg()
+        << loudness.DecodedAudio{sample_rate: 0, channels: 0, pcm: []f32{}}
+    }
+}
+
+fn encode_alpha_webm_p4(plan &FfPlan, frames &[][]u8, dw int, dh int, fps int,
+                        cid int, ctag string, ebox string, vname string, out string) int {
+    if !hw.portable_video_available() {
+        >> errors.new("xum --ffmpeg [webm-alpha]: portable video encoder unavailable")
+    }
+    $gop := plan.spec.gop_size
+    if gop <= 0 { gop = fps * 2 }
+    if gop < 1 { gop = 1 }
+    $pbr := plan.spec.bitrate_kbps * 1000
+    if pbr <= 0 {
+        pbr = dw * dh * 3
+        if pbr < 1200000 { pbr = 1200000 }
+    }
+    c_path := out + ".xum_wal_c_" + strconv.itoa(os.getpid()) + ".tmp"
+    a_path := out + ".xum_wal_a_" + strconv.itoa(os.getpid()) + ".tmp"
+
+    $ce := hw.open_portable_video_encoder(cid, dw, dh, fps, 1, pbr, gop, c_path + "") >>>
+    $ae := hw.open_portable_video_encoder(cid, dw, dh, fps, 1, pbr, gop, a_path + "") >>> (err) {
+        ce.close()
+        rm_all_q(c_path + "")
+        >> errors.new(err.msg())
+    }
+    for fi in 0:frames.len {
+        rgb := rgba_to_rgb24_p4(&frames[fi], dw, dh)
+        arb := rgba_alpha_to_gray_rgb24_p4(&frames[fi], dw, dh)
+        _ := ce.feed_rgb24(&rgb, fi, 1)
+        _ := ae.feed_rgb24(&arb, fi, 1)
+    }
+    _ := ce.flush()
+    _ := ae.flush()
+
+    ed_c := ce.extradata()
+    sc_c := ce.sample_count()
+    $offs_c := []int{} $szs_c := []int{} $ptss_c := []int{} $dtss_c := []int{} $durs_c := []int{} $keys_c := []bool{}
+    for i in 0:sc_c {
+        offs_c.push(ce.sample_field(i, 0))
+        szs_c.push(ce.sample_field(i, 1))
+        ptss_c.push(ce.sample_field(i, 2))
+        dtss_c.push(ce.sample_field(i, 3))
+        durs_c.push(1)
+        keys_c.push(ce.sample_field(i, 5) != 0)
+    }
+    ce.close()
+
+    ed_a := ae.extradata()
+    sc_a := ae.sample_count()
+    $offs_a := []int{} $szs_a := []int{} $ptss_a := []int{} $dtss_a := []int{} $durs_a := []int{} $keys_a := []bool{}
+    for i in 0:sc_a {
+        offs_a.push(ae.sample_field(i, 0))
+        szs_a.push(ae.sample_field(i, 1))
+        ptss_a.push(ae.sample_field(i, 2))
+        dtss_a.push(ae.sample_field(i, 3))
+        durs_a.push(1)
+        keys_a.push(ae.sample_field(i, 5) != 0)
+    }
+    ae.close()
+
+    vs_c := build_enc_vstream(false, cid, ctag + "", ebox + "", dw, dh, fps, &ed_c, &offs_c, &szs_c, &ptss_c, &dtss_c, &durs_c, &keys_c)
+    vs_a := build_enc_vstream(false, cid, ctag + "", ebox + "", dw, dh, fps, &ed_a, &offs_a, &szs_a, &ptss_a, &dtss_a, &durs_a, &keys_a)
+
+    $adat_path := ""
+    $has_aud := false
+    $aud_st := media.empty_stream(2)
+    aud_in := find_compat_audio_input(plan, 0)
+    if file_has_audio_stream_p4(aud_in + "") && !plan.no_audio && plan.spec.acodec != "none" {
+        da := try_decode_audio_p4(aud_in + "")
+        if da.sample_rate > 0 && da.channels > 0 && da.pcm.len > 0 {
+            adat_path = out + ".xum_wal_aud_" + strconv.itoa(os.getpid()) + ".tmp"
+            aenc := audio_enc.encode_pcm_audio(&da.pcm, da.sample_rate, da.channels, adat_path + "", "opus", 128, 0.0, 2) >>> (err) {
+                rm_all_q(adat_path + "")
+                rm_all_q(c_path + "")
+                rm_all_q(a_path + "")
+                >> errors.new(err.msg())
+            }
+            aud_st = media.clone_stream(&aenc.stream)
+            aud_st.id = 2
+            has_aud = true
+        }
+    }
+
+    $cm := mmap.open(c_path + "") >>> (err) {
+        if adat_path.len > 0 { rm_all_q(adat_path + "") }
+        rm_all_q(c_path + "") rm_all_q(a_path + "")
+        >> errors.new(err.msg())
+    }
+    $am := mmap.open(a_path + "") >>> (err) {
+        close_m_q($&cm)
+        if adat_path.len > 0 { rm_all_q(adat_path + "") }
+        rm_all_q(c_path + "") rm_all_q(a_path + "")
+        >> errors.new(err.msg())
+    }
+    low_out := strings.to_lower(&out)
+    is_webm := strings.has_suffix(&low_out, ".webm") || strings.to_lower(&plan.output_format) == "webm"
+    $wb := 0
+    if has_aud {
+        $aud_m := mmap.open(adat_path + "") >>> (err) {
+            close_m_q($&cm) close_m_q($&am)
+            rm_all_q(adat_path + "") rm_all_q(c_path + "") rm_all_q(a_path + "")
+            >> errors.new(err.msg())
+        }
+        wb = mkv.write_mkv_with_alpha(&cm, &am, &vs_c, &vs_a, &aud_m, true, &aud_st, out + "", is_webm) >>> (err) {
+            close_m_q($&aud_m) close_m_q($&cm) close_m_q($&am)
+            rm_all_q(adat_path + "") rm_all_q(c_path + "") rm_all_q(a_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_q($&aud_m)
+    } else {
+        wb = mkv.write_mkv_with_alpha(&cm, &am, &vs_c, &vs_a, &cm, false, &aud_st, out + "", is_webm) >>> (err) {
+            close_m_q($&cm) close_m_q($&am)
+            rm_all_q(c_path + "") rm_all_q(a_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_q($&cm)
+    close_m_q($&am)
+    if adat_path.len > 0 { rm_all_q(adat_path + "") }
+    rm_all_q(c_path + "")
+    rm_all_q(a_path + "")
+    compat_log(plan, "xum --ffmpeg [alpha/" + vname + "]: " + strconv.itoa(frames.len) + "f " +
+                     strconv.itoa(dw) + "x" + strconv.itoa(dh) + " (" + strconv.itoa(wb) + " B) -> " + out)
+    << 0
+}
+
+pub fn execute_avif_out(plan $&FfPlan) int {
+    $dw := 0
+    $dh := 0
+    $fps_f := 1.0
+    $has_alpha := false
+    if plan.vframes <= 0 { plan.vframes = 1 }
+    frames := collect_compat_rgba_frames(plan, false, $&dw, $&dh, $&fps_f, $&has_alpha) >>>
+    w := even_dim_p2(dw)
+    h := even_dim_p2(dh)
+    out := plan.output_path + ""
+    if !hw.portable_video_available() {
+        >> errors.new("xum --ffmpeg [avif]: libsvtav1 / portable encoder unavailable")
+    }
+    vdat := out + ".xum_avif_" + strconv.itoa(os.getpid()) + ".tmp"
+    $br := plan.spec.bitrate_kbps * 1000
+    if br <= 0 {
+        br = w * h * 4
+        if br < 800000 { br = 800000 }
+    }
+    $penc := hw.open_portable_video_encoder(media.CODEC_AV1, w, h, 1, 1, br, 1, vdat + "") >>>
+    rgb := rgba_to_rgb24_p4(&frames[0], w, h)
+    _ := penc.feed_rgb24(&rgb, 0, 1)
+    _ := penc.flush()
+    ed := penc.extradata()
+    scnt := penc.sample_count()
+    $f_off := 0
+    $f_sz := 0
+    if scnt > 0 {
+        f_off = penc.sample_field(0, 0)
+        f_sz = penc.sample_field(0, 1)
+    }
+    penc.close()
+    if f_sz <= 0 {
+        rm_all_q(vdat + "")
+        >> errors.new("xum --ffmpeg [avif]: AV1 encoder produced 0 bytes")
+    }
+    $vm := mmap.open(vdat + "") >>> (err) {
+        rm_all_q(vdat + "")
+        >> errors.new(err.msg())
+    }
+    raw_str := vm.string_at(f_off, f_sz) >>> (err) {
+        close_m_q($&vm)
+        rm_all_q(vdat + "")
+        >> errors.new(err.msg())
+    }
+    close_m_q($&vm)
+    rm_all_q(vdat + "")
+    $av1_bytes := []u8{}
+    av1_bytes.reserve(raw_str.len)
+    for k in 0:raw_str.len { av1_bytes.push(u8(raw_str[k] & 255)) }
+    wb := avif.write_avif_from_av1_obus(&av1_bytes, &ed, w, h, out + "") >>>
+    compat_log(plan, "xum --ffmpeg [avif]: " + strconv.itoa(w) + "x" + strconv.itoa(h) + " (" + strconv.itoa(wb) + " B) -> " + out)
+    << 0
+}
+
 pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, dh_in int, fps_f f64, has_alpha bool) int {
-    _ := has_alpha
     dw := even_dim_p2(dw_in)
     dh := even_dim_p2(dh_in)
     $fps := int(fps_f + 0.5)
@@ -2421,9 +2631,21 @@ pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, 
     $ebox := "avcC"
     $vname := "h264"
     resolve_frame_enc_codec(plan, &out, $&cid, $&ctag, $&ebox, $&vname)
-    use_apple := hw.apple_available() &&
+    low_out := strings.to_lower(&out)
+    low_fmt := strings.to_lower(&plan.output_format)
+    if has_alpha && (cid == media.CODEC_VP9 || cid == media.CODEC_VP8) &&
+       (low_fmt == "webm" || low_fmt == "mkv" || low_fmt == "matroska" ||
+        strings.has_suffix(&low_out, ".webm") || strings.has_suffix(&low_out, ".mkv")) {
+        << encode_alpha_webm_p4(plan, frames, dw, dh, fps, cid, ctag, ebox, vname, out) >>>
+    }
+    $use_apple := hw.apple_available() &&
                  (cid == media.CODEC_H264 || cid == media.CODEC_HEVC || cid == media.CODEC_PRORES) &&
                  plan.spec.backend != "portable"
+    if !use_apple && hw.portable_video_available() &&
+       (cid == media.CODEC_PRORES || cid == media.CODEC_PNG || cid == media.CODEC_QTRLE || cid == media.CODEC_DNXHD) {
+        // Explicit portable encode path
+        use_apple = false
+    }
     $gop := plan.spec.gop_size
     if gop <= 0 { gop = fps * 2 }
     if gop < 1 { gop = 1 }
@@ -2439,9 +2661,11 @@ pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, 
     $durs := []int{}
     $keys := []bool{}
 
+    $prof_p4 := plan.prores_profile
+    if has_alpha && cid == media.CODEC_PRORES { prof_p4 = 4 }
     $enc_cid := cid
-    if cid == media.CODEC_PRORES && plan.prores_profile > 0 {
-        enc_cid = cid | (plan.prores_profile << 8)
+    if cid == media.CODEC_PRORES && prof_p4 > 0 {
+        enc_cid = cid | (prof_p4 << 8)
     }
 
     if use_apple {
@@ -2485,10 +2709,23 @@ pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, 
             pbr = dw * dh * 3
             if pbr < 1200000 { pbr = 1200000 }
         }
-        $penc := hw.open_portable_video_encoder(cid, dw, dh, fps, 1, pbr, gop, vdat_path + "") >>>
+        $penc_cid := cid
+        if cid == media.CODEC_PRORES {
+            penc_cid = cid | (prof_p4 << 8)
+            if has_alpha || prof_p4 == 4 {
+                penc_cid = cid | (4 << 8) | (1 << 16)
+            }
+        }
+        use_rgba_feed := (cid == media.CODEC_PNG || cid == media.CODEC_QTRLE || (cid == media.CODEC_PRORES && (has_alpha || prof_p4 == 4)))
+        $penc := hw.open_portable_video_encoder(penc_cid, dw, dh, fps, 1, pbr, gop, vdat_path + "") >>>
         for fi in 0:frames.len {
-            rgb := rgba_to_rgb24_p4(&frames[fi], dw, dh)
-            rc := penc.feed_rgb24(&rgb, fi, 1)
+            $rc := 0
+            if use_rgba_feed {
+                rc = penc.feed_rgba(&frames[fi], fi, 1)
+            } else {
+                rgb := rgba_to_rgb24_p4(&frames[fi], dw, dh)
+                rc = penc.feed_rgb24(&rgb, fi, 1)
+            }
             if rc < 0 {
                 penc.close()
                 rm_all_q(vdat_path + "")
@@ -2516,9 +2753,15 @@ pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, 
     }
 
     $vs_enc := build_enc_vstream(use_apple, cid, ctag + "", ebox + "", dw, dh, fps, &ed, &offs, &szs, &ptss, &dtss, &durs, &keys)
-    if cid == media.CODEC_PRORES && plan.prores_profile == 4 {
+    if cid == media.CODEC_PRORES {
+        vs_enc.color.bit_depth = 10
+        vs_enc.color.chroma_subsampling = "4:2:2"
+    }
+    if (cid == media.CODEC_PRORES && (plan.prores_profile == 4 || has_alpha)) ||
+       ((cid == media.CODEC_PNG || cid == media.CODEC_QTRLE) && has_alpha) {
         vs_enc.color.bit_depth = 10
         vs_enc.color.chroma_subsampling = "4:4:4"
+        if cid == media.CODEC_PRORES { vs_enc.codec_tag = "ap4h" }
     }
     dur_sec := f64(frames.len) / f64(fps)
     $aud_in := find_compat_audio_input(plan, 0)

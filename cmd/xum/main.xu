@@ -9,6 +9,13 @@ platform #"github.com/xulang-org/xum/core/platform"
 detect #"github.com/xulang-org/xum/format/detect"
 hls #"github.com/xulang-org/xum/protocol/hls"
 rtmp #"github.com/xulang-org/xum/protocol/rtmp"
+httpflv #"github.com/xulang-org/xum/protocol/httpflv"
+srt #"github.com/xulang-org/xum/protocol/srt"
+rtsp #"github.com/xulang-org/xum/protocol/rtsp"
+rtp #"github.com/xulang-org/xum/protocol/rtp"
+udp #"github.com/xulang-org/xum/protocol/udp"
+live #"github.com/xulang-org/xum/protocol/live"
+relay #"github.com/xulang-org/xum/protocol/relay"
 studio #"github.com/xulang-org/xum/protocol/studio"
 ir #"github.com/xulang-org/xum/graph/ir"
 dsl #"github.com/xulang-org/xum/graph/dsl"
@@ -513,16 +520,72 @@ fn cmd_plugins(args &[]string) int {
 
 
 
+fn cli_rm_quiet(p string) {
+    if p.len > 0 {
+        os.remove(p + "") >>> (e) {
+            _ := e.msg()
+            <<
+        }
+    }
+}
+
+fn cli_file_size_or(p string, fallback int) int {
+    st := os.stat(p + "") >>> (e) {
+        _ := e.msg()
+        << fallback
+    }
+    << st.size
+}
+
+fn is_http_flv_target(low_url &string) bool {
+    if !strings.has_prefix(low_url, "http://") && !strings.has_prefix(low_url, "https://") {
+        << false
+    }
+    $base := *low_url + ""
+    q := strings.index_of(&base, "?")
+    if q >= 0 { base = base[0:q] + "" }
+    << strings.has_suffix(&base, ".flv")
+}
+
+fn emit_pull_result(as_json bool, url_s &string, out_p &string, proto string, segs int, dl_bytes int, out_bytes int, elapsed_ms f64) int {
+    if as_json {
+        println("{\"url\":" + cfmt.json_escape(url_s) +
+            ",\"output\":" + cfmt.json_escape(out_p) +
+            ",\"protocol\":" + cfmt.json_escape(&proto) +
+            ",\"segments_fetched\":" + strconv.itoa(segs) +
+            ",\"downloaded_bytes\":" + strconv.itoa(dl_bytes) +
+            ",\"output_bytes\":" + strconv.itoa(out_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(elapsed_ms) + "}")
+    } else {
+        println("xum pull [" + proto + "]: " + strconv.itoa(segs) + " items (" +
+            cfmt.format_bytes(dl_bytes) + ") -> " + *out_p + " (" +
+            cfmt.format_bytes(out_bytes) + " in " + cfmt.format_f2(elapsed_ms) + " ms)")
+    }
+    << 0
+}
+
 fn cmd_pull(args &[]string) int {
     $url_s := ""
     $out_p := ""
+    $max_dur_sec := 5.0
+    $timeout_ms := 8000
     $as_json := false
     $i := 2
     while i < args.len {
         a := args[i] + ""
         if a == "--json" { as_json = true }
         else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 out_p = args[i] + "" }
-        else if strings.has_prefix(&a, "-") {
+        else if (a == "--duration" || a == "-t") && i + 1 < args.len {
+            i += 1
+            max_dur_sec = cfmt.parse_f64(&args[i])
+        } else if a == "--timeout-ms" && i + 1 < args.len {
+            i += 1
+            tv := args[i] + ""
+            timeout_ms = strconv.atoi(tv) >>> (err) {
+                eprintln("xum pull: invalid --timeout-ms")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
             eprintln("xum pull: unknown flag " + a)
             << 2
         } else if url_s.len == 0 {
@@ -533,34 +596,149 @@ fn cmd_pull(args &[]string) int {
         i += 1
     }
     if url_s.len == 0 || out_p.len == 0 {
-        eprintln("xum pull: requires <http_url|m3u8> and -o <output.mp4>")
+        eprintln("xum pull: requires <url|m3u8|sdp> and -o <output>")
         << 2
     }
+
+    low_u := strings.to_lower(&url_s)
+    low_out := strings.to_lower(&out_p)
+    t0 := now_ns()
+
+    if strings.has_prefix(&low_u, "rtmp://") || strings.has_prefix(&low_u, "rtmps://") {
+        $pr := "rtmp"
+        if strings.has_prefix(&low_u, "rtmps://") { pr = "rtmps" }
+        rrep := rtmp.pull_rtmp_to_mp4(url_s + "", out_p + "", max_dur_sec, timeout_ms) >>> (err) {
+            eprintln("xum pull: " + err.msg())
+            << 1
+        }
+        ob := cli_file_size_or(out_p + "", rrep.bytes_received)
+        << emit_pull_result(as_json, &rrep.url, &rrep.out_path, pr, rrep.video_frames, rrep.bytes_received, ob, rrep.elapsed_ms)
+    }
+
+    if is_http_flv_target(&low_u) {
+        $pr := "http-flv"
+        if strings.has_prefix(&low_u, "https://") { pr = "https-flv" }
+        frep := httpflv.pull_httpflv_to_mp4(url_s + "", out_p + "", max_dur_sec, timeout_ms) >>> (err) {
+            eprintln("xum pull: " + err.msg())
+            << 1
+        }
+        ob := cli_file_size_or(out_p + "", frep.bytes_received)
+        << emit_pull_result(as_json, &frep.url, &frep.out_path, pr, frep.video_frames, frep.bytes_received, ob, frep.elapsed_ms)
+    }
+
+    if strings.has_prefix(&low_u, "rtsp://") || strings.has_prefix(&low_u, "rtsps://") {
+        $pr := "rtsp"
+        if strings.has_prefix(&low_u, "rtsps://") { pr = "rtsps" }
+        srep := rtsp.pull_rtsp_to_mp4(url_s + "", out_p + "", max_dur_sec, timeout_ms) >>> (err) {
+            eprintln("xum pull: " + err.msg())
+            << 1
+        }
+        el := f64(now_ns() - t0) / 1000000.0
+        << emit_pull_result(as_json, &srep.url, &srep.output_path, pr, srep.video_frames, srep.output_bytes, srep.output_bytes, el)
+    }
+
+    if strings.has_prefix(&low_u, "rtp://") || strings.has_suffix(&low_u, ".sdp") {
+        rrep := rtp.pull_rtp_to_mp4(url_s + "", out_p + "", max_dur_sec, timeout_ms) >>> (err) {
+            eprintln("xum pull: " + err.msg())
+            << 1
+        }
+        el := f64(now_ns() - t0) / 1000000.0
+        << emit_pull_result(as_json, &rrep.url, &rrep.output_path, "rtp", rrep.video_frames, rrep.output_bytes, rrep.output_bytes, el)
+    }
+
+    if strings.has_prefix(&low_u, "srt://") || strings.has_prefix(&low_u, "udp://") {
+        is_srt := strings.has_prefix(&low_u, "srt://")
+        out_is_ts := strings.has_suffix(&low_out, ".ts") || strings.has_suffix(&low_out, ".m2ts")
+        $ts_dst := out_p + ""
+        $need_remux := false
+        if !out_is_ts {
+            ts_dst = platform.join_path(platform.temp_dir(), "xum_pull_ts_" + strconv.itoa(os.getpid()) + ".ts")
+            need_remux = true
+        }
+        $rx_bytes := 0
+        $pkts := 1
+        $pr := "udp"
+        if is_srt {
+            pr = "srt"
+            sr := srt.pull_ts_srt(url_s + "", ts_dst + "", max_dur_sec, timeout_ms) >>> (err) {
+                if need_remux { cli_rm_quiet(ts_dst + "") }
+                eprintln("xum pull: " + err.msg())
+                << 1
+            }
+            rx_bytes = sr.bytes_received
+            pkts = sr.packets
+        } else {
+            nb := udp.pull_ts_udp(url_s + "", ts_dst + "", max_dur_sec, timeout_ms) >>> (err) {
+                if need_remux { cli_rm_quiet(ts_dst + "") }
+                eprintln("xum pull: " + err.msg())
+                << 1
+            }
+            rx_bytes = nb
+            pkts = nb / 188
+        }
+        if need_remux {
+            ro := detect.RemuxOptions{
+                input_path: ts_dst + "",
+                output_path: out_p + "",
+                output_format: "",
+                no_video: false,
+                no_audio: false,
+                no_sub: false,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }
+            _ := detect.remux_file(&ro) >>> (err) {
+                cli_rm_quiet(ts_dst + "")
+                eprintln("xum pull: " + err.msg())
+                << 1
+            }
+            cli_rm_quiet(ts_dst + "")
+        }
+        el := f64(now_ns() - t0) / 1000000.0
+        ob := cli_file_size_or(out_p + "", rx_bytes)
+        << emit_pull_result(as_json, &url_s, &out_p, pr, pkts, rx_bytes, ob, el)
+    }
+
     rep := hls.pull_url_to_file(url_s + "", out_p + "") >>> (err) {
         eprintln("xum pull: " + err.msg())
         << 1
     }
-    if as_json {
-        println("{\"url\":" + cfmt.json_escape(&rep.url) +
-            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
-            ",\"protocol\":" + cfmt.json_escape(&rep.protocol) +
-            ",\"segments_fetched\":" + strconv.itoa(rep.segments_fetched) +
-            ",\"downloaded_bytes\":" + strconv.itoa(rep.downloaded_bytes) +
-            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
-            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
-    } else {
-        println("xum pull [" + rep.protocol + "]: " + strconv.itoa(rep.segments_fetched) + " segments (" +
-            cfmt.format_bytes(rep.downloaded_bytes) + ") -> " + rep.output_path + " (" +
-            cfmt.format_bytes(rep.output_bytes) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms)")
-    }
-    << 0
+    << emit_pull_result(as_json, &rep.url, &rep.output_path, rep.protocol + "", rep.segments_fetched, rep.downloaded_bytes, rep.output_bytes, rep.elapsed_ms)
 }
 
 
 
+fn emit_push_result(as_json bool, in_p &string, url_s &string, proto string, vcodec string, acodec string,
+                    vframes int, aframes int, bytes_sent int, elapsed_ms f64) int {
+    $mbps := 0.0
+    if elapsed_ms > 0.001 {
+        mbps = (f64(bytes_sent) * 8.0) / (elapsed_ms * 1000.0)
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(in_p) +
+            ",\"url\":" + cfmt.json_escape(url_s) +
+            ",\"protocol\":" + cfmt.json_escape(&proto) +
+            ",\"video_codec\":" + cfmt.json_escape(&vcodec) +
+            ",\"audio_codec\":" + cfmt.json_escape(&acodec) +
+            ",\"video_frames\":" + strconv.itoa(vframes) +
+            ",\"audio_frames\":" + strconv.itoa(aframes) +
+            ",\"bytes_sent\":" + strconv.itoa(bytes_sent) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(elapsed_ms) +
+            ",\"mbps\":" + cfmt.format_f2(mbps) + "}")
+    } else {
+        println("xum push [" + proto + "]: " + vcodec + "+" + acodec + " (" +
+            strconv.itoa(vframes) + "v/" + strconv.itoa(aframes) + "a, " +
+            cfmt.format_bytes(bytes_sent) + " in " + cfmt.format_f2(elapsed_ms) + " ms @ " +
+            cfmt.format_f2(mbps) + " Mbps) -> " + *url_s)
+    }
+    << 0
+}
+
 fn cmd_push(args &[]string) int {
     $in_p := ""
     $url_s := ""
+    $sdp_file := ""
     $realtime := false
     $as_json := false
     $i := 2
@@ -568,7 +746,10 @@ fn cmd_push(args &[]string) int {
         a := args[i] + ""
         if a == "--json" { as_json = true }
         else if a == "--realtime" || a == "-re" { realtime = true }
-        else if strings.has_prefix(&a, "-") {
+        else if (a == "--sdp-file" || a == "-sdp_file") && i + 1 < args.len {
+            i += 1
+            sdp_file = args[i] + ""
+        } else if strings.has_prefix(&a, "-") {
             eprintln("xum push: unknown flag " + a)
             << 2
         } else if in_p.len == 0 {
@@ -579,30 +760,110 @@ fn cmd_push(args &[]string) int {
         i += 1
     }
     if in_p.len == 0 || url_s.len == 0 {
-        eprintln("xum push: requires <input> <rtmp://host[:port]/app/stream>")
+        eprintln("xum push: requires <input> <rtmp[s]|srt|rtsp[s]|rtp|udp://...>")
         << 2
     }
+
+    low_u := strings.to_lower(&url_s)
+    low_in := strings.to_lower(&in_p)
+    t0 := now_ns()
+
+    if strings.has_prefix(&low_u, "srt://") || strings.has_prefix(&low_u, "udp://") {
+        is_srt := strings.has_prefix(&low_u, "srt://")
+        in_is_ts := strings.has_suffix(&low_in, ".ts") || strings.has_suffix(&low_in, ".m2ts")
+        $ts_src := in_p + ""
+        $rm_ts := false
+        if !in_is_ts {
+            ts_src = platform.join_path(platform.temp_dir(), "xum_push_ts_" + strconv.itoa(os.getpid()) + ".ts")
+            rm_ts = true
+            ro := detect.RemuxOptions{
+                input_path: in_p + "",
+                output_path: ts_src + "",
+                output_format: "ts",
+                no_video: false,
+                no_audio: false,
+                no_sub: true,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }
+            _ := detect.remux_file(&ro) >>> (err) {
+                cli_rm_quiet(ts_src + "")
+                eprintln("xum push: " + err.msg())
+                << 1
+            }
+        }
+        if is_srt {
+            srep := srt.push_ts_srt(ts_src + "", url_s + "", realtime) >>> (err) {
+                if rm_ts { cli_rm_quiet(ts_src + "") }
+                eprintln("xum push: " + err.msg())
+                << 1
+            }
+            if rm_ts { cli_rm_quiet(ts_src + "") }
+            << emit_push_result(as_json, &in_p, &srep.url, "srt", "mpegts", "mpegts", srep.packets, 0, srep.bytes_sent, f64(srep.duration_ms))
+        }
+        nb := udp.push_ts_udp(ts_src + "", url_s + "", realtime) >>> (err) {
+            if rm_ts { cli_rm_quiet(ts_src + "") }
+            eprintln("xum push: " + err.msg())
+            << 1
+        }
+        if rm_ts { cli_rm_quiet(ts_src + "") }
+        el := f64(now_ns() - t0) / 1000000.0
+        << emit_push_result(as_json, &in_p, &url_s, "udp", "mpegts", "mpegts", nb / 188, 0, nb, el)
+    }
+
+    if strings.has_prefix(&low_u, "rtsp://") || strings.has_prefix(&low_u, "rtsps://") || strings.has_prefix(&low_u, "rtp://") {
+        is_rtp := strings.has_prefix(&low_u, "rtp://")
+        in_is_mp4 := strings.has_suffix(&low_in, ".mp4") || strings.has_suffix(&low_in, ".m4v") || strings.has_suffix(&low_in, ".mov")
+        $mp4_src := in_p + ""
+        $rm_mp4 := false
+        if !in_is_mp4 {
+            mp4_src = platform.join_path(platform.temp_dir(), "xum_push_mp4_" + strconv.itoa(os.getpid()) + ".mp4")
+            rm_mp4 = true
+            ro := detect.RemuxOptions{
+                input_path: in_p + "",
+                output_path: mp4_src + "",
+                output_format: "mp4",
+                no_video: false,
+                no_audio: false,
+                no_sub: true,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }
+            _ := detect.remux_file(&ro) >>> (err) {
+                cli_rm_quiet(mp4_src + "")
+                eprintln("xum push: " + err.msg())
+                << 1
+            }
+        }
+        if is_rtp {
+            rrep := rtp.push_mp4_rtp(mp4_src + "", url_s + "", sdp_file + "", realtime) >>> (err) {
+                if rm_mp4 { cli_rm_quiet(mp4_src + "") }
+                eprintln("xum push: " + err.msg())
+                << 1
+            }
+            if rm_mp4 { cli_rm_quiet(mp4_src + "") }
+            << emit_push_result(as_json, &in_p, &rrep.url, "rtp", "h264", "aac", rrep.video_packets, rrep.audio_packets, rrep.bytes_sent, f64(rrep.duration_ms))
+        }
+        $pr := "rtsp"
+        if strings.has_prefix(&low_u, "rtsps://") { pr = "rtsps" }
+        srep := rtsp.push_mp4_rtsp(mp4_src + "", url_s + "", realtime) >>> (err) {
+            if rm_mp4 { cli_rm_quiet(mp4_src + "") }
+            eprintln("xum push: " + err.msg())
+            << 1
+        }
+        if rm_mp4 { cli_rm_quiet(mp4_src + "") }
+        << emit_push_result(as_json, &in_p, &srep.url, pr, "h264", "aac", srep.video_packets, srep.audio_packets, srep.bytes_sent, f64(srep.duration_ms))
+    }
+
+    $pr := "rtmp"
+    if strings.has_prefix(&low_u, "rtmps://") { pr = "rtmps" }
     rep := rtmp.push_file_rtmp(in_p + "", url_s + "", realtime) >>> (err) {
         eprintln("xum push: " + err.msg())
         << 1
     }
-    if as_json {
-        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
-            ",\"url\":" + cfmt.json_escape(&rep.url) +
-            ",\"video_codec\":" + cfmt.json_escape(&rep.video_codec) +
-            ",\"audio_codec\":" + cfmt.json_escape(&rep.audio_codec) +
-            ",\"video_frames\":" + strconv.itoa(rep.video_frames) +
-            ",\"audio_frames\":" + strconv.itoa(rep.audio_frames) +
-            ",\"bytes_sent\":" + strconv.itoa(rep.bytes_sent) +
-            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
-            ",\"mbps\":" + cfmt.format_f2(rep.mbps) + "}")
-    } else {
-        println("xum push [rtmp]: " + rep.video_codec + "+" + rep.audio_codec + " (" +
-            strconv.itoa(rep.video_frames) + "v/" + strconv.itoa(rep.audio_frames) + "a, " +
-            cfmt.format_bytes(rep.bytes_sent) + " in " + cfmt.format_f2(rep.elapsed_ms) + " ms @ " +
-            cfmt.format_f2(rep.mbps) + " Mbps) -> " + rep.url)
-    }
-    << 0
+    << emit_push_result(as_json, &rep.input_path, &rep.url, pr, rep.video_codec + "", rep.audio_codec + "", rep.video_frames, rep.audio_frames, rep.bytes_sent, rep.elapsed_ms)
 }
 
 
@@ -931,10 +1192,44 @@ fn cmd_selftest(args &[]string) int {
 fn cmd_serve(args &[]string) int {
     $http_dir := ""
     $rtmp_addr := ""
+    $rtmps_addr := ""
+    $tls_cert := ""
+    $tls_key := ""
+    $srt_addr := ""
+    $srt_pass := ""
+    $srt_pbkeylen := 16
+    $rtsp_addr := ""
+    $udp_addr := ""
+    $udp_key := "udp"
+    $forward_targets := []string{}
+    $pull_sources := []string{}
+    $initial_slates := []string{}
+    $initial_playouts := []string{}
+    $sign_secret := ""
+    $max_viewers := 0
+    $allow_referers := []string{}
+    $deny_ips := []string{}
+    $httpflv_addr := ""
+    $https_flv_addr := ""
     $rtmp_out := "./rtmp_out"
     $rtmp_record := ""
+    $record_seg_sec := 0
+    $transcode_specs := ""
     $rtmp_hls := false
+    $rtmp_llhls := false
+    $hls_dvr := false
+    $dash_on := false
+    $hls_enc := false
+    $hls_key_hex := ""
+    $part_target_ms := 300
+    $auth_token := ""
+    $webhook_auth := ""
+    $webhook_alert := ""
+    $webhook_pub := ""
+    $webhook_unpub := ""
+    $hls_window := 5
     $rtmp_max := 0
+    $verbose := false
     $addr := "127.0.0.1:8080"
     $is_mcp := false
     $mcp_http_addr := ""
@@ -943,23 +1238,208 @@ fn cmd_serve(args &[]string) int {
     while i < args.len {
         a := args[i] + ""
         if a == "--mcp" { is_mcp = true }
-        else if a == "--mcp-http" && i + 1 < args.len { i += 1 mcp_http_addr = args[i] + "" }
+        else if a == "--mcp-http" && i + 1 < args.len {
+            i += 1
+            mcp_http_addr = args[i] + ""
+        }
         else if a == "--mcp-http" { mcp_http_addr = "127.0.0.1:8788" }
-        else if a == "--profile" && i + 1 < args.len { i += 1 mcp_profile = strings.to_lower(&args[i]) }
+        else if a == "--profile" && i + 1 < args.len {
+            i += 1
+            mcp_profile = strings.to_lower(&args[i])
+        }
         else if a == "--hls" { rtmp_hls = true }
-        else if a == "--http" && i + 1 < args.len { i += 1 http_dir = args[i] + "" }
-        else if a == "--rtmp" && i + 1 < args.len { i += 1 rtmp_addr = args[i] + "" }
-        else if a == "--out-dir" && i + 1 < args.len { i += 1 rtmp_out = args[i] + "" }
-        else if a == "--record" && i + 1 < args.len { i += 1 rtmp_record = args[i] + "" }
-        else if a == "--max-sessions" && i + 1 < args.len {
+        else if a == "--ll-hls" {
+            rtmp_hls = true
+            rtmp_llhls = true
+        }
+        else if a == "--hls-dvr" {
+            rtmp_hls = true
+            hls_dvr = true
+        }
+        else if a == "--dash" {
+            rtmp_hls = true
+            dash_on = true
+        }
+        else if a == "--hls-encrypt" {
+            rtmp_hls = true
+            hls_enc = true
+        }
+        else if a == "--hls-key" && i + 1 < args.len {
+            i += 1
+            hls_key_hex = args[i] + ""
+            rtmp_hls = true
+            hls_enc = true
+        }
+        else if a == "--webhook-auth" && i + 1 < args.len {
+            i += 1
+            webhook_auth = args[i] + ""
+        }
+        else if a == "--webhook-alert" && i + 1 < args.len {
+            i += 1
+            webhook_alert = args[i] + ""
+        }
+        else if a == "--pull" && i + 1 < args.len {
+            i += 1
+            pull_sources.push(args[i] + "")
+        }
+        else if a == "--part-target" && i + 1 < args.len {
+            i += 1
+            ptstr := args[i] + ""
+            part_target_ms = strconv.atoi(ptstr) >>> (err) {
+                eprintln("xum serve: invalid --part-target: " + err.msg())
+                << 2
+            }
+        }
+        else if a == "--auth-token" && i + 1 < args.len {
+            i += 1
+            auth_token = args[i] + ""
+        }
+        else if a == "--webhook-publish" && i + 1 < args.len {
+            i += 1
+            webhook_pub = args[i] + ""
+        }
+        else if a == "--webhook-unpublish" && i + 1 < args.len {
+            i += 1
+            webhook_unpub = args[i] + ""
+        }
+        else if a == "--srt" && i + 1 < args.len {
+            i += 1
+            srt_addr = args[i] + ""
+        }
+        else if a == "--srt-passphrase" && i + 1 < args.len {
+            i += 1
+            srt_pass = args[i] + ""
+        }
+        else if a == "--srt-pbkeylen" && i + 1 < args.len {
+            i += 1
+            pkstr := args[i] + ""
+            srt_pbkeylen = strconv.atoi(pkstr) >>> (err) {
+                eprintln("xum serve: invalid --srt-pbkeylen: " + err.msg())
+                << 2
+            }
+        }
+        else if a == "--rtsp" && i + 1 < args.len {
+            i += 1
+            rtsp_addr = args[i] + ""
+        }
+        else if a == "--forward" && i + 1 < args.len {
+            i += 1
+            forward_targets.push(args[i] + "")
+        }
+        else if a == "--hls-keep-all" { hls_window = 0 }
+        else if a == "--verbose" || a == "-v" { verbose = true }
+        else if a == "--http" && i + 1 < args.len {
+            i += 1
+            http_dir = args[i] + ""
+        }
+        else if a == "--http-flv" && i + 1 < args.len {
+            i += 1
+            httpflv_addr = args[i] + ""
+        }
+        else if a == "--https-flv" && i + 1 < args.len {
+            i += 1
+            https_flv_addr = args[i] + ""
+        }
+        else if a == "--rtmp" && i + 1 < args.len {
+            i += 1
+            rtmp_addr = args[i] + ""
+        }
+        else if a == "--rtmps" && i + 1 < args.len {
+            i += 1
+            rtmps_addr = args[i] + ""
+        }
+        else if a == "--tls-cert" && i + 1 < args.len {
+            i += 1
+            tls_cert = args[i] + ""
+        }
+        else if a == "--tls-key" && i + 1 < args.len {
+            i += 1
+            tls_key = args[i] + ""
+        }
+        else if a == "--udp" && i + 1 < args.len {
+            i += 1
+            udp_addr = args[i] + ""
+        }
+        else if a == "--udp-key" && i + 1 < args.len {
+            i += 1
+            udp_key = args[i] + ""
+        }
+        else if a == "--out-dir" && i + 1 < args.len {
+            i += 1
+            rtmp_out = args[i] + ""
+        }
+        else if a == "--record" && i + 1 < args.len {
+            next_i := i + 1
+            if !strings.has_prefix(&args[next_i], "-") {
+                i += 1
+                rtmp_record = args[i] + ""
+            } else {
+                rtmp_record = "auto"
+            }
+        } else if a == "--record" { rtmp_record = "auto" }
+        else if a == "--record-segment" && i + 1 < args.len {
+            i += 1
+            rs_str := args[i] + ""
+            record_seg_sec = strconv.atoi(rs_str) >>> (err) {
+                eprintln("xum serve: invalid --record-segment: " + err.msg())
+                << 2
+            }
+            if rtmp_record.len == 0 { rtmp_record = "auto" }
+        }
+        else if a == "--transcode" && i + 1 < args.len {
+            i += 1
+            transcode_specs = args[i] + ""
+            rtmp_hls = true
+        }
+        else if a == "--slate" && i + 1 < args.len {
+            i += 1
+            initial_slates.push(args[i] + "")
+        }
+        else if a == "--playout" && i + 1 < args.len {
+            i += 1
+            initial_playouts.push(args[i] + "")
+        }
+        else if a == "--sign-secret" && i + 1 < args.len {
+            i += 1
+            sign_secret = args[i] + ""
+        }
+        else if a == "--allow-referer" && i + 1 < args.len {
+            i += 1
+            allow_referers.push(args[i] + "")
+        }
+        else if a == "--deny-ip" && i + 1 < args.len {
+            i += 1
+            deny_ips.push(args[i] + "")
+        }
+        else if a == "--max-viewers" && i + 1 < args.len {
+            i += 1
+            mv_str := args[i] + ""
+            max_viewers = strconv.atoi(mv_str) >>> (err) {
+                eprintln("xum serve: invalid --max-viewers: " + err.msg())
+                << 2
+            }
+        }
+        else if a == "--hls-window" && i + 1 < args.len {
+            i += 1
+            wstr := args[i] + ""
+            hls_window = strconv.atoi(wstr) >>> (err) {
+                eprintln("xum serve: invalid --hls-window: " + err.msg())
+                << 2
+            }
+        } else if a == "--max-sessions" && i + 1 < args.len {
             i += 1
             v := args[i] + ""
             rtmp_max = strconv.atoi(v) >>> (err) {
                 eprintln("xum serve: invalid --max-sessions")
                 << 2
             }
-        } else if (a == "--addr" || a == "-a") && i + 1 < args.len { i += 1 addr = args[i] + "" }
-        else if (a == "--port" || a == "-p") && i + 1 < args.len { i += 1 addr = "127.0.0.1:" + args[i] }
+        } else if (a == "--addr" || a == "-a") && i + 1 < args.len {
+            i += 1
+            addr = args[i] + ""
+        } else if (a == "--port" || a == "-p") && i + 1 < args.len {
+            i += 1
+            addr = "127.0.0.1:" + args[i]
+        }
         i += 1
     }
     if mcp_http_addr.len > 0 {
@@ -969,13 +1449,115 @@ fn cmd_serve(args &[]string) int {
         }
         << rc
     }
-    if rtmp_addr.len > 0 {
-        ropts := rtmp.RtmpServerOptions{
-            listen_addr: rtmp_addr + "",
-            out_dir: rtmp_out + "",
-            record_path: rtmp_record + "",
-            write_hls: rtmp_hls,
-            max_sessions: rtmp_max
+    if rtmp_addr.len > 0 || rtmps_addr.len > 0 || srt_addr.len > 0 || rtsp_addr.len > 0 || udp_addr.len > 0 || httpflv_addr.len > 0 || https_flv_addr.len > 0 || pull_sources.len > 0 || initial_slates.len > 0 {
+        $ropts := rtmp.default_server_options(rtmp_addr + "", rtmp_out + "")
+        ropts.record_path = rtmp_record + ""
+        ropts.record_segment_sec = record_seg_sec
+        ropts.write_hls = rtmp_hls
+        ropts.llhls_enabled = rtmp_llhls
+        ropts.part_target_ms = part_target_ms
+        ropts.dvr_mode = hls_dvr
+        ropts.dash_enabled = dash_on
+        ropts.hls_encrypt = hls_enc
+        ropts.hls_key_hex = hls_key_hex + ""
+        ropts.auth_token = auth_token + ""
+        ropts.webhook_publish = webhook_pub + ""
+        ropts.webhook_unpublish = webhook_unpub + ""
+        ropts.hls_window = hls_window
+        ropts.max_sessions = rtmp_max
+        ropts.tls_cert_path = tls_cert + ""
+        ropts.tls_key_path = tls_key + ""
+        ropts.verbose = verbose
+
+        $sopts := srt.default_srt_server_options(srt_addr + "", rtmp_out + "")
+        sopts.record_path = rtmp_record + ""
+        sopts.record_segment_sec = record_seg_sec
+        sopts.passphrase = srt_pass + ""
+        sopts.pbkeylen = srt_pbkeylen
+        sopts.write_hls = rtmp_hls
+        sopts.llhls_enabled = rtmp_llhls
+        sopts.part_target_ms = part_target_ms
+        sopts.dvr_mode = hls_dvr
+        sopts.dash_enabled = dash_on
+        sopts.hls_encrypt = hls_enc
+        sopts.hls_key_hex = hls_key_hex + ""
+        sopts.auth_token = auth_token + ""
+        sopts.webhook_publish = webhook_pub + ""
+        sopts.webhook_unpublish = webhook_unpub + ""
+        sopts.hls_window = hls_window
+        sopts.max_sessions = rtmp_max
+        sopts.verbose = verbose
+
+        $uopts := rtsp.default_rtsp_server_options(rtsp_addr + "", rtmp_out + "")
+        uopts.record_path = rtmp_record + ""
+        uopts.record_segment_sec = record_seg_sec
+        uopts.write_hls = rtmp_hls
+        uopts.llhls_enabled = rtmp_llhls
+        uopts.part_target_ms = part_target_ms
+        uopts.dvr_mode = hls_dvr
+        uopts.dash_enabled = dash_on
+        uopts.hls_encrypt = hls_enc
+        uopts.hls_key_hex = hls_key_hex + ""
+        uopts.auth_token = auth_token + ""
+        uopts.webhook_publish = webhook_pub + ""
+        uopts.webhook_unpublish = webhook_unpub + ""
+        uopts.hls_window = hls_window
+        uopts.max_sessions = rtmp_max
+        uopts.verbose = verbose
+
+        $dopts := udp.default_udp_server_options(udp_addr + "", rtmp_out + "")
+        dopts.stream_key = udp_key + ""
+        dopts.record_path = rtmp_record + ""
+        dopts.record_segment_sec = record_seg_sec
+        dopts.write_hls = rtmp_hls
+        dopts.llhls_enabled = rtmp_llhls
+        dopts.part_target_ms = part_target_ms
+        dopts.dvr_mode = hls_dvr
+        dopts.dash_enabled = dash_on
+        dopts.hls_encrypt = hls_enc
+        dopts.hls_key_hex = hls_key_hex + ""
+        dopts.hls_window = hls_window
+        dopts.max_sessions = rtmp_max
+        dopts.webhook_publish = webhook_pub + ""
+        dopts.webhook_unpublish = webhook_unpub + ""
+        dopts.verbose = verbose
+
+        use_gw := rtmps_addr.len > 0 || httpflv_addr.len > 0 || https_flv_addr.len > 0 ||
+                  srt_addr.len > 0 || rtsp_addr.len > 0 || udp_addr.len > 0 ||
+                  forward_targets.len > 0 || pull_sources.len > 0 || transcode_specs.len > 0 ||
+                  initial_slates.len > 0 || initial_playouts.len > 0 ||
+                  sign_secret.len > 0 || max_viewers > 0 ||
+                  allow_referers.len > 0 || deny_ips.len > 0 ||
+                  webhook_auth.len > 0 || webhook_alert.len > 0
+        if use_gw {
+            gw_cfg := relay.LiveGatewayConfig{
+                rtmp_opts: ropts,
+                rtmps_addr: rtmps_addr + "",
+                tls_cert_path: tls_cert + "",
+                tls_key_path: tls_key + "",
+                srt_opts: sopts,
+                rtsp_opts: uopts,
+                udp_opts: dopts,
+                httpflv_addr: httpflv_addr + "",
+                https_flv_addr: https_flv_addr + "",
+                webhook_auth: webhook_auth + "",
+                webhook_alert: webhook_alert + "",
+                forward_targets: forward_targets,
+                pull_sources: pull_sources,
+                record_segment_sec: record_seg_sec,
+                default_transcode_specs: transcode_specs + "",
+                initial_slates: initial_slates,
+                initial_playouts: initial_playouts,
+                sign_secret: sign_secret + "",
+                max_viewers: max_viewers,
+                allow_referers: allow_referers,
+                deny_ips: deny_ips
+            }
+            _ := relay.serve_live_gateway_cfg(&gw_cfg) >>> (err) {
+                eprintln("xum serve [gateway]: " + err.msg())
+                << 1
+            }
+            << 0
         }
         _ := rtmp.serve_rtmp(&ropts) >>> (err) {
             eprintln("xum serve --rtmp: " + err.msg())
@@ -995,6 +1577,492 @@ fn cmd_serve(args &[]string) int {
     }
     eprintln("xum serve: specify --mcp, --http <dir>, or --rtmp <host:port>")
     << 2
+}
+
+fn parse_live_size(s string, w $&int, h $&int) {
+    xp := strings.index_of(&s, "x")
+    if xp <= 0 || xp + 1 >= s.len { << }
+    ws := s[0:xp] + ""
+    hs := s[(xp + 1):s.len] + ""
+    wv := strconv.atoi(ws) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    hv := strconv.atoi(hs) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    if wv >= 64 && hv >= 64 {
+        *w = wv
+        *h = hv
+    }
+}
+
+fn classify_live_sink_cli(target string, hls_win int, llhls bool, part_ms int) relay.LiveSinkSpec {
+    low := strings.to_lower(&target)
+    if strings.has_prefix(&low, "rtmp://") || strings.has_prefix(&low, "rtmps://") {
+        << relay.LiveSinkSpec{
+            kind: relay.SINK_RTMP, target: target + "",
+            hls_window: hls_win, delete_segments: true, omit_endlist: false,
+            llhls_enabled: llhls, part_target_ms: part_ms
+        }
+    }
+    if strings.has_prefix(&low, "srt://") {
+        << relay.LiveSinkSpec{
+            kind: relay.SINK_SRT, target: target + "",
+            hls_window: hls_win, delete_segments: true, omit_endlist: false,
+            llhls_enabled: llhls, part_target_ms: part_ms
+        }
+    }
+    if strings.has_prefix(&low, "rtsp://") {
+        << relay.LiveSinkSpec{
+            kind: relay.SINK_RTSP, target: target + "",
+            hls_window: hls_win, delete_segments: true, omit_endlist: false,
+            llhls_enabled: llhls, part_target_ms: part_ms
+        }
+    }
+    if strings.has_prefix(&low, "udp://") {
+        << relay.LiveSinkSpec{
+            kind: relay.SINK_UDP, target: target + "",
+            hls_window: hls_win, delete_segments: true, omit_endlist: false,
+            llhls_enabled: llhls, part_target_ms: part_ms
+        }
+    }
+    if strings.has_suffix(&low, ".m3u8") {
+        << relay.LiveSinkSpec{
+            kind: relay.SINK_HLS, target: target + "",
+            hls_window: hls_win, delete_segments: true, omit_endlist: false,
+            llhls_enabled: llhls, part_target_ms: part_ms
+        }
+    }
+    << relay.LiveSinkSpec{
+        kind: relay.SINK_FMP4, target: target + "",
+        hls_window: hls_win, delete_segments: true, omit_endlist: false,
+        llhls_enabled: llhls, part_target_ms: part_ms
+    }
+}
+
+fn parse_abr_ladder_arg(spec &string) []relay.LiveAbrRendition {
+    $out := []relay.LiveAbrRendition{}
+    if spec.len == 0 { << out }
+    items := strings.split(spec, ",")
+    for i in 0:items.len {
+        it := strings.trim_space(&items[i])
+        if it.len == 0 { -> }
+        segs := strings.split(&it, ":")
+        if segs.len >= 3 {
+            rname := segs[0] + ""
+            $rw := 320
+            $rh := 180
+            parse_live_size(segs[1] + "", $&rw, $&rh)
+            bstr := segs[2] + ""
+            rb := strconv.atoi(bstr) >>> (e) {
+                _ := e.msg()
+                ->
+            }
+            if rb > 0 {
+                out.push(relay.LiveAbrRendition{name: rname, width: rw, height: rh, bitrate_kbps: rb})
+            }
+        }
+    }
+    << out
+}
+
+fn live_file_exists(p string) bool {
+    if p.len == 0 { << false }
+    _ := os.stat(p + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn ctl_url_enc(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 32 { out = out + "%20" }
+        else if c == 38 { out = out + "%26" }
+        else if c == 61 { out = out + "%3D" }
+        else if c == 43 { out = out + "%2B" }
+        else if c == 59 { out = out + "%3B" }
+        else { out = out + (*s)[i:(i + 1)] }
+    }
+    << out
+}
+
+fn ctl_append_tok(path &string, tok &string) string {
+    if tok.len == 0 { << *path + "" }
+    if strings.contains(path, "?") { << *path + "&token=" + ctl_url_enc(tok) }
+    << *path + "?token=" + ctl_url_enc(tok)
+}
+
+fn cmd_live_ctl(args &[]string) int {
+    $server := "127.0.0.1:8080"
+    $tok := ""
+    $pos := []string{}
+    $i := 3
+    while i < args.len {
+        a := args[i] + ""
+        if (a == "--server" || a == "-s") && i + 1 < args.len {
+            i += 1
+            server = args[i] + ""
+        } else if (a == "--token" || a == "-t") && i + 1 < args.len {
+            i += 1
+            tok = args[i] + ""
+        } else {
+            pos.push(a + "")
+        }
+        i += 1
+    }
+    if pos.len == 0 {
+        eprintln("usage: xum live ctl --server <host:port> [--token <tok>] <stats|switch|report|qc|audio-qc|gop|schedule|schedules|epg|scene-run|policy|sign> [args...]")
+        << 2
+    }
+    sub := strings.to_lower(&pos[0])
+    $method := "GET"
+    $pq := ""
+    if sub == "stats" {
+        pq = "/api/live/stats"
+    } else if sub == "report" && pos.len >= 2 {
+        pq = "/api/live/report?key=" + ctl_url_enc(&pos[1])
+    } else if sub == "qc" && pos.len >= 2 {
+        pq = "/api/live/qc?key=" + ctl_url_enc(&pos[1])
+    } else if sub == "audio-qc" && pos.len >= 2 {
+        pq = "/api/live/audio_qc?key=" + ctl_url_enc(&pos[1])
+    } else if sub == "gop" && pos.len >= 2 {
+        pq = "/api/live/gop?key=" + ctl_url_enc(&pos[1])
+    } else if sub == "switch" && pos.len >= 3 {
+        method = "POST"
+        pq = "/api/live/switch?channel=" + ctl_url_enc(&pos[1]) + "&source=" + ctl_url_enc(&pos[2])
+        if pos.len >= 4 { pq = pq + "&fallback=" + ctl_url_enc(&pos[3]) }
+    } else if sub == "schedules" {
+        pq = "/api/live/schedules"
+    } else if sub == "schedule" && pos.len >= 3 {
+        method = "POST"
+        pq = "/api/live/schedule?name=" + ctl_url_enc(&pos[1]) + "&action=" + ctl_url_enc(&pos[2])
+        if pos.len >= 4 { pq = pq + "&delay_ms=" + ctl_url_enc(&pos[3]) }
+    } else if sub == "epg" && pos.len >= 3 {
+        method = "POST"
+        pq = "/api/live/epg?channel=" + ctl_url_enc(&pos[1]) + "&title=" + ctl_url_enc(&pos[2])
+        if pos.len >= 4 { pq = pq + "&dur_min=" + ctl_url_enc(&pos[3]) }
+    } else if sub == "scene-run" && pos.len >= 2 {
+        method = "POST"
+        pq = "/api/live/scene_run?name=" + ctl_url_enc(&pos[1])
+    } else if sub == "policy" {
+        pq = "/api/live/policy"
+    } else if sub == "sign" && pos.len >= 2 {
+        pq = "/api/live/sign?key=" + ctl_url_enc(&pos[1])
+        if pos.len >= 3 { pq = pq + "&ttl=" + ctl_url_enc(&pos[2]) }
+    } else {
+        eprintln("xum live ctl: unknown or incomplete command '" + sub + "'")
+        << 2
+    }
+    full_pq := ctl_append_tok(&pq, &tok)
+    resp := relay.live_ctl_request(server + "", method + "", full_pq + "")
+    println(resp)
+    if strings.contains(&resp, "\"error\":\"connect failed") { << 1 }
+    << 0
+}
+
+fn cmd_live(args &[]string) int {
+    if args.len >= 3 && args[2] == "ctl" {
+        << cmd_live_ctl(args)
+    }
+    $src := "lavfi:testsrc2"
+    $outs := []string{}
+    $w := 640
+    $h := 360
+    $fps := 15
+    $vb := 800
+    $gop := 15
+    $codec := "h264"
+    $dur := 5.0
+    $has_dur := false
+    $llhls := false
+    $hls_dvr := false
+    $part_ms := 300
+    $hls_win := 5
+    $realtime := false
+    $loop_on := false
+    $loop_cnt := 0
+    $audio_on := false
+    $ab_kbps := 128
+    $afreq := 440.0
+    $audio_file := ""
+    $osd_txt := ""
+    $show_tc := false
+    $ticker_txt := ""
+    $logo_p := ""
+    $logo_pos := "tr"
+    $logo_op := 0.85
+    $abr_dir := ""
+    $ladder_spec := ""
+    $verbose := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if (a == "--in" || a == "-i") && i + 1 < args.len {
+            i += 1
+            src = args[i] + ""
+        } else if (a == "--out" || a == "-o") && i + 1 < args.len {
+            i += 1
+            outs.push(args[i] + "")
+        } else if (a == "--size" || a == "-s") && i + 1 < args.len {
+            i += 1
+            parse_live_size(args[i] + "", $&w, $&h)
+        } else if a == "--fps" && i + 1 < args.len {
+            i += 1
+            fstr := args[i] + ""
+            fps = strconv.atoi(fstr) >>> (e) {
+                eprintln("xum live: invalid --fps: " + e.msg())
+                << 2
+            }
+        } else if a == "--vb" && i + 1 < args.len {
+            i += 1
+            vstr := args[i] + ""
+            vb = strconv.atoi(vstr) >>> (e) {
+                eprintln("xum live: invalid --vb: " + e.msg())
+                << 2
+            }
+        } else if a == "--gop" && i + 1 < args.len {
+            i += 1
+            gstr := args[i] + ""
+            gop = strconv.atoi(gstr) >>> (e) {
+                eprintln("xum live: invalid --gop: " + e.msg())
+                << 2
+            }
+        } else if a == "--codec" && i + 1 < args.len {
+            i += 1
+            codec = args[i] + ""
+        } else if (a == "--duration" || a == "-t") && i + 1 < args.len {
+            i += 1
+            dstr := args[i] + ""
+            dur = strconv.parse_float(&dstr) >>> (e) {
+                eprintln("xum live: invalid --duration: " + e.msg())
+                << 2
+            }
+            has_dur = true
+        } else if a == "--ll-hls" {
+            llhls = true
+        } else if a == "--hls-dvr" {
+            hls_dvr = true
+        } else if a == "--audio" {
+            audio_on = true
+        } else if a == "--no-audio" {
+            audio_on = false
+        } else if a == "--ab" && i + 1 < args.len {
+            i += 1
+            abstr := args[i] + ""
+            ab_kbps = strconv.atoi(abstr) >>> (e) {
+                eprintln("xum live: invalid --ab: " + e.msg())
+                << 2
+            }
+            audio_on = true
+        } else if a == "--afreq" && i + 1 < args.len {
+            i += 1
+            afstr := args[i] + ""
+            afreq = strconv.parse_float(&afstr) >>> (e) {
+                eprintln("xum live: invalid --afreq: " + e.msg())
+                << 2
+            }
+            audio_on = true
+        } else if a == "--abr" && i + 1 < args.len {
+            i += 1
+            abr_dir = args[i] + ""
+        } else if a == "--osd" && i + 1 < args.len {
+            i += 1
+            osd_txt = args[i] + ""
+        } else if a == "--timecode" {
+            show_tc = true
+        } else if a == "--ticker" && i + 1 < args.len {
+            i += 1
+            ticker_txt = args[i] + ""
+        } else if a == "--audio-file" && i + 1 < args.len {
+            i += 1
+            audio_file = args[i] + ""
+            audio_on = true
+        } else if a == "--logo" && i + 1 < args.len {
+            i += 1
+            logo_p = args[i] + ""
+        } else if a == "--logo-pos" && i + 1 < args.len {
+            i += 1
+            logo_pos = args[i] + ""
+        } else if a == "--logo-opacity" && i + 1 < args.len {
+            i += 1
+            lost := args[i] + ""
+            logo_op = strconv.parse_float(&lost) >>> (e) {
+                eprintln("xum live: invalid --logo-opacity: " + e.msg())
+                << 2
+            }
+        } else if a == "--ladder" && i + 1 < args.len {
+            i += 1
+            ladder_spec = args[i] + ""
+        } else if a == "--part-target" && i + 1 < args.len {
+            i += 1
+            ptstr := args[i] + ""
+            part_ms = strconv.atoi(ptstr) >>> (e) {
+                eprintln("xum live: invalid --part-target: " + e.msg())
+                << 2
+            }
+        } else if a == "--hls-window" && i + 1 < args.len {
+            i += 1
+            hwstr := args[i] + ""
+            hls_win = strconv.atoi(hwstr) >>> (e) {
+                eprintln("xum live: invalid --hls-window: " + e.msg())
+                << 2
+            }
+        } else if a == "--realtime" || a == "-re" {
+            realtime = true
+        } else if a == "--loop" {
+            loop_on = true
+        } else if a == "--loop-count" && i + 1 < args.len {
+            i += 1
+            lcstr := args[i] + ""
+            loop_cnt = strconv.atoi(lcstr) >>> (e) {
+                eprintln("xum live: invalid --loop-count: " + e.msg())
+                << 2
+            }
+            loop_on = true
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true
+        }
+        i += 1
+    }
+
+    if abr_dir.len > 0 {
+        rends := parse_abr_ladder_arg(&ladder_spec)
+        acfg := relay.LiveAbrConfig{
+            source: src + "",
+            capture_fmt: "",
+            width: w,
+            height: h,
+            fps: fps,
+            gop_frames: gop,
+            codec: codec + "",
+            duration_sec: dur,
+            realtime: realtime,
+            out_dir: abr_dir + "",
+            llhls_enabled: llhls,
+            part_target_ms: part_ms,
+            hls_window: hls_win,
+            dvr_mode: hls_dvr,
+            audio_enabled: audio_on,
+            audio_bitrate_kbps: ab_kbps,
+            audio_freq_hz: afreq,
+            audio_file: audio_file + "",
+            osd_text: osd_txt + "",
+            show_timecode: show_tc,
+            ticker_text: ticker_txt + "",
+            logo_path: logo_p + "",
+            logo_pos: logo_pos + "",
+            logo_opacity: logo_op,
+            renditions: rends,
+            verbose: verbose
+        }
+        st := relay.run_live_abr_ingest(&acfg) >>> (err) {
+            eprintln("xum live [abr]: " + err.msg())
+            << 1
+        }
+        if verbose {
+            println("xum live [abr]: " + strconv.itoa(st.video_pkts) + "v/" + strconv.itoa(st.audio_pkts) + "a pkts -> " + abr_dir)
+        }
+        << 0
+    }
+
+    if outs.len == 0 {
+        eprintln("xum live: specify at least one --out <rtmp://|srt://|rtsp://|path.m3u8|path.mp4> or --abr <dir>")
+        << 2
+    }
+    $sinks := []relay.LiveSinkSpec{}
+    for oi in 0:outs.len {
+        sinks.push(classify_live_sink_cli(outs[oi] + "", hls_win, llhls, part_ms))
+    }
+
+    low_src := strings.to_lower(&src)
+    is_net_src := strings.has_prefix(&low_src, "rtmp://") || strings.has_prefix(&low_src, "rtmps://") ||
+                  strings.has_prefix(&low_src, "http://") || strings.has_prefix(&low_src, "https://") ||
+                  strings.has_prefix(&low_src, "srt://") || strings.has_prefix(&low_src, "rtsp://")
+    if is_net_src {
+        rcfg := relay.LiveRelayConfig{
+            source_url: src + "",
+            sinks: sinks,
+            retry: live.default_retry_policy(),
+            max_dur_sec: dur,
+            timeout_ms: 8000,
+            stats_interval_ms: 5000,
+            verbose: verbose
+        }
+        st := relay.run_live_relay(&rcfg) >>> (err) {
+            eprintln("xum live [relay]: " + err.msg())
+            << 1
+        }
+        if verbose {
+            println("xum live [relay]: " + strconv.itoa(st.video_pkts) + "v/" + strconv.itoa(st.audio_pkts) + "a pkts")
+        }
+        << 0
+    }
+
+    is_gen_src := strings.has_prefix(&low_src, "lavfi:") || strings.has_prefix(&low_src, "capture:") ||
+                  strings.has_prefix(&low_src, "avfoundation:") || strings.has_prefix(&low_src, "x11grab:") ||
+                  strings.has_prefix(&low_src, "gdigrab:") || low_src == "testsrc" ||
+                  low_src == "testsrc2" || low_src == "smptebars" || low_src == "color"
+    if !is_gen_src && live_file_exists(src + "") {
+        $file_dur := 0.0
+        if has_dur { file_dur = dur }
+        fcfg := relay.LiveFileIngestConfig{
+            file_path: src + "",
+            loop_enabled: loop_on,
+            loop_count: loop_cnt,
+            duration_sec: file_dur,
+            realtime: realtime,
+            sinks: sinks,
+            timeout_ms: 8000,
+            verbose: verbose
+        }
+        st := relay.run_live_file_ingest(&fcfg) >>> (err) {
+            eprintln("xum live [file]: " + err.msg())
+            << 1
+        }
+        if verbose {
+            println("xum live [file]: " + strconv.itoa(st.video_pkts) + "v/" + strconv.itoa(st.audio_pkts) + "a pkts")
+        }
+        << 0
+    }
+
+    icfg := relay.LiveIngestConfig{
+        source: src + "",
+        capture_fmt: "",
+        width: w,
+        height: h,
+        fps: fps,
+        bitrate_kbps: vb,
+        gop_frames: gop,
+        codec: codec + "",
+        duration_sec: dur,
+        realtime: realtime,
+        audio_enabled: audio_on,
+        audio_bitrate_kbps: ab_kbps,
+        audio_freq_hz: afreq,
+        audio_file: audio_file + "",
+        osd_text: osd_txt + "",
+        show_timecode: show_tc,
+        ticker_text: ticker_txt + "",
+        logo_path: logo_p + "",
+        logo_pos: logo_pos + "",
+        logo_opacity: logo_op,
+        sinks: sinks,
+        timeout_ms: 8000,
+        verbose: verbose
+    }
+    st := relay.run_live_ingest(&icfg) >>> (err) {
+        eprintln("xum live [ingest]: " + err.msg())
+        << 1
+    }
+    if verbose {
+        println("xum live [ingest]: " + strconv.itoa(st.video_pkts) + "v/" + strconv.itoa(st.audio_pkts) + "a pkts (" + strconv.itoa(st.video_bytes) + " B)")
+    }
+    << 0
 }
 
 
@@ -1033,6 +2101,9 @@ fn main() int {
         << 0
     }
     if sub == "help" || sub == "--help" || sub == "-h" {
+        if sub == "help" && args.len >= 4 && args[2] == "live" && args[3] == "ctl" {
+            << chelp.print_command_help(cfmt.XUM_VERSION, "live-ctl")
+        }
         if sub == "help" && args.len >= 3 {
             << chelp.print_command_help(cfmt.XUM_VERSION, args[2] + "")
         }
@@ -1040,13 +2111,17 @@ fn main() int {
         << 0
     }
     if sub != "--ffmpeg" && sub != "--ffprobe" && sub != "ffprobe" {
+        $help_topic := sub + ""
+        if sub == "live" && args.len >= 3 && args[2] == "ctl" {
+            help_topic = "live-ctl"
+        }
         for hi in 2:args.len {
             ha := args[hi] + ""
             if ha == "--help" {
-                << chelp.print_command_help(cfmt.XUM_VERSION, sub + "")
+                << chelp.print_command_help(cfmt.XUM_VERSION, help_topic + "")
             }
             if ha == "-h" && (hi + 1 >= args.len || (sub != "waveform" && sub != "spectrogram")) {
-                << chelp.print_command_help(cfmt.XUM_VERSION, sub + "")
+                << chelp.print_command_help(cfmt.XUM_VERSION, help_topic + "")
             }
         }
     }
@@ -1162,6 +2237,7 @@ fn main() int {
     if sub == "--ffmpeg" { << compat.run_ffmpeg_compat(&args) }
     if sub == "--ffprobe" || sub == "ffprobe" { << compat.run_ffprobe_compat(&args) }
     if sub == "serve" { << cmd_serve(&args) }
+    if sub == "live" { << cmd_live(&args) }
     eprintln("xum: unknown subcommand '" + sub + "'")
     chelp.print_usage(cfmt.XUM_VERSION)
     << 2

@@ -307,7 +307,7 @@ unsafe fn write_pes_ts_ptr(dst c_ptr, off int, prefix int, ts90k int) {
 
 unsafe fn emit_pes_packets_fast(tw $&TsBufferedWriter, pes_scratch c_ptr, pid int, stream_id int, cc_in int,
                                 pay_ptr c_ptr, pay_len int, pts90k int, dts90k int, is_video bool,
-                                emit_pcr bool, pcr90k int) int {
+                                emit_pcr bool, pcr90k int, bdav_192 bool) int {
     has_dts := (dts90k != pts90k)
     $hdr_data_len := 5
     $pts_dts_flags := 0x80
@@ -342,10 +342,20 @@ unsafe fn emit_pes_packets_fast(tw $&TsBufferedWriter, pes_scratch c_ptr, pid in
     pid_hi := (pid >> 8) & 0x1f
     pid_lo := u8(pid & 0xff)
     while pos < total_len {
-        if tw.len + TS_PACKET_SIZE > tw.cap {
+        $pkt_sz := TS_PACKET_SIZE
+        if bdav_192 { pkt_sz = 192 }
+        if tw.len + pkt_sz > tw.cap {
             _ := flush_ts_writer(tw) >>>
         }
-        pkt := ffi.offset(tw.buf, tw.len)
+        $pkt := ffi.offset(tw.buf, tw.len)
+        if bdav_192 {
+            tp_extra := (dts90k * 300) & 0x3fffffff
+            ffi.write_u8(pkt, 0, u8((tp_extra >> 24) & 0x3f))
+            ffi.write_u8(pkt, 1, u8((tp_extra >> 16) & 0xff))
+            ffi.write_u8(pkt, 2, u8((tp_extra >> 8) & 0xff))
+            ffi.write_u8(pkt, 3, u8(tp_extra & 0xff))
+            pkt = ffi.offset(pkt, 4)
+        }
         rem := total_len - pos
         need_pcr := first && emit_pcr
         $pcr_bytes := 0
@@ -407,7 +417,7 @@ unsafe fn emit_pes_packets_fast(tw $&TsBufferedWriter, pes_scratch c_ptr, pid in
             poff := p - hlen
             ffi.memcpy(ffi.offset(pkt, po), ffi.offset(pay_ptr, poff), rem_t)
         }
-        tw.len += TS_PACKET_SIZE
+        tw.len += pkt_sz
         pos += take
         cc = (cc + 1) & 0x0f
         first = false
@@ -498,8 +508,40 @@ fn rescale_or(v int, a rational.Rational, b rational.Rational, def int) int {
     << rational.rescale(v, a, b) >>> (err) { << def }
 }
 
+fn write_psi_pair(tw $&TsBufferedWriter, pat &[]u8, pat_cc $&int, pmt &[]u8, pmt_cc $&int, bdav_192 bool) int {
+    $psi_tmp := []u8{}
+    psi_tmp.reserve(376)
+    emit_psi_packet($&psi_tmp, PID_PAT, *pat_cc, pat)
+    *pat_cc = (*pat_cc + 1) & 0x0f
+    emit_psi_packet($&psi_tmp, PID_PMT, *pmt_cc, pmt)
+    *pmt_cc = (*pmt_cc + 1) & 0x0f
+    if !bdav_192 {
+        ts_write_slice(tw, &psi_tmp)
+        << 0
+    }
+    $out := []u8{}
+    out.reserve(384)
+    $off := 0
+    while off + TS_PACKET_SIZE <= psi_tmp.len {
+        for _ in 0:4 { out.push(u8(0)) }
+        for k in 0:TS_PACKET_SIZE { out.push(psi_tmp[off + k]) }
+        off += TS_PACKET_SIZE
+    }
+    ts_write_slice(tw, &out)
+    << 0
+}
+
 // Write a broadcast-compliant 188-byte MPEG-2 Transport Stream (.ts) from MP4/MKV streams.
 pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    << write_mpegts_impl(src, streams, out_path, false) >>>
+}
+
+// Write a 192-byte BDAV MPEG-2 Transport Stream (.m2ts) with 4-byte arrival timestamp prefix.
+pub fn write_m2ts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    << write_mpegts_impl(src, streams, out_path, true) >>>
+}
+
+fn write_mpegts_impl(src &mmap.Mapping, streams &[]media.StreamInfo, out_path string, bdav_192 bool) int {
     $sel := []int{}
     $pids := []int{}
     $stypes := []int{}
@@ -563,11 +605,7 @@ pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path str
 
     $fout := os.create(out_path + "") >>>
     $tw := new_ts_writer(&fout) >>>
-    $psi_tmp := []u8{}
-    psi_tmp.reserve(376)
-    emit_psi_packet($&psi_tmp, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
-    emit_psi_packet($&psi_tmp, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
-    ts_write_slice($&tw, &psi_tmp) >>>
+    _ := write_psi_pair($&tw, &pat, $&pat_cc, &pmt, $&pmt_cc, bdav_192) >>>
 
     file_len := src.len()
     unsafe {
@@ -604,16 +642,7 @@ pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path str
             is_vid := (s.kind == media.TRACK_VIDEO)
 
             if is_vid && ent.is_key && idx > 0 {
-                $psi_kf := []u8{}
-                psi_kf.reserve(376)
-                emit_psi_packet($&psi_kf, PID_PAT, pat_cc, &pat) pat_cc = (pat_cc + 1) & 0x0f
-                emit_psi_packet($&psi_kf, PID_PMT, pmt_cc, &pmt) pmt_cc = (pmt_cc + 1) & 0x0f
-                ts_write_slice($&tw, &psi_kf) >>> (err) {
-                    ffi.free(pes_scratch)
-                    ffi.free(pay_buf)
-                    close_ts_writer($&tw)
-                    >> errors.new(err.msg())
-                }
+                _ := write_psi_pair($&tw, &pat, $&pat_cc, &pmt, $&pmt_cc, bdav_192) >>>
             }
 
             $pay_ptr := pay_buf
@@ -647,7 +676,7 @@ pub fn write_mpegts(src &mmap.Mapping, streams &[]media.StreamInfo, out_path str
             if pcr_v < 0 { pcr_v = 0 }
 
             ccs[best] = emit_pes_packets_fast($&tw, pes_scratch, pids[best], stream_ids[best], ccs[best],
-                                              pay_ptr, pay_len, pts90, dts90, is_vid, do_pcr, pcr_v) >>> (err) {
+                                              pay_ptr, pay_len, pts90, dts90, is_vid, do_pcr, pcr_v, bdav_192) >>> (err) {
                 ffi.free(pes_scratch)
                 ffi.free(pay_buf)
                 close_ts_writer($&tw)
@@ -936,35 +965,46 @@ fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path str
     if sz < TS_PACKET_SIZE * 2 {
         >> errors.new("mpegts: file too small")
     }
+    $stride := TS_PACKET_SIZE
+    $ts_off := 0
+    $fmt_nm := "mpegts"
+    if sz >= 389 && rd_u8_map(m, 0) != TS_SYNC_BYTE &&
+       rd_u8_map(m, 4) == TS_SYNC_BYTE &&
+       rd_u8_map(m, 196) == TS_SYNC_BYTE &&
+       rd_u8_map(m, 388) == TS_SYNC_BYTE {
+        stride = 192
+        ts_off = 4
+        fmt_nm = "m2ts"
+    }
     $pmt_pid := -1
     $tracks := []TsTrackAcc{}
 
     $pos := 0
-    while pos + TS_PACKET_SIZE <= sz {
+    while pos + stride <= sz {
         // Re-sync if needed
-        if rd_u8_map(m, pos) != TS_SYNC_BYTE {
+        if rd_u8_map(m, pos + ts_off) != TS_SYNC_BYTE {
             pos += 1
             ->
         }
-        b1 := rd_u8_map(m, pos + 1)
-        b2 := rd_u8_map(m, pos + 2)
-        b3 := rd_u8_map(m, pos + 3)
+        b1 := rd_u8_map(m, pos + ts_off + 1)
+        b2 := rd_u8_map(m, pos + ts_off + 2)
+        b3 := rd_u8_map(m, pos + ts_off + 3)
         pusi := (b1 & 0x40) != 0
         pid := ((b1 & 0x1f) << 8) | b2
         afc := (b3 >> 4) & 3
 
-        $pay_off := pos + 4
+        $pay_off := pos + ts_off + 4
         if afc == 2 || afc == 0 {
-            pos += TS_PACKET_SIZE
+            pos += stride
             ->
         }
         if afc == 3 {
             alen := rd_u8_map(m, pay_off)
             pay_off = pay_off + 1 + alen
         }
-        pkt_end := pos + TS_PACKET_SIZE
+        pkt_end := pos + ts_off + TS_PACKET_SIZE
         if pay_off >= pkt_end {
-            pos += TS_PACKET_SIZE
+            pos += stride
             ->
         }
 
@@ -1027,7 +1067,7 @@ fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path str
                             flush_pes_unit($&tracks[ti], collect_es)
                         }
                         tracks[ti].has_cur = true
-                        tracks[ti].cur_off = pos
+                        tracks[ti].cur_off = pos + ts_off
                     }
                     if tracks[ti].has_cur {
                         for k in pay_off:pkt_end { tracks[ti].cur_buf.push(u8(rd_u8_map(m, k))) }
@@ -1036,7 +1076,7 @@ fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path str
                 }
             }
         }
-        pos += TS_PACKET_SIZE
+        pos += stride
     }
 
     // Flush trailing PES units
@@ -1073,7 +1113,7 @@ fn parse_internal(m &mmap.Mapping, path string, collect_es bool, es_out_path str
     }
 
     // Finalize stream extradata, normalized timestamps, and durations
-    $info := media.empty_container(path + "", "mpegts", sz)
+    $info := media.empty_container(path + "", fmt_nm + "", sz)
     $min_dts := -1
     for ti in 0:tracks.len {
         if tracks[ti].stream.samples.len > 0 {
@@ -1139,4 +1179,587 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
 
 pub fn extract_to_elementary(m &mmap.Mapping, path string, es_out_path string) media.ContainerInfo {
     << parse_internal(m, path, true, es_out_path) >>>
+}
+
+// ==================== Incremental In-Memory Live MPEG-TS Muxer & Demuxer ====================
+
+pub struct TsLivePacket {
+    pub is_video bool
+    pub codec int
+    pub is_key bool
+    pub is_seq_header bool
+    pub dts_ms int
+    pub cts_ms int
+    pub data []u8
+}
+
+fn clone_u8_ts(src &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(src.len)
+    for i in 0:src.len { out.push(src[i]) }
+    << out
+}
+
+pub struct LiveTsMuxer {
+    pub vcodec int
+    pub acodec int
+    pub v_extra []u8
+    pub a_extra []u8
+    pub cc_pat int
+    pub cc_pmt int
+    pub cc_vid int
+    pub cc_aud int
+    pub psi_sent bool
+}
+
+pub fn new_live_ts_muxer() LiveTsMuxer {
+    << LiveTsMuxer{
+        vcodec: media.CODEC_H264,
+        acodec: media.CODEC_AAC,
+        v_extra: []u8{},
+        a_extra: []u8{},
+        cc_pat: 0,
+        cc_pmt: 0,
+        cc_vid: 0,
+        cc_aud: 0,
+        psi_sent: false
+    }
+}
+
+pub fn (m $&LiveTsMuxer) set_video_config(codec int, extradata &[]u8) {
+    if codec != 0 { m.vcodec = codec }
+    m.v_extra = clone_u8_ts(extradata)
+}
+
+pub fn (m $&LiveTsMuxer) set_audio_config(codec int, extradata &[]u8) {
+    if codec != 0 { m.acodec = codec }
+    m.a_extra = clone_u8_ts(extradata)
+}
+
+fn avcc_to_annexb(src &[]u8, prefix_aud bool, codec int) []u8 {
+    $out := []u8{}
+    out.reserve(src.len + 16)
+    if prefix_aud {
+        push_start_code($&out)
+        if codec == media.CODEC_HEVC {
+            out.push(u8(0x46)) out.push(u8(0x01)) out.push(u8(0x50))
+        } else {
+            out.push(u8(0x09)) out.push(u8(0xF0))
+        }
+    }
+    $pos := 0
+    while pos + 4 <= src.len {
+        nlen := (int(src[pos]) << 24) | (int(src[pos + 1]) << 16) |
+                (int(src[pos + 2]) << 8) | int(src[pos + 3])
+        pos += 4
+        if nlen <= 0 || pos + nlen > src.len { <- }
+        push_start_code($&out)
+        for k in 0:nlen { out.push(src[pos + k]) }
+        pos += nlen
+    }
+    << out
+}
+
+fn emit_pes_slice_ts(out $&[]u8, pid int, stream_id int, cc_in int, pay &[]u8,
+                     pts90k int, dts90k int, is_video bool, emit_pcr bool) int {
+    has_dts := (dts90k != pts90k)
+    $hdr_data_len := 5
+    $flags := 0x80
+    if has_dts {
+        hdr_data_len = 10
+        flags = 0xC0
+    }
+    $pes_len := 3 + hdr_data_len + pay.len
+    if is_video || pes_len > 65535 { pes_len = 0 }
+
+    $pes := []u8{}
+    pes.reserve(19 + pay.len)
+    pes.push(u8(0x00)) pes.push(u8(0x00)) pes.push(u8(0x01))
+    pes.push(u8(stream_id & 0xff))
+    pes.push(u8((pes_len >> 8) & 0xff))
+    pes.push(u8(pes_len & 0xff))
+    pes.push(u8(0x80))
+    pes.push(u8(flags))
+    pes.push(u8(hdr_data_len))
+    if has_dts {
+        push_pes_ts($&pes, 3, pts90k)
+        push_pes_ts($&pes, 1, dts90k)
+    } else {
+        push_pes_ts($&pes, 2, pts90k)
+    }
+    for i in 0:pay.len { pes.push(pay[i]) }
+
+    $cc := cc_in & 0x0f
+    $pos := 0
+    $first := true
+    while pos < pes.len {
+        $pusi := 0
+        if first { pusi = 0x40 }
+        $need_pcr := first && emit_pcr
+        $pcr_af := 0
+        if need_pcr { pcr_af = 8 }
+        rem := pes.len - pos
+        $avail := 184 - pcr_af
+        if rem >= avail {
+            out.push(u8(TS_SYNC_BYTE))
+            out.push(u8(pusi | ((pid >> 8) & 0x1f)))
+            out.push(u8(pid & 0xff))
+            if need_pcr {
+                out.push(u8(0x30 | cc))
+                out.push(u8(7))
+                out.push(u8(0x50))
+                pcr_b := dts90k & 0x1ffffffff
+                out.push(u8((pcr_b >> 25) & 0xff))
+                out.push(u8((pcr_b >> 17) & 0xff))
+                out.push(u8((pcr_b >> 9) & 0xff))
+                out.push(u8((pcr_b >> 1) & 0xff))
+                out.push(u8(((pcr_b & 1) << 7) | 0x7E))
+                out.push(u8(0))
+            } else {
+                out.push(u8(0x10 | cc))
+            }
+            for k in 0:avail { out.push(pes[pos + k]) }
+            pos += avail
+        } else {
+            stuff := avail - rem
+            out.push(u8(TS_SYNC_BYTE))
+            out.push(u8(pusi | ((pid >> 8) & 0x1f)))
+            out.push(u8(pid & 0xff))
+            out.push(u8(0x30 | cc))
+            af_total := pcr_af + stuff
+            out.push(u8(af_total - 1))
+            if need_pcr {
+                out.push(u8(0x50))
+                pcr_b := dts90k & 0x1ffffffff
+                out.push(u8((pcr_b >> 25) & 0xff))
+                out.push(u8((pcr_b >> 17) & 0xff))
+                out.push(u8((pcr_b >> 9) & 0xff))
+                out.push(u8((pcr_b >> 1) & 0xff))
+                out.push(u8(((pcr_b & 1) << 7) | 0x7E))
+                out.push(u8(0))
+                for _ in 0:stuff { out.push(u8(0xff)) }
+            } else {
+                if af_total >= 2 { out.push(u8(0x00)) }
+                for _ in 0:(af_total - 2) { out.push(u8(0xff)) }
+            }
+            for k in 0:rem { out.push(pes[pos + k]) }
+            pos += rem
+        }
+        cc = (cc + 1) & 0x0f
+        first = false
+    }
+    << cc
+}
+
+pub fn (m $&LiveTsMuxer) emit_pat_pmt(out $&[]u8) {
+    pat_sec := build_pat_section()
+    emit_psi_packet(out, PID_PAT, m.cc_pat, &pat_sec)
+    m.cc_pat = (m.cc_pat + 1) & 0x0f
+
+    $pids := []int{}
+    $stypes := []int{}
+    pids.push(PID_VIDEO)
+    $vst := STYPE_H264
+    if m.vcodec == media.CODEC_HEVC { vst = STYPE_HEVC }
+    stypes.push(vst)
+    if m.a_extra.len > 0 || m.acodec == media.CODEC_AAC {
+        pids.push(PID_AUDIO)
+        stypes.push(STYPE_AAC)
+    }
+    pmt_sec := build_pmt_section(&pids, &stypes, PID_VIDEO)
+    emit_psi_packet(out, PID_PMT, m.cc_pmt, &pmt_sec)
+    m.cc_pmt = (m.cc_pmt + 1) & 0x0f
+    m.psi_sent = true
+}
+
+pub fn (m $&LiveTsMuxer) mux_video(is_key bool, dts_ms int, cts_ms int, avcc_data &[]u8) []u8 {
+    $out := []u8{}
+    if is_key || !m.psi_sent {
+        m.emit_pat_pmt($&out)
+    }
+    $pay := []u8{}
+    $vinfo := media.empty_stream(1)
+    vinfo.codec = m.vcodec
+    vinfo.extradata = clone_u8_ts(&m.v_extra)
+    $annexb := avcc_to_annexb(avcc_data, true, m.vcodec)
+    if is_key && m.v_extra.len > 0 {
+        ps := extract_param_sets_annexb(&vinfo)
+        pay.reserve(ps.len + annexb.len)
+        for i in 0:ps.len { pay.push(ps[i]) }
+    } else {
+        pay.reserve(annexb.len)
+    }
+    for i in 0:annexb.len { pay.push(annexb[i]) }
+    $d90 := dts_ms * 90
+    if d90 < 0 { d90 = 0 }
+    $p90 := (dts_ms + cts_ms) * 90
+    if p90 < d90 { p90 = d90 }
+    m.cc_vid = emit_pes_slice_ts($&out, PID_VIDEO, 0xE0, m.cc_vid, &pay, p90, d90, true, is_key)
+    << out
+}
+
+pub fn (m $&LiveTsMuxer) mux_audio(dts_ms int, raw_aac &[]u8) []u8 {
+    $out := []u8{}
+    if !m.psi_sent { m.emit_pat_pmt($&out) }
+    $ainfo := media.empty_stream(2)
+    ainfo.codec = media.CODEC_AAC
+    ainfo.sample_rate = 48000
+    ainfo.channels = 2
+    ainfo.extradata = clone_u8_ts(&m.a_extra)
+    ap := get_adts_params(&ainfo)
+    $pay := []u8{}
+    pay.reserve(7 + raw_aac.len)
+    push_adts_header($&pay, &ap, raw_aac.len)
+    for i in 0:raw_aac.len { pay.push(raw_aac[i]) }
+    $t90 := dts_ms * 90
+    if t90 < 0 { t90 = 0 }
+    m.cc_aud = emit_pes_slice_ts($&out, PID_AUDIO, 0xC0, m.cc_aud, &pay, t90, t90, false, false)
+    << out
+}
+
+pub struct LiveTsDemuxer {
+    rx_buf []u8
+    pmt_pid int
+    vid_pid int
+    aud_pid int
+    vcodec int
+    acodec int
+    v_pes []u8
+    v_has_pes bool
+    a_pes []u8
+    a_has_pes bool
+    vps []u8
+    sps []u8
+    pps []u8
+    vseq_emitted bool
+    aseq_emitted bool
+    out_q []TsLivePacket
+}
+
+pub fn new_live_ts_demuxer() LiveTsDemuxer {
+    << LiveTsDemuxer{
+        rx_buf: []u8{},
+        pmt_pid: -1,
+        vid_pid: -1,
+        aud_pid: -1,
+        vcodec: media.CODEC_H264,
+        acodec: media.CODEC_AAC,
+        v_pes: []u8{},
+        v_has_pes: false,
+        a_pes: []u8{},
+        a_has_pes: false,
+        vps: []u8{},
+        sps: []u8{},
+        pps: []u8{},
+        vseq_emitted: false,
+        aseq_emitted: false,
+        out_q: []TsLivePacket{}
+    }
+}
+
+fn (d $&LiveTsDemuxer) flush_video_pes() {
+    if !d.v_has_pes || d.v_pes.len < 9 {
+        d.v_pes = []u8{}
+        d.v_has_pes = false
+        <<
+    }
+    buf := &d.v_pes
+    if buf[0] != u8(0) || buf[1] != u8(0) || buf[2] != u8(1) {
+        d.v_pes = []u8{}
+        d.v_has_pes = false
+        <<
+    }
+    flags := int(buf[7])
+    hdr_len := int(buf[8])
+    pay_start := 9 + hdr_len
+    if pay_start >= buf.len {
+        d.v_pes = []u8{}
+        d.v_has_pes = false
+        <<
+    }
+    $pts90 := 0
+    $dts90 := 0
+    if (flags & 0x80) != 0 && 9 + 5 <= buf.len {
+        p := parse_pes_ts(buf, 9)
+        if p >= 0 { pts90 = p dts90 = p }
+    }
+    if (flags & 0xC0) == 0xC0 && 9 + 10 <= buf.len {
+        dv := parse_pes_ts(buf, 14)
+        if dv >= 0 { dts90 = dv }
+    }
+    dts_ms := dts90 / 90
+    cts_ms := (pts90 - dts90) / 90
+
+    $is_key := false
+    $avcc := []u8{}
+    $pos := find_annexb_start(buf, pay_start)
+    while pos >= 0 && pos < buf.len {
+        $sc := 3
+        if pos + 3 < buf.len && buf[pos + 2] == u8(0) && buf[pos + 3] == u8(1) { sc = 4 }
+        ns := pos + sc
+        next_sc := find_annexb_start(buf, ns)
+        $ne := buf.len
+        if next_sc >= 0 { ne = next_sc }
+        while ne > ns && buf[ne - 1] == u8(0) && next_sc < 0 { ne -= 1 }
+        nlen := ne - ns
+        if nlen > 0 {
+            if d.vcodec == media.CODEC_HEVC {
+                nt := (int(buf[ns]) >> 1) & 0x3f
+                if nt >= 16 && nt <= 21 { is_key = true }
+                if nt == 32 && d.vps.len == 0 {
+                    for k in ns:ne { d.vps.push(buf[k]) }
+                } else if nt == 33 && d.sps.len == 0 {
+                    for k in ns:ne { d.sps.push(buf[k]) }
+                } else if nt == 34 && d.pps.len == 0 {
+                    for k in ns:ne { d.pps.push(buf[k]) }
+                }
+                if nt != 35 {
+                    push_u32_be($&avcc, nlen)
+                    for k in ns:ne { avcc.push(buf[k]) }
+                }
+            } else {
+                nt := int(buf[ns]) & 0x1f
+                if nt == 5 { is_key = true }
+                if nt == 7 && d.sps.len == 0 {
+                    for k in ns:ne { d.sps.push(buf[k]) }
+                } else if nt == 8 && d.pps.len == 0 {
+                    for k in ns:ne { d.pps.push(buf[k]) }
+                }
+                if nt != 9 {
+                    push_u32_be($&avcc, nlen)
+                    for k in ns:ne { avcc.push(buf[k]) }
+                }
+            }
+        }
+        pos = next_sc
+    }
+
+    d.emit_vseq_if_ready()
+    d.v_pes = []u8{}
+    d.v_has_pes = false
+    if avcc.len == 0 {
+        <<
+    }
+    d.out_q.push(TsLivePacket{
+        is_video: true, codec: d.vcodec, is_key: is_key, is_seq_header: false,
+        dts_ms: dts_ms, cts_ms: cts_ms, data: avcc
+    })
+}
+
+fn (d $&LiveTsDemuxer) emit_vseq_if_ready() {
+    if d.vseq_emitted || d.sps.len == 0 || d.pps.len == 0 {
+        <<
+    }
+    $ed := []u8{}
+    if d.vcodec == media.CODEC_HEVC {
+        ed = build_hvcc_from_vps_sps_pps(&d.vps, &d.sps, &d.pps)
+    } else {
+        ed = build_avcc_from_sps_pps(&d.sps, &d.pps)
+    }
+    if ed.len == 0 {
+        <<
+    }
+    d.vseq_emitted = true
+    d.out_q.push(TsLivePacket{
+        is_video: true, codec: d.vcodec, is_key: true, is_seq_header: true,
+        dts_ms: 0, cts_ms: 0, data: ed
+    })
+}
+
+fn (d $&LiveTsDemuxer) flush_audio_pes() {
+    if !d.a_has_pes || d.a_pes.len < 9 {
+        d.a_pes = []u8{}
+        d.a_has_pes = false
+        <<
+    }
+    buf := &d.a_pes
+    if buf[0] != u8(0) || buf[1] != u8(0) || buf[2] != u8(1) {
+        d.a_pes = []u8{}
+        d.a_has_pes = false
+        <<
+    }
+    flags := int(buf[7])
+    hdr_len := int(buf[8])
+    pay_start := 9 + hdr_len
+    if pay_start >= buf.len {
+        d.a_pes = []u8{}
+        d.a_has_pes = false
+        <<
+    }
+    $pts90 := 0
+    if (flags & 0x80) != 0 && 9 + 5 <= buf.len {
+        p := parse_pes_ts(buf, 9)
+        if p >= 0 { pts90 = p }
+    }
+    $dts_ms := pts90 / 90
+    $p := pay_start
+    while p + 7 <= buf.len {
+        if buf[p] != u8(0xFF) || (int(buf[p + 1]) & 0xF0) != 0xF0 {
+            p += 1
+            ->
+        }
+        prot_abs := int(buf[p + 1]) & 1
+        $hdr_sz := 7
+        if prot_abs == 0 { hdr_sz = 9 }
+        prof := (int(buf[p + 2]) >> 6) & 3
+        sr_idx := (int(buf[p + 2]) >> 2) & 0x0f
+        ch_cfg := ((int(buf[p + 2]) & 1) << 2) | ((int(buf[p + 3]) >> 6) & 3)
+        flen := ((int(buf[p + 3]) & 3) << 11) | (int(buf[p + 4]) << 3) | ((int(buf[p + 5]) >> 5) & 7)
+        if flen <= hdr_sz || p + flen > buf.len { <- }
+        if !d.aseq_emitted {
+            d.aseq_emitted = true
+            $asc := []u8{}
+            aot := prof + 1
+            asc.push(u8(((aot & 0x1f) << 3) | ((sr_idx >> 1) & 7)))
+            asc.push(u8(((sr_idx & 1) << 7) | ((ch_cfg & 0x0f) << 3)))
+            d.out_q.push(TsLivePacket{
+                is_video: false, codec: media.CODEC_AAC, is_key: true, is_seq_header: true,
+                dts_ms: 0, cts_ms: 0, data: asc
+            })
+        }
+        $raw := []u8{}
+        for k in (p + hdr_sz):(p + flen) { raw.push(buf[k]) }
+        d.out_q.push(TsLivePacket{
+            is_video: false, codec: media.CODEC_AAC, is_key: true, is_seq_header: false,
+            dts_ms: dts_ms, cts_ms: 0, data: raw
+        })
+        $sr := aac_idx_to_sr(sr_idx)
+        if sr <= 0 { sr = 48000 }
+        dts_ms += (1024 * 1000) / sr
+        p += flen
+    }
+    d.a_pes = []u8{}
+    d.a_has_pes = false
+}
+
+pub fn (d $&LiveTsDemuxer) feed_bytes(chunk &[]u8) {
+    for i in 0:chunk.len { d.rx_buf.push(chunk[i]) }
+    $pos := 0
+    while pos + TS_PACKET_SIZE <= d.rx_buf.len {
+        if int(d.rx_buf[pos]) != TS_SYNC_BYTE {
+            pos += 1
+            ->
+        }
+        b1 := int(d.rx_buf[pos + 1])
+        b2 := int(d.rx_buf[pos + 2])
+        b3 := int(d.rx_buf[pos + 3])
+        pusi := (b1 & 0x40) != 0
+        pid := ((b1 & 0x1f) << 8) | b2
+        afc := (b3 >> 4) & 3
+        $pay_off := pos + 4
+        if afc == 2 || afc == 0 {
+            pos += TS_PACKET_SIZE
+            ->
+        }
+        if afc == 3 {
+            alen := int(d.rx_buf[pay_off])
+            pay_off = pay_off + 1 + alen
+        }
+        pkt_end := pos + TS_PACKET_SIZE
+        if pay_off >= pkt_end {
+            pos += TS_PACKET_SIZE
+            ->
+        }
+
+        if pid == PID_PAT && pusi {
+            ptr := int(d.rx_buf[pay_off])
+            sec := pay_off + 1 + ptr
+            if sec + 12 <= pkt_end && int(d.rx_buf[sec]) == 0x00 {
+                sec_len := ((int(d.rx_buf[sec + 1]) & 0x0f) << 8) | int(d.rx_buf[sec + 2])
+                end_s := sec + 3 + sec_len - 4
+                $p := sec + 8
+                while p + 4 <= end_s && p + 4 <= pkt_end {
+                    prog := (int(d.rx_buf[p]) << 8) | int(d.rx_buf[p + 1])
+                    ppid := ((int(d.rx_buf[p + 2]) & 0x1f) << 8) | int(d.rx_buf[p + 3])
+                    if prog != 0 {
+                        d.pmt_pid = ppid
+                        <-
+                    }
+                    p += 4
+                }
+            }
+        } else if d.pmt_pid >= 0 && pid == d.pmt_pid && pusi {
+            ptr := int(d.rx_buf[pay_off])
+            sec := pay_off + 1 + ptr
+            if sec + 12 <= pkt_end && int(d.rx_buf[sec]) == 0x02 {
+                sec_len := ((int(d.rx_buf[sec + 1]) & 0x0f) << 8) | int(d.rx_buf[sec + 2])
+                pi_len := ((int(d.rx_buf[sec + 10]) & 0x0f) << 8) | int(d.rx_buf[sec + 11])
+                end_s := sec + 3 + sec_len - 4
+                $p := sec + 12 + pi_len
+                while p + 5 <= end_s && p + 5 <= pkt_end {
+                    st := int(d.rx_buf[p])
+                    epid := ((int(d.rx_buf[p + 1]) & 0x1f) << 8) | int(d.rx_buf[p + 2])
+                    es_info_len := ((int(d.rx_buf[p + 3]) & 0x0f) << 8) | int(d.rx_buf[p + 4])
+                    if st == STYPE_H264 || st == STYPE_HEVC {
+                        d.vid_pid = epid
+                        if st == STYPE_HEVC { d.vcodec = media.CODEC_HEVC } else { d.vcodec = media.CODEC_H264 }
+                    } else if st == STYPE_AAC {
+                        d.aud_pid = epid
+                        d.acodec = media.CODEC_AAC
+                    }
+                    p = p + 5 + es_info_len
+                }
+            }
+        } else if d.vid_pid >= 0 && pid == d.vid_pid {
+            if pusi {
+                if d.v_has_pes { d.flush_video_pes() }
+                d.v_has_pes = true
+            }
+            if d.v_has_pes {
+                for k in pay_off:pkt_end { d.v_pes.push(d.rx_buf[k]) }
+            }
+        } else if d.aud_pid >= 0 && pid == d.aud_pid {
+            if pusi {
+                if d.a_has_pes { d.flush_audio_pes() }
+                d.a_has_pes = true
+            }
+            if d.a_has_pes {
+                for k in pay_off:pkt_end { d.a_pes.push(d.rx_buf[k]) }
+            }
+        }
+        pos += TS_PACKET_SIZE
+    }
+    if pos > 0 {
+        $rem := []u8{}
+        rem.reserve(d.rx_buf.len - pos)
+        for k in pos:d.rx_buf.len { rem.push(d.rx_buf[k]) }
+        d.rx_buf = rem
+    }
+}
+
+pub fn (d $&LiveTsDemuxer) flush() {
+    if d.v_has_pes { d.flush_video_pes() }
+    if d.a_has_pes { d.flush_audio_pes() }
+}
+
+pub fn (d $&LiveTsDemuxer) pop_packet() TsLivePacket {
+    if d.out_q.len == 0 {
+        << TsLivePacket{
+            is_video: false, codec: 0, is_key: false, is_seq_header: false,
+            dts_ms: 0, cts_ms: 0, data: []u8{}
+        }
+    }
+    head := TsLivePacket{
+        is_video: d.out_q[0].is_video,
+        codec: d.out_q[0].codec,
+        is_key: d.out_q[0].is_key,
+        is_seq_header: d.out_q[0].is_seq_header,
+        dts_ms: d.out_q[0].dts_ms,
+        cts_ms: d.out_q[0].cts_ms,
+        data: clone_u8_ts(&d.out_q[0].data)
+    }
+    $rest := []TsLivePacket{}
+    for i in 1:d.out_q.len {
+        rest.push(TsLivePacket{
+            is_video: d.out_q[i].is_video,
+            codec: d.out_q[i].codec,
+            is_key: d.out_q[i].is_key,
+            is_seq_header: d.out_q[i].is_seq_header,
+            dts_ms: d.out_q[i].dts_ms,
+            cts_ms: d.out_q[i].cts_ms,
+            data: clone_u8_ts(&d.out_q[i].data)
+        })
+    }
+    d.out_q = rest
+    << head
 }

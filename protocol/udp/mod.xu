@@ -7,6 +7,8 @@
 #strconv
 #strings
 #time
+mpegts #"github.com/xulang-org/xum/format/mpegts"
+live #"github.com/xulang-org/xum/protocol/live"
 
 // 100% Pure-Xu UDP MPEG-TS Push & Pull Transport (`udp://host:port[?pkt_size=N&timeout=US]`):
 // Uses stdlib `#net` UDPConn/PacketConn sockets with pacing on push and deadline-bounded
@@ -103,6 +105,13 @@ fn close_udp_q(c $&net.PacketConn) {
 
 fn close_file_q(f $&os.File) {
     _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn write_udp_q(c &net.PacketConn, s &string) {
+    _ := c.write(s) >>> (err) {
         _ := err.msg()
         <<
     }
@@ -241,4 +250,354 @@ pub fn pull_ts_udp(udp_url string, out_ts_path string, max_dur_sec f64, default_
         >> errors.new("xum --ffmpeg udp pull: received 0 bytes from " + udp_url)
     }
     << total
+}
+
+// ==================== Live UDP MPEG-TS Push (`UdpTsPushClient`) ====================
+
+pub struct UdpTsPushClient {
+    conn net.PacketConn
+    muxer mpegts.LiveTsMuxer
+    pkt_size int
+    pending []u8
+    open bool
+    pub bytes_tx int
+    pub target UdpTarget
+}
+
+fn udp_bytes_to_str(b &[]u8, off int, n int) string {
+    if n <= 0 { << "" }
+    $s := make_string(n)
+    for i in 0:n { s[i] = int(b[off + i]) }
+    << s
+}
+
+fn (c $&UdpTsPushClient) flush_datagrams(flush_all bool) {
+    if !c.open || c.pending.len == 0 { << }
+    $off := 0
+    while off + c.pkt_size <= c.pending.len {
+        ds := udp_bytes_to_str(&c.pending, off, c.pkt_size)
+        write_udp_q(&c.conn, &ds)
+        c.bytes_tx += c.pkt_size
+        off += c.pkt_size
+    }
+    if flush_all && off < c.pending.len {
+        rem := c.pending.len - off
+        ds := udp_bytes_to_str(&c.pending, off, rem)
+        write_udp_q(&c.conn, &ds)
+        c.bytes_tx += rem
+        c.pending = []u8{}
+        <<
+    }
+    if off > 0 {
+        $tail := []u8{}
+        tail.reserve(c.pending.len - off)
+        for i in off:c.pending.len { tail.push(c.pending[i]) }
+        c.pending = tail
+    }
+}
+
+pub fn open_udp_ts_push(udp_url string) UdpTsPushClient {
+    t := parse_udp_url(&udp_url) >>>
+    raddr := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(t.port)) >>>
+    laddr := net.resolve_udp_addr("udp4", "0.0.0.0:0") >>>
+    $conn := net.dial_udp("udp4", laddr, raddr) >>>
+    $ps := (t.pkt_size / 188) * 188
+    if ps < 188 { ps = 1316 }
+    << UdpTsPushClient{
+        conn: conn,
+        muxer: mpegts.new_live_ts_muxer(),
+        pkt_size: ps,
+        pending: []u8{},
+        open: true,
+        bytes_tx: 0,
+        target: t
+    }
+}
+
+pub fn closed_udp_ts_push() UdpTsPushClient {
+    laddr := net.resolve_udp_addr("udp4", "127.0.0.1:0") >>>
+    raddr := net.resolve_udp_addr("udp4", "127.0.0.1:1") >>>
+    conn := net.dial_udp("udp4", laddr, raddr) >>>
+    << UdpTsPushClient{
+        conn: conn,
+        muxer: mpegts.new_live_ts_muxer(),
+        pkt_size: 1316,
+        pending: []u8{},
+        open: false,
+        bytes_tx: 0,
+        target: UdpTarget{host: "127.0.0.1", port: 1, pkt_size: 1316, timeout_us: 0}
+    }
+}
+
+pub fn (c $&UdpTsPushClient) send_packet(pkt &live.LivePacket) int {
+    if !c.open { << -1 }
+    $ts_bytes := []u8{}
+    $m := $&c.muxer
+    if pkt.kind == live.PKT_VIDEO {
+        if pkt.is_seq_header {
+            m.set_video_config(pkt.codec, &pkt.data)
+            << 0
+        }
+        ts_bytes = m.mux_video(pkt.is_key, pkt.dts_ms, pkt.cts_ms, &pkt.data)
+    } else if pkt.kind == live.PKT_AUDIO {
+        if pkt.is_seq_header {
+            m.set_audio_config(pkt.codec, &pkt.data)
+            << 0
+        }
+        ts_bytes = m.mux_audio(pkt.dts_ms, &pkt.data)
+    } else {
+        << 0
+    }
+    for i in 0:ts_bytes.len { c.pending.push(ts_bytes[i]) }
+    c.flush_datagrams(pkt.kind == live.PKT_VIDEO && pkt.is_key)
+    << ts_bytes.len
+}
+
+pub fn (c $&UdpTsPushClient) close() {
+    if c.open {
+        c.flush_datagrams(true)
+        close_udp_q($&c.conn)
+        c.open = false
+    }
+}
+
+// ==================== Live UDP MPEG-TS Ingest Server (`serve_udp_ts`) ====================
+
+pub struct UdpServerOptions {
+    pub listen_addr string
+    pub stream_key string
+    pub out_dir string
+    pub record_path string
+    pub record_segment_sec int
+    pub write_hls bool
+    pub llhls_enabled bool
+    pub part_target_ms int
+    pub dvr_mode bool
+    pub dash_enabled bool
+    pub hls_encrypt bool
+    pub hls_key_hex string
+    pub hls_window int
+    pub delete_segments bool
+    pub omit_endlist bool
+    pub idle_timeout_ms int
+    pub max_sessions int
+    pub webhook_publish string
+    pub webhook_unpublish string
+    pub has_hub bool
+    pub hub live.LiveHub
+    pub verbose bool
+}
+
+pub fn default_udp_server_options(listen_addr string, out_dir string) UdpServerOptions {
+    << UdpServerOptions{
+        listen_addr: listen_addr + "",
+        stream_key: "udp",
+        out_dir: out_dir + "",
+        record_path: "",
+        record_segment_sec: 0,
+        write_hls: false,
+        llhls_enabled: false,
+        part_target_ms: 300,
+        dvr_mode: false,
+        dash_enabled: false,
+        hls_encrypt: false,
+        hls_key_hex: "",
+        hls_window: 5,
+        delete_segments: true,
+        omit_endlist: false,
+        idle_timeout_ms: 2000,
+        max_sessions: 0,
+        webhook_publish: "",
+        webhook_unpublish: "",
+        has_hub: false,
+        hub: live.new_hub(),
+        verbose: false
+    }
+}
+
+pub fn clone_udp_server_options(o &UdpServerOptions) UdpServerOptions {
+    << UdpServerOptions{
+        listen_addr: o.listen_addr + "",
+        stream_key: o.stream_key + "",
+        out_dir: o.out_dir + "",
+        record_path: o.record_path + "",
+        record_segment_sec: o.record_segment_sec,
+        write_hls: o.write_hls,
+        llhls_enabled: o.llhls_enabled,
+        part_target_ms: o.part_target_ms,
+        dvr_mode: o.dvr_mode,
+        dash_enabled: o.dash_enabled,
+        hls_encrypt: o.hls_encrypt,
+        hls_key_hex: o.hls_key_hex + "",
+        hls_window: o.hls_window,
+        delete_segments: o.delete_segments,
+        omit_endlist: o.omit_endlist,
+        idle_timeout_ms: o.idle_timeout_ms,
+        max_sessions: o.max_sessions,
+        webhook_publish: o.webhook_publish + "",
+        webhook_unpublish: o.webhook_unpublish + "",
+        has_hub: o.has_hub,
+        hub: o.hub,
+        verbose: o.verbose
+    }
+}
+
+fn udp_mkdir_quiet(p string) {
+    os.mkdir_all(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn udp_make_hls_writer(hls_dir string, opts &UdpServerOptions) live.LiveRollingHls {
+    $w := opts.hls_window
+    if opts.dvr_mode { w = 0 }
+    $hw := live.new_rolling_hls(hls_dir + "", w, opts.delete_segments, opts.omit_endlist)
+    if opts.llhls_enabled {
+        hw = live.new_rolling_llhls(hls_dir + "", w, opts.delete_segments, opts.omit_endlist, opts.part_target_ms)
+    }
+    if opts.dvr_mode { hw.set_dvr_mode(true) }
+    if opts.dash_enabled { hw.set_dash_enabled(true) }
+    if opts.hls_encrypt || opts.hls_key_hex.len > 0 {
+        k16 := live.parse_hex_key16(&opts.hls_key_hex)
+        hw.set_hls_encrypt(&k16, "key.bin")
+    }
+    << hw
+}
+
+fn udp_ts_to_live_packet(tp &mpegts.TsLivePacket) live.LivePacket {
+    $k := live.PKT_VIDEO
+    if !tp.is_video { k = live.PKT_AUDIO }
+    $d := []u8{}
+    d.reserve(tp.data.len)
+    for i in 0:tp.data.len { d.push(tp.data[i]) }
+    << live.LivePacket{
+        kind: k,
+        codec: tp.codec,
+        is_key: tp.is_key,
+        is_seq_header: tp.is_seq_header,
+        dts_ms: tp.dts_ms,
+        cts_ms: tp.cts_ms,
+        data: d
+    }
+}
+
+fn udp_emit_pkt(pkt &live.LivePacket, skey &string, opts &UdpServerOptions,
+                hls_w $&live.LiveRollingHls, fmp4_rec $&live.LiveFmp4Recorder, do_rec bool) {
+    if opts.has_hub {
+        opts.hub.publish_packet(skey + "", pkt)
+    }
+    if opts.write_hls {
+        if opts.has_hub && pkt.kind == live.PKT_VIDEO && pkt.is_key {
+            hls_w.set_daterange_tags(&opts.hub.get_daterange_tags(skey + ""))
+        }
+        hr := hls_w.feed_packet(pkt)
+        if hr > 0 && opts.has_hub {
+            opts.hub.notify_llhls(skey + "", hls_w.current_msn(), hls_w.current_part_idx())
+        }
+    }
+    if do_rec {
+        _ := fmp4_rec.feed_packet(pkt)
+    }
+}
+
+pub fn serve_udp_ts(opts &UdpServerOptions) int {
+    live.ignore_sigpipe()
+    t := parse_udp_url(&opts.listen_addr) >>>
+    $bind_host := t.host + ""
+    if bind_host.len == 0 || bind_host == "0.0.0.0" { bind_host = "127.0.0.1" }
+    laddr := net.resolve_udp_addr("udp4", bind_host + ":" + strconv.itoa(t.port)) >>>
+    $conn := net.listen_udp_config("udp4", laddr, true) >>>
+    set_udp_rcvbuf_q($&conn, 4 * 1024 * 1024)
+
+    $skey := opts.stream_key + ""
+    if skey.len == 0 { skey = "udp" }
+    udp_mkdir_quiet(opts.out_dir + "")
+    println("xum serve --udp: listening on udp://" + bind_host + ":" + strconv.itoa(t.port) + " -> /live/" + skey + " (MPEG-TS Broadcast Ingest)")
+
+    $idle_ms := opts.idle_timeout_ms
+    if idle_ms <= 0 { idle_ms = 2000 }
+    $do_rec := opts.record_path.len > 0 || (!opts.write_hls && !opts.has_hub)
+    $sessions := 0
+    $pub_started := false
+    $sess_id := 0
+    $v_frames := 0
+    $last_rx_ns := time.now()
+    $dm := mpegts.new_live_ts_demuxer()
+    $hls_w := live.new_rolling_hls(opts.out_dir + "/" + skey + "_hls", opts.hls_window, opts.delete_segments, opts.omit_endlist)
+    $fmp4_rec := live.new_fmp4_recorder(opts.out_dir + "/" + skey + ".mp4")
+
+    while true {
+        if opts.max_sessions > 0 && sessions >= opts.max_sessions { <- }
+        if opts.has_hub && opts.hub.is_forward_stopped("__shutdown_udp__") { <- }
+
+        $raw_pkt := ""
+        ok := udp_read_once($&conn, time.now() + 250000000, $&raw_pkt)
+        if !ok || raw_pkt.len == 0 {
+            if pub_started {
+                kicked := opts.has_hub && sess_id > 0 && opts.hub.is_kicked(skey + "", sess_id)
+                idle_elapsed_ms := (time.now() - last_rx_ns) / 1000000
+                if kicked || idle_elapsed_ms >= idle_ms {
+                    dm.flush()
+                    while true {
+                        tp_e := dm.pop_packet()
+                        if tp_e.codec == 0 { <- }
+                        pe := udp_ts_to_live_packet(&tp_e)
+                        if pe.kind == live.PKT_VIDEO && !pe.is_seq_header { v_frames += 1 }
+                        udp_emit_pkt(&pe, &skey, opts, $&hls_w, $&fmp4_rec, do_rec)
+                    }
+                    if opts.has_hub {
+                        if opts.write_hls { hls_w.set_daterange_tags(&opts.hub.get_daterange_tags(skey + "")) }
+                        opts.hub.publish_stop(skey + "")
+                    }
+                    if opts.write_hls { _ := hls_w.finish() }
+                    if do_rec { _ := fmp4_rec.finish() }
+                    if opts.verbose {
+                        println("xum serve --udp: closed /" + skey + " (" + strconv.itoa(v_frames) + "v frames)")
+                    }
+                    pub_started = false
+                    sess_id = 0
+                    v_frames = 0
+                    dm = mpegts.new_live_ts_demuxer()
+                    sessions += 1
+                }
+            }
+            ->
+        }
+
+        last_rx_ns = time.now()
+        if !pub_started {
+            pub_started = true
+            v_frames = 0
+            if opts.has_hub {
+                sess_id = opts.hub.publish_start_session(skey + "")
+            }
+            if opts.write_hls {
+                hls_dir := opts.out_dir + "/" + skey + "_hls"
+                udp_mkdir_quiet(hls_dir + "")
+                hls_w = udp_make_hls_writer(hls_dir + "", opts)
+            }
+            if do_rec {
+                $rp := opts.out_dir + "/" + skey + ".mp4"
+                if opts.record_path.len > 0 && opts.record_path != "auto" { rp = opts.record_path + "" }
+                fmp4_rec = live.new_fmp4_recorder(rp + "")
+                if opts.record_segment_sec > 0 { fmp4_rec.set_segment_sec(opts.record_segment_sec) }
+            }
+        }
+
+        $b := []u8{}
+        b.reserve(raw_pkt.len)
+        for i in 0:raw_pkt.len { b.push(u8(raw_pkt[i] & 255)) }
+        dm.feed_bytes(&b)
+        while true {
+            tp := dm.pop_packet()
+            if tp.codec == 0 { <- }
+            lp := udp_ts_to_live_packet(&tp)
+            if lp.kind == live.PKT_VIDEO && !lp.is_seq_header { v_frames += 1 }
+            udp_emit_pkt(&lp, &skey, opts, $&hls_w, $&fmp4_rec, do_rec)
+        }
+    }
+
+    close_udp_q($&conn)
+    << sessions
 }

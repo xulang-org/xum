@@ -828,6 +828,62 @@ fn decode_raw_flac_mapping(m &mmap.Mapping) DecodedAudio {
     << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
 }
 
+pub fn decode_mapping_audio_f32(m &mmap.Mapping, info &media.ContainerInfo) DecodedAudio {
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
+            aidx = i
+            <-
+        }
+    }
+    if aidx < 0 {
+        >> errors.new("dsp/loudness: input has no audio stream")
+    }
+    au := &info.streams[aidx]
+    $ch := au.channels
+    if ch <= 0 { ch = 2 }
+    $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>>
+
+    max_f := 8192
+    $cap_floats := (au.samples.len * 1024 + 8192) * ch
+    if cap_floats < 16384 { cap_floats = 16384 }
+    $pcm := []f32{}
+    pcm.resize_zero(cap_floats)
+    $used := 0
+    unsafe {
+        base := m.raw_ptr()
+        tmp := ffi.malloc(max_f * ch * 4)
+        for i in 0:au.samples.len {
+            ent := au.samples[i]
+            if ent.size <= 0 { -> }
+            nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
+            if nf > 0 {
+                cnt := nf * ch
+                if used + cnt > pcm.len {
+                    $ncap := pcm.len * 2
+                    if ncap < used + cnt { ncap = used + cnt + 16384 }
+                    pcm.resize_zero(ncap)
+                }
+                ffi.memcpy(ffi.offset(ffi.f32_mut_ptr($&pcm), used * 4), tmp, cnt * 4)
+                used += cnt
+            }
+        }
+        ffi.free(tmp)
+    }
+    dec.close()
+    if used < pcm.len {
+        $exact := []f32{}
+        exact.resize_zero(used)
+        if used > 0 {
+            unsafe {
+                ffi.memcpy(ffi.f32_mut_ptr($&exact), ffi.f32_ptr(&pcm), used * 4)
+            }
+        }
+        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: exact}
+    }
+    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
 pub fn decode_file_audio_f32(path string) DecodedAudio {
     low := strings.to_lower(&path)
     if strings.has_suffix(&low, ".wav") {
@@ -881,47 +937,14 @@ pub fn decode_file_audio_f32(path string) DecodedAudio {
         m.close() >>> (e2) { >> errors.new(err.msg()) }
         >> errors.new(err.msg())
     }
-    $aidx := -1
-    for i in 0:info.streams.len {
-        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
-            aidx = i
-            <-
-        }
-    }
-    if aidx < 0 {
-        m.close() >>> (e2) { >> errors.new("dsp/loudness: input has no audio stream") }
-        >> errors.new("dsp/loudness: input has no audio stream")
-    }
-    au := &info.streams[aidx]
-    $ch := au.channels
-    if ch <= 0 { ch = 2 }
-    $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>> (err) {
+    da := decode_mapping_audio_f32(&m, &info) >>> (err) {
         m.close() >>> (e2) { >> errors.new(err.msg()) }
         >> errors.new(err.msg())
     }
-
-    max_f := 8192
-    $pcm := []f32{}
-    pcm.reserve(au.samples.len * 1024 * ch)
-    unsafe {
-        base := m.raw_ptr()
-        tmp := ffi.malloc(max_f * ch * 4)
-        for i in 0:au.samples.len {
-            ent := au.samples[i]
-            if ent.size <= 0 { -> }
-            nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
-            if nf > 0 {
-                cnt := nf * ch
-                for k in 0:cnt { pcm.push(ffi.read_f32(tmp, k * 4)) }
-            }
-        }
-        ffi.free(tmp)
-    }
-    dec.close()
     m.close() >>> (e2) {
-        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+        << da
     }
-    << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+    << da
 }
 
 // Fast PTS Range-Seeking Audio Decoder: skips decoding packets outside [start_sec - 0.25 .. start_sec + dur_sec + 0.15]!
@@ -1129,22 +1152,19 @@ pub fn pcm_rms_dbfs(pcm &[]f32) f64 {
     << 20.0 * math.log10(rms)
 }
 
-// Pure-Xu RMS Silence Detector (`xum silence <input> --threshold -35 --min-sec 0.5`).
-pub fn detect_silence_file(path string, threshold_db f64, min_sec f64) SilenceReport {
-    t0 := now_ns()
-    da := decode_file_audio_f32(path + "") >>>
-    ch := da.channels
-    sr := da.sample_rate
-    if ch <= 0 || sr <= 0 { >> errors.new("dsp/loudness: invalid audio parameters") }
-    n_frames := da.pcm.len / ch
+// Pure-Xu in-memory RMS Silence Detector on decoded interleaved Float32 PCM.
+pub fn detect_silence_pcm(pcm &[]f32, sr int, ch int, threshold_db f64, min_sec f64) []SilenceSpan {
+    if ch <= 0 || sr <= 0 || pcm.len < ch { << []SilenceSpan{} }
+    n_frames := pcm.len / ch
     dur_sec := f64(n_frames) / f64(sr)
 
     // 20ms analysis window (960 frames at 48kHz)
-    win := sr / 50
+    $win := sr / 50
+    if win < 1 { win = 1 }
     thresh_lin := math.pow_f64(10.0, threshold_db / 20.0)
     thresh_sq := thresh_lin * thresh_lin
 
-    pcm_span := span.from_f32(&da.pcm)
+    pcm_span := span.from_f32(pcm)
     $spans := []SilenceSpan{}
     $in_sil := false
     $sil_start := 0.0
@@ -1182,7 +1202,19 @@ pub fn detect_silence_file(path string, threshold_db f64, min_sec f64) SilenceRe
             spans.push(SilenceSpan{start_sec: sil_start, end_sec: dur_sec, duration_sec: d})
         }
     }
+    << spans
+}
 
+// Pure-Xu RMS Silence Detector (`xum silence <input> --threshold -35 --min-sec 0.5`).
+pub fn detect_silence_file(path string, threshold_db f64, min_sec f64) SilenceReport {
+    t0 := now_ns()
+    da := decode_file_audio_f32(path + "") >>>
+    ch := da.channels
+    sr := da.sample_rate
+    if ch <= 0 || sr <= 0 { >> errors.new("dsp/loudness: invalid audio parameters") }
+    n_frames := da.pcm.len / ch
+    dur_sec := f64(n_frames) / f64(sr)
+    spans := detect_silence_pcm(&da.pcm, sr, ch, threshold_db, min_sec)
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     << SilenceReport{
         path: path + "",

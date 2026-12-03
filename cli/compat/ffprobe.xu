@@ -882,6 +882,149 @@ fn ffp_render_flat_section(out $&[]string, prefix string, fields &[]FfpField) {
     }
 }
 
+fn ffp_ini_escape(v &string) string {
+    $out := ""
+    for i in 0:v.len {
+        c := v[i] & 255
+        if c == 92 || c == 61 || c == 35 || c == 59 {
+            out.push_byte(92)
+            out.push_byte(c)
+        } else if c == 10 {
+            out = out + "\\n"
+        } else if c == 13 {
+            out = out + "\\r"
+        } else {
+            out.push_byte(c)
+        }
+    }
+    << out
+}
+
+fn ffp_render_ini_section(out $&[]string, label string, fields &[]FfpField) {
+    out.push("[" + label + "]")
+    for i in 0:fields.len {
+        f := &fields[i]
+        if f.key == "tags" || f.key == "side_data_list" { -> }
+        out.push(f.key + "=" + ffp_ini_escape(&f.val))
+    }
+    out.push("")
+}
+
+fn ffp_format_sexagesimal_sec(raw &string) string {
+    v := cfmt.parse_f64(raw)
+    $neg := ""
+    $av := v
+    if av < 0.0 {
+        neg = "-"
+        av = 0.0 - av
+    }
+    tot_us := int(av * 1000000.0 + 0.5)
+    us := tot_us % 1000000
+    tot_s := tot_us / 1000000
+    ss := tot_s % 60
+    tot_m := tot_s / 60
+    mm := tot_m % 60
+    hh := tot_m / 60
+    $ms := strconv.itoa(mm)
+    if mm < 10 { ms = "0" + ms }
+    $ss_s := strconv.itoa(ss)
+    if ss < 10 { ss_s = "0" + ss_s }
+    $us_s := strconv.itoa(us)
+    while us_s.len < 6 { us_s = "0" + us_s }
+    << neg + strconv.itoa(hh) + ":" + ms + ":" + ss_s + "." + us_s
+}
+
+fn ffp_format_prefix_num(raw &string, suffix string) string {
+    v := cfmt.parse_f64(raw)
+    if v >= 1000000.0 {
+        << cfmt.format_f2(v / 1000000.0) + " M" + suffix
+    }
+    if v >= 1000.0 {
+        << cfmt.format_f2(v / 1000.0) + " K" + suffix
+    }
+    << raw + " " + suffix
+}
+
+fn ffp_apply_pretty_fields(fields $&[]FfpField, do_unit bool, do_prefix bool, do_sexagesimal bool) {
+    if !do_unit && !do_prefix && !do_sexagesimal { << }
+    for i in 0:fields.len {
+        k := fields[i].key + ""
+        v := fields[i].val + ""
+        if k == "duration" || k == "duration_time" || k == "start_time" || k == "pts_time" || k == "pkt_dts_time" || k == "best_effort_timestamp_time" {
+            if k == "duration" && fields[i].is_num {
+                ->
+            }
+            if do_sexagesimal {
+                fields[i].val = ffp_format_sexagesimal_sec(&v)
+                fields[i].is_num = false
+            } else if do_unit {
+                fields[i].val = v + " s"
+                fields[i].is_num = false
+            }
+        } else if k == "bit_rate" {
+            if do_prefix {
+                fields[i].val = ffp_format_prefix_num(&v, "bit/s")
+                fields[i].is_num = false
+            } else if do_unit {
+                fields[i].val = v + " bit/s"
+                fields[i].is_num = false
+            }
+        } else if k == "sample_rate" {
+            if do_unit {
+                fields[i].val = v + " Hz"
+                fields[i].is_num = false
+            }
+        } else if k == "size" || k == "pkt_size" {
+            if do_prefix {
+                fields[i].val = ffp_format_prefix_num(&v, "byte")
+                fields[i].is_num = false
+            } else if do_unit {
+                fields[i].val = v + " byte"
+                fields[i].is_num = false
+            }
+        }
+    }
+}
+
+fn ffp_emit_pixel_formats(fmt_spec &FfpFormatSpec) {
+    names := [17]string{
+        "yuv420p", "yuv422p", "yuv444p", "yuv420p10le", "nv12", "p010le",
+        "rgb24", "bgr24", "rgba", "bgra", "argb", "abgr", "gray",
+        "yuva420p", "yuva422p", "yuva444p", "yuva444p10le"
+    }
+    comps := [17]int{3, 3, 3, 3, 2, 2, 3, 3, 4, 4, 4, 4, 1, 4, 4, 4, 4}
+    bpp := [17]int{12, 16, 24, 15, 12, 15, 24, 24, 32, 32, 32, 32, 8, 20, 24, 32, 40}
+    if fmt_spec.kind == "json" {
+        $j := "{\n    \"pixel_formats\": [\n"
+        for i in 0:17 {
+            if i > 0 { j = j + ",\n" }
+            j = j + "        {\"name\": " + cfmt.json_escape(&names[i]) +
+                ", \"nb_components\": " + strconv.itoa(comps[i]) +
+                ", \"bits_per_pixel\": " + strconv.itoa(bpp[i]) + "}"
+        }
+        j = j + "\n    ]\n}"
+        println(j)
+        <<
+    }
+    $lines := []string{}
+    for i in 0:17 {
+        $fs := []FfpField{}
+        fs.push(FfpField{key: "name", val: names[i] + "", is_num: false, is_raw_json: false})
+        fs.push(FfpField{key: "nb_components", val: strconv.itoa(comps[i]), is_num: true, is_raw_json: false})
+        fs.push(FfpField{key: "bits_per_pixel", val: strconv.itoa(bpp[i]), is_num: true, is_raw_json: false})
+        if fmt_spec.kind == "ini" {
+            ffp_render_ini_section($&lines, "pixel_formats.pixel_format." + strconv.itoa(i), &fs)
+        } else if fmt_spec.kind == "csv" || fmt_spec.kind == "compact" {
+            ffp_render_csv_row($&lines, "pixel_format", &fs, fmt_spec)
+        } else if fmt_spec.kind == "flat" {
+            ffp_render_flat_section($&lines, "pixel_formats.pixel_format." + strconv.itoa(i), &fs)
+        } else {
+            ffp_render_default_section($&lines, "PIXEL_FORMAT", &fs, fmt_spec)
+        }
+    }
+    for i in 0:lines.len { println(lines[i]) }
+}
+
 fn ffp_xml_escape(v &string) string {
     $out := ""
     for i in 0:v.len {
@@ -1002,12 +1145,15 @@ fn ffp_print_usage() {
     println("  -show_chapters            Show chapter metadata")
     println("  -show_packets             Show demuxed container packets")
     println("  -show_frames              Show presentation-ordered frame metadata")
+    println("  -show_pixel_formats       Show supported pixel format descriptors")
     println("  -count_packets            Count packets per stream")
     println("  -count_frames             Count frames per stream")
     println("  -read_intervals <spec>    Restrict packets/frames (e.g. %+#5, 0.5%+1.5)")
     println("  -show_entries <spec>      Filter entries (e.g. stream=width,height:format=duration)")
     println("  -select_streams <spec>    Select streams (v, a, s, v:0, a:0, s:0)")
-    println("  -of, -print_format <fmt>  Output format: json, xml, default=..., csv=..., compact, flat")
+    println("  -of, -print_format <fmt>  Output format: json, xml, ini, default=..., csv=..., compact, flat")
+    println("  -pretty                   Prettify output (-unit -prefix -sexagesimal)")
+    println("  -unit / -prefix / -sexagesimal  Format units, SI prefixes, H:MM:SS")
     println("  -i <input>                Input media file path")
     println("  -h, --help                Show this help")
 }
@@ -1030,10 +1176,14 @@ pub fn run_ffprobe_compat(args &[]string) int {
     $show_chapters := false
     $show_packets := false
     $show_frames := false
+    $show_pixel_formats := false
     $count_packets := false
     $count_frames := false
     $quiet := false
     $hide_banner := false
+    $do_unit := false
+    $do_prefix := false
+    $do_sexagesimal := false
 
     $i := start
     while i < args.len {
@@ -1073,6 +1223,8 @@ pub fn run_ffprobe_compat(args &[]string) int {
             show_packets = true
         } else if flag_name == "show_frames" {
             show_frames = true
+        } else if flag_name == "show_pixel_formats" {
+            show_pixel_formats = true
         } else if flag_name == "count_packets" {
             count_packets = true
         } else if flag_name == "count_frames" {
@@ -1080,9 +1232,17 @@ pub fn run_ffprobe_compat(args &[]string) int {
         } else if flag_name == "read_intervals" {
             if has_inline { read_intervals = inline_val + "" }
             else if i + 1 < args.len { i += 1 read_intervals = args[i] + "" }
-        } else if flag_name == "show_error" || flag_name == "show_programs" ||
-                  flag_name == "pretty" || flag_name == "unit" ||
-                  flag_name == "prefix" || flag_name == "sexagesimal" {
+        } else if flag_name == "pretty" {
+            do_unit = true
+            do_prefix = true
+            do_sexagesimal = true
+        } else if flag_name == "unit" {
+            do_unit = true
+        } else if flag_name == "prefix" {
+            do_prefix = true
+        } else if flag_name == "sexagesimal" {
+            do_sexagesimal = true
+        } else if flag_name == "show_error" || flag_name == "show_programs" {
             // Accepted benign ffprobe flags
         } else if flag_name == "v" || flag_name == "loglevel" {
             $lvl := inline_val + ""
@@ -1113,6 +1273,11 @@ pub fn run_ffprobe_compat(args &[]string) int {
         i += 1
     }
 
+    fmt_spec0 := ffp_parse_print_format(&print_fmt)
+    if show_pixel_formats && input_path.len == 0 {
+        ffp_emit_pixel_formats(&fmt_spec0)
+        << 0
+    }
     if input_path.len == 0 {
         if !quiet { eprintln("xum ffprobe: missing input file (use -i <input> or positional <input>)") }
         << 2
@@ -1160,100 +1325,155 @@ pub fn run_ffprobe_compat(args &[]string) int {
     }
 
     $lines := []string{}
+    if show_pixel_formats {
+        ffp_emit_pixel_formats(&fmt_spec)
+    }
     if fmt_spec.kind == "default" {
         if show_packets {
             prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
             for pi in 0:prefs.len {
-                fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                $fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_default_section($&lines, "PACKET", &fs, &fmt_spec)
             }
         }
         if show_frames {
             frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
             for fi in 0:frefs.len {
-                fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                $fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_default_section($&lines, "FRAME", &fs, &fmt_spec)
             }
         }
         if show_streams {
             for si in 0:info.streams.len {
                 if !ffp_stream_matches(&info, si, &select_stream) { -> }
-                fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                $fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_default_section($&lines, "STREAM", &fs, &fmt_spec)
             }
         }
         if show_chapters {
             for ci in 0:info.chapters.len {
-                fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                $fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_default_section($&lines, "CHAPTER", &fs, &fmt_spec)
             }
         }
         if show_format {
-            fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            $fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
             ffp_render_default_section($&lines, "FORMAT", &fs, &fmt_spec)
+        }
+    } else if fmt_spec.kind == "ini" {
+        if show_packets {
+            prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
+            for pi in 0:prefs.len {
+                $fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
+                ffp_render_ini_section($&lines, "packets.packet." + strconv.itoa(pi), &fs)
+            }
+        }
+        if show_frames {
+            frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
+            for fi in 0:frefs.len {
+                $fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
+                ffp_render_ini_section($&lines, "frames.frame." + strconv.itoa(fi), &fs)
+            }
+        }
+        if show_streams {
+            for si in 0:info.streams.len {
+                if !ffp_stream_matches(&info, si, &select_stream) { -> }
+                $fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
+                ffp_render_ini_section($&lines, "streams.stream." + strconv.itoa(si), &fs)
+            }
+        }
+        if show_chapters {
+            for ci in 0:info.chapters.len {
+                $fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
+                ffp_render_ini_section($&lines, "chapters.chapter." + strconv.itoa(ci), &fs)
+            }
+        }
+        if show_format {
+            $fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
+            ffp_render_ini_section($&lines, "format", &fs)
         }
     } else if fmt_spec.kind == "csv" || fmt_spec.kind == "compact" {
         if show_packets {
             prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
             for pi in 0:prefs.len {
-                fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                $fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_csv_row($&lines, "packet", &fs, &fmt_spec)
             }
         }
         if show_frames {
             frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
             for fi in 0:frefs.len {
-                fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                $fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_csv_row($&lines, "frame", &fs, &fmt_spec)
             }
         }
         if show_streams {
             for si in 0:info.streams.len {
                 if !ffp_stream_matches(&info, si, &select_stream) { -> }
-                fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                $fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_csv_row($&lines, "stream", &fs, &fmt_spec)
             }
         }
         if show_chapters {
             for ci in 0:info.chapters.len {
-                fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                $fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_csv_row($&lines, "chapter", &fs, &fmt_spec)
             }
         }
         if show_format {
-            fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            $fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
             ffp_render_csv_row($&lines, "format", &fs, &fmt_spec)
         }
     } else if fmt_spec.kind == "flat" {
         if show_packets {
             prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
             for pi in 0:prefs.len {
-                fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                $fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_flat_section($&lines, "packets.packet." + strconv.itoa(pi), &fs)
             }
         }
         if show_frames {
             frefs := ffp_collect_frame_refs(&info, &select_stream, &ri)
             for fi in 0:frefs.len {
-                fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                $fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_flat_section($&lines, "frames.frame." + strconv.itoa(fi), &fs)
             }
         }
         if show_streams {
             for si in 0:info.streams.len {
                 if !ffp_stream_matches(&info, si, &select_stream) { -> }
-                fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                $fs := ffp_collect_stream_fields(&info, si, &ef.stream, &ef.stream_tags, count_packets, count_frames)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_flat_section($&lines, "streams.stream." + strconv.itoa(si), &fs)
             }
         }
         if show_chapters {
             for ci in 0:info.chapters.len {
-                fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                $fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
+                ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 ffp_render_flat_section($&lines, "chapters.chapter." + strconv.itoa(ci), &fs)
             }
         }
         if show_format {
-            fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            $fs := ffp_collect_format_fields(&info, &ef.format, &ef.format_tags)
+            ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
             ffp_render_flat_section($&lines, "format", &fs)
         }
     } else {

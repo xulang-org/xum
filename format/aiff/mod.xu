@@ -1,0 +1,264 @@
+@"github.com/xulang-org/xum/format/aiff"
+
+#errors
+#math
+#os
+#os/mmap
+#strconv
+wav #"github.com/xulang-org/xum/format/wav"
+
+// 100% Pure-Xu IFF/AIFF & AIFF-C Audio Reader & Writer.
+
+fn rd_u8_aiff(m &mmap.Mapping, off int) int {
+    s := m.string_at(off, 1) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    if s.len == 0 { << 0 }
+    << s[0] & 255
+}
+
+fn rd_u16_be_aiff(m &mmap.Mapping, off int) int {
+    << m.u16_be(off) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn rd_u32_be_aiff(m &mmap.Mapping, off int) int {
+    << m.u32_be(off) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+pub fn decode_ext80_sr(m &mmap.Mapping, off int) int {
+    b0 := rd_u8_aiff(m, off)
+    b1 := rd_u8_aiff(m, off + 1)
+    exp := ((b0 & 0x7F) << 8) | b1
+    hi := rd_u32_be_aiff(m, off + 2)
+    lo := rd_u32_be_aiff(m, off + 6)
+    if exp == 0 && hi == 0 && lo == 0 { << 0 }
+    if exp < 16383 || exp > 16415 { << 0 }
+    v := f64(hi) * math.pow_f64(2.0, f64(exp - 16383 - 31)) +
+         f64(lo) * math.pow_f64(2.0, f64(exp - 16383 - 63))
+    << int(v + 0.5)
+}
+
+fn put_be16_aiff(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn put_be32_aiff(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn put_fourcc_aiff(b $&[]u8, tag string) {
+    for i in 0:4 {
+        if i < tag.len { b.push(u8(tag[i] & 255)) } else { b.push(u8(32)) }
+    }
+}
+
+fn encode_ext80_sr(b $&[]u8, sr int) {
+    if sr <= 0 {
+        for _ in 0:10 { b.push(u8(0)) }
+        <<
+    }
+    $v := f64(sr)
+    $e := 0
+    for _ in 0:64 {
+        if v < 2.0 { <- }
+        v = v / 2.0
+        e += 1
+    }
+    for _ in 0:64 {
+        if v >= 1.0 { <- }
+        v = v * 2.0
+        e -= 1
+    }
+    exp := 16383 + e
+    scaled := v * 2147483648.0
+    hi := int(scaled)
+    lo := int((scaled - f64(hi)) * 4294967296.0 + 0.5)
+    put_be16_aiff(b, exp & 0x7FFF)
+    put_be32_aiff(b, hi)
+    put_be32_aiff(b, lo)
+}
+
+fn rd_str_aiff(m &mmap.Mapping, off int, n int) string {
+    << m.string_at(off, n) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn read_aiff_file(path string) wav.WavAudio {
+    $m := mmap.open(path + "") >>>
+    sz := m.len()
+    if sz < 54 {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("aiff: file too small")
+        }
+        >> errors.new("aiff: file too small")
+    }
+    hdr := rd_str_aiff(&m, 0, 4)
+    kind := rd_str_aiff(&m, 8, 4)
+    if hdr != "FORM" || (kind != "AIFF" && kind != "AIFC") {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("aiff: not a FORM/AIFF file")
+        }
+        >> errors.new("aiff: not a FORM/AIFF file")
+    }
+
+    $ch := 0
+    $num_frames := 0
+    $bps := 0
+    $sr := 0
+    $comp_type := "NONE"
+    $ssnd_off := -1
+    $ssnd_sz := 0
+    $pos := 12
+    while pos + 8 <= sz {
+        cid := rd_str_aiff(&m, pos, 4)
+        if cid.len < 4 { <- }
+        $csz := rd_u32_be_aiff(&m, pos + 4)
+        body := pos + 8
+        if body + csz > sz { csz = sz - body }
+        if cid == "COMM" && csz >= 18 {
+            ch = rd_u16_be_aiff(&m, body)
+            num_frames = rd_u32_be_aiff(&m, body + 2)
+            bps = rd_u16_be_aiff(&m, body + 6)
+            sr = decode_ext80_sr(&m, body + 8)
+            if kind == "AIFC" && csz >= 22 {
+                comp_type = rd_str_aiff(&m, body + 18, 4)
+            }
+        } else if cid == "SSND" && csz >= 8 {
+            ssnd_skip := rd_u32_be_aiff(&m, body)
+            ssnd_off = body + 8 + ssnd_skip
+            if ssnd_off < sz {
+                ssnd_sz = csz - 8 - ssnd_skip
+                if ssnd_off + ssnd_sz > sz { ssnd_sz = sz - ssnd_off }
+            } else {
+                ssnd_off = -1
+            }
+        }
+        if csz < 0 { <- }
+        pos = body + csz
+        if (pos & 1) == 1 { pos += 1 }
+    }
+
+    if ch <= 0 || sr <= 0 || ssnd_off < 0 {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("aiff: missing COMM or SSND chunk")
+        }
+        >> errors.new("aiff: missing COMM or SSND chunk")
+    }
+
+    $is_le := (comp_type == "sowt")
+    $out := []f32{}
+    if bps == 16 && ssnd_sz >= 2 {
+        cnt := ssnd_sz / 2
+        out.reserve(cnt)
+        inv := 1.0 / 32768.0
+        for i in 0:cnt {
+            o := ssnd_off + i * 2
+            $s := 0
+            if is_le {
+                s = rd_u8_aiff(&m, o) | (rd_u8_aiff(&m, o + 1) << 8)
+            } else {
+                s = (rd_u8_aiff(&m, o) << 8) | rd_u8_aiff(&m, o + 1)
+            }
+            if s >= 32768 { s -= 65536 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else if bps == 24 && ssnd_sz >= 3 {
+        cnt := ssnd_sz / 3
+        out.reserve(cnt)
+        inv := 1.0 / 8388608.0
+        for i in 0:cnt {
+            o := ssnd_off + i * 3
+            $s := (rd_u8_aiff(&m, o) << 16) | (rd_u8_aiff(&m, o + 1) << 8) | rd_u8_aiff(&m, o + 2)
+            if s >= 8388608 { s -= 16777216 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else if bps == 32 && ssnd_sz >= 4 {
+        cnt := ssnd_sz / 4
+        out.reserve(cnt)
+        inv := 1.0 / 2147483648.0
+        for i in 0:cnt {
+            o := ssnd_off + i * 4
+            $s := (rd_u8_aiff(&m, o) << 24) | (rd_u8_aiff(&m, o + 1) << 16) | (rd_u8_aiff(&m, o + 2) << 8) | rd_u8_aiff(&m, o + 3)
+            if s >= 2147483648 { s -= 4294967296 }
+            out.push(f32(f64(s) * inv))
+        }
+    } else {
+        m.close() >>> (e) {
+            _ := e.msg()
+            >> errors.new("aiff: unsupported bit depth bps=" + strconv.itoa(bps))
+        }
+        >> errors.new("aiff: unsupported bit depth bps=" + strconv.itoa(bps))
+    }
+
+    _ := num_frames
+    m.close() >>> (e) {
+        _ := e.msg()
+        << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: 1, samples_f32: out}
+    }
+    << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: 1, samples_f32: out}
+}
+
+pub fn write_aiff_pcm16(path string, sr int, channels int, samples &[]f32) int {
+    $ch := channels
+    if ch <= 0 { ch = 2 }
+    $s_rate := sr
+    if s_rate <= 0 { s_rate = 48000 }
+    $n_frames := 0
+    if ch > 0 { n_frames = samples.len / ch }
+    ssnd_payload := samples.len * 2
+    ssnd_chunk_sz := 8 + ssnd_payload
+    form_sz := 4 + 26 + 8 + ssnd_chunk_sz
+    total := 8 + form_sz
+
+    $b := []u8{}
+    b.reserve(total)
+    put_fourcc_aiff($&b, "FORM")
+    put_be32_aiff($&b, form_sz)
+    put_fourcc_aiff($&b, "AIFF")
+
+    // COMM chunk (18-byte body)
+    put_fourcc_aiff($&b, "COMM")
+    put_be32_aiff($&b, 18)
+    put_be16_aiff($&b, ch)
+    put_be32_aiff($&b, n_frames)
+    put_be16_aiff($&b, 16)
+    encode_ext80_sr($&b, s_rate)
+
+    // SSND chunk (offset=0, blockSize=0, BE PCM16 samples)
+    put_fourcc_aiff($&b, "SSND")
+    put_be32_aiff($&b, ssnd_chunk_sz)
+    put_be32_aiff($&b, 0)
+    put_be32_aiff($&b, 0)
+    for i in 0:samples.len {
+        $v := f64(samples[i])
+        if v > 1.0 { v = 1.0 }
+        if v < -1.0 { v = -1.0 }
+        $iv := int(v * 32767.0)
+        if iv < -32768 { iv = -32768 }
+        if iv > 32767 { iv = 32767 }
+        if iv < 0 { iv += 65536 }
+        b.push(u8((iv >> 8) & 255))
+        b.push(u8(iv & 255))
+    }
+
+    $out := make_string(b.len)
+    for i in 0:b.len { out[i] = int(b[i]) & 255 }
+    os.write(path + "", out + "") >>>
+    << b.len
+}

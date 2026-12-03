@@ -1,0 +1,689 @@
+@"github.com/xulang-org/xum/protocol/rtp"
+
+#errors
+#net
+#os
+#os/mmap
+#strconv
+#strings
+#time
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+mpegts #"github.com/xulang-org/xum/format/mpegts"
+rtsp #"github.com/xulang-org/xum/protocol/rtsp"
+
+// 100% Pure-Xu RTP Push & Pull + SDP Support:
+//   - Direct RTP over UDP (`rtp://host:port`) with RFC 6184 H.264 & RFC 3640 AAC
+//   - SDP generation (`-sdp_file`) & SDP file / rtp:// URI pull reception (H.264 + PT=33 MPEG-TS)
+
+pub struct RtpTarget {
+    pub host string
+    pub port int
+    pub localaddr string
+    pub pkt_size int
+}
+
+pub struct RtpPushReport {
+    pub url string
+    pub sdp string
+    pub sdp_file string
+    pub video_packets int
+    pub audio_packets int
+    pub bytes_sent int
+    pub duration_ms int
+}
+
+struct RtpRxSlot {
+    ok bool
+    timed_out bool
+    data string
+}
+
+fn parse_int_or(s &string, def int) int {
+    t := strings.trim_space(s)
+    if t.len == 0 { << def }
+    << strconv.atoi(t) >>> (err) { << def }
+}
+
+fn last_colon_idx(s &string) int {
+    $pos := -1
+    for i in 0:s.len {
+        if (s[i] & 255) == 58 { pos = i }
+    }
+    << pos
+}
+
+pub fn parse_rtp_url(raw string) RtpTarget {
+    low := strings.to_lower(&raw)
+    if !strings.has_prefix(&low, "rtp://") {
+        >> errors.new("rtp: URL must start with rtp:// (got '" + raw + "')")
+    }
+    rest := raw[6:raw.len] + ""
+    $host_port := rest + ""
+    $query := ""
+    qidx := strings.index_of(&rest, "?")
+    if qidx >= 0 {
+        host_port = rest[0:qidx] + ""
+        query = rest[(qidx + 1):rest.len] + ""
+    }
+    sl := strings.index_of(&host_port, "/")
+    if sl >= 0 {
+        host_port = host_port[0:sl] + ""
+    }
+    $host := ""
+    $port := 0
+    if strings.has_prefix(&host_port, "[") {
+        rb := strings.index_of(&host_port, "]")
+        if rb < 0 { >> errors.new("rtp: malformed IPv6 host in '" + raw + "'") }
+        host = host_port[1:rb] + ""
+        if rb + 1 < host_port.len && (host_port[rb + 1] & 255) == 58 {
+            pstr := host_port[(rb + 2):host_port.len] + ""
+            port = parse_int_or(&pstr, 0)
+        }
+    } else {
+        col := last_colon_idx(&host_port)
+        if col > 0 {
+            host = host_port[0:col] + ""
+            pstr := host_port[(col + 1):host_port.len] + ""
+            port = parse_int_or(&pstr, 0)
+        } else {
+            host = host_port + ""
+        }
+    }
+    if host.len == 0 { host = "127.0.0.1" }
+    if port <= 0 || port > 65535 {
+        >> errors.new("rtp: valid port required in URL '" + raw + "'")
+    }
+
+    $localaddr := ""
+    $pkt_size := 1400
+    if query.len > 0 {
+        parts := strings.split(&query, "&")
+        for i in 0:parts.len {
+            kv := parts[i] + ""
+            eq := strings.index_of(&kv, "=")
+            if eq <= 0 { -> }
+            k := strings.to_lower(&(kv[0:eq] + ""))
+            v := kv[(eq + 1):kv.len] + ""
+            if k == "localaddr" {
+                localaddr = v
+            } else if k == "pkt_size" {
+                pv := parse_int_or(&v, 1400)
+                if pv >= 256 && pv <= 65000 { pkt_size = pv }
+            }
+        }
+    }
+    << RtpTarget{
+        host: host,
+        port: port,
+        localaddr: localaddr,
+        pkt_size: pkt_size
+    }
+}
+
+fn close_map_q(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn close_udp_q(c $&net.PacketConn) { _ := c.close() >>> (err) { << } }
+fn close_file_q(f $&os.File) { f.close() >>> (err) { << } }
+fn set_udp_deadline_q(c $&net.PacketConn, ns int) { _ := c.set_read_deadline(time.now() + ns) >>> (err) { << } }
+fn set_udp_rcvbuf_q(c $&net.PacketConn, bytes int) { _ := c.set_read_buffer(bytes) >>> (err) { << } }
+fn try_write_udp_audio(c &net.PacketConn, ps &string) bool {
+    _ := c.write(ps) >>> (err) { << false }
+    << true
+}
+fn rm_q(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn push_be32(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn prepend_sps_pps_avcc(sps &[]u8, pps &[]u8, sample &[]u8) []u8 {
+    $out := []u8{}
+    if sps.len == 0 {
+        out.reserve(sample.len)
+        for i in 0:sample.len { out.push(sample[i]) }
+        << out
+    }
+    out.reserve(sps.len + pps.len + sample.len + 16)
+    push_be32($&out, sps.len)
+    for i in 0:sps.len { out.push(sps[i]) }
+    if pps.len > 0 {
+        push_be32($&out, pps.len)
+        for i in 0:pps.len { out.push(pps[i]) }
+    }
+    for i in 0:sample.len { out.push(sample[i]) }
+    << out
+}
+
+pub fn push_mp4_rtp(mp4_path string, rtp_url string, sdp_out_path string, realtime bool) RtpPushReport {
+    t0 := now_ns()
+    t := parse_rtp_url(rtp_url + "") >>>
+
+    $m := mmap.open(mp4_path + "") >>> (err) {
+        >> errors.new("rtp push: failed to open '" + mp4_path + "': " + err.msg())
+    }
+    info := mp4.parse(&m, mp4_path + "") >>> (err) {
+        close_map_q($&m)
+        >> errors.new("rtp push: failed to parse MP4 '" + mp4_path + "': " + err.msg())
+    }
+
+    $v_idx := -1
+    $a_idx := -1
+    for i in 0:info.streams.len {
+        st := &info.streams[i]
+        if v_idx < 0 && st.kind == media.TRACK_VIDEO && st.codec == media.CODEC_H264 {
+            v_idx = i
+        } else if a_idx < 0 && st.kind == media.TRACK_AUDIO && st.codec == media.CODEC_AAC {
+            a_idx = i
+        }
+    }
+    if v_idx < 0 && a_idx < 0 {
+        close_map_q($&m)
+        >> errors.new("rtp push: input '" + mp4_path + "' has no H.264 video or AAC audio track")
+    }
+
+    a_port := t.port + 2
+    sdp := rtsp.build_sdp_for_streams(&info.streams, t.host + "", t.port, a_port, false)
+    if sdp_out_path.len > 0 {
+        $sf := os.create(sdp_out_path + "") >>> (err) {
+            close_map_q($&m)
+            >> errors.new("rtp push: failed to create sdp_file '" + sdp_out_path + "': " + err.msg())
+        }
+        _ := sf.write(sdp + "") >>> (err) {
+            close_file_q($&sf)
+            close_map_q($&m)
+            >> errors.new("rtp push: failed writing sdp_file: " + err.msg())
+        }
+        close_file_q($&sf)
+    }
+
+    $bind_host := "0.0.0.0"
+    if t.localaddr.len > 0 { bind_host = t.localaddr + "" }
+    laddr := net.resolve_udp_addr("udp4", bind_host + ":0") >>> (err) {
+        close_map_q($&m)
+        >> err
+    }
+    raddr_v := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(t.port)) >>> (err) {
+        close_map_q($&m)
+        >> err
+    }
+    $vconn := net.dial_udp("udp4", laddr, raddr_v) >>> (err) {
+        close_map_q($&m)
+        >> errors.new("rtp push: dial UDP failed: " + err.msg())
+    }
+    $has_a_conn := false
+    laddr_a := net.resolve_udp_addr("udp4", bind_host + ":0") >>> (err) {
+        close_udp_q($&vconn)
+        close_map_q($&m)
+        >> err
+    }
+    raddr_a := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(a_port)) >>> (err) {
+        close_udp_q($&vconn)
+        close_map_q($&m)
+        >> err
+    }
+    $aconn := net.dial_udp("udp4", laddr_a, raddr_a) >>> (err) {
+        close_udp_q($&vconn)
+        close_map_q($&m)
+        >> err
+    }
+    if a_idx >= 0 {
+        has_a_conn = true
+    } else {
+        close_udp_q($&aconn)
+    }
+
+    $v_sps := []u8{}
+    $v_pps := []u8{}
+    $v_den := 90000
+    $v_num := 1
+    $v_len := 0
+    if v_idx >= 0 {
+        vs := &info.streams[v_idx]
+        rtsp.extract_avcc_sps_pps(&vs.extradata, $&v_sps, $&v_pps)
+        if vs.timebase.num > 0 { v_num = vs.timebase.num }
+        if vs.timebase.den > 0 { v_den = vs.timebase.den }
+        v_len = vs.samples.len
+    }
+    $a_sr := 48000
+    $a_den := 48000
+    $a_num := 1
+    $a_len := 0
+    if a_idx >= 0 {
+        aus := &info.streams[a_idx]
+        if aus.sample_rate > 0 { a_sr = aus.sample_rate }
+        if aus.timebase.num > 0 { a_num = aus.timebase.num }
+        if aus.timebase.den > 0 { a_den = aus.timebase.den }
+        a_len = aus.samples.len
+    }
+
+    $vi := 0
+    $ai := 0
+    $seq_v := 1
+    $seq_a := 1
+    $v_pkts := 0
+    $a_pkts := 0
+    $sent_bytes := 0
+    $prev_ms := 0
+    $sent_sps_once := false
+    $a_dead := false
+
+    while vi < v_len || ai < a_len {
+        $vd := v_den
+        if vd <= 0 { vd = 90000 }
+        $ad := a_den
+        if ad <= 0 { ad = 48000 }
+        $take_v := false
+        if vi < v_len && ai < a_len {
+            vsmp := info.streams[v_idx].samples[vi]
+            asmp := info.streams[a_idx].samples[ai]
+            vms := (vsmp.dts * v_num * 1000) / vd
+            ams := (asmp.dts * a_num * 1000) / ad
+            if vms <= ams { take_v = true }
+        } else if vi < v_len {
+            take_v = true
+        }
+
+        if take_v {
+            smp := info.streams[v_idx].samples[vi]
+            vi += 1
+            cur_ms := (smp.pts * v_num * 1000) / vd
+            if realtime && cur_ms > prev_ms {
+                dt := cur_ms - prev_ms
+                if dt > 0 && dt < 2000 { time.sleep(dt * 1000000) }
+                prev_ms = cur_ms
+            }
+            $raw := m.read_bytes(smp.offset, smp.size)
+            if (smp.is_key || !sent_sps_once) && v_sps.len > 0 {
+                raw = prepend_sps_pps_avcc(&v_sps, &v_pps, &raw)
+                sent_sps_once = true
+            }
+            rtp_ts := (smp.pts * v_num * 90000) / vd
+            pkts := rtsp.build_rtp_h264_packets(&raw, rtp_ts, 0x58554D10, $&seq_v, t.pkt_size)
+            for pi in 0:pkts.len {
+                ps := rtsp.bytes_to_string(&pkts[pi])
+                _ := vconn.write(&ps) >>> (err) {
+                    close_udp_q($&vconn)
+                    if has_a_conn { close_udp_q($&aconn) }
+                    close_map_q($&m)
+                    >> errors.new("rtp push: UDP send failed: " + err.msg())
+                }
+                v_pkts += 1
+                sent_bytes += pkts[pi].len
+                if !realtime && (v_pkts & 15) == 0 { time.sleep(500000) }
+            }
+        } else {
+            smp := info.streams[a_idx].samples[ai]
+            ai += 1
+            cur_ms := (smp.pts * a_num * 1000) / ad
+            if realtime && cur_ms > prev_ms {
+                dt := cur_ms - prev_ms
+                if dt > 0 && dt < 2000 { time.sleep(dt * 1000000) }
+                prev_ms = cur_ms
+            }
+            raw := m.read_bytes(smp.offset, smp.size)
+            rtp_ts := (smp.pts * a_num * a_sr) / ad
+            pkt := rtsp.build_rtp_aac_packet(&raw, rtp_ts, 0x58554D11, $&seq_a)
+            if !a_dead {
+                ps := rtsp.bytes_to_string(&pkt)
+                if try_write_udp_audio(&aconn, &ps) {
+                    a_pkts += 1
+                    sent_bytes += pkt.len
+                } else {
+                    a_dead = true
+                }
+            }
+        }
+    }
+
+    close_udp_q($&vconn)
+    if has_a_conn { close_udp_q($&aconn) }
+    close_map_q($&m)
+
+    dur_ms := (now_ns() - t0) / 1000000
+    << RtpPushReport{
+        url: rtp_url + "",
+        sdp: sdp,
+        sdp_file: sdp_out_path + "",
+        video_packets: v_pkts,
+        audio_packets: a_pkts,
+        bytes_sent: sent_bytes,
+        duration_ms: dur_ms
+    }
+}
+
+fn read_text_file(path string) string {
+    $m := mmap.open(path + "") >>> (err) {
+        >> errors.new("rtp pull: failed to open '" + path + "': " + err.msg())
+    }
+    n := m.len()
+    $out := ""
+    if n > 0 { out = m.string_at(0, n) }
+    close_map_q($&m)
+    << out
+}
+
+fn parse_sdp_connect_host_and_vport(sdp_text &string, host_out $&string, port_out $&int) {
+    norm := strings.replace_all(sdp_text, "\r", "")
+    lines := strings.split(&norm, "\n")
+    $in_video := false
+    for i in 0:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if strings.has_prefix(&ln, "c=IN IP4 ") {
+            $h := strings.trim_space(&(ln[9:ln.len] + ""))
+            sl := strings.index_of(&h, "/")
+            if sl >= 0 { h = h[0:sl] + "" }
+            if h.len > 0 { *host_out = h }
+        } else if strings.has_prefix(&ln, "m=") {
+            fields := strings.fields(&(ln[2:ln.len] + ""))
+            if fields.len >= 2 {
+                mt := strings.to_lower(&fields[0])
+                in_video = (mt == "video")
+                if in_video {
+                    *port_out = parse_int_or(&fields[1], 0)
+                }
+            }
+        }
+    }
+}
+
+fn try_read_rtp_pkt(c &net.PacketConn) RtpRxSlot {
+    pkt := c.read_from(65536) >>> (err) {
+        msg := err.msg()
+        if strings.contains(&msg, "timeout") || strings.contains(&msg, "again") {
+            << RtpRxSlot{ok: false, timed_out: true, data: ""}
+        }
+        << RtpRxSlot{ok: false, timed_out: false, data: ""}
+    }
+    << RtpRxSlot{ok: true, timed_out: false, data: pkt.data + ""}
+}
+
+pub fn pull_rtp_to_mp4(rtp_or_sdp string, out_mp4 string, max_dur_sec f64, timeout_ms int) rtsp.RtspPullReport {
+    t0 := now_ns()
+    $max_sec := max_dur_sec
+    if max_sec <= 0.0 { max_sec = 5.0 }
+    $tmo_ms := timeout_ms
+    if tmo_ms <= 0 { tmo_ms = 5000 }
+
+    $bind_host := "0.0.0.0"
+    $v_port := 0
+    $sps := []u8{}
+    $pps := []u8{}
+    $sdp_w := 0
+    $sdp_h := 0
+
+    low := strings.to_lower(&rtp_or_sdp)
+    if strings.has_prefix(&low, "rtp://") {
+        t := parse_rtp_url(rtp_or_sdp + "") >>>
+        v_port = t.port
+        if t.localaddr.len > 0 {
+            bind_host = t.localaddr + ""
+        } else if t.host == "127.0.0.1" {
+            bind_host = "127.0.0.1"
+        }
+    } else {
+        sdp_txt := read_text_file(rtp_or_sdp + "") >>>
+        $chost := ""
+        parse_sdp_connect_host_and_vport(&sdp_txt, $&chost, $&v_port)
+        if chost == "127.0.0.1" { bind_host = "127.0.0.1" }
+        info := rtsp.parse_rtsp_sdp(&sdp_txt)
+        if info.has_video {
+            rtsp.extract_sprop_sps_pps(&info.video.sprop_b64_list, $&sps, $&pps)
+            sdp_w = info.video.width
+            sdp_h = info.video.height
+        }
+        if v_port <= 0 {
+            >> errors.new("rtp pull: SDP file '" + rtp_or_sdp + "' contains no valid video port")
+        }
+    }
+
+    laddr := net.resolve_udp_addr("udp4", bind_host + ":" + strconv.itoa(v_port)) >>>
+    $conn := net.listen_udp_config("udp4", laddr, true) >>> (err) {
+        >> errors.new("rtp pull: failed to bind UDP " + bind_host + ":" + strconv.itoa(v_port) + ": " + err.msg())
+    }
+    set_udp_rcvbuf_q($&conn, 4194304)
+
+    tmp_es := out_mp4 + ".xum_rtp_" + strconv.itoa(os.getpid()) + ".es.tmp"
+    $fout := os.create(tmp_es + "") >>> (err) {
+        close_udp_q($&conn)
+        >> errors.new("rtp pull: failed to create temp file: " + err.msg())
+    }
+
+    $es_off := 0
+    $v_samples := []media.SampleEntry{}
+    $v_au_nals := [][]u8{}
+    $v_au_key := false
+    $has_first_v_ts := false
+    $first_v_ts := 0
+    $prev_raw_v_ts := 0
+    $acc_v_ticks := 0
+    $cur_au_ticks := 0
+    $has_cur_v_ts := false
+    $cur_v_raw_ts := 0
+    $fu_active := false
+    $fu_ts := 0
+    $fu_buf := []u8{}
+    $is_mp2t := false
+    $pkt_count := 0
+
+    max_ms := int(max_sec * 1000.0)
+    $last_rx_ns := now_ns()
+
+    while true {
+        elapsed_ms := (now_ns() - t0) / 1000000
+        if pkt_count == 0 && elapsed_ms >= tmo_ms { <- }
+        if pkt_count > 0 {
+            if elapsed_ms >= max_ms { <- }
+            idle_ms := (now_ns() - last_rx_ns) / 1000000
+            if idle_ms >= 800 { <- }
+        }
+        set_udp_deadline_q($&conn, 200000000)
+        slot := try_read_rtp_pkt(&conn)
+        if !slot.ok {
+            if slot.timed_out { -> }
+            <-
+        }
+        if slot.data.len < 12 { -> }
+        last_rx_ns = now_ns()
+        pkt := rtsp.string_to_bytes(&slot.data)
+        hdr := rtsp.parse_rtp_header(&pkt)
+        if !hdr.valid { -> }
+        pkt_count += 1
+
+        if hdr.payload_type == 33 {
+            is_mp2t = true
+            $ts_chunk := []u8{}
+            ts_chunk.reserve(hdr.end - hdr.off)
+            for k in hdr.off:hdr.end { ts_chunk.push(pkt[k]) }
+            _ := rtsp.write_u8_slice_to_file($&fout, &ts_chunk) >>> (err) { <- }
+            ->
+        }
+
+        if !has_first_v_ts {
+            has_first_v_ts = true
+            first_v_ts = hdr.timestamp
+            prev_raw_v_ts = hdr.timestamp
+            acc_v_ticks = 0
+        }
+        if has_cur_v_ts && hdr.timestamp != cur_v_raw_ts {
+            if v_au_nals.len > 0 {
+                _ := rtsp.flush_h264_au($&fout, &v_au_nals, cur_au_ticks, v_au_key, $&es_off, $&v_samples) >>> (err) { <- }
+                v_au_nals = [][]u8{}
+                v_au_key = false
+            }
+            fu_active = false
+            fu_buf = []u8{}
+            acc_v_ticks += rtsp.u32_ts_delta(hdr.timestamp, prev_raw_v_ts)
+            prev_raw_v_ts = hdr.timestamp
+        } else if !has_cur_v_ts {
+            acc_v_ticks = rtsp.u32_ts_delta(hdr.timestamp, first_v_ts)
+            prev_raw_v_ts = hdr.timestamp
+        }
+        has_cur_v_ts = true
+        cur_v_raw_ts = hdr.timestamp
+        cur_au_ticks = acc_v_ticks
+
+        nal0 := int(pkt[hdr.off])
+        nt := nal0 & 0x1F
+        if nt >= 1 && nt <= 23 {
+            $nal := []u8{}
+            nal.reserve(hdr.end - hdr.off)
+            for k in hdr.off:hdr.end { nal.push(pkt[k]) }
+            rtsp.record_nal_for_au(&nal, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+        } else if nt == 24 {
+            $p := hdr.off + 1
+            while p + 2 <= hdr.end {
+                nsz := (int(pkt[p]) << 8) | int(pkt[p + 1])
+                p += 2
+                if nsz <= 0 || p + nsz > hdr.end { <- }
+                $nal := []u8{}
+                nal.reserve(nsz)
+                for k in p:(p + nsz) { nal.push(pkt[k]) }
+                rtsp.record_nal_for_au(&nal, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+                p += nsz
+            }
+        } else if nt == 28 {
+            if hdr.off + 2 <= hdr.end {
+                fu_hdr := int(pkt[hdr.off + 1])
+                s_bit := (fu_hdr >> 7) & 1
+                e_bit := (fu_hdr >> 6) & 1
+                orig_nt := fu_hdr & 0x1F
+                rebuilt_hdr := u8((nal0 & 0xE0) | orig_nt)
+                if s_bit == 1 {
+                    fu_buf = []u8{}
+                    fu_buf.reserve((hdr.end - hdr.off) + 1024)
+                    fu_buf.push(rebuilt_hdr)
+                    for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
+                    fu_active = true
+                    fu_ts = hdr.timestamp
+                } else if fu_active && fu_ts == hdr.timestamp {
+                    for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
+                    if e_bit == 1 {
+                        rtsp.record_nal_for_au(&fu_buf, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+                        fu_active = false
+                        fu_buf = []u8{}
+                    }
+                } else {
+                    fu_active = false
+                    fu_buf = []u8{}
+                }
+            }
+        }
+
+        if hdr.marker && v_au_nals.len > 0 {
+            _ := rtsp.flush_h264_au($&fout, &v_au_nals, cur_au_ticks, v_au_key, $&es_off, $&v_samples) >>> (err) { <- }
+            v_au_nals = [][]u8{}
+            v_au_key = false
+        }
+    }
+
+    if !is_mp2t && v_au_nals.len > 0 {
+        rtsp.flush_h264_au_quiet($&fout, &v_au_nals, cur_au_ticks, v_au_key, $&es_off, $&v_samples)
+        v_au_nals = [][]u8{}
+    }
+    close_file_q($&fout)
+    close_udp_q($&conn)
+
+    if is_mp2t {
+        tmp_es2 := out_mp4 + ".xum_rtp_" + strconv.itoa(os.getpid()) + ".mp2t.es"
+        $ts_map := mmap.open(tmp_es + "") >>> (err) {
+            rm_q(tmp_es + "")
+            >> err
+        }
+        ts_info := mpegts.extract_to_elementary(&ts_map, tmp_es + "", tmp_es2 + "") >>> (err) {
+            close_map_q($&ts_map)
+            rm_q(tmp_es + "")
+            rm_q(tmp_es2 + "")
+            >> err
+        }
+        close_map_q($&ts_map)
+        rm_q(tmp_es + "")
+        $es_map2 := mmap.open(tmp_es2 + "") >>> (err) {
+            rm_q(tmp_es2 + "")
+            >> err
+        }
+        out_b2 := mp4.write_faststart(&es_map2, &ts_info.streams, out_mp4 + "") >>> (err) {
+            close_map_q($&es_map2)
+            rm_q(tmp_es2 + "")
+            >> err
+        }
+        close_map_q($&es_map2)
+        rm_q(tmp_es2 + "")
+        $vw := 1280
+        $vh := 720
+        $vf := 0
+        if ts_info.streams.len > 0 {
+            vw = ts_info.streams[0].width
+            vh = ts_info.streams[0].height
+            vf = ts_info.streams[0].samples.len
+        }
+        << rtsp.RtspPullReport{
+            url: rtp_or_sdp + "",
+            output_path: out_mp4 + "",
+            width: vw,
+            height: vh,
+            video_frames: vf,
+            audio_frames: 0,
+            duration_ms: (now_ns() - t0) / 1000000,
+            output_bytes: out_b2
+        }
+    }
+
+    if v_samples.len == 0 {
+        rm_q(tmp_es + "")
+        >> errors.new("rtp pull: no video frames received from " + rtp_or_sdp)
+    }
+
+    rtsp.finalize_sample_durations($&v_samples, 3000)
+    $out_v := media.empty_stream(1)
+    out_v.kind = media.TRACK_VIDEO
+    out_v.codec = media.CODEC_H264
+    out_v.codec_tag = "avc1"
+    out_v.extradata_box = "avcC"
+    out_v.timebase = rational.make(1, 90000)
+    out_v.color = color.bt709()
+    out_v.language = "und"
+    if sps.len >= 4 {
+        out_v.extradata = rtsp.build_avcc_from_sps_pps(&sps, &pps)
+        bitstream.parse_avcc(&out_v.extradata, $&out_v)
+    }
+    if out_v.width <= 0 && sdp_w > 0 { out_v.width = sdp_w }
+    if out_v.height <= 0 && sdp_h > 0 { out_v.height = sdp_h }
+    if out_v.width <= 0 { out_v.width = 1280 }
+    if out_v.height <= 0 { out_v.height = 720 }
+    out_v.samples = v_samples
+    media.analyze_stream_stats($&out_v)
+
+    $streams := []media.StreamInfo{}
+    streams.push(media.clone_stream(&out_v))
+
+    $es_map := mmap.open(tmp_es + "") >>> (err) {
+        rm_q(tmp_es + "")
+        >> err
+    }
+    out_bytes := mp4.write_faststart(&es_map, &streams, out_mp4 + "") >>> (err) {
+        close_map_q($&es_map)
+        rm_q(tmp_es + "")
+        >> err
+    }
+    close_map_q($&es_map)
+    rm_q(tmp_es + "")
+
+    $dur_ms := out_v.duration_ms
+    if dur_ms <= 0 { dur_ms = (now_ns() - t0) / 1000000 }
+    << rtsp.RtspPullReport{
+        url: rtp_or_sdp + "",
+        output_path: out_mp4 + "",
+        width: out_v.width,
+        height: out_v.height,
+        video_frames: out_v.samples.len,
+        audio_frames: 0,
+        duration_ms: dur_ms,
+        output_bytes: out_bytes
+    }
+}

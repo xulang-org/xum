@@ -562,10 +562,10 @@ fn ly_blit_rgb_tile(canvas $&[]u8, cw int, ch int, tile &[]u8, tw int, th int, d
     }
 }
 
-fn ly_fit_cover_rgb(src &[]u8, sw int, sh int, tw int, th int) []u8 {
-    if sw <= 0 || sh <= 0 || tw <= 0 || th <= 0 { << []u8{} }
+fn ly_fit_cover_rgb_into(src &[]u8, sw int, sh int, dst $&[]u8, tw int, th int) bool {
+    if sw <= 0 || sh <= 0 || tw <= 0 || th <= 0 { << false }
     if sw * th == tw * sh {
-        << hw.portable_rgb24_resize(src, sw, sh, tw, th)
+        << hw.portable_rgb24_resize_into(src, sw, sh, dst, tw, th)
     }
     $cw := sw
     $ch := sh
@@ -580,7 +580,7 @@ fn ly_fit_cover_rgb(src &[]u8, sw int, sh int, tw int, th int) []u8 {
     }
     cx := (sw - cw) / 2
     cy := (sh - ch) / 2
-    << hw.portable_rgb24_crop_scale(src, sw, sh, cx, cy, cw, ch, tw, th)
+    << hw.portable_rgb24_crop_scale_into(src, sw, sh, cx, cy, cw, ch, dst, tw, th)
 }
 
 fn run_layout_portable(opts &LayoutOptions, tpl string, w int, h int, t0 int) LayoutReport {
@@ -642,21 +642,70 @@ fn run_layout_portable(opts &LayoutOptions, tpl string, w int, h int, t0 int) La
         dst_codec = media.CODEC_H264 ctag = "avc1" ebox = "avcC"
     }
 
+    gap := 16
+    $pw := (w * 28) / 100
+    if (pw & 1) == 1 { pw += 1 }
+    $ph := (pw * 9) / 16
+    if (ph & 1) == 1 { ph += 1 }
+
+    $lw := (w - gap * 3) * 56 / 100
+    if (lw & 1) == 1 { lw -= 1 }
+    $rw := w - gap * 3 - lw
+    if (rw & 1) == 1 { rw -= 1 }
+    $lh := h - gap * 2
+    if (lh & 1) == 1 { lh -= 1 }
+    $rh := (lh - gap) / 2
+    if (rh & 1) == 1 { rh -= 1 }
+
+    $cw := (w - gap * 3) / 2
+    if (cw & 1) == 1 { cw -= 1 }
+    $ch := (h * 76) / 100
+    if (ch & 1) == 1 { ch -= 1 }
+    cy := (h - ch) / 2
+
+    $target_w := []int{}
+    $target_h := []int{}
+    if tpl == "streamer" {
+        target_w.push(w) target_h.push(h)
+        target_w.push(pw) target_h.push(ph)
+    } else if tpl == "triptych" {
+        target_w.push(lw) target_h.push(lh)
+        target_w.push(rw) target_h.push(rh)
+        target_w.push(rw) target_h.push(rh)
+    } else {
+        target_w.push(cw) target_h.push(ch)
+        target_w.push(cw) target_h.push(ch)
+    }
+
     $decs := []hw.PortableVideoDecoder{}
     $raw_bufs := [][]u8{}
+    $direct_tile := []bool{}
     for i in 0:need_cnt {
         vi := srcs[i].vidx
         vs := &srcs[i].info.streams[vi]
-        dec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, vs.width, vs.height) >>> (err) {
+        tw_i := target_w[i]
+        th_i := target_h[i]
+        is_direct := (vs.width * th_i == tw_i * vs.height && tw_i <= vs.width && th_i <= vs.height)
+        $dw := vs.width
+        $dh := vs.height
+        if is_direct { dw = tw_i dh = th_i }
+        dec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
             close_decs_ly($&decs)
             cleanup_trip($&srcs)
             >> errors.new(err.msg())
         }
         decs.push(dec)
+        direct_tile.push(is_direct)
         $rb := []u8{}
-        rb.resize_zero(vs.width * vs.height * 3)
+        rb.resize_zero(dw * dh * 3)
         raw_bufs.push(rb)
     }
+    $tile0 := []u8{}
+    $tile1 := []u8{}
+    $tile2 := []u8{}
+    if !direct_tile[0] && tpl != "streamer" { tile0.resize_zero(target_w[0] * target_h[0] * 3) }
+    if !direct_tile[1] { tile1.resize_zero(target_w[1] * target_h[1] * 3) }
+    if need_cnt >= 3 && !direct_tile[2] { tile2.resize_zero(target_w[2] * target_h[2] * 3) }
 
     vdat_path := opts.output_path + ".xum_lypv_" + strconv.itoa(os.getpid()) + ".tmp"
     $br_bps := opts.bitrate_kbps * 1000
@@ -669,16 +718,24 @@ fn run_layout_portable(opts &LayoutOptions, tpl string, w int, h int, t0 int) La
 
     nbytes := w * h * 3
     $base_bg := []u8{}
-    base_bg.resize_zero(nbytes)
-    for pi in 0:(w * h) {
-        base_bg[pi * 3] = u8(16)
-        base_bg[pi * 3 + 1] = u8(20)
-        base_bg[pi * 3 + 2] = u8(30)
+    if tpl != "streamer" {
+        base_bg.resize_zero(nbytes)
+        row_stride := w * 3
+        for x in 0:w {
+            base_bg[x * 3] = u8(16)
+            base_bg[x * 3 + 1] = u8(20)
+            base_bg[x * 3 + 2] = u8(30)
+        }
+        unsafe {
+            bg_ptr := ffi.bytes_mut_ptr($&base_bg)
+            for y in 1:h {
+                ffi.memcpy(ffi.offset(bg_ptr, y * row_stride), bg_ptr, row_stride)
+            }
+        }
     }
     $canvas := []u8{}
     canvas.resize_zero(nbytes)
 
-    gap := 16
     $pts_tmp := 0
     $loop_err := ""
 
@@ -708,49 +765,54 @@ fn run_layout_portable(opts &LayoutOptions, tpl string, w int, h int, t0 int) La
             }
             if !all_ok { <- }
 
-            ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
             vi0 := srcs[0].vidx
             vi1 := srcs[1].vidx
             vs0 := &srcs[0].info.streams[vi0]
             vs1 := &srcs[1].info.streams[vi1]
 
             if tpl == "streamer" {
-                main_t := ly_fit_cover_rgb(&raw_bufs[0], vs0.width, vs0.height, w, h)
-                ly_blit_rgb_tile($&canvas, w, h, &main_t, w, h, 0, 0)
-                $pw := (w * 28) / 100
-                if (pw & 1) == 1 { pw += 1 }
-                $ph := (pw * 9) / 16
-                if (ph & 1) == 1 { ph += 1 }
-                pip_t := ly_fit_cover_rgb(&raw_bufs[1], vs1.width, vs1.height, pw, ph)
-                ly_blit_rgb_tile($&canvas, w, h, &pip_t, pw, ph, w - pw - gap, h - ph - gap)
+                if direct_tile[0] {
+                    ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&raw_bufs[0]), nbytes)
+                } else {
+                    _ := ly_fit_cover_rgb_into(&raw_bufs[0], vs0.width, vs0.height, $&canvas, w, h)
+                }
+                if direct_tile[1] {
+                    ly_blit_rgb_tile($&canvas, w, h, &raw_bufs[1], pw, ph, w - pw - gap, h - ph - gap)
+                } else if ly_fit_cover_rgb_into(&raw_bufs[1], vs1.width, vs1.height, $&tile1, pw, ph) {
+                    ly_blit_rgb_tile($&canvas, w, h, &tile1, pw, ph, w - pw - gap, h - ph - gap)
+                }
             } else if tpl == "triptych" {
+                ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
                 vi2 := srcs[2].vidx
                 vs2 := &srcs[2].info.streams[vi2]
-                $lw := (w - gap * 3) * 56 / 100
-                if (lw & 1) == 1 { lw -= 1 }
-                $rw := w - gap * 3 - lw
-                if (rw & 1) == 1 { rw -= 1 }
-                $lh := h - gap * 2
-                if (lh & 1) == 1 { lh -= 1 }
-                $rh := (lh - gap) / 2
-                if (rh & 1) == 1 { rh -= 1 }
-                t0_rgb := ly_fit_cover_rgb(&raw_bufs[0], vs0.width, vs0.height, lw, lh)
-                t1_rgb := ly_fit_cover_rgb(&raw_bufs[1], vs1.width, vs1.height, rw, rh)
-                t2_rgb := ly_fit_cover_rgb(&raw_bufs[2], vs2.width, vs2.height, rw, rh)
-                ly_blit_rgb_tile($&canvas, w, h, &t0_rgb, lw, lh, gap, gap)
-                ly_blit_rgb_tile($&canvas, w, h, &t1_rgb, rw, rh, gap * 2 + lw, gap)
-                ly_blit_rgb_tile($&canvas, w, h, &t2_rgb, rw, rh, gap * 2 + lw, gap * 2 + rh)
+                if direct_tile[0] {
+                    ly_blit_rgb_tile($&canvas, w, h, &raw_bufs[0], lw, lh, gap, gap)
+                } else if ly_fit_cover_rgb_into(&raw_bufs[0], vs0.width, vs0.height, $&tile0, lw, lh) {
+                    ly_blit_rgb_tile($&canvas, w, h, &tile0, lw, lh, gap, gap)
+                }
+                if direct_tile[1] {
+                    ly_blit_rgb_tile($&canvas, w, h, &raw_bufs[1], rw, rh, gap * 2 + lw, gap)
+                } else if ly_fit_cover_rgb_into(&raw_bufs[1], vs1.width, vs1.height, $&tile1, rw, rh) {
+                    ly_blit_rgb_tile($&canvas, w, h, &tile1, rw, rh, gap * 2 + lw, gap)
+                }
+                if direct_tile[2] {
+                    ly_blit_rgb_tile($&canvas, w, h, &raw_bufs[2], rw, rh, gap * 2 + lw, gap * 2 + rh)
+                } else if ly_fit_cover_rgb_into(&raw_bufs[2], vs2.width, vs2.height, $&tile2, rw, rh) {
+                    ly_blit_rgb_tile($&canvas, w, h, &tile2, rw, rh, gap * 2 + lw, gap * 2 + rh)
+                }
             } else {
                 // dual-card
-                $cw := (w - gap * 3) / 2
-                if (cw & 1) == 1 { cw -= 1 }
-                $ch := (h * 76) / 100
-                if (ch & 1) == 1 { ch -= 1 }
-                cy := (h - ch) / 2
-                t0_rgb := ly_fit_cover_rgb(&raw_bufs[0], vs0.width, vs0.height, cw, ch)
-                t1_rgb := ly_fit_cover_rgb(&raw_bufs[1], vs1.width, vs1.height, cw, ch)
-                ly_blit_rgb_tile($&canvas, w, h, &t0_rgb, cw, ch, gap, cy)
-                ly_blit_rgb_tile($&canvas, w, h, &t1_rgb, cw, ch, gap * 2 + cw, cy)
+                ffi.memcpy(ffi.bytes_mut_ptr($&canvas), ffi.bytes_ptr(&base_bg), nbytes)
+                if direct_tile[0] {
+                    ly_blit_rgb_tile($&canvas, w, h, &raw_bufs[0], cw, ch, gap, cy)
+                } else if ly_fit_cover_rgb_into(&raw_bufs[0], vs0.width, vs0.height, $&tile0, cw, ch) {
+                    ly_blit_rgb_tile($&canvas, w, h, &tile0, cw, ch, gap, cy)
+                }
+                if direct_tile[1] {
+                    ly_blit_rgb_tile($&canvas, w, h, &raw_bufs[1], cw, ch, gap * 2 + cw, cy)
+                } else if ly_fit_cover_rgb_into(&raw_bufs[1], vs1.width, vs1.height, $&tile1, cw, ch) {
+                    ly_blit_rgb_tile($&canvas, w, h, &tile1, cw, ch, gap * 2 + cw, cy)
+                }
             }
 
             if pvenc.feed_rgb24(&canvas, fi * dur_tick, dur_tick) < 0 {

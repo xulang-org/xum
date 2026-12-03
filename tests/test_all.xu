@@ -1,5 +1,8 @@
 @main
 
+#crypto/aes
+#crypto/cipher
+#encoding/json
 #image
 imgcol #image/color
 #image/png
@@ -8,6 +11,7 @@ imgcol #image/color
 #ffi
 #math
 #os
+#os/mmap
 #simd
 span #bytes/span
 #flag
@@ -84,6 +88,19 @@ deliver #"github.com/xulang-org/xum/agent/deliver"
 workflow #"github.com/xulang-org/xum/agent/workflow"
 watch #"github.com/xulang-org/xum/agent/watch"
 rtsp #"github.com/xulang-org/xum/protocol/rtsp"
+rtp #"github.com/xulang-org/xum/protocol/rtp"
+srt #"github.com/xulang-org/xum/protocol/srt"
+udp #"github.com/xulang-org/xum/protocol/udp"
+aiff #"github.com/xulang-org/xum/format/aiff"
+caf #"github.com/xulang-org/xum/format/caf"
+avif #"github.com/xulang-org/xum/format/avif"
+mpegts #"github.com/xulang-org/xum/format/mpegts"
+cmaf #"github.com/xulang-org/xum/format/cmaf"
+mp4mux #"github.com/xulang-org/xum/format/mp4"
+live #"github.com/xulang-org/xum/protocol/live"
+rtmp #"github.com/xulang-org/xum/protocol/rtmp"
+httpflv #"github.com/xulang-org/xum/protocol/httpflv"
+relay #"github.com/xulang-org/xum/protocol/relay"
 
 fn test_rational() {
     r := rational.make(60000, 2002)
@@ -2444,6 +2461,43 @@ fn test_compat_ffmpeg_and_flag() {
     assert(compat.needs_general_fc_dag(&[dag_bl + ""], &["[out]"]))
     steps_bl := compat.build_fc_exec_plan(&[dag_bl + ""], &"out")
     assert(steps_bl.len == 2 && steps_bl[1].is_merge && steps_bl[1].merge_op == "blend")
+
+    // Wave 9 introspection, CLI flags, hw scale aliases, and Wave 9 video/audio filter parsing
+    assert(ff_parse(["-demuxers"]).query_mode == "demuxers")
+    assert(ff_parse(["-muxers"]).query_mode == "muxers")
+    assert(ff_parse(["-protocols"]).query_mode == "protocols")
+    assert(ff_parse(["-hwaccels"]).query_mode == "hwaccels")
+    assert(ff_parse(["-sample_fmts"]).query_mode == "sample_fmts")
+    assert(ff_parse(["-layouts"]).query_mode == "layouts")
+    assert(ff_parse(["-colors"]).query_mode == "colors")
+    assert(ff_parse(["-devices"]).query_mode == "devices")
+    assert(ff_parse(["-buildconf"]).query_mode == "buildconf")
+    assert(ff_parse(["-h", "filter=lumakey"]).query_mode == "help:filter=lumakey")
+
+    p_seof := ff_parse(["-sseof", "-2.5", "-i", "in.mp4", "-c", "copy", "out.mp4"])
+    assert(p_seof.inputs.len == 1 && p_seof.inputs[0].has_sseof && p_seof.inputs[0].sseof_ms == -2500)
+
+    p_rr := ff_parse(["-readrate", "1.5", "-i", "in.mp4", "-benchmark", "-vstats_file", "vs.log", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "out.mp4"])
+    assert(p_rr.readrate > 1.4 && p_rr.realtime && p_rr.benchmark_enabled && p_rr.vstats_file == "vs.log")
+    assert(p_rr.color_primaries == 1 && p_rr.color_trc == 1 && p_rr.color_matrix == 1 && p_rr.color_full_range == 0 && p_rr.ignored_flags.len == 0)
+
+    p_tee := ff_parse(["-i", "in.mp4", "-c", "copy", "-f", "tee", "[f=mp4]a.mp4|[f=mkv]b.mkv"])
+    assert(p_tee.is_tee && p_tee.mode == "tee")
+
+    p_catp := ff_parse(["-i", "concat:a.mp4|b.mp4", "out.mp4"])
+    assert(p_catp.is_concat && p_catp.inputs.len == 2 && p_catp.inputs[0].path == "a.mp4" && p_catp.inputs[1].path == "b.mp4")
+
+    p_hwsc := ff_parse(["-i", "in.mp4", "-vf", "scale_vt=640:360", "out.mp4"])
+    assert(p_hwsc.spec.dst_width == 640 && p_hwsc.spec.dst_height == 360)
+
+    p_w9v := ff_parse(["-i", "in.mp4", "-vf", "lumakey=threshold=0.1:tolerance=0.1,gradfun,deblock,fillborders=left=2:mode=fixed,scroll=h=0.1,shear=shx=0.1,prewitt,roberts,selectivecolor=reds=0.1 0 0 0,histogram,v360=e:flat", "out.mp4"])
+    assert(p_w9v.mode == "dyn_expr" && p_w9v.wave9_vfilters.len == 11)
+
+    p_hald := ff_parse(["-i", "in.mp4", "-i", "hald.png", "-filter_complex", "[0:v][1:v]haldclut", "out.mp4"])
+    assert(p_hald.is_haldclut && p_hald.mode == "blend2")
+
+    p_w9a := ff_parse(["-i", "in.wav", "-af", "lowshelf=f=100:g=3,highshelf=f=4000:g=-2,biquad=b0=1:a0=1,asoftclip=type=tanh,acrusher=bits=8,crystalizer=i=1.5,stereowiden=delay=15,crossfeed=strength=0.2,superequalizer=1b=1.2,firequalizer=gain_entry='entry(100,2);entry(4000,-2)'", "out.wav"])
+    assert(p_w9a.mode == "audio_dsp" && p_w9a.wave9_afilters.len == 10)
 }
 
 fn helper_ffmeta_roundtrip_ok(meta_txt &string) bool {
@@ -2543,6 +2597,14 @@ fn test_agent_native_runtime() {
 
     bad_url := "https://example.com/v.mp4"
     assert(helper_expect_in_err(&pol, bad_url + "") == contract.E_NETWORK_DISABLED)
+    assert(helper_expect_in_err(&pol, "srt://127.0.0.1:9000") == contract.E_NETWORK_DISABLED)
+    assert(helper_expect_in_err(&pol, "rtp://127.0.0.1:5004") == contract.E_NETWORK_DISABLED)
+    assert(helper_expect_in_err(&pol, "udp://127.0.0.1:9100") == contract.E_NETWORK_DISABLED)
+    assert(helper_expect_out_err(&pol, "rtsps://127.0.0.1:8322/live/s") == contract.E_NETWORK_DISABLED)
+
+    // Compat dry-run skips os.stat on srt/rtp/udp stream URLs
+    dry_srt := ["xum", "--ffmpeg", "-i", "srt://127.0.0.1:9000", "-c", "copy", "out.mp4", "--dry-run"]
+    assert(compat.run_ffmpeg_compat(&dry_srt) == 0)
 
     tmp_file := platform.join_path(sb_dir + "", "xum_agent_test_guard_" + strconv.itoa(os.getpid()) + ".tmp")
     os.write(tmp_file + "", "ok") >>> (err) {
@@ -2561,13 +2623,24 @@ fn test_agent_native_runtime() {
 
     // 2. Catalog, Schema, Provider Exports & SKILL.md
     cat_j := catalog.catalog_json("")
-    assert(strings.contains(&cat_j, "\"deliver\"") && strings.contains(&cat_j, "\"workflow\"") && strings.contains(&cat_j, "\"watch\"") && strings.contains(&cat_j, "\"find\""))
+    assert(strings.contains(&cat_j, "\"deliver\"") && strings.contains(&cat_j, "\"workflow\"") && strings.contains(&cat_j, "\"watch\"") && strings.contains(&cat_j, "\"find\"") && strings.contains(&cat_j, "\"live\"") && strings.contains(&cat_j, "\"serve\""))
     sch_d := catalog.command_schema_json("deliver") >>> (err) {
         _ := err.msg()
         assert(false)
         <<
     }
     assert(strings.contains(&sch_d, "\"xum_deliver\""))
+    sch_live := catalog.command_schema_json("live") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    sch_serve := catalog.command_schema_json("serve") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&sch_live, "\"xum_live\"") && strings.contains(&sch_serve, "\"xum_serve\""))
     oa := catalog.export_tool_defs_json("openai") >>> (err) {
         _ := err.msg()
         assert(false)
@@ -3076,6 +3149,1604 @@ fn test_m47_portable_vfx_watch_cache_and_muxers() {
     helper_rm_all_quiet(m47_dir + "")
 }
 
+fn test_wave10_inner(w10_dir string) int {
+    // 1. Track 10D: BSF introspection & packet transform
+    assert(bitstream.is_known_bsf(&"h264_metadata"))
+    assert(bitstream.is_known_bsf(&"hevc_metadata"))
+    assert(bitstream.is_known_bsf(&"av1_metadata"))
+    assert(bitstream.is_known_bsf(&"filter_units"))
+    assert(bitstream.is_known_bsf(&"setts"))
+    assert(bitstream.is_known_bsf(&"chomp"))
+    assert(bitstream.is_known_bsf(&"dump_extra"))
+    assert(bitstream.is_known_bsf(&"remove_extra"))
+    assert(bitstream.is_known_bsf(&"noise"))
+    assert(bitstream.is_known_bsf(&"vp9_superframe"))
+    assert(bitstream.is_known_bsf(&"dca_core"))
+    assert(bitstream.is_known_bsf(&"truehd_core"))
+    assert(!bitstream.is_known_bsf(&"not_a_real_bsf_xyz"))
+
+    es_in := platform.join_path(w10_dir + "", "bsf_in.es")
+    es_out := platform.join_path(w10_dir + "", "bsf_out.es")
+    $es_raw := []u8{}
+    es_raw.push(u8(0x00)) es_raw.push(u8(0x00)) es_raw.push(u8(0x00)) es_raw.push(u8(0x05))
+    es_raw.push(u8(0x65)) es_raw.push(u8(0x88)) es_raw.push(u8(0x84)) es_raw.push(u8(0x21)) es_raw.push(u8(0x00))
+    es_raw.push(u8(0x00)) es_raw.push(u8(0x00)) es_raw.push(u8(0x00)) es_raw.push(u8(0x04))
+    es_raw.push(u8(0x41)) es_raw.push(u8(0x9A)) es_raw.push(u8(0x00)) es_raw.push(u8(0x00))
+    $fes := os.create(es_in + "") >>>
+    _ := fes.write(rtsp.bytes_to_string(&es_raw)) >>>
+    _ := fes.close() >>>
+    $bsf_st := media.empty_stream(1)
+    bsf_st.kind = media.TRACK_VIDEO
+    bsf_st.codec = media.CODEC_H264
+    bsf_st.codec_tag = "avc1"
+    bsf_st.timebase = rational.make(1, 1000)
+    $sps_p := []u8{}
+    sps_p.push(u8(0x67)) sps_p.push(u8(0x42)) sps_p.push(u8(0xC0)) sps_p.push(u8(0x1E))
+    $pps_p := []u8{}
+    pps_p.push(u8(0x68)) pps_p.push(u8(0xCE)) pps_p.push(u8(0x38)) pps_p.push(u8(0x80))
+    bsf_st.extradata = rtsp.build_avcc_from_sps_pps(&sps_p, &pps_p)
+    bsf_st.samples.push(media.SampleEntry{offset: 0, size: 9, pts: 10, dts: 10, duration: 33, is_key: true})
+    bsf_st.samples.push(media.SampleEntry{offset: 9, size: 8, pts: 43, dts: 43, duration: 33, is_key: false})
+    $bsf_streams := []media.StreamInfo{}
+    bsf_streams.push(bsf_st)
+    $m_es := mmap.open(es_in + "") >>>
+    bv_s := "chomp,setts=pts=N*100"
+    ba_s := ""
+    _ := bitstream.apply_bsf_chain_to_streams(&m_es, $&bsf_streams, &bv_s, &ba_s, es_out + "") >>>
+    _ := m_es.close() >>>
+    assert(bsf_streams[0].samples.len == 2)
+    assert(bsf_streams[0].samples[0].size == 8)
+    assert(bsf_streams[0].samples[1].size == 6)
+    assert(bsf_streams[0].samples[1].pts == 100)
+
+    // 2. Track 10C: AIFF, CAF, AVIF, M2TS
+    aiff_p := platform.join_path(w10_dir + "", "tone.aiff")
+    $pcm_aiff := []f32{}
+    for i in 0:882 { pcm_aiff.push(f32((i * 31) & 1023) / 1024.0) }
+    an := aiff.write_aiff_pcm16(aiff_p + "", 44100, 2, &pcm_aiff) >>>
+    assert(an > 54)
+    ai_info := detect.probe_file(aiff_p + "") >>>
+    assert(ai_info.format_name == "aiff" && ai_info.streams.len == 1)
+    assert(ai_info.streams[0].sample_rate == 44100 && ai_info.streams[0].channels == 2)
+
+    caf_p := platform.join_path(w10_dir + "", "tone.caf")
+    $pcm_caf := []f32{}
+    for i in 0:480 { pcm_caf.push(f32((i * 17) & 511) / 512.0) }
+    cn := caf.write_caf_pcm16(caf_p + "", 48000, 1, &pcm_caf) >>>
+    assert(cn > 48)
+    ca_info := detect.probe_file(caf_p + "") >>>
+    assert(ca_info.format_name == "caf" && ca_info.streams.len == 1)
+    assert(ca_info.streams[0].sample_rate == 48000 && ca_info.streams[0].channels == 1)
+
+    avif_p := platform.join_path(w10_dir + "", "still.avif")
+    $av1_obu := []u8{}
+    av1_obu.push(u8(0x0A)) av1_obu.push(u8(0x02)) av1_obu.push(u8(0x00)) av1_obu.push(u8(0x00))
+    av1_obu.push(u8(0x32)) av1_obu.push(u8(0x01)) av1_obu.push(u8(0xAA))
+    av1_cfg := []u8{}
+    avn := avif.write_avif_from_av1_obus(&av1_obu, &av1_cfg, 64, 64, avif_p + "") >>>
+    assert(avn > 64)
+    av_info := detect.probe_file(avif_p + "") >>>
+    assert(av_info.format_name == "avif" && av_info.streams.len == 1)
+    assert(av_info.streams[0].width == 64 && av_info.streams[0].height == 64)
+    $m_av := mmap.open(avif_p + "") >>>
+    $ext_w := 0
+    $ext_h := 0
+    $ext_off := 0
+    $ext_len := 0
+    $ext_cfg := []u8{}
+    ext_ok := avif.extract_avif_primary_item(&m_av, $&ext_w, $&ext_h, $&ext_off, $&ext_len, $&ext_cfg)
+    assert(ext_ok && ext_w == 64 && ext_h == 64 && ext_len == av1_obu.len)
+    ext_obu := m_av.read_bytes(ext_off, ext_len)
+    _ := m_av.close() >>>
+    assert(ext_obu.len == av1_obu.len && ext_obu[6] == u8(0xAA))
+
+    m2ts_p := platform.join_path(w10_dir + "", "clip.m2ts")
+    $ts_st := media.empty_stream(1)
+    ts_st.kind = media.TRACK_VIDEO
+    ts_st.codec = media.CODEC_H264
+    ts_st.codec_tag = "avc1"
+    ts_st.width = 64
+    ts_st.height = 64
+    ts_st.timebase = rational.make(1, 90000)
+    ts_st.extradata = rtsp.build_avcc_from_sps_pps(&sps_p, &pps_p)
+    ts_st.samples.push(media.SampleEntry{offset: 0, size: 9, pts: 0, dts: 0, duration: 3000, is_key: true})
+    $ts_streams := []media.StreamInfo{}
+    ts_streams.push(ts_st)
+    $m_es2 := mmap.open(es_in + "") >>>
+    m2n := mpegts.write_m2ts(&m_es2, &ts_streams, m2ts_p + "") >>>
+    _ := m_es2.close() >>>
+    assert(m2n > 192)
+    m2_info := detect.probe_file(m2ts_p + "") >>>
+    assert(m2_info.format_name == "m2ts")
+
+    // 3. Track 10A: SDP + RTP + SRT URL & packetization
+    $sdp_streams := []media.StreamInfo{}
+    $v_s := media.empty_stream(1)
+    v_s.kind = media.TRACK_VIDEO
+    v_s.codec = media.CODEC_H264
+    v_s.width = 640
+    v_s.height = 360
+    v_s.extradata = rtsp.build_avcc_from_sps_pps(&sps_p, &pps_p)
+    sdp_streams.push(v_s)
+    $a_s := media.empty_stream(2)
+    a_s.kind = media.TRACK_AUDIO
+    a_s.codec = media.CODEC_AAC
+    a_s.sample_rate = 48000
+    a_s.channels = 2
+    sdp_streams.push(a_s)
+
+    sdp_txt := rtsp.build_sdp_for_streams(&sdp_streams, "127.0.0.1", 5004, 5006, true)
+    assert(strings.contains(&sdp_txt, "H264/90000") && strings.contains(&sdp_txt, "mpeg4-generic/48000/2"))
+    parsed_sdp := rtsp.parse_rtsp_sdp(&sdp_txt)
+    assert(parsed_sdp.has_video && parsed_sdp.has_audio)
+    assert(parsed_sdp.video.width == 640 && parsed_sdp.video.height == 360)
+
+    $seq_v := 10
+    $avcc_pkt := []u8{}
+    avcc_pkt.push(u8(0)) avcc_pkt.push(u8(0)) avcc_pkt.push(u8(0)) avcc_pkt.push(u8(5))
+    avcc_pkt.push(u8(0x65)) avcc_pkt.push(u8(1)) avcc_pkt.push(u8(2)) avcc_pkt.push(u8(3)) avcc_pkt.push(u8(4))
+    rtp_pkts := rtsp.build_rtp_h264_packets(&avcc_pkt, 90000, 0x12345678, $&seq_v, 1400)
+    assert(rtp_pkts.len == 1 && seq_v == 11)
+    hdr_v := rtsp.parse_rtp_header(&rtp_pkts[0])
+    assert(hdr_v.valid && hdr_v.marker && hdr_v.payload_type == 96 && hdr_v.seq == 10)
+
+    $aac_raw := []u8{}
+    aac_raw.push(u8(0x21)) aac_raw.push(u8(0x10)) aac_raw.push(u8(0x04))
+    rtp_a := rtsp.build_rtp_aac_packet(&aac_raw, 48000, 0x12345679, $&seq_v)
+    hdr_a := rtsp.parse_rtp_header(&rtp_a)
+    assert(hdr_a.valid && hdr_a.marker && hdr_a.payload_type == 97 && hdr_a.seq == 11)
+
+    rt := rtp.parse_rtp_url("rtp://127.0.0.1:5004?pkt_size=1200") >>>
+    assert(rt.host == "127.0.0.1" && rt.port == 5004 && rt.pkt_size == 1200)
+    st_l := srt.parse_srt_url("srt://:9000?latency=120&streamid=live/test") >>>
+    assert(st_l.mode == "listener" && st_l.port == 9000 && st_l.latency_ms == 120 && st_l.streamid == "live/test")
+
+    // 4. Parser flags & Capture integration
+    $args_rtp := []string{}
+    args_rtp.push("xum") args_rtp.push("--ffmpeg")
+    args_rtp.push("-i") args_rtp.push("in.mp4")
+    args_rtp.push("-f") args_rtp.push("rtp")
+    args_rtp.push("-sdp_file") args_rtp.push("out.sdp")
+    args_rtp.push("-rtsp_transport") args_rtp.push("tcp")
+    args_rtp.push("-protocol_whitelist") args_rtp.push("file,rtp,udp")
+    args_rtp.push("rtp://127.0.0.1:5004")
+    pr_rtp := compat.parse_ffmpeg_args(&args_rtp)
+    assert(pr_rtp.parse_error.len == 0 && pr_rtp.is_push && pr_rtp.sdp_file == "out.sdp" && pr_rtp.rtsp_transport == "tcp")
+
+    $args_pro := []string{}
+    args_pro.push("xum") args_pro.push("--ffmpeg")
+    args_pro.push("-i") args_pro.push("in.mp4")
+    args_pro.push("-c:v") args_pro.push("prores_ks")
+    args_pro.push("-pix_fmt") args_pro.push("yuva444p10le")
+    args_pro.push("-c:a") args_pro.push("eac3")
+    args_pro.push("out.mov")
+    pr_pro := compat.parse_ffmpeg_args(&args_pro)
+    assert(pr_pro.parse_error.len == 0 && pr_pro.spec.vcodec == "prores" && pr_pro.spec.acodec == "eac3")
+
+    $args_cap := []string{}
+    args_cap.push("xum") args_cap.push("--ffmpeg")
+    args_cap.push("-f") args_cap.push("x11grab")
+    args_cap.push("-offset_x") args_cap.push("10")
+    args_cap.push("-offset_y") args_cap.push("20")
+    args_cap.push("-draw_mouse") args_cap.push("1")
+    args_cap.push("-i") args_cap.push(":0.0")
+    args_cap.push("cap.mp4")
+    pr_cap := compat.parse_ffmpeg_args(&args_cap)
+    assert(pr_cap.parse_error.len == 0 && pr_cap.is_capture && pr_cap.capture_fmt == "x11grab")
+    assert(pr_cap.inputs.len == 1 && pr_cap.inputs[0].path == ":0.0")
+    assert(pr_cap.spec.crop_x == 10 && pr_cap.spec.crop_y == 20)
+
+    if platform.is_macos() {
+        devs := hw.apple_list_capture_devices()
+        assert(strings.contains(&devs, "AVFoundation"))
+    } else {
+        devs := hw.portable_list_capture_devices("v4l2")
+        assert(devs.len > 0)
+    }
+
+    << 0
+}
+
+fn test_wave10_bsfs_containers_protocols_capture() {
+    w10_dir := os.mkdir_temp(platform.temp_dir(), "xum_w10_test_") >>> (err) {
+        println("w10 mkdir failed: " + err.msg())
+        assert(false)
+        <<
+    }
+    _ := test_wave10_inner(w10_dir + "") >>> (err) {
+        println("w10 failed: " + err.msg())
+        helper_rm_all_quiet(w10_dir + "")
+        assert(false)
+        <<
+    }
+    helper_rm_all_quiet(w10_dir + "")
+}
+
+fn build_synthetic_avcc() []u8 {
+    // Valid Baseline 64x64 H.264 avcC (used when testing container writers directly)
+    $b := []u8{}
+    // 01 42 C0 1E FF E1 00 0B <SPS> 01 00 04 <PPS>
+    b.push(u8(0x01)) b.push(u8(0x42)) b.push(u8(0xC0)) b.push(u8(0x1E))
+    b.push(u8(0xFF)) b.push(u8(0xE1))
+    b.push(u8(0x00)) b.push(u8(0x09))
+    b.push(u8(0x67)) b.push(u8(0x42)) b.push(u8(0xC0)) b.push(u8(0x1E))
+    b.push(u8(0xD9)) b.push(u8(0x01)) b.push(u8(0x04)) b.push(u8(0x78)) b.push(u8(0xC0))
+    b.push(u8(0x01)) b.push(u8(0x00)) b.push(u8(0x04))
+    b.push(u8(0x68)) b.push(u8(0xCE)) b.push(u8(0x3C)) b.push(u8(0x80))
+    << b
+}
+
+fn test_file_exists(p string) bool {
+    _ := os.stat(p + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn test_wave11_inner(w11_dir string) int {
+    // 1. RTMPS / RTMP & HTTP(S)-FLV URL parsing
+    ru1 := rtmp.parse_rtmp_url("rtmps://live.example.com/app/stream_key") >>>
+    assert(ru1.use_tls && ru1.host == "live.example.com" && ru1.host_port == "live.example.com:443" &&
+           ru1.app == "app" && ru1.stream_key == "stream_key")
+    ru2 := rtmp.parse_rtmp_url("rtmp://127.0.0.1/live/demo") >>>
+    assert(!ru2.use_tls && ru2.host_port == "127.0.0.1:1935")
+    hu1 := httpflv.parse_httpflv_url("https://cdn.example.com/live/s1.flv?token=abc") >>>
+    assert(hu1.use_tls && hu1.host == "cdn.example.com" && hu1.host_port == "cdn.example.com:443" &&
+           strings.contains(&hu1.path, "/live/s1.flv"))
+
+    // 2. FLV + Enhanced RTMP wire codec round-trip (H.264, HEVC hvc1, AV1 av01, AAC, Opus)
+    $codecs := []int{}
+    codecs.push(live.CODEC_H264)
+    codecs.push(live.CODEC_HEVC)
+    codecs.push(live.CODEC_AV1)
+    for ci in 0:codecs.len {
+        $vp := live.empty_packet()
+        vp.kind = live.PKT_VIDEO
+        vp.codec = codecs[ci]
+        vp.is_key = true
+        vp.is_seq_header = false
+        vp.dts_ms = 1234
+        vp.cts_ms = 33
+        $dat := []u8{}
+        dat.push(u8(0x00)) dat.push(u8(0x00)) dat.push(u8(0x00)) dat.push(u8(0x02))
+        dat.push(u8(0x65)) dat.push(u8(0x88))
+        vp.data = dat
+        wire := live.packet_to_flv_payload(&vp)
+        rt := live.flv_payload_to_packet(9, 1234, &wire)
+        assert(rt.kind == live.PKT_VIDEO && rt.codec == codecs[ci] && rt.is_key &&
+               !rt.is_seq_header && rt.dts_ms == 1234 && rt.cts_ms == 33 && rt.data.len == 6)
+    }
+    $ap_aac := live.empty_packet()
+    ap_aac.kind = live.PKT_AUDIO
+    ap_aac.codec = live.CODEC_AAC
+    ap_aac.is_seq_header = false
+    ap_aac.dts_ms = 500
+    $ad1 := []u8{}
+    ad1.push(u8(0x21)) ad1.push(u8(0x10)) ad1.push(u8(0x04))
+    ap_aac.data = ad1
+    aw_aac := live.packet_to_flv_payload(&ap_aac)
+    ar_aac := live.flv_payload_to_packet(8, 500, &aw_aac)
+    assert(ar_aac.kind == live.PKT_AUDIO && ar_aac.codec == live.CODEC_AAC && ar_aac.data.len == 3)
+
+    $ap_opus := live.empty_packet()
+    ap_opus.kind = live.PKT_AUDIO
+    ap_opus.codec = live.CODEC_OPUS
+    ap_opus.is_seq_header = false
+    ap_opus.dts_ms = 750
+    $ad2 := []u8{}
+    ad2.push(u8(0xF8)) ad2.push(u8(0xFF)) ad2.push(u8(0xFE))
+    ap_opus.data = ad2
+    aw_opus := live.packet_to_flv_payload(&ap_opus)
+    ar_opus := live.flv_payload_to_packet(8, 750, &aw_opus)
+    assert(ar_opus.kind == live.PKT_AUDIO && ar_opus.codec == live.CODEC_OPUS && ar_opus.data.len == 3)
+
+    // 3. Low-Latency Real-Time Encoders (Apple VT & Portable) + dynamic bitrate
+    $real_ed := build_synthetic_avcc()
+    $real_pkts := []live.LivePacket{}
+    $rgba := []u8{}
+    rgba.resize_zero(128 * 128 * 4)
+    for pi in 0:(128 * 128) {
+        rgba[pi * 4 + 0] = u8((pi * 3) & 255)
+        rgba[pi * 4 + 1] = u8(120)
+        rgba[pi * 4 + 2] = u8(200)
+        rgba[pi * 4 + 3] = u8(255)
+    }
+
+    if hw.apple_available() {
+        $ale := hw.apple_live_enc_create(1, 128, 128, 30, 1, 800, 1200, 1200, 3, true) >>>
+        for fi in 0:6 {
+            fk := (fi == 0 || fi == 3)
+            assert(ale.feed_rgba(&rgba, fi * 500, fk) == 0)
+            if fi == 2 {
+                assert(ale.set_bitrate(1200, 1500, 1500) == 0)
+            }
+            while true {
+                ep := ale.pop_packet()
+                if !ep.valid { <- }
+                $lp := live.empty_packet()
+                lp.kind = live.PKT_VIDEO
+                lp.codec = live.CODEC_H264
+                lp.is_key = ep.is_key
+                lp.dts_ms = ep.dts_ms
+                lp.cts_ms = ep.pts_ms - ep.dts_ms
+                lp.data = live.clone_bytes(&ep.data)
+                real_pkts.push(lp)
+            }
+        }
+        assert(ale.flush() == 0)
+        while true {
+            ep := ale.pop_packet()
+            if !ep.valid { <- }
+            $lp := live.empty_packet()
+            lp.kind = live.PKT_VIDEO
+            lp.codec = live.CODEC_H264
+            lp.is_key = ep.is_key
+            lp.dts_ms = ep.dts_ms
+            lp.cts_ms = ep.pts_ms - ep.dts_ms
+            lp.data = live.clone_bytes(&ep.data)
+            real_pkts.push(lp)
+        }
+        ed := ale.extradata()
+        assert(ed.len > 6 && real_pkts.len >= 6)
+        real_ed = ed
+        ale.close()
+    }
+
+    if hw.portable_video_available() && (hw.portable_video_codec_caps() & 8) != 0 {
+        $ple := hw.portable_live_enc_create(1, 128, 128, 30, 1, 600, 900, 900, 3, true) >>>
+        $pcnt := 0
+        for fi in 0:6 {
+            assert(ple.feed_rgba(&rgba, fi * 500, 500) == 0)
+            if fi == 2 { assert(ple.set_bitrate(900, 1200, 1200) == 0) }
+            while true {
+                ep := ple.pop_packet()
+                if !ep.valid { <- }
+                pcnt += 1
+            }
+        }
+        assert(ple.flush() == 0)
+        while true {
+            ep := ple.pop_packet()
+            if !ep.valid { <- }
+            pcnt += 1
+        }
+        assert(pcnt == 6 && ple.extradata().len > 6)
+        ple.close()
+    }
+
+    // 4. Rolling-Window Live CMAF HLS & Crash-Safe fMP4 Recording
+    hls_dir := platform.join_path(w11_dir + "", "live_hls")
+    fmp4_path := platform.join_path(w11_dir + "", "crash_safe.mp4")
+    $rhls := live.new_rolling_hls(hls_dir + "", 2, true, false)
+    rhls.min_seg_ms = 400
+    $frec := live.new_fmp4_recorder(fmp4_path + "")
+
+    $vseq := live.empty_packet()
+    vseq.kind = live.PKT_VIDEO
+    vseq.codec = live.CODEC_H264
+    vseq.is_seq_header = true
+    vseq.is_key = true
+    vseq.data = live.clone_bytes(&real_ed)
+    _ := rhls.feed_packet(&vseq)
+    _ := frec.feed_packet(&vseq)
+
+    // Feed 4 synthetic 1-second GOPs so window_size=2 prunes seg_1 & seg_2
+    $f_sample := []u8{}
+    if real_pkts.len > 0 {
+        f_sample = live.clone_bytes(&real_pkts[0].data)
+    } else {
+        f_sample.push(u8(0)) f_sample.push(u8(0)) f_sample.push(u8(0)) f_sample.push(u8(2))
+        f_sample.push(u8(0x65)) f_sample.push(u8(0x88))
+    }
+    for g in 0:4 {
+        $kp := live.empty_packet()
+        kp.kind = live.PKT_VIDEO
+        kp.codec = live.CODEC_H264
+        kp.is_key = true
+        kp.dts_ms = g * 1000
+        kp.data = live.clone_bytes(&f_sample)
+        _ := rhls.feed_packet(&kp)
+        _ := frec.feed_packet(&kp)
+
+        $pp := live.empty_packet()
+        pp.kind = live.PKT_VIDEO
+        pp.codec = live.CODEC_H264
+        pp.is_key = false
+        pp.dts_ms = g * 1000 + 500
+        pp.data = live.clone_bytes(&f_sample)
+        _ := rhls.feed_packet(&pp)
+        _ := frec.feed_packet(&pp)
+    }
+    // Check mid-stream BEFORE finish(): playlist has NO #EXT-X-ENDLIST and crash-safe MP4 already has fragments!
+    mid_m3u8 := os.read(hls_dir + "/live.m3u8") >>>
+    assert(strings.contains(&mid_m3u8, "#EXT-X-MEDIA-SEQUENCE:1") &&
+           !strings.contains(&mid_m3u8, "#EXT-X-ENDLIST") &&
+           !test_file_exists(hls_dir + "/seg_1.m4s") &&
+           test_file_exists(hls_dir + "/seg_2.m4s") &&
+           test_file_exists(hls_dir + "/seg_3.m4s"))
+    mid_probe := detect.probe_file(fmp4_path + "") >>>
+    assert(mid_probe.streams.len >= 1 && mid_probe.streams[0].samples.len >= 2)
+
+    total_segs := rhls.finish()
+    _ := frec.finish()
+    assert(total_segs == 4)
+    end_m3u8 := os.read(hls_dir + "/live.m3u8") >>>
+    assert(strings.contains(&end_m3u8, "#EXT-X-MEDIA-SEQUENCE:2") &&
+           strings.contains(&end_m3u8, "#EXT-X-ENDLIST") &&
+           !test_file_exists(hls_dir + "/seg_2.m4s") &&
+           test_file_exists(hls_dir + "/seg_4.m4s"))
+
+    // 5. LiveHub Backpressure Drop-Frame Protection & Exponential Retry Delay
+    hub := live.new_hub()
+    hub.publish_start("test_cam")
+    hub.publish_packet("test_cam", &vseq)
+    sub_slow := hub.subscribe("test_cam", 3)
+    for fi in 0:12 {
+        $gp := live.empty_packet()
+        gp.kind = live.PKT_VIDEO
+        gp.codec = live.CODEC_H264
+        gp.is_key = (fi == 0 || fi == 6)
+        gp.dts_ms = fi * 33
+        gp.data = live.clone_bytes(&f_sample)
+        hub.publish_packet("test_cam", &gp)
+    }
+    assert(hub.subscriber_drops("test_cam", sub_slow.id) > 0)
+    // New subscriber receives cached vseq + latest GOP immediately
+    sub_fast := hub.subscribe("test_cam", 32)
+    p0 := sub_fast.recv()
+    p1 := sub_fast.recv()
+    assert(p0.is_seq_header && p1.is_key && p1.dts_ms == 6 * 33)
+    hub.unsubscribe("test_cam", sub_slow.id)
+    hub.unsubscribe("test_cam", sub_fast.id)
+    hub.publish_stop("test_cam")
+
+    $rp := live.default_retry_policy()
+    rp.base_delay_ms = 500
+    rp.max_delay_ms = 4000
+    assert(live.retry_delay_ms(&rp, 0) == 500 && live.retry_delay_ms(&rp, 2) == 2000 && live.retry_delay_ms(&rp, 5) == 4000)
+
+    // 6. CLI compat parser live streaming flags
+    $ff_args := []string{}
+    ff_args.push("xum")
+    ff_args.push("--ffmpeg")
+    ff_args.push("-reconnect") ff_args.push("1")
+    ff_args.push("-reconnect_streamed") ff_args.push("1")
+    ff_args.push("-reconnect_delay_max") ff_args.push("12")
+    ff_args.push("-i") ff_args.push("http://127.0.0.1:8081/live/s.flv")
+    ff_args.push("-c:v") ff_args.push("libx264")
+    ff_args.push("-tune") ff_args.push("zerolatency")
+    ff_args.push("-maxrate") ff_args.push("2500k")
+    ff_args.push("-bufsize") ff_args.push("5000k")
+    ff_args.push("-hls_list_size") ff_args.push("4")
+    ff_args.push("-hls_flags") ff_args.push("delete_segments+omit_endlist")
+    ff_args.push("-flvflags") ff_args.push("no_duration_filesize")
+    ff_args.push("out.m3u8")
+    pplan := compat.parse_ffmpeg_args(&ff_args)
+    assert(pplan.parse_error.len == 0 && pplan.ignored_flags.len == 0 &&
+           pplan.reconnect && pplan.reconnect_streamed && pplan.reconnect_delay_max == 12 &&
+           pplan.tune == "zerolatency" && pplan.maxrate_kbps == 2500 && pplan.bufsize_kbps == 5000 &&
+           pplan.hls_list_size == 4 && strings.contains(&pplan.hls_flags, "delete_segments") &&
+           strings.contains(&pplan.flvflags, "no_duration_filesize"))
+
+    << 0
+}
+
+fn test_wave11_live_streaming_engine() {
+    w11_dir := os.mkdir_temp(platform.temp_dir(), "xum_w11_test_") >>> (err) {
+        println("w11 mkdir failed: " + err.msg())
+        assert(false)
+        <<
+    }
+    _ := test_wave11_inner(w11_dir + "") >>> (err) {
+        println("w11 failed: " + err.msg())
+        helper_rm_all_quiet(w11_dir + "")
+        assert(false)
+        <<
+    }
+    helper_rm_all_quiet(w11_dir + "")
+}
+
+fn build_test_avcc_ed() []u8 {
+    // Minimal valid avcC box carrying 6B Baseline SPS + 4B PPS
+    << [
+        u8(1), u8(0x42), u8(0x00), u8(0x1e), u8(0xff), u8(0xe1),
+        u8(0), u8(6), u8(0x67), u8(0x42), u8(0x00), u8(0x1e), u8(0x9a), u8(0x74),
+        u8(1),
+        u8(0), u8(4), u8(0x68), u8(0xce), u8(0x3c), u8(0x80)
+    ]
+}
+
+fn test_wave12_inner(wdir string) int {
+    // 1. LiveTsMuxer -> LiveTsDemuxer incremental MPEG-TS round-trip
+    $tmux := mpegts.new_live_ts_muxer()
+    ved := build_test_avcc_ed()
+    aed := [u8(0x11), u8(0x90)]
+    tmux.set_video_config(media.CODEC_H264, &ved)
+    tmux.set_audio_config(media.CODEC_AAC, &aed)
+    idr_avcc := [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(0x88), u8(0x84), u8(0x21)]
+    p_avcc := [u8(0), u8(0), u8(0), u8(4), u8(0x41), u8(0x9a), u8(0x01), u8(0x02)]
+    raw_aac := [u8(0x21), u8(0x10), u8(0x04), u8(0x60)]
+    ts1 := tmux.mux_video(true, 0, 0, &idr_avcc)
+    ts2 := tmux.mux_audio(0, &raw_aac)
+    ts3 := tmux.mux_video(false, 40, 0, &p_avcc)
+    assert(ts1.len > 0 && (ts1.len % 188) == 0 && ts2.len > 0 && ts3.len > 0)
+
+    $tdemux := mpegts.new_live_ts_demuxer()
+    tdemux.feed_bytes(&ts1)
+    tdemux.feed_bytes(&ts2)
+    tdemux.feed_bytes(&ts3)
+    tdemux.flush()
+    $got_vseq := false
+    $got_key := false
+    $got_p := false
+    $got_aseq := false
+    $got_aac := false
+    while true {
+        tp := tdemux.pop_packet()
+        if tp.codec == 0 { <- }
+        if tp.is_video && tp.is_seq_header { got_vseq = true }
+        else if tp.is_video && tp.is_key { got_key = true }
+        else if tp.is_video && !tp.is_key { got_p = true }
+        else if !tp.is_video && tp.is_seq_header { got_aseq = true }
+        else if !tp.is_video { got_aac = true }
+    }
+    assert(got_vseq && got_key && got_p && got_aseq && got_aac)
+
+    // 2. LiveRollingHls LL-HLS partial chunks + playlist + preload hint + finish
+    ll_dir := platform.join_path(wdir + "", "llhls")
+    $ll := live.new_rolling_llhls(ll_dir + "", 2, true, false, 200)
+    $vseq_pkt := live.LivePacket{
+        kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true,
+        dts_ms: 0, cts_ms: 0, data: ved
+    }
+    _ := ll.feed_packet(&vseq_pkt)
+    for fi in 0:6 {
+        is_k := (fi == 0 || fi == 3)
+        $pay := [u8(0), u8(0), u8(0), u8(4), u8(0x41), u8(0x9a), u8(0x01), u8(fi + 1)]
+        if is_k { pay = [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(0x88), u8(0x84), u8(fi + 1)] }
+        $fp := live.LivePacket{
+            kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: is_k, is_seq_header: false,
+            dts_ms: fi * 250, cts_ms: 0, data: pay
+        }
+        _ := ll.feed_packet(&fp)
+    }
+    mid_pl := os.read(platform.join_path(ll_dir + "", "live.m3u8")) >>>
+    assert(ll.parts_written >= 1 &&
+           strings.contains(&mid_pl, "#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES") &&
+           strings.contains(&mid_pl, "#EXT-X-PART-INF:PART-TARGET=") &&
+           strings.contains(&mid_pl, "#EXT-X-PART:DURATION=") &&
+           strings.contains(&mid_pl, "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part_"))
+    fin_segs := ll.finish()
+    end_pl := os.read(platform.join_path(ll_dir + "", "live.m3u8")) >>>
+    assert(fin_segs >= 2 && strings.contains(&end_pl, "#EXT-X-ENDLIST") &&
+           !strings.contains(&end_pl, "#EXT-X-PRELOAD-HINT"))
+
+    // 3. LiveHub auth + LL-HLS wait/notify + Prometheus /metrics
+    hub := live.new_hub()
+    hub.set_auth_token("tok123")
+    assert(hub.check_auth("tok123") && !hub.check_auth("bad") && !hub.check_auth(""))
+    hub.publish_start("k1")
+    hub.notify_llhls("k1", 1, 0)
+    assert(hub.wait_llhls("k1", 1, 0, 200))
+    assert(!hub.wait_llhls("k1", 99, 0, 60))
+    prom := hub.prometheus_metrics()
+    assert(strings.contains(&prom, "xum_live_streams_active 1") &&
+           strings.contains(&prom, "xum_live_stream_hls_msn{stream=\"k1\"} 1"))
+    hub.publish_stop("k1")
+
+    // 4. SRT pbkeylen parsing + AES-128/256 CTR round-trip + ARQ NAK packet round-trip
+    st := srt.parse_srt_url("srt://127.0.0.1:9000?mode=caller&passphrase=mysecretpass&pbkeylen=32") >>>
+    assert(st.pbkeylen == 32 && st.passphrase == "mysecretpass")
+    pass := "mysecretpass"
+    wrong := "wrongpasskey"
+    plain := [u8(0x47), u8(0x40), u8(0x00), u8(0x10), u8(0xab), u8(0xcd), u8(0xef), u8(0x01)]
+    ct128 := srt.srt_encrypt_bytes(&pass, 16, 42, &plain)
+    pt128 := srt.srt_decrypt_bytes(&pass, 16, 42, &ct128)
+    ct256 := srt.srt_encrypt_bytes(&pass, 32, 42, &plain)
+    pt256 := srt.srt_decrypt_bytes(&pass, 32, 42, &ct256)
+    bad256 := srt.srt_decrypt_bytes(&wrong, 32, 42, &ct256)
+    assert(pt128.len == plain.len && pt256.len == plain.len && bad256.len == plain.len)
+    $diff_enc := false
+    $diff_bad := false
+    for bi in 0:plain.len {
+        assert(pt128[bi] == plain[bi] && pt256[bi] == plain[bi])
+        if ct256[bi] != plain[bi] { diff_enc = true }
+        if bad256[bi] != plain[bi] { diff_bad = true }
+    }
+    assert(diff_enc && diff_bad)
+
+    lost := [5, 8, 9, 10, 15]
+    nak := srt.build_nak_packet(&lost, 12345, 0x58550001)
+    parsed := srt.parse_nak_seqs(&nak)
+    assert(parsed.len == 5 && parsed[0] == 5 && parsed[1] == 8 && parsed[2] == 9 && parsed[3] == 10 && parsed[4] == 15)
+
+    << 0
+}
+
+fn test_wave12_llhls_srt_ingest_metrics() {
+    w12_dir := os.mkdir_temp(platform.temp_dir(), "xum_w12_test_") >>> (err) {
+        println("w12 mkdir failed: " + err.msg())
+        assert(false)
+        <<
+    }
+    _ := test_wave12_inner(w12_dir + "") >>> (err) {
+        println("w12 failed: " + err.msg())
+        helper_rm_all_quiet(w12_dir + "")
+        assert(false)
+        <<
+    }
+    helper_rm_all_quiet(w12_dir + "")
+}
+
+fn test_wave13_inner(wdir string) int {
+    // 1. Dual-track A/V CMAF init + segment + progressive fragment
+    ved := build_test_avcc_ed()
+    aed := [u8(0x11), u8(0x90)]
+    $vinfo := media.empty_stream(1)
+    vinfo.kind = media.TRACK_VIDEO
+    vinfo.codec = media.CODEC_H264
+    vinfo.codec_tag = "avc1"
+    vinfo.extradata_box = "avcC"
+    vinfo.width = 320
+    vinfo.height = 180
+    vinfo.timebase = rational.make(1, 1000)
+    vinfo.extradata = build_test_avcc_ed()
+    $ainfo := media.empty_stream(2)
+    ainfo.kind = media.TRACK_AUDIO
+    ainfo.codec = media.CODEC_AAC
+    ainfo.codec_tag = "mp4a"
+    ainfo.sample_rate = 48000
+    ainfo.channels = 2
+    ainfo.timebase = rational.make(1, 1000)
+    ainfo.extradata = [u8(0x11), u8(0x90)]
+
+    av_init := platform.join_path(wdir + "", "av_init.mp4")
+    ni := cmaf.write_cmaf_init_av(&vinfo, &ainfo, true, av_init + "") >>>
+    assert(ni > 100)
+    init_s := os.read(av_init + "") >>>
+    assert(strings.contains(&init_s, "mp4a") && strings.contains(&init_s, "avc1"))
+
+    $vps := [[u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(0x88), u8(0x84), u8(0x21)]]
+    $vsms := [media.SampleEntry{offset: 0, size: 8, pts: 0, dts: 0, duration: 33, is_key: true}]
+    $aps := [[u8(0x21), u8(0x10), u8(0x04), u8(0x60)]]
+    $asms := [media.SampleEntry{offset: 0, size: 4, pts: 0, dts: 0, duration: 21, is_key: true}]
+    seg_bytes := cmaf.build_cmaf_segment_av_bytes(&vps, &vsms, 0, &aps, &asms, 0, true, 1) >>>
+    assert(seg_bytes.len > 140)
+
+    // 2. LiveRollingHls (LL-HLS + DVR EVENT + A/V) & LiveFmp4Recorder (A/V)
+    dvr_dir := platform.join_path(wdir + "", "dvr_hls")
+    $dvr_hls := live.new_rolling_llhls(dvr_dir + "", 2, true, false, 200)
+    dvr_hls.set_dvr_mode(true)
+    $dvr_rec := live.new_fmp4_recorder(platform.join_path(wdir + "", "av_rec.mp4"))
+    $vs_pkt := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: ved}
+    $as_pkt := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: aed}
+    _ := dvr_hls.feed_packet(&vs_pkt)
+    _ := dvr_hls.feed_packet(&as_pkt)
+    _ := dvr_rec.feed_packet(&vs_pkt)
+    _ := dvr_rec.feed_packet(&as_pkt)
+    for fi in 0:6 {
+        is_k := (fi == 0 || fi == 3)
+        $vp_d := [u8(0), u8(0), u8(0), u8(4), u8(0x41), u8(0x9a), u8(0x01), u8(fi + 1)]
+        if is_k { vp_d = [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(0x88), u8(0x84), u8(fi + 1)] }
+        $vp := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: is_k, is_seq_header: false, dts_ms: fi * 250, cts_ms: 0, data: vp_d}
+        $ap := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: false, dts_ms: fi * 250, cts_ms: 0, data: [u8(0x21), u8(0x10), u8(0x04), u8(fi + 1)]}
+        _ := dvr_hls.feed_packet(&vp)
+        _ := dvr_hls.feed_packet(&ap)
+        _ := dvr_rec.feed_packet(&vp)
+        _ := dvr_rec.feed_packet(&ap)
+    }
+    _ := dvr_hls.finish()
+    _ := dvr_rec.finish()
+    dvr_pl := os.read(platform.join_path(dvr_dir + "", "live.m3u8")) >>>
+    assert(strings.contains(&dvr_pl, "#EXT-X-PLAYLIST-TYPE:EVENT") &&
+           dvr_rec.has_audio && dvr_rec.audio_frames == 6 && dvr_rec.frags_written >= 1)
+
+    // 3. LiveHub session kick & stream_info_json
+    hub := live.new_hub()
+    sid := hub.publish_start_session("cam_w13")
+    assert(sid > 0 && !hub.is_kicked("cam_w13", sid))
+    sjson := hub.stream_info_json("cam_w13")
+    assert(strings.contains(&sjson, "\"stream\":\"cam_w13\""))
+    assert(hub.kick_stream("cam_w13"))
+    assert(hub.is_kicked("cam_w13", sid) && !hub.has_active_stream("cam_w13"))
+    pm := hub.prometheus_metrics()
+    assert(strings.contains(&pm, "xum_live_stream_kicked_total{stream=\"cam_w13\"} 1"))
+
+    // 4. SRT streamid parsing (SRS Access Control + plain query)
+    kt1 := srt.parse_srt_streamid_key_token(&"#!::r=live/cam1,m=publish,p=tok99")
+    kt2 := srt.parse_srt_streamid_key_token(&"sub/cam2?token=abc")
+    assert(kt1.len == 2 && kt1[0] == "cam1" && kt1[1] == "tok99")
+    assert(kt2.len == 2 && kt2[0] == "cam2" && kt2[1] == "abc")
+    << 0
+}
+
+fn test_wave13_av_cmaf_srt_server_httpts_abr() {
+    w13_dir := os.mkdir_temp(platform.temp_dir(), "xum_w13_test_") >>> (err) {
+        println("w13 mkdir failed: " + err.msg())
+        assert(false)
+        <<
+    }
+    _ := test_wave13_inner(w13_dir + "") >>> (err) {
+        println("w13 failed: " + err.msg())
+        helper_rm_all_quiet(w13_dir + "")
+        assert(false)
+        <<
+    }
+    helper_rm_all_quiet(w13_dir + "")
+}
+
+fn test_wave14_rtsp_wsflv_loop_telemetry() {
+    // 1. AVCC 00 00 01 XX framing preservation vs Annex-B conversion
+    $avcc_269 := [u8(0), u8(0), u8(1), u8(0x0D)]
+    avcc_269.push(u8(0x41))
+    for i in 1:269 {
+        avcc_269.push(u8((i * 7) & 0xFF))
+    }
+    assert(relay.is_valid_avcc_sample(&avcc_269))
+    norm_avcc := relay.normalize_avcc_sample(&avcc_269)
+    assert(norm_avcc.len == avcc_269.len &&
+           norm_avcc[0] == u8(0) && norm_avcc[1] == u8(0) &&
+           norm_avcc[2] == u8(1) && norm_avcc[3] == u8(0x0D) &&
+           norm_avcc[4] == u8(0x41))
+
+    annexb := [u8(0), u8(0), u8(0), u8(1), u8(0x65), u8(0x88), u8(0x84), u8(0x21)]
+    assert(!relay.is_valid_avcc_sample(&annexb))
+    conv := relay.normalize_avcc_sample(&annexb)
+    assert(conv.len == 8 && conv[0] == u8(0) && conv[1] == u8(0) &&
+           conv[2] == u8(0) && conv[3] == u8(4) && conv[4] == u8(0x65))
+
+    // 2. RFC 6455 Sec-WebSocket-Accept & binary framing
+    assert(httpflv.ws_accept_key(&"dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+    short_pl := [u8(1), u8(2), u8(3), u8(4)]
+    ws_short := httpflv.build_ws_binary_frame(&short_pl)
+    assert(ws_short.len == 6 && ws_short[0] == u8(0x82) && ws_short[1] == u8(4) && ws_short[5] == u8(4))
+    $med_pl := []u8{}
+    med_pl.resize_zero(300)
+    med_pl[0] = u8(0x46)
+    med_pl[299] = u8(0x5A)
+    ws_med := httpflv.build_ws_binary_frame(&med_pl)
+    assert(ws_med.len == 304 && ws_med[0] == u8(0x82) && ws_med[1] == u8(126) &&
+           ws_med[2] == u8(1) && ws_med[3] == u8(44) && ws_med[4] == u8(0x46) && ws_med[303] == u8(0x5A))
+
+    // 3. Enriched LiveHub telemetry, stream listing & seq headers
+    hub := live.new_hub()
+    _ := hub.publish_start_session("cam_w14")
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    aseq := [u8(0x11), u8(0x90)]
+    vp0 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    ap0 := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: aseq}
+    vp1 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 0, cts_ms: 0, data: norm_avcc}
+    hub.publish_packet("cam_w14", &vp0)
+    hub.publish_packet("cam_w14", &ap0)
+    hub.publish_packet("cam_w14", &vp1)
+    acts := hub.list_active_streams()
+    assert(acts.len == 1 && acts[0] == "cam_w14")
+    seqs := hub.get_stream_seq_headers("cam_w14")
+    assert(seqs.len == 2 && seqs[0].kind == live.PKT_VIDEO && seqs[1].kind == live.PKT_AUDIO)
+    sj := hub.stats_json()
+    assert(strings.contains(&sj, "\"active\":true") &&
+           strings.contains(&sj, "\"vcodec\":\"h264\"") &&
+           strings.contains(&sj, "\"acodec\":\"aac\"") &&
+           strings.contains(&sj, "\"uptime_ms\":"))
+    pm := hub.prometheus_metrics()
+    assert(strings.contains(&pm, "xum_live_stream_bitrate_kbps{stream=\"cam_w14\"}") &&
+           strings.contains(&pm, "xum_live_stream_fps{stream=\"cam_w14\"}"))
+
+    // 4. RTSP live SDP build & parse round-trip
+    sdp_txt := rtsp.build_live_sdp(&seqs[0].data, &seqs[1].data)
+    parsed := rtsp.parse_rtsp_sdp(&sdp_txt)
+    assert(parsed.has_video && parsed.has_audio &&
+           parsed.video.sprop_b64_list.len >= 2 && parsed.audio.config_hex == "1190")
+}
+
+fn test_wave15_dash_aes_snapshot_clip_auth_osd() {
+    w15_dir := os.mkdir_temp(platform.temp_dir(), "xum_w15_test_") >>> (err) {
+        println("w15 mkdir failed: " + err.msg())
+        assert(false)
+        <<
+    }
+
+    // 1. Live HLS AES-128 CBC encrypt + decrypt round-trip (RFC 8216 IV = MSN)
+    k16 := live.parse_hex_key16(&"00112233445566778899aabbccddeeff")
+    assert(k16.len == 16 && k16[0] == u8(0x00) && k16[15] == u8(0xFF))
+    $plain := []u8{}
+    for i in 0:64 { plain.push(u8((i * 13 + 7) & 0xFF)) }
+    enc := live.encrypt_hls_segment_aes128(&plain, &k16, 3)
+    assert(enc.len == 80) // 64 bytes + 16-byte PKCS7 padding block
+    $ks := make_string(16)
+    for i in 0:16 { ks[i] = int(k16[i]) }
+    $ivs := make_string(16)
+    ivs[15] = 3
+    $es := make_string(enc.len)
+    for i in 0:enc.len { es[i] = int(enc[i]) }
+    ciph := aes.new_cipher(&ks) >>> (err) {
+        helper_rm_all_quiet(w15_dir + "")
+        assert(false)
+        <<
+    }
+    dec := cipher.decrypt_cbc_pkcs7(&ciph, &ivs, &es) >>> (err) {
+        helper_rm_all_quiet(w15_dir + "")
+        assert(false)
+        <<
+    }
+    assert(dec.len == 64 && (dec[0] & 255) == 7 && (dec[63] & 255) == ((63 * 13 + 7) & 0xFF))
+
+    // 2. Live MPEG-DASH MPD writer (dynamic -> static) + HLS KEY playlist
+    mpd_p := platform.join_path(w15_dir + "", "live.mpd")
+    snums := [1, 2]
+    sdurs := [1.0, 1.25]
+    _ := hls.write_live_dash_mpd(mpd_p + "", "init.mp4", 0, &snums, &sdurs, 320, 180, "avc1.64001f", true, true) >>> (err) {
+        helper_rm_all_quiet(w15_dir + "")
+        assert(false)
+        <<
+    }
+    mpd_dyn := os.read(mpd_p + "") >>> (err) {
+        helper_rm_all_quiet(w15_dir + "")
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&mpd_dyn, "type=\"dynamic\"") &&
+           strings.contains(&mpd_dyn, "avc1.64001f,mp4a.40.2") &&
+           strings.contains(&mpd_dyn, "media=\"seg_\$Number\$.m4s\""))
+    _ := hls.write_live_dash_mpd(mpd_p + "", "init.mp4", 0, &snums, &sdurs, 320, 180, "avc1.64001f", true, false) >>> (err) {
+        helper_rm_all_quiet(w15_dir + "")
+        assert(false)
+        <<
+    }
+    mpd_st := os.read(mpd_p + "") >>> (err) {
+        helper_rm_all_quiet(w15_dir + "")
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&mpd_st, "type=\"static\"") && strings.contains(&mpd_st, "PT2.250S"))
+
+    // 3. LiveHub clip_ring + export_live_clip + get_stream_latest_keyframe + dynamic forward queue
+    hub := live.new_hub()
+    _ := hub.publish_start_session("cam_w15")
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    aseq := [u8(0x11), u8(0x90)]
+    vp0 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    ap0 := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: aseq}
+    vp1 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 0, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(0x88), u8(0x84), u8(0x21)]}
+    ap1 := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: false, dts_ms: 0, cts_ms: 0, data: [u8(0x21), u8(0x10), u8(0x04), u8(0x60)]}
+    hub.publish_packet("cam_w15", &vp0)
+    hub.publish_packet("cam_w15", &ap0)
+    hub.publish_packet("cam_w15", &vp1)
+    hub.publish_packet("cam_w15", &ap1)
+    kfs := hub.get_stream_latest_keyframe("cam_w15")
+    assert(kfs.len == 2 && kfs[0].is_seq_header && kfs[1].is_key && !kfs[1].is_seq_header)
+    clip_p := platform.join_path(w15_dir + "", "clip.mp4")
+    cres := hub.export_live_clip("cam_w15", clip_p + "", 5)
+    assert(cres.ok && cres.video_frames == 1 && cres.audio_frames == 1 && cres.bytes > 100)
+    fid := hub.add_dynamic_forward("cam_w15", "rtmp://127.0.0.1:1935/live/out1")
+    fwds := hub.pop_dynamic_forwards()
+    assert(fid > 0 && fwds.len == 1 && fwds[0].key == "cam_w15" && hub.pop_dynamic_forwards().len == 0)
+    assert(hub.stop_dynamic_forward("cam_w15") && hub.is_forward_stopped("cam_w15"))
+
+    // 4. OSD RGBA bitmap renderer bounds & drawing
+    $rgba := []u8{}
+    rgba.resize_zero(160 * 90 * 4)
+    for pi in 0:160 * 90 {
+        rgba[pi * 4] = u8(40)
+        rgba[pi * 4 + 1] = u8(80)
+        rgba[pi * 4 + 2] = u8(120)
+        rgba[pi * 4 + 3] = u8(255)
+    }
+    relay.draw_osd_rgba($&rgba, 160, 90, &"LIVE CH1", 1234, true)
+    // Inside OSD backdrop (10,10): darkened or white glyph pixel
+    off := (10 * 160 + 10) * 4
+    assert(rgba[off] != u8(40))
+
+    helper_rm_all_quiet(w15_dir + "")
+}
+
+fn test_wave16_tls_udp_cue_logo() {
+    w16_dir := platform.join_path(os.temp_dir(), "xum_w16_unit_" + strconv.itoa(os.getpid()))
+    _ := os.mkdir_all(w16_dir + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+
+    // 1. LiveCueEvent AMF0 onCuePoint + HLS DATERANGE formatting + playlist_v2
+    ev := live.LiveCueEvent{
+        id: "ad1",
+        cue_type: "ad",
+        start_iso: "2026-12-02T19:00:00.000Z",
+        pts_ms: 4500,
+        duration_sec: 15.0,
+        data: "midroll_break"
+    }
+    amf := live.encode_amf0_on_cue_point(&ev)
+    assert(amf.len > 30 && amf[0] == u8(0x02))
+    dr := live.format_hls_daterange(&ev)
+    assert(strings.contains(&dr, "#EXT-X-DATERANGE:ID=\"ad1\"") && strings.contains(&dr, "PLANNED-DURATION=15.000"))
+
+    m3u8_p := platform.join_path(w16_dir + "", "cue.m3u8")
+    _ := hls.write_live_media_playlist_v2(m3u8_p + "", "init.mp4", 1, &["seg_1.m4s"], &[1.0], "", false, "", "", &[dr]) >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    m3u8_s := os.read(m3u8_p + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&m3u8_s, "#EXT-X-PROGRAM-DATE-TIME:") && strings.contains(&m3u8_s, "#EXT-X-DATERANGE:ID=\"ad1\""))
+
+    // 2. LiveHub inject_cue + PKT_META delivery + cues_json + get_daterange_tags
+    hub := live.new_hub()
+    _ := hub.publish_start_session("cue_cam")
+    sub := hub.subscribe("cue_cam", 16)
+    res_ev := hub.inject_cue("cue_cam", "ad", "ad_99", 10.0, "sponsor_spot")
+    assert(res_ev.id == "ad_99" && res_ev.cue_type == "ad")
+    pkt := sub.recv()
+    assert(pkt.kind == live.PKT_META && pkt.data.len > 30)
+    cj := hub.cues_json("cue_cam")
+    assert(strings.contains(&cj, "\"id\":\"ad_99\"") && strings.contains(&cj, "sponsor_spot"))
+    tags := hub.get_daterange_tags("cue_cam")
+    assert(tags.len == 1 && strings.contains(&tags[0], "ad_99"))
+    hub.unsubscribe("cue_cam", sub.id)
+
+    // 3. PNG/RGBA logo watermark alpha-blending & position modes
+    $frame := []u8{}
+    frame.resize_zero(120 * 80 * 4)
+    for p in 0:120 * 80 {
+        frame[p * 4] = u8(20)
+        frame[p * 4 + 1] = u8(20)
+        frame[p * 4 + 2] = u8(200)
+        frame[p * 4 + 3] = u8(255)
+    }
+    $logo_px := []u8{}
+    logo_px.resize_zero(16 * 16 * 4)
+    for lp in 0:16 * 16 {
+        logo_px[lp * 4] = u8(240)
+        logo_px[lp * 4 + 1] = u8(10)
+        logo_px[lp * 4 + 2] = u8(10)
+        logo_px[lp * 4 + 3] = u8(255)
+    }
+    logo := relay.LiveLogoRgba{w: 16, h: 16, pixels: logo_px}
+    relay.blend_logo_rgba($&frame, 120, 80, &logo, &"tl", 1.0)
+    tl_off := (16 * 120 + 16) * 4
+    assert(int(frame[tl_off]) > 200 && int(frame[tl_off + 2]) < 30)
+
+    // 4. UDP TS target & server options
+    ut := udp.parse_udp_url(&"udp://127.0.0.1:9123?pkt_size=1316") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ut.port == 9123 && ut.pkt_size == 1316)
+    uopts := udp.default_udp_server_options("127.0.0.1:9123", w16_dir + "")
+    assert(uopts.stream_key == "udp" && uopts.idle_timeout_ms == 2000)
+
+    helper_rm_all_quiet(w16_dir + "")
+}
+
+fn test_wave17_switch_pull_health_wav_ticker() {
+    // 1. LiveHub Virtual Channel Switcher & Seamless Cut + Auto-Failover
+    hub := live.new_hub()
+    _ := hub.publish_start_session("camA")
+    _ := hub.publish_start_session("camB")
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    aseq := [u8(0x11), u8(0x90)]
+    vs_a := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    as_a := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: aseq}
+    hub.publish_packet("camA", &vs_a)
+    hub.publish_packet("camA", &as_a)
+    hub.publish_packet("camB", &vs_a)
+    hub.publish_packet("camB", &as_a)
+
+    assert(hub.switch_channel("pgm", "camA", "camB"))
+    sub := hub.subscribe("pgm", 64)
+    va0 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 1000, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(1), u8(2), u8(3)]}
+    hub.publish_packet("camA", &va0)
+    // Cut to camB on its next IDR
+    assert(hub.switch_channel("pgm", "camB", ""))
+    vb0 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 5000, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(4), u8(5), u8(6)]}
+    hub.publish_packet("camB", &vb0)
+    cj := hub.channels_json()
+    assert(strings.contains(&cj, "\"channel\":\"pgm\"") && strings.contains(&cj, "\"active_source\":\"camB\"") && strings.contains(&cj, "\"cuts_total\":1"))
+
+    // Drain subscriber and confirm monotonic DTS + PKT_META switch cue
+    $saw_cue := false
+    $last_vdts := -1
+    $drained := 0
+    while drained < 10 {
+        p := sub.recv()
+        if p.kind == live.PKT_META {
+            saw_cue = true
+            drained += 1
+            ->
+        }
+        if p.kind == live.PKT_VIDEO && !p.is_seq_header {
+            assert(p.dts_ms > last_vdts)
+            last_vdts = p.dts_ms
+        }
+        drained += 1
+        if p.kind == live.PKT_VIDEO && !p.is_seq_header && saw_cue && p.dts_ms > 0 { <- }
+    }
+    assert(saw_cue)
+    hub.unsubscribe("pgm", sub.id)
+
+    // Auto-failover test: setup channel on camP with fallback=camA, stop camP, push camA IDR
+    _ := hub.publish_start_session("camP")
+    assert(hub.switch_channel("failch", "camP", "camA"))
+    hub.publish_stop("camP")
+    va1 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 1500, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(7), u8(8), u8(9)]}
+    hub.publish_packet("camA", &va1)
+    cj2 := hub.channels_json()
+    assert(strings.contains(&cj2, "\"channel\":\"failch\"") && strings.contains(&cj2, "\"active_source\":\"camA\""))
+    assert(hub.close_channel("pgm"))
+
+    // 2. Pull queue + Health Telemetry
+    pid := hub.add_pull_stream("edge1", "http://127.0.0.1:8080/live/cam.flv")
+    preqs := hub.pop_pull_streams()
+    assert(pid > 0 && preqs.len == 1 && preqs[0].key == "edge1" && hub.pop_pull_streams().len == 0)
+    assert(hub.stop_pull_stream("edge1") && hub.is_pull_stopped("edge1"))
+    pm := hub.prometheus_metrics()
+    assert(strings.contains(&pm, "xum_live_stream_gop_interval_ms") && strings.contains(&pm, "xum_live_stream_healthy"))
+    sj := hub.stream_info_json("camB")
+    assert(strings.contains(&sj, "\"health\":\"healthy\""))
+
+    // 3. Lower-third scrolling ticker overlay
+    $f1 := []u8{}
+    f1.resize_zero(160 * 90 * 4)
+    for k in 0:160 * 90 {
+        f1[k * 4] = u8(40)
+        f1[k * 4 + 1] = u8(80)
+        f1[k * 4 + 2] = u8(120)
+        f1[k * 4 + 3] = u8(255)
+    }
+    $f2 := live.clone_bytes(&f1)
+    relay.draw_ticker_rgba($&f1, 160, 90, &"BREAKING LIVE", 0)
+    relay.draw_ticker_rgba($&f2, 160, 90, &"BREAKING LIVE", 1200)
+    // Bottom bar at y=80 was modified
+    assert(f1[(80 * 160 + 20) * 4] != u8(40))
+    // Verify scrolling shifted glyph pixels across timestamps
+    $diff := false
+    for x in 0:160 {
+        off := (80 * 160 + x) * 4
+        if f1[off] != f2[off] {
+            diff = true
+            <-
+        }
+    }
+    assert(diff)
+}
+
+fn test_rm_quiet(p string) {
+    _ := os.remove(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn test_wave18_transcode_segrec_caption_delay_multiview() {
+    // 1. Segmented fMP4 recording rotation
+    base_mp4 := platform.join_path(platform.temp_dir(), "xum_w18_rec_" + strconv.itoa(os.getpid()) + ".mp4")
+    $rec := live.new_fmp4_recorder(base_mp4 + "")
+    rec.set_segment_sec(1)
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    vs := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    _ := rec.feed_packet(&vs)
+    $t_ms := 0
+    for k in 0:5 {
+        is_k := (k == 0 || k == 3)
+        vp := live.LivePacket{
+            kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: is_k, is_seq_header: false,
+            dts_ms: t_ms, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(1), u8(2), u8(k)]
+        }
+        _ := rec.feed_packet(&vp)
+        t_ms += 450
+    }
+    _ := rec.finish()
+    seg1 := live.format_rec_seg_path(&base_mp4, 1)
+    seg2 := live.format_rec_seg_path(&base_mp4, 2)
+    assert(rec.segments_rotated >= 1)
+    st1 := os.stat(seg1 + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    st2 := os.stat(seg2 + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    assert(st1.size > 0 && st2.size > 0)
+    test_rm_quiet(seg1 + "")
+    test_rm_quiet(seg2 + "")
+
+    // 2. LiveHub Captions + WebVTT + Transcode Queue + Delay Queue + Multi-View Slots
+    hub := live.new_hub()
+    _ := hub.publish_start_session("cam1")
+    hub.publish_packet("cam1", &vs)
+    v1 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 500, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(9), u8(8), u8(7)]}
+    hub.publish_packet("cam1", &v1)
+    sub := hub.subscribe("cam1", 32)
+    cap := hub.inject_caption("cam1", "Hello Wave 18", 3.5, "en")
+    assert(cap.id == "cap_1" && cap.end_ms > cap.start_ms)
+    cj := hub.captions_json("cam1")
+    vtt := hub.webvtt_text("cam1")
+    assert(strings.contains(&cj, "Hello Wave 18"))
+    assert(strings.has_prefix(&vtt, "WEBVTT") && strings.contains(&vtt, "-->") && strings.contains(&vtt, "Hello Wave 18"))
+    $saw_meta := false
+    for _ in 0:8 {
+        mp := sub.recv()
+        if mp.kind == live.PKT_META {
+            saw_meta = true
+            <-
+        }
+    }
+    assert(saw_meta)
+    hub.unsubscribe("cam1", sub.id)
+
+    tid := hub.add_transcode("cam1", "480p:800,180p:300")
+    tcs := hub.pop_transcodes()
+    assert(tid > 0 && tcs.len == 1 && tcs[0].key == "cam1" && hub.pop_transcodes().len == 0)
+    assert(hub.stop_transcode("cam1") && hub.is_transcode_stopped("cam1"))
+
+    did := hub.add_delay_channel("onair", "cam1", 2000)
+    dlqs := hub.pop_delay_channels()
+    assert(did > 0 && dlqs.len == 1 && dlqs[0].channel == "onair" && dlqs[0].delay_ms == 2000)
+    assert(hub.trigger_delay_dump("onair") && hub.consume_delay_dump("onair") && !hub.consume_delay_dump("onair"))
+    assert(hub.stop_delay_channel("onair") && hub.is_delay_stopped("onair"))
+
+    slots := hub.get_multiview_slots(4)
+    assert(slots.len == 1 && slots[0].key == "cam1" && slots[0].vseq.data.len > 0 && slots[0].idr.data.len > 0)
+
+    // 3. Transcode Spec Parser
+    specs := relay.parse_transcode_specs(&"480p:800,180p:300,160x90:150")
+    assert(specs.len == 3 && specs[0].height == 480 && specs[1].height == 180 && specs[2].width == 160 && specs[2].height == 90 && specs[2].kbps == 150)
+}
+
+fn has_ascii_fourcc(buf &[]u8, tag &string) bool {
+    if buf.len < 4 || tag.len != 4 { << false }
+    for i in 0:(buf.len - 3) {
+        if int(buf[i]) == int((*tag)[0]) &&
+           int(buf[i + 1]) == int((*tag)[1]) &&
+           int(buf[i + 2]) == int((*tag)[2]) &&
+           int(buf[i + 3]) == int((*tag)[3]) {
+            << true
+        }
+    }
+    << false
+}
+
+fn test_wave19_fmp4_compose_slate_qc_sse() {
+    // 1. Progressive Live fMP4 stream muxer
+    $fmux := live.new_live_fmp4_muxer()
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    aseq := [u8(0x11), u8(0x90)]
+    vs := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    as_p := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: aseq}
+    _ := fmux.feed_packet(&vs)
+    _ := fmux.feed_packet(&as_p)
+    v1 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 0, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(1), u8(2), u8(3)]}
+    a1 := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: false, dts_ms: 21, cts_ms: 0, data: [u8(0x21), u8(0x10), u8(0x04)]}
+    _ := fmux.feed_packet(&v1)
+    _ := fmux.feed_packet(&a1)
+    chunk := fmux.flush()
+    assert(has_ascii_fourcc(&chunk, &"ftyp") && has_ascii_fourcc(&chunk, &"moov") && has_ascii_fourcc(&chunk, &"moof") && has_ascii_fourcc(&chunk, &"mdat"))
+
+    // 2. Dual-camera RGBA compositor (PiP & SBS)
+    $m_rgb := []u8{}
+    m_rgb.resize_zero(64 * 36 * 3)
+    for k in 0:(64 * 36) {
+        m_rgb[k * 3] = u8(10)
+        m_rgb[k * 3 + 1] = u8(20)
+        m_rgb[k * 3 + 2] = u8(200)
+    }
+    $s_rgb := []u8{}
+    s_rgb.resize_zero(20 * 12 * 3)
+    for k in 0:(20 * 12) {
+        s_rgb[k * 3] = u8(220)
+        s_rgb[k * 3 + 1] = u8(30)
+        s_rgb[k * 3 + 2] = u8(40)
+    }
+    $dst := []u8{}
+    relay.compose_frames_rgba(&m_rgb, &s_rgb, true, 64, 36, 20, 12, &"pip", $&dst)
+    // Bottom-right PiP inset (ox = 64-20-8 = 36, oy = 36-12-8 = 16)
+    pip_off := (18 * 64 + 38) * 4
+    assert(dst[pip_off] == u8(220) && dst[pip_off + 2] == u8(40))
+    // White border check at ox-1 = 35, oy = 16
+    brd_off := (16 * 64 + 35) * 4
+    assert(dst[brd_off] == u8(255) && dst[brd_off + 1] == u8(255) && dst[brd_off + 2] == u8(255))
+
+    $m_sbs := []u8{}
+    m_sbs.resize_zero(32 * 36 * 3)
+    for k in 0:(32 * 36) { m_sbs[k * 3 + 1] = u8(210) }
+    $s_sbs := []u8{}
+    s_sbs.resize_zero(32 * 36 * 3)
+    for k in 0:(32 * 36) { s_sbs[k * 3] = u8(240) }
+    relay.compose_frames_rgba(&m_sbs, &s_sbs, true, 64, 36, 32, 36, &"sbs", $&dst)
+    l_off := (10 * 64 + 8) * 4
+    r_off := (10 * 64 + 40) * 4
+    assert(dst[l_off + 1] == u8(210) && dst[r_off] == u8(240))
+
+    // 3. LiveHub Compose, Slate, QC Hash, and SSE Event Bus
+    hub := live.new_hub()
+    _ := hub.publish_start_session("cam1")
+    hub.publish_packet("cam1", &vs)
+    hub.publish_packet("cam1", &v1)
+    assert(hub.switch_channel("pgm", "cam1", ""))
+    _ := hub.inject_caption("cam1", "Caption 19", 3.0, "en")
+    assert(hub.update_qc_hash("cam1", 112233) == 0)
+    assert(hub.update_qc_hash("cam1", 112233) == 1)
+    assert(hub.update_qc_hash("cam1", 112233) == 2)
+    assert(hub.update_qc_hash("cam1", 445566) == 0)
+
+    comp_id := hub.add_compose("mix1", "cam1", "cam2", "pip", 320, 180, 450)
+    creqs := hub.pop_composes()
+    assert(comp_id > 0 && creqs.len == 1 && creqs[0].output == "mix1" && hub.pop_composes().len == 0)
+    assert(hub.stop_compose("mix1") && hub.is_compose_stopped("mix1"))
+
+    sl_id := hub.add_slate("sb1", "BRB", 320, 180, 15, 350)
+    sreqs := hub.pop_slates()
+    assert(sl_id > 0 && sreqs.len == 1 && sreqs[0].key == "sb1" && hub.pop_slates().len == 0)
+    assert(hub.stop_slate("sb1") && hub.is_slate_stopped("sb1"))
+
+    evs := hub.poll_events_since(0)
+    assert(evs.len >= 5)
+    evs2 := hub.poll_events_since(evs[evs.len - 1].id)
+    assert(evs2.len == 0)
+}
+
+fn test_wave20_sign_playout_overlay_audiofx_report() {
+    hub := live.new_hub()
+    _ := hub.publish_start_session("tv1")
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    vs := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    hub.publish_packet("tv1", &vs)
+    for ki in 0:5 {
+        kf := live.LivePacket{
+            kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false,
+            dts_ms: ki * 500, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(ki + 1), u8(2), u8(3)]
+        }
+        hub.publish_packet("tv1", &kf)
+    }
+
+    // 1. HMAC-SHA256 Signed URLs + Max Viewers cap
+    hub.set_sign_secret("wave20_secret")
+    assert(hub.get_sign_secret() == "wave20_secret")
+    now_s := live.now_ms() / 1000
+    exp_ok := now_s + 120
+    sig_ok := hub.sign_live_url("play", "tv1", exp_ok)
+    assert(sig_ok.len == 64)
+    assert(hub.verify_signed_url("play", "tv1", strconv.itoa(exp_ok), sig_ok + ""))
+    assert(!hub.verify_signed_url("play", "tv2", strconv.itoa(exp_ok), sig_ok + ""))
+    assert(!hub.verify_signed_url("play", "tv1", "1000", hub.sign_live_url("play", "tv1", 1000)))
+    sig_wc := hub.sign_live_url("play", "*", exp_ok)
+    assert(hub.verify_signed_url("play", "tv1", strconv.itoa(exp_ok), sig_wc))
+
+    hub.set_max_viewers(1)
+    assert(hub.get_max_viewers() == 1)
+    assert(hub.can_accept_viewer("tv1"))
+    s1 := hub.subscribe("tv1", 16)
+    assert(hub.viewer_count("tv1") == 1)
+    assert(!hub.can_accept_viewer("tv1"))
+    hub.unsubscribe("tv1", s1.id)
+    assert(hub.can_accept_viewer("tv1"))
+
+    // 2. Linear FAST Playout queue & runtime skip/append controls
+    pid := hub.add_playout("fast1", ["/tmp/a.mp4", "/tmp/b.mp4"], true)
+    assert(pid > 0)
+    preqs := hub.pop_playouts()
+    assert(preqs.len == 1 && preqs[0].key == "fast1" && preqs[0].files.len == 2 && hub.pop_playouts().len == 0)
+    assert(hub.skip_playout("fast1"))
+    assert(hub.append_playout("fast1", "/tmp/c.mp4"))
+    $app_list := []string{}
+    assert(hub.consume_playout_ctrl("fast1", $&app_list))
+    assert(app_list.len == 1 && app_list[0] == "/tmp/c.mp4")
+    $app_list2 := []string{}
+    assert(!hub.consume_playout_ctrl("fast1", $&app_list2) && app_list2.len == 0)
+    hub.update_playout_progress("fast1", 1, "/tmp/b.mp4", 3, 1, true)
+    pj := hub.playouts_json()
+    assert(strings.contains(&pj, "fast1") && strings.contains(&pj, "/tmp/b.mp4"))
+    assert(hub.stop_playout("fast1") && hub.is_playout_stopped("fast1"))
+
+    // 3. Dynamic On-Air Overlay queue & hot update
+    oid := hub.add_overlay("gfx1", "tv1", "LIVE", "TICK", "", "tr", true, true, 320, 180, 450)
+    assert(oid > 0)
+    oreqs := hub.pop_overlays()
+    assert(oreqs.len == 1 && oreqs[0].output == "gfx1" && hub.pop_overlays().len == 0)
+    assert(hub.update_overlay("gfx1", "UPDATED", "NEWS", false, true))
+    octrl := hub.get_overlay_ctrl("gfx1")
+    assert(octrl.text == "UPDATED" && octrl.ticker == "NEWS" && !octrl.show_tc && octrl.version == 2)
+    assert(hub.stop_overlay("gfx1") && hub.is_overlay_stopped("gfx1"))
+
+    // 4. Live Audio FX queue & mute/gain live control
+    aid := hub.add_audio_fx("afx1", "tv1", 3, false, "", 25, 128)
+    assert(aid > 0)
+    areqs := hub.pop_audio_fxs()
+    assert(areqs.len == 1 && areqs[0].output == "afx1" && hub.pop_audio_fxs().len == 0)
+    assert(hub.update_audio_fx("afx1", -6, true, 10))
+    actrl := hub.get_audio_fx_ctrl("afx1")
+    assert(actrl.mute && actrl.gain_db == -6 && actrl.bgm_gain_pct == 10 && actrl.version == 2)
+    assert(hub.stop_audio_fx("afx1") && hub.is_audio_fx_stopped("afx1"))
+
+    // 5. Keyframe Storyboard Sampler & Audit Report Base JSON
+    kfs := hub.get_stream_keyframes_sample("tv1", 4)
+    assert(kfs.len == 5 && kfs[0].is_seq_header && !kfs[1].is_seq_header)
+    rb := hub.stream_report_base_json("tv1")
+    assert(strings.contains(&rb, "\"stream\":\"tv1\"") && strings.contains(&rb, "\"signed_urls\":true"))
+}
+
+fn test_wave21_record_audioqc_ssai_gop_dub() {
+    // 1. SCTE-35 HLS DateRange formatting
+    ev_out := live.LiveCueEvent{
+        id: "ad_1", cue_type: "scte35_splice_out",
+        start_iso: "2026-12-02T00:00:00.000Z", pts_ms: 1000, duration_sec: 15.0, data: "ad.mp4"
+    }
+    ev_in := live.LiveCueEvent{
+        id: "ad_1_in", cue_type: "scte35_splice_in",
+        start_iso: "2026-12-02T00:00:15.000Z", pts_ms: 16000, duration_sec: 0.0, data: "main"
+    }
+    dr_out := live.format_hls_daterange(&ev_out)
+    dr_in := live.format_hls_daterange(&ev_in)
+    assert(strings.contains(&dr_out, "SCTE35-OUT=0xFC3011"))
+    assert(strings.contains(&dr_in, "SCTE35-IN=0xFC3011"))
+
+    hub := live.new_hub()
+    _ := hub.publish_start_session("ch1")
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    aseq := [u8(0x11), u8(0x90)]
+    vs := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    as_p := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: aseq}
+    hub.publish_packet("ch1", &vs)
+    hub.publish_packet("ch1", &as_p)
+    v1 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 0, cts_ms: 33, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(1), u8(2), u8(3)]}
+    v2 := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: false, is_seq_header: false, dts_ms: 40, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(3), u8(0x41), u8(1), u8(2)]}
+    a1 := live.LivePacket{kind: live.PKT_AUDIO, codec: live.CODEC_AAC, is_key: true, is_seq_header: false, dts_ms: 21, cts_ms: 0, data: [u8(0x21), u8(0x10), u8(0x04)]}
+    hub.publish_packet("ch1", &v1)
+    hub.publish_packet("ch1", &a1)
+    hub.publish_packet("ch1", &v2)
+
+    // 2. Dynamic recording queue
+    rid := hub.add_record("ch1", "/tmp/rec.mp4", 5)
+    assert(rid > 0)
+    rreqs := hub.pop_records()
+    assert(rreqs.len == 1 && rreqs[0].key == "ch1" && hub.pop_records().len == 0)
+    hub.update_record_progress("ch1", "/tmp/rec.mp4", 10, 20, true)
+    rj := hub.records_json()
+    assert(strings.contains(&rj, "/tmp/rec.mp4") && strings.contains(&rj, "\"video_frames\":10"))
+    assert(hub.stop_record("ch1") && hub.is_record_stopped("ch1"))
+
+    // 3. Recent audio sampler & GOP/Jitter inspector
+    ap_samp := hub.get_stream_recent_audio_packets("ch1", 10)
+    assert(ap_samp.len == 2 && ap_samp[0].is_seq_header && !ap_samp[1].is_seq_header)
+    gj := hub.inspect_gop_json("ch1")
+    assert(strings.contains(&gj, "\"video_frames\":2") && strings.contains(&gj, "\"has_bframes\":true"))
+
+    // 4. SSAI ad break queue
+    assert(hub.switch_channel("pgm", "ch1", ""))
+    assert(hub.get_channel_active_source("pgm") == "ch1")
+    aid := hub.add_ad_break("pgm", "/tmp/ad.mp4", "ch1", 3.0)
+    assert(aid > 0)
+    adreqs := hub.pop_ad_breaks()
+    assert(adreqs.len == 1 && adreqs[0].channel == "pgm" && hub.pop_ad_breaks().len == 0)
+    hub.update_ad_break_state(aid, "__ad_pgm_1", "completed")
+    adj := hub.ad_breaks_json()
+    assert(strings.contains(&adj, "\"state\":\"completed\""))
+
+    // 5. Dual-language dubbing queue & switcher
+    did := hub.add_dub("dub1", "ch1", "aud_en", "aud_es", "a")
+    assert(did > 0)
+    dreqs := hub.pop_dubs()
+    assert(dreqs.len == 1 && dreqs[0].output == "dub1" && hub.pop_dubs().len == 0)
+    assert(hub.switch_dub_track("dub1", "b"))
+    dc := hub.get_dub_ctrl("dub1")
+    assert(dc.active_track == "b" && dc.switches == 1)
+    assert(hub.stop_dub("dub1") && hub.is_dub_stopped("dub1"))
+}
+
+fn test_wave22_vfx_scene_watchdog() {
+    // 1. Live RGBA VFX filters (grayscale, invert, blur/mosaic)
+    $rgba := []u8{}
+    rgba.resize_zero(16 * 16 * 4)
+    for k in 0:(16 * 16) {
+        rgba[k * 4] = u8(240)
+        rgba[k * 4 + 1] = u8(40)
+        rgba[k * 4 + 2] = u8(20)
+        rgba[k * 4 + 3] = u8(255)
+    }
+    relay.apply_live_vfx_rgba($&rgba, 16, 16, &"grayscale", 0, 100, 8)
+    assert(rgba[0] == rgba[1] && rgba[1] == rgba[2] && int(rgba[0]) > 70 && int(rgba[0]) < 120)
+
+    rgba[0] = u8(10)
+    rgba[1] = u8(20)
+    rgba[2] = u8(30)
+    relay.apply_live_vfx_rgba($&rgba, 16, 16, &"invert", 0, 100, 8)
+    assert(rgba[0] == u8(245) && rgba[1] == u8(235) && rgba[2] == u8(225))
+
+    // Distinct pixel inside block gets replaced by block center under blur/mosaic
+    rgba[0] = u8(1)
+    rgba[1] = u8(2)
+    rgba[2] = u8(3)
+    center_o := (4 * 16 + 4) * 4
+    rgba[center_o] = u8(111)
+    rgba[center_o + 1] = u8(122)
+    rgba[center_o + 2] = u8(133)
+    relay.apply_live_vfx_rgba($&rgba, 16, 16, &"blur", 0, 100, 8)
+    assert(rgba[0] == u8(111) && rgba[1] == u8(122) && rgba[2] == u8(133))
+
+    // 2. LiveHub VFX queue & hot-update
+    hub := live.new_hub()
+    vid := hub.add_vfx("fx_out", "cam1", "none", 0, 100, 12, 320, 180, 450)
+    assert(vid > 0)
+    vreqs := hub.pop_vfxs()
+    assert(vreqs.len == 1 && vreqs[0].output == "fx_out" && hub.pop_vfxs().len == 0)
+    assert(hub.update_vfx("fx_out", "sepia", 10, 120, 16))
+    vc := hub.get_vfx_ctrl("fx_out")
+    assert(vc.effect == "sepia" && vc.brightness == 10 && vc.contrast == 120 && vc.version == 2)
+    assert(hub.stop_vfx("fx_out") && hub.is_vfx_stopped("fx_out"))
+
+    // 3. Broadcast Scene / Macro engine
+    assert(hub.save_scene("break_out", ["switch:pgm=slate", "caption:cam1|BRB"]))
+    sj := hub.scenes_json()
+    assert(strings.contains(&sj, "break_out") && strings.contains(&sj, "switch:pgm=slate"))
+    acts := hub.get_scene_actions("break_out")
+    assert(acts.len == 2 && acts[0] == "switch:pgm=slate")
+    assert(hub.delete_scene("break_out") && hub.get_scene_actions("break_out").len == 0)
+
+    // 4. MCR Auto-Watchdog queue & state
+    wid := hub.add_watchdog("pgm", "cam_pri", "standby", true, true, true, 2, true)
+    assert(wid > 0)
+    wreqs := hub.pop_watchdogs()
+    assert(wreqs.len == 1 && wreqs[0].channel == "pgm" && hub.pop_watchdogs().len == 0)
+    hub.update_watchdog_state("pgm", "failed_over", 2, 0, 1, "audio_silence")
+    wj := hub.watchdogs_json()
+    assert(strings.contains(&wj, "\"state\":\"failed_over\"") && strings.contains(&wj, "audio_silence"))
+    assert(hub.stop_watchdog("pgm") && hub.is_watchdog_stopped("pgm"))
+}
+
+fn test_wave23_scheduler_epg_policy_actions() {
+    hub := live.new_hub()
+    _ := hub.publish_start_session("cam1")
+    _ := hub.publish_start_session("cam2")
+    vseq := [u8(1), u8(0x64), u8(0), u8(0x1F), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x64), u8(0), u8(0x1F), u8(1), u8(0), u8(2), u8(0x68), u8(0xEF)]
+    vs := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: true, dts_ms: 0, cts_ms: 0, data: vseq}
+    hub.publish_packet("cam1", &vs)
+    hub.publish_packet("cam2", &vs)
+
+    // 1. Unified action executor & scene chaining
+    assert(hub.execute_live_action(&"switch:pgm=cam1"))
+    assert(hub.get_channel_active_source("pgm") == "cam1")
+    assert(hub.execute_live_action(&"caption:cam1|Wave 23 Live"))
+    caps_j := hub.captions_json("cam1")
+    assert(strings.contains(&caps_j, "Wave 23 Live"))
+    assert(hub.save_scene("cut2", ["switch:pgm=cam2", "cue:cam2|ad|15|spot1"]))
+    assert(hub.execute_live_action(&"scene:cut2"))
+    cues_j := hub.cues_json("cam2")
+    assert(strings.contains(&cues_j, "spot1"))
+
+    // 2. Broadcast Automation Scheduler
+    sid1 := hub.add_schedule("one_shot", "switch:pgm=cam1", 0, 0, 1)
+    sid2 := hub.add_schedule("recurring", "caption:cam1|Tick", 0, 500, 2)
+    assert(sid1 > 0 && sid2 > 0)
+    due1 := hub.pop_due_schedules()
+    assert(due1.len == 2)
+    assert(hub.cancel_schedule(sid2))
+    sj := hub.schedules_json()
+    assert(strings.contains(&sj, "one_shot") && strings.contains(&sj, "\"runs\":1"))
+
+    // 3. EPG Program Guide & XMLTV export
+    assert(hub.set_epg_program("cam1", "News & Sports", "News", "Live Studio Desk", 45))
+    ej := hub.epg_json("cam1")
+    assert(strings.contains(&ej, "News & Sports"))
+    x := hub.epg_xmltv()
+    assert(strings.contains(&x, "<?xml") && strings.contains(&x, "<tv ") && strings.contains(&x, "News &amp; Sports") && strings.contains(&x, "<channel id=\"cam1\""))
+
+    // 4. Referer Hotlink & IP Banning Access Policy
+    hub.add_allowed_referer("studio.example.com")
+    hub.add_denied_ip("10.10.10.10")
+    assert(!hub.check_access_policy("192.168.1.1", ""))
+    assert(!hub.check_access_policy("192.168.1.1", "https://evil.test/play"))
+    assert(!hub.check_access_policy("10.10.10.10", "https://studio.example.com/watch"))
+    assert(hub.check_access_policy("192.168.1.1", "https://studio.example.com/watch"))
+    hub.remove_denied_ip("10.10.10.10")
+    assert(hub.check_access_policy("10.10.10.10", "https://studio.example.com/watch"))
+    pj := hub.policy_json()
+    assert(strings.contains(&pj, "studio.example.com") && strings.contains(&pj, "\"blocked_total\":3"))
+}
+
+fn helper_mcp_list_count(prof string) int {
+    ver := cfmt.XUM_VERSION + ""
+    req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+    resp := mcp.mcp_dispatch_request(&ver, &prof, &req)
+    doc := json.parse(&resp)
+    if !doc.ok() { << -1 }
+    r := doc.get(doc.root(), "result")
+    t := doc.get(r, "tools")
+    << doc.count(t)
+}
+
+fn test_v040_mcp_catalog_parity() {
+    // 1. Strict tools/list counts across agent / core / full profiles
+    assert(helper_mcp_list_count("agent") == 19)
+    assert(helper_mcp_list_count("core") == 36)
+    assert(helper_mcp_list_count("full") == 158)
+
+    // 2. All 31 catalog tools + xum_pull + xum_push + xum_ffprobe dispatch with zero -32601 unknown-tool errors
+    defs_j := catalog.export_tool_defs_json("mcp") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    ddoc := json.parse(&defs_j)
+    assert(ddoc.ok())
+    tlist := ddoc.get(ddoc.root(), "tools")
+    cnt := ddoc.count(tlist)
+    assert(cnt == 31)
+    ver := cfmt.XUM_VERSION + ""
+    prof := "full"
+    $tnames := []string{}
+    for i in 0:cnt {
+        tn := ddoc.get(ddoc.at(tlist, i), "name")
+        nm := ddoc.as_string(tn) >>> (err) {
+            _ := err.msg()
+            assert(false)
+            <<
+        }
+        tnames.push(nm + "")
+    }
+    tnames.push("xum_pull")
+    tnames.push("xum_push")
+    tnames.push("xum_ffprobe")
+    for i in 0:tnames.len {
+        treq := "{\"jsonrpc\":\"2.0\",\"id\":" + strconv.itoa(i + 10) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + tnames[i] + "\",\"arguments\":{}}}"
+        tresp := mcp.mcp_dispatch_request(&ver, &prof, &treq)
+        assert(!strings.contains(&tresp, "\"code\":-32601"))
+    }
+
+    // 3. Functional checks: xum_serve, xum_skill, xum_schema
+    srv_req := "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_serve\",\"arguments\":{\"rtmp\":\"127.0.0.1:1935\",\"ll_hls\":true,\"dry_run\":true}}}"
+    srv_resp := mcp.mcp_dispatch_request(&ver, &prof, &srv_req)
+    assert(strings.contains(&srv_resp, "live-gateway") && strings.contains(&srv_resp, "ready"))
+
+    sk_req := "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_skill\",\"arguments\":{\"profile\":\"agent\"}}}"
+    sk_resp := mcp.mcp_dispatch_request(&ver, &prof, &sk_req)
+    assert(strings.contains(&sk_resp, "skill_md") && strings.contains(&sk_resp, "--target discord") && !strings.contains(&sk_resp, "--verify"))
+
+    sch_req := "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_schema\",\"arguments\":{\"command\":\"remux\"}}}"
+    sch_resp := mcp.mcp_dispatch_request(&ver, &prof, &sch_req)
+    assert(strings.contains(&sch_resp, "throughput_mib_s"))
+
+    // 4. End-to-end MCP xum_live -> xum_remux round-trip
+    if hw.apple_available() || hw.portable_video_available() {
+        pdir := os.mkdir_temp(platform.temp_dir(), "xum_mcp_parity_") >>> (err) {
+            _ := err.msg()
+            assert(false)
+            <<
+        }
+        live_mp4 := platform.join_path(pdir + "", "live.mp4")
+        remux_mkv := platform.join_path(pdir + "", "remux.mkv")
+        lreq := "{\"jsonrpc\":\"2.0\",\"id\":204,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_live\",\"arguments\":{\"in\":\"lavfi:testsrc2\",\"size\":\"160x120\",\"fps\":10,\"duration\":0.4,\"out\":" + cfmt.json_escape(&live_mp4) + "}}}"
+        lresp := mcp.mcp_dispatch_request(&ver, &prof, &lreq)
+        assert(!strings.contains(&lresp, "\"error\":") && strings.contains(&lresp, "ingest"))
+        linfo := detect.probe_file(live_mp4 + "") >>> (err) {
+            helper_rm_all_quiet(pdir + "")
+            assert(false)
+            <<
+        }
+        assert(linfo.streams.len >= 1)
+
+        rreq := "{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_remux\",\"arguments\":{\"input\":" + cfmt.json_escape(&live_mp4) + ",\"output\":" + cfmt.json_escape(&remux_mkv) + "}}}"
+        rresp := mcp.mcp_dispatch_request(&ver, &prof, &rreq)
+        assert(!strings.contains(&rresp, "\"error\":") && strings.contains(&rresp, "mkv"))
+        rinfo := detect.probe_file(remux_mkv + "") >>> (err) {
+            helper_rm_all_quiet(pdir + "")
+            assert(false)
+            <<
+        }
+        assert(rinfo.streams.len >= 1)
+        helper_rm_all_quiet(pdir + "")
+    }
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -3137,6 +4808,21 @@ fn main() int {
     test_agent_native_runtime()
     test_hotpath_sha256_and_simd_ssim()
     test_m47_portable_vfx_watch_cache_and_muxers()
-    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 (Zero-Copy 5-Container Muxers, STFT DSP LUTs, Watch Sheet Cache & 100% Headless VFX Fallbacks) suite passed!")
+    test_wave10_bsfs_containers_protocols_capture()
+    test_wave11_live_streaming_engine()
+    test_wave12_llhls_srt_ingest_metrics()
+    test_wave13_av_cmaf_srt_server_httpts_abr()
+    test_wave14_rtsp_wsflv_loop_telemetry()
+    test_wave15_dash_aes_snapshot_clip_auth_osd()
+    test_wave16_tls_udp_cue_logo()
+    test_wave17_switch_pull_health_wav_ticker()
+    test_wave18_transcode_segrec_caption_delay_multiview()
+    test_wave19_fmp4_compose_slate_qc_sse()
+    test_wave20_sign_playout_overlay_audiofx_report()
+    test_wave21_record_audioqc_ssai_gop_dub()
+    test_wave22_vfx_scene_watchdog()
+    test_wave23_scheduler_epg_policy_actions()
+    test_v040_mcp_catalog_parity()
+    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

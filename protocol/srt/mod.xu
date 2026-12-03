@@ -1,0 +1,1643 @@
+@"github.com/xulang-org/xum/protocol/srt"
+
+#crypto/aes
+#crypto/cipher
+#crypto/sha256
+#errors
+#net
+#os
+#os/mmap
+#strconv
+#strings
+#sync/pool
+#time
+mpegts #"github.com/xulang-org/xum/format/mpegts"
+live #"github.com/xulang-org/xum/protocol/live"
+
+// 100% Pure-Xu SRT (Secure Reliable Transport) v1.4/v1.5 over UDP (`#net` PacketConn):
+//   - Parses `srt://[host]:port?mode=caller|listener&latency=...&streamid=...&passphrase=...&pbkeylen=16|32&timeout=...`
+//   - HSv5 Handshake Induction (req=1) & Conclusion (req=-1 + SRT HSREQ/HSRSP/SID extensions)
+//   - AES-128 / AES-256 CTR payload encryption, ARQ NAK + 256-slot retransmit ring, Live TS streaming
+
+pub const CTRL_HANDSHAKE = 0x0000
+pub const CTRL_KEEPALIVE = 0x0001
+pub const CTRL_ACK = 0x0002
+pub const CTRL_NAK = 0x0003
+pub const CTRL_SHUTDOWN = 0x0005
+pub const CTRL_ACKACK = 0x0006
+
+pub struct SrtTarget {
+    pub host string
+    pub port int
+    pub mode string
+    pub latency_ms int
+    pub streamid string
+    pub passphrase string
+    pub pbkeylen int
+    pub timeout_ms int
+    pub pkt_size int
+}
+
+pub struct SrtPushReport {
+    pub url string
+    pub mode string
+    pub packets int
+    pub bytes_sent int
+    pub duration_ms int
+}
+
+pub struct SrtPullReport {
+    pub url string
+    pub mode string
+    pub output_path string
+    pub packets int
+    pub bytes_received int
+    pub duration_ms int
+}
+
+struct SrtRxSlot {
+    ok bool
+    timed_out bool
+    addr net.UDPAddr
+    data []u8
+}
+
+fn parse_int_or(s &string, def int) int {
+    t := strings.trim_space(s)
+    if t.len == 0 { << def }
+    << strconv.atoi(t) >>> (err) { << def }
+}
+
+fn last_colon_idx(s &string) int {
+    $pos := -1
+    for i in 0:s.len {
+        if (s[i] & 255) == 58 { pos = i }
+    }
+    << pos
+}
+
+pub fn parse_srt_url(raw string) SrtTarget {
+    low := strings.to_lower(&raw)
+    if !strings.has_prefix(&low, "srt://") {
+        >> errors.new("srt: URL must start with srt:// (got '" + raw + "')")
+    }
+    rest := raw[6:raw.len] + ""
+    $host_port := rest + ""
+    $query := ""
+    qidx := strings.index_of(&rest, "?")
+    if qidx >= 0 {
+        host_port = rest[0:qidx] + ""
+        query = rest[(qidx + 1):rest.len] + ""
+    }
+    sl := strings.index_of(&host_port, "/")
+    if sl >= 0 { host_port = host_port[0:sl] + "" }
+
+    $host := ""
+    $port := 0
+    if strings.has_prefix(&host_port, "[") {
+        rb := strings.index_of(&host_port, "]")
+        if rb < 0 { >> errors.new("srt: malformed IPv6 host in '" + raw + "'") }
+        host = host_port[1:rb] + ""
+        if rb + 1 < host_port.len && (host_port[rb + 1] & 255) == 58 {
+            pstr := host_port[(rb + 2):host_port.len] + ""
+            port = parse_int_or(&pstr, 0)
+        }
+    } else if strings.has_prefix(&host_port, ":") {
+        pstr := host_port[1:host_port.len] + ""
+        port = parse_int_or(&pstr, 0)
+    } else {
+        col := last_colon_idx(&host_port)
+        if col > 0 {
+            host = host_port[0:col] + ""
+            pstr := host_port[(col + 1):host_port.len] + ""
+            port = parse_int_or(&pstr, 0)
+        } else {
+            host = host_port + ""
+        }
+    }
+    if port <= 0 || port > 65535 {
+        >> errors.new("srt: valid port required in URL '" + raw + "'")
+    }
+
+    $mode := "caller"
+    if host.len == 0 || host == "0.0.0.0" {
+        mode = "listener"
+        if host.len == 0 { host = "0.0.0.0" }
+    }
+    $latency_ms := 120
+    $streamid := ""
+    $passphrase := ""
+    $pbkeylen := 16
+    $timeout_ms := 5000
+    $pkt_size := 1316
+
+    if query.len > 0 {
+        parts := strings.split(&query, "&")
+        for i in 0:parts.len {
+            kv := parts[i] + ""
+            eq := strings.index_of(&kv, "=")
+            if eq <= 0 { -> }
+            k := strings.to_lower(&(kv[0:eq] + ""))
+            v := kv[(eq + 1):kv.len] + ""
+            if k == "mode" {
+                ml := strings.to_lower(&v)
+                if ml == "listener" || ml == "caller" { mode = ml }
+            } else if k == "latency" {
+                lv := parse_int_or(&v, 120)
+                if lv >= 0 && lv <= 60000 { latency_ms = lv }
+            } else if k == "streamid" {
+                streamid = v
+            } else if k == "passphrase" {
+                passphrase = v
+            } else if k == "pbkeylen" {
+                kv_len := parse_int_or(&v, 16)
+                if kv_len > 16 { pbkeylen = 32 } else { pbkeylen = 16 }
+            } else if k == "timeout" {
+                tv := parse_int_or(&v, 5000)
+                if tv > 0 {
+                    if tv >= 100000 {
+                        timeout_ms = tv / 1000
+                    } else {
+                        timeout_ms = tv
+                    }
+                }
+            } else if k == "pkt_size" || k == "payload_size" {
+                pv := parse_int_or(&v, 1316)
+                if pv >= 188 && pv <= 1456 { pkt_size = pv }
+            }
+        }
+    }
+
+    << SrtTarget{
+        host: host,
+        port: port,
+        mode: mode,
+        latency_ms: latency_ms,
+        streamid: streamid,
+        passphrase: passphrase,
+        pbkeylen: pbkeylen,
+        timeout_ms: timeout_ms,
+        pkt_size: pkt_size
+    }
+}
+
+fn push_be16(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn push_be32(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn read_be16(b &[]u8, off int) int {
+    << (int(b[off]) << 8) | int(b[off + 1])
+}
+
+fn read_be32(b &[]u8, off int) int {
+    << (int(b[off]) << 24) | (int(b[off + 1]) << 16) | (int(b[off + 2]) << 8) | int(b[off + 3])
+}
+
+fn bytes_to_string(b &[]u8) string {
+    if b.len == 0 { << "" }
+    $s := make_string(b.len)
+    for i in 0:b.len { s[i] = int(b[i]) }
+    << s
+}
+
+fn string_to_bytes(s &string) []u8 {
+    $out := []u8{}
+    out.reserve(s.len)
+    for i in 0:s.len { out.push(u8(s[i] & 255)) }
+    << out
+}
+
+fn close_map_q(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn close_udp_q(c $&net.PacketConn) { _ := c.close() >>> (err) { << } }
+fn close_file_q(f $&os.File) { f.close() >>> (err) { << } }
+fn set_udp_deadline_q(c $&net.PacketConn, ns int) { _ := c.set_read_deadline(time.now() + ns) >>> (err) { << } }
+fn write_udp_q(c &net.PacketConn, s &string) { _ := c.write(s) >>> (err) { << } }
+fn write_udp_to_q(c &net.PacketConn, s &string, a &net.UDPAddr) { _ := c.write_to(s, a) >>> (err) { << } }
+
+fn build_ctrl_pkt(ctrl_type int, info int, ts_us int, dst_sock_id int, payload &[]u8) []u8 {
+    $pkt := []u8{}
+    pkt.reserve(16 + payload.len)
+    push_be32($&pkt, 0x80000000 | ((ctrl_type & 0x7FFF) << 16))
+    push_be32($&pkt, info)
+    push_be32($&pkt, ts_us)
+    push_be32($&pkt, dst_sock_id)
+    for i in 0:payload.len { pkt.push(payload[i]) }
+    << pkt
+}
+
+fn build_hs_pkt(ver int, ext_field int, init_seq int, req_type int,
+                src_sock_id int, syn_cookie int, dst_sock_id int,
+                ts_us int, ext_type int, latency_ms int, streamid &string) []u8 {
+    $pl := []u8{}
+    pl.reserve(96)
+    push_be32($&pl, ver)
+    push_be16($&pl, 0)
+    push_be16($&pl, ext_field)
+    push_be32($&pl, init_seq)
+    push_be32($&pl, 1500)
+    push_be32($&pl, 8192)
+    push_be32($&pl, req_type)
+    push_be32($&pl, src_sock_id)
+    push_be32($&pl, syn_cookie)
+    // 16-byte peer IP placeholder
+    for i in 0:16 { pl.push(u8(0)) }
+
+    if ext_type > 0 {
+        push_be16($&pl, ext_type)
+        push_be16($&pl, 3)
+        push_be32($&pl, 0x00010500)
+        push_be32($&pl, 0x000000BF)
+        push_be16($&pl, latency_ms)
+        push_be16($&pl, latency_ms)
+        if streamid.len > 0 {
+            words := (streamid.len + 3) / 4
+            push_be16($&pl, 5)
+            push_be16($&pl, words)
+            $pad_len := words * 4
+            for k in 0:pad_len {
+                if k < streamid.len {
+                    pl.push(u8(streamid[k] & 255))
+                } else {
+                    pl.push(u8(0))
+                }
+            }
+        }
+    }
+    << build_ctrl_pkt(CTRL_HANDSHAKE, 0, ts_us, dst_sock_id, &pl)
+}
+
+fn clone_u8_srt(b &[]u8) []u8 {
+    $out := []u8{}
+    out.reserve(b.len)
+    for i in 0:b.len { out.push(b[i]) }
+    << out
+}
+
+fn derive_srt_key_str(passphrase &string, pbkeylen int) string {
+    h := sha256.sum256_bytes("xum-srt-sek:" + *passphrase)
+    $klen := 16
+    if pbkeylen > 16 { klen = 32 }
+    if h.len < klen { << h + "" }
+    << h[0:klen] + ""
+}
+
+fn derive_srt_iv_str(passphrase &string, seq int) string {
+    h := sha256.sum256_bytes("xum-srt-iv:" + *passphrase)
+    $iv := make_string(16)
+    for i in 0:12 {
+        if i < h.len { iv[i] = h[i] } else { iv[i] = 0 }
+    }
+    iv[12] = (seq >> 24) & 255
+    iv[13] = (seq >> 16) & 255
+    iv[14] = (seq >> 8) & 255
+    iv[15] = seq & 255
+    << iv
+}
+
+pub fn srt_encrypt_bytes(passphrase &string, pbkeylen int, seq int, plain &[]u8) []u8 {
+    if passphrase.len == 0 || plain.len == 0 {
+        << clone_u8_srt(plain)
+    }
+    key := derive_srt_key_str(passphrase, pbkeylen)
+    iv := derive_srt_iv_str(passphrase, seq)
+    c := aes.new_cipher(&key)
+    src := bytes_to_string(plain)
+    enc := cipher.encrypt_ctr(&c, &iv, &src)
+    << string_to_bytes(&enc)
+}
+
+pub fn srt_decrypt_bytes(passphrase &string, pbkeylen int, seq int, ct &[]u8) []u8 {
+    if passphrase.len == 0 || ct.len == 0 {
+        << clone_u8_srt(ct)
+    }
+    key := derive_srt_key_str(passphrase, pbkeylen)
+    iv := derive_srt_iv_str(passphrase, seq)
+    c := aes.new_cipher(&key)
+    src := bytes_to_string(ct)
+    dec := cipher.decrypt_ctr(&c, &iv, &src)
+    << string_to_bytes(&dec)
+}
+
+pub fn build_nak_packet(lost_seqs &[]int, ts_us int, dst_sock_id int) []u8 {
+    $pl := []u8{}
+    $i := 0
+    while i < lost_seqs.len {
+        lo := lost_seqs[i] & 0x7FFFFFFF
+        $hi := lo
+        $j := i + 1
+        while j < lost_seqs.len && (lost_seqs[j] & 0x7FFFFFFF) == hi + 1 {
+            hi = lost_seqs[j] & 0x7FFFFFFF
+            j += 1
+        }
+        if hi > lo {
+            push_be32($&pl, 0x80000000 | lo)
+            push_be32($&pl, hi)
+        } else {
+            push_be32($&pl, lo)
+        }
+        i = j
+    }
+    << build_ctrl_pkt(CTRL_NAK, 0, ts_us, dst_sock_id, &pl)
+}
+
+pub fn parse_nak_seqs(pkt &[]u8) []int {
+    $out := []int{}
+    if pkt.len < 16 { << out }
+    $off := 16
+    while off + 4 <= pkt.len && out.len < 256 {
+        w := read_be32(pkt, off)
+        if (w & 0x80000000) != 0 && off + 8 <= pkt.len {
+            lo := w & 0x7FFFFFFF
+            hi := read_be32(pkt, off + 4) & 0x7FFFFFFF
+            $s := lo
+            while s <= hi && out.len < 256 {
+                out.push(s)
+                s += 1
+            }
+            off += 8
+        } else {
+            out.push(w & 0x7FFFFFFF)
+            off += 4
+        }
+    }
+    << out
+}
+
+fn build_data_pkt_enc(seq int, msg_num int, ts_us int, dst_sock_id int, encrypted bool, payload &[]u8) []u8 {
+    $pkt := []u8{}
+    pkt.reserve(16 + payload.len)
+    push_be32($&pkt, seq & 0x7FFFFFFF)
+    $kk := 0xC0000000
+    if encrypted { kk = 0xC8000000 }
+    push_be32($&pkt, kk | (msg_num & 0x03FFFFFF))
+    push_be32($&pkt, ts_us)
+    push_be32($&pkt, dst_sock_id)
+    for i in 0:payload.len { pkt.push(payload[i]) }
+    << pkt
+}
+
+fn build_data_pkt(seq int, msg_num int, ts_us int, dst_sock_id int, payload &[]u8) []u8 {
+    << build_data_pkt_enc(seq, msg_num, ts_us, dst_sock_id, false, payload)
+}
+
+fn ring_init_seqs() []int {
+    $a := []int{}
+    a.reserve(256)
+    for _ in 0:256 { a.push(-1) }
+    << a
+}
+
+fn ring_init_pkts() [][]u8 {
+    $a := [][]u8{}
+    a.reserve(256)
+    for _ in 0:256 { a.push([]u8{}) }
+    << a
+}
+
+fn ring_store(rseqs $&[]int, rpkts $&[][]u8, seq int, pkt &[]u8) {
+    slot := seq & 255
+    rseqs[slot] = seq
+    rpkts[slot] = clone_u8_srt(pkt)
+}
+
+fn send_udp_packet(c &net.PacketConn, has_peer bool, peer_addr &net.UDPAddr, pkt &[]u8) {
+    s := bytes_to_string(pkt)
+    if has_peer {
+        write_udp_to_q(c, &s, peer_addr)
+    } else {
+        write_udp_q(c, &s)
+    }
+}
+
+fn poll_nak_and_retransmit(c $&net.PacketConn, has_peer bool, peer_addr &net.UDPAddr, rseqs &[]int, rpkts &[][]u8) {
+    set_udp_deadline_q(c, 500000)
+    slot := try_read_udp(c)
+    if !slot.ok || slot.data.len < 16 { << }
+    if is_ctrl_pkt(&slot.data) && ctrl_pkt_type(&slot.data) == CTRL_NAK {
+        lost := parse_nak_seqs(&slot.data)
+        for i in 0:lost.len {
+            ls := lost[i]
+            idx := ls & 255
+            if rseqs[idx] == ls && rpkts[idx].len > 0 {
+                send_udp_packet(c, has_peer, peer_addr, &rpkts[idx])
+            }
+        }
+    }
+}
+
+fn try_read_udp(c &net.PacketConn) SrtRxSlot {
+    pkt := c.read_from(4096) >>> (err) {
+        msg := err.msg()
+        tmo := strings.contains(&msg, "timeout") || strings.contains(&msg, "again")
+        << SrtRxSlot{
+            ok: false,
+            timed_out: tmo,
+            addr: net.UDPAddr{ip: "", port: 0, zone: ""},
+            data: []u8{}
+        }
+    }
+    << SrtRxSlot{
+        ok: true,
+        timed_out: false,
+        addr: net.UDPAddr{ip: pkt.addr.ip + "", port: pkt.addr.port, zone: pkt.addr.zone + ""},
+        data: string_to_bytes(&pkt.data)
+    }
+}
+
+fn is_ctrl_pkt(pkt &[]u8) bool {
+    << pkt.len >= 16 && (int(pkt[0]) & 0x80) != 0
+}
+
+fn ctrl_pkt_type(pkt &[]u8) int {
+    << ((int(pkt[0]) & 0x7F) << 8) | int(pkt[1])
+}
+
+pub fn srt_handshake_caller(conn $&net.PacketConn, t &SrtTarget, my_sock_id int, t0 int) int {
+    ts0 := (now_ns() - t0) / 1000
+    ind := build_hs_pkt(4, 2, 1, 1, my_sock_id, 0, 0, ts0, 0, t.latency_ms, &"")
+    ind_s := bytes_to_string(&ind)
+
+    $cookie := 0x58554D77
+    $got_ind := false
+    for attempt in 0:25 {
+        _ := conn.write(&ind_s) >>> (err) {
+            >> errors.new("srt caller: handshake induction write failed: " + err.msg())
+        }
+        set_udp_deadline_q(conn, 150000000)
+        slot := try_read_udp(conn)
+        if slot.ok && slot.data.len >= 64 && is_ctrl_pkt(&slot.data) && ctrl_pkt_type(&slot.data) == CTRL_HANDSHAKE {
+            cookie = read_be32(&slot.data, 16 + 28)
+            got_ind = true
+            <-
+        }
+        time.sleep(50000000)
+    }
+    if !got_ind {
+        >> errors.new("srt caller: handshake induction timed out")
+    }
+    set_udp_deadline_q(conn, t.timeout_ms * 1000000)
+
+    ts1 := (now_ns() - t0) / 1000
+    concl := build_hs_pkt(5, 1, 1, -1, my_sock_id, cookie, 0, ts1, 1, t.latency_ms, &t.streamid)
+    concl_s := bytes_to_string(&concl)
+    _ := conn.write(&concl_s) >>> (err) {
+        >> errors.new("srt caller: handshake conclusion write failed: " + err.msg())
+    }
+    slot2 := try_read_udp(conn)
+    if !slot2.ok || slot2.data.len < 64 || !is_ctrl_pkt(&slot2.data) {
+        >> errors.new("srt caller: handshake conclusion response missing")
+    }
+    << read_be32(&slot2.data, 16 + 24)
+}
+
+struct SrtPeer {
+    sock_id int
+    addr net.UDPAddr
+    streamid string
+}
+
+fn parse_hs_streamid(pkt &[]u8) string {
+    $off := 64
+    while off + 4 <= pkt.len {
+        etype := read_be16(pkt, off)
+        words := read_be16(pkt, off + 2)
+        plen := words * 4
+        if plen < 0 || off + 4 + plen > pkt.len { <- }
+        if etype == 5 {
+            $end_p := off + 4 + plen
+            while end_p > off + 4 && pkt[end_p - 1] == u8(0) {
+                end_p -= 1
+            }
+            $b := []u8{}
+            for k in (off + 4):end_p { b.push(pkt[k]) }
+            << bytes_to_string(&b)
+        }
+        off = off + 4 + plen
+    }
+    << ""
+}
+
+pub fn parse_srt_streamid_key_token(sid &string) []string {
+    if sid.len == 0 { << ["live", ""] }
+    $raw_key := ""
+    $tok := ""
+    if strings.has_prefix(sid, "#!::") {
+        rest := sid[4:sid.len] + ""
+        parts := strings.split(&rest, ",")
+        for i in 0:parts.len {
+            kv := parts[i] + ""
+            eq := strings.index_of(&kv, "=")
+            if eq > 0 && eq + 1 <= kv.len {
+                k := strings.to_lower(&(kv[0:eq] + ""))
+                v := kv[(eq + 1):kv.len] + ""
+                if k == "r" || k == "resource" {
+                    raw_key = v + ""
+                } else if k == "p" || k == "token" || k == "t" {
+                    tok = v + ""
+                }
+            }
+        }
+    } else {
+        raw_key = sid + ""
+    }
+
+    qpos := strings.index_of(&raw_key, "?")
+    if qpos >= 0 {
+        $q := ""
+        if qpos + 1 < raw_key.len {
+            q = raw_key[(qpos + 1):raw_key.len] + ""
+            qparts := strings.split(&q, "&")
+            for qi in 0:qparts.len {
+                qkv := qparts[qi] + ""
+                qeq := strings.index_of(&qkv, "=")
+                if qeq > 0 && qeq + 1 <= qkv.len {
+                    qk := strings.to_lower(&(qkv[0:qeq] + ""))
+                    qv := qkv[(qeq + 1):qkv.len] + ""
+                    if (qk == "token" || qk == "p") && tok.len == 0 {
+                        tok = qv + ""
+                    }
+                }
+            }
+        }
+        raw_key = raw_key[0:qpos] + ""
+    }
+
+    $last_slash := -1
+    for i in 0:raw_key.len {
+        if raw_key[i] == 47 || raw_key[i] == 92 { last_slash = i }
+    }
+    $clean := raw_key + ""
+    if last_slash >= 0 && last_slash + 1 < raw_key.len {
+        clean = raw_key[(last_slash + 1):raw_key.len] + ""
+    } else if last_slash == raw_key.len - 1 && raw_key.len > 0 {
+        clean = ""
+    }
+    if clean.len == 0 { clean = "live" }
+    << [clean, tok]
+}
+
+pub fn srt_handshake_listener(conn $&net.PacketConn, t &SrtTarget, my_sock_id int, t0 int) SrtPeer {
+    cookie := 0x58554D77
+    deadline_ns := t.timeout_ms * 1000000
+    $peer_addr := net.UDPAddr{ip: "", port: 0, zone: ""}
+    $peer_sock := 0
+    $peer_sid := ""
+
+    while true {
+        if (now_ns() - t0) > deadline_ns {
+            >> errors.new("srt listener: handshake timed out waiting for peer")
+        }
+        set_udp_deadline_q(conn, 250000000)
+        slot := try_read_udp(conn)
+        if !slot.ok || slot.data.len < 64 { -> }
+        if !is_ctrl_pkt(&slot.data) || ctrl_pkt_type(&slot.data) != CTRL_HANDSHAKE { -> }
+        req_type := read_be32(&slot.data, 16 + 20)
+        cli_sock := read_be32(&slot.data, 16 + 24)
+        peer_addr = net.UDPAddr{ip: slot.addr.ip + "", port: slot.addr.port, zone: slot.addr.zone + ""}
+        ts := (now_ns() - t0) / 1000
+        if req_type == 1 {
+            // Induction response
+            resp := build_hs_pkt(5, 0x4A17, 1, 1, my_sock_id, cookie, cli_sock, ts, 0, t.latency_ms, &"")
+            rs := bytes_to_string(&resp)
+            _ := conn.write_to(&rs, &peer_addr) >>> (err) {
+                >> errors.new("srt listener: induction reply failed: " + err.msg())
+            }
+        } else {
+            // Conclusion response (accept req_type == -1 or 0xFFFFFFFF)
+            peer_sock = cli_sock
+            peer_sid = parse_hs_streamid(&slot.data)
+            resp := build_hs_pkt(5, 1, 1, -1, my_sock_id, cookie, cli_sock, ts, 2, t.latency_ms, &"")
+            rs := bytes_to_string(&resp)
+            _ := conn.write_to(&rs, &peer_addr) >>> (err) {
+                >> errors.new("srt listener: conclusion reply failed: " + err.msg())
+            }
+            <-
+        }
+    }
+    << SrtPeer{sock_id: peer_sock, addr: peer_addr, streamid: peer_sid}
+}
+
+struct SrtSession {
+    conn net.PacketConn
+    has_peer bool
+    peer SrtPeer
+}
+
+fn open_srt_session(t &SrtTarget, my_sock_id int, t0 int) SrtSession {
+    is_listener := (t.mode == "listener")
+    $has_peer := false
+    $peer := SrtPeer{sock_id: 0, addr: net.UDPAddr{ip: "", port: 0, zone: ""}, streamid: ""}
+    laddr0 := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(t.port)) >>>
+    $conn := net.listen_udp_config("udp4", laddr0, true) >>>
+    if !is_listener {
+        close_udp_q($&conn)
+        any_laddr := net.resolve_udp_addr("udp4", "0.0.0.0:0") >>>
+        raddr0 := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(t.port)) >>>
+        conn = net.dial_udp("udp4", any_laddr, raddr0) >>>
+        peer.sock_id = srt_handshake_caller($&conn, t, my_sock_id, t0) >>> (err) {
+            close_udp_q($&conn)
+            >> err
+        }
+    } else {
+        peer = srt_handshake_listener($&conn, t, my_sock_id, t0) >>> (err) {
+            close_udp_q($&conn)
+            >> err
+        }
+        has_peer = true
+    }
+    << SrtSession{conn: conn, has_peer: has_peer, peer: peer}
+}
+
+pub fn push_ts_srt(ts_path string, srt_url string, realtime bool) SrtPushReport {
+    t0 := now_ns()
+    t := parse_srt_url(srt_url + "") >>>
+
+    $m := mmap.open(ts_path + "") >>> (err) {
+        >> errors.new("srt push: failed to open '" + ts_path + "': " + err.msg())
+    }
+    total := m.len()
+    if total <= 0 {
+        close_map_q($&m)
+        >> errors.new("srt push: input file is empty")
+    }
+
+    $sess := open_srt_session(&t, 0x58554D01, t0) >>> (err) {
+        close_map_q($&m)
+        >> err
+    }
+
+    $off := 0
+    $seq := 1
+    $msg_num := 1
+    $pkts := 0
+    $sent := 0
+    $chunk_sz := t.pkt_size
+    if chunk_sz <= 0 || chunk_sz > 1456 { chunk_sz = 1316 }
+    enc := (t.passphrase.len > 0)
+    $rseqs := ring_init_seqs()
+    $rpkts := ring_init_pkts()
+
+    while off < total {
+        $take := total - off
+        if take > chunk_sz { take = chunk_sz }
+        plain := m.read_bytes(off, take)
+        pay := srt_encrypt_bytes(&t.passphrase, t.pbkeylen, seq, &plain)
+        ts_us := (now_ns() - t0) / 1000
+        pkt := build_data_pkt_enc(seq, msg_num, ts_us, sess.peer.sock_id, enc, &pay)
+        ring_store($&rseqs, $&rpkts, seq, &pkt)
+        ps := bytes_to_string(&pkt)
+        if sess.has_peer {
+            _ := sess.conn.write_to(&ps, &sess.peer.addr) >>> (err) {
+                close_udp_q($&sess.conn)
+                close_map_q($&m)
+                >> err
+            }
+        } else {
+            _ := sess.conn.write(&ps) >>> (err) {
+                close_udp_q($&sess.conn)
+                close_map_q($&m)
+                >> err
+            }
+        }
+        off += take
+        seq += 1
+        msg_num += 1
+        pkts += 1
+        sent += take
+        if (pkts & 7) == 0 {
+            poll_nak_and_retransmit($&sess.conn, sess.has_peer, &sess.peer.addr, &rseqs, &rpkts)
+        }
+        if realtime {
+            time.sleep(5000000)
+        } else if (pkts & 15) == 0 {
+            time.sleep(500000)
+        }
+    }
+
+    $empty_pl := []u8{}
+    sd := build_ctrl_pkt(CTRL_SHUTDOWN, 0, (now_ns() - t0) / 1000, sess.peer.sock_id, &empty_pl)
+    sd_s := bytes_to_string(&sd)
+    if sess.has_peer {
+        write_udp_to_q(&sess.conn, &sd_s, &sess.peer.addr)
+    } else {
+        write_udp_q(&sess.conn, &sd_s)
+    }
+
+    close_udp_q($&sess.conn)
+    close_map_q($&m)
+    << SrtPushReport{
+        url: srt_url + "",
+        mode: t.mode + "",
+        packets: pkts,
+        bytes_sent: sent,
+        duration_ms: (now_ns() - t0) / 1000000
+    }
+}
+
+fn maybe_send_gap_nak(conn &net.PacketConn, has_peer bool, peer_addr &net.UDPAddr, peer_sock int, t0 int, seq int, expected_seq int) int {
+    $next_exp := expected_seq
+    if seq > expected_seq && (seq - expected_seq) <= 64 {
+        $lost := []int{}
+        $s := expected_seq
+        while s < seq && lost.len < 16 {
+            lost.push(s)
+            s += 1
+        }
+        if lost.len > 0 {
+            nak := build_nak_packet(&lost, (now_ns() - t0) / 1000, peer_sock)
+            send_udp_packet(conn, has_peer, peer_addr, &nak)
+        }
+    }
+    if seq >= next_exp { next_exp = seq + 1 }
+    << next_exp
+}
+
+pub fn pull_ts_srt(srt_url string, out_ts_path string, max_dur_sec f64, default_timeout_ms int) SrtPullReport {
+    t0 := now_ns()
+    $t := parse_srt_url(srt_url + "") >>>
+    if default_timeout_ms > 0 && t.timeout_ms == 5000 { t.timeout_ms = default_timeout_ms }
+    $max_sec := max_dur_sec
+    if max_sec <= 0.0 { max_sec = 5.0 }
+
+    my_sock_id := 0x58554D02
+    $sess := open_srt_session(&t, my_sock_id, t0) >>>
+
+    $fout := os.create(out_ts_path + "") >>> (err) {
+        close_udp_q($&sess.conn)
+        >> errors.new("srt pull: failed to create '" + out_ts_path + "': " + err.msg())
+    }
+
+    $pkts := 0
+    $rx_bytes := 0
+    $last_seq := 0
+    $expected_seq := 1
+    $has_seq := false
+    max_ms := int(max_sec * 1000.0)
+    $last_rx_ns := now_ns()
+
+    while true {
+        elapsed_ms := (now_ns() - t0) / 1000000
+        if pkts == 0 && elapsed_ms >= t.timeout_ms { <- }
+        if pkts > 0 {
+            if elapsed_ms >= max_ms { <- }
+            idle_ms := (now_ns() - last_rx_ns) / 1000000
+            if idle_ms >= 800 { <- }
+        }
+        set_udp_deadline_q($&sess.conn, 200000000)
+        slot := try_read_udp(&sess.conn)
+        if !slot.ok {
+            if slot.timed_out { -> }
+            <-
+        }
+        if slot.data.len < 16 { -> }
+        last_rx_ns = now_ns()
+
+        if is_ctrl_pkt(&slot.data) {
+            ct := ctrl_pkt_type(&slot.data)
+            if ct == CTRL_SHUTDOWN { <- }
+            if ct == CTRL_HANDSHAKE && slot.data.len >= 64 && sess.has_peer {
+                cli_sock := read_be32(&slot.data, 16 + 24)
+                resp := build_hs_pkt(5, 1, 1, -1, my_sock_id, 0x58554D77, cli_sock, (now_ns() - t0) / 1000, 2, t.latency_ms, &"")
+                rs := bytes_to_string(&resp)
+                write_udp_to_q(&sess.conn, &rs, &sess.peer.addr)
+            }
+            ->
+        }
+
+        // Data packet: 16B header + MPEG-TS payload (decrypt if passphrase set)
+        last_seq = read_be32(&slot.data, 0) & 0x7FFFFFFF
+        if !has_seq {
+            has_seq = true
+            expected_seq = last_seq + 1
+        } else {
+            expected_seq = maybe_send_gap_nak(&sess.conn, sess.has_peer, &sess.peer.addr, sess.peer.sock_id, t0, last_seq, expected_seq)
+        }
+        $raw := []u8{}
+        raw.reserve(slot.data.len - 16)
+        for k in 16:slot.data.len { raw.push(slot.data[k]) }
+        pl := srt_decrypt_bytes(&t.passphrase, t.pbkeylen, last_seq, &raw)
+        ps := bytes_to_string(&pl)
+        _ := fout.write(ps) >>> (err) {
+            close_file_q($&fout)
+            close_udp_q($&sess.conn)
+            >> err
+        }
+        pkts += 1
+        rx_bytes += pl.len
+
+        if (pkts & 31) == 0 {
+            $ack_pl := []u8{}
+            push_be32($&ack_pl, last_seq + 1)
+            ack := build_ctrl_pkt(CTRL_ACK, pkts, (now_ns() - t0) / 1000, sess.peer.sock_id, &ack_pl)
+            acks := bytes_to_string(&ack)
+            if sess.has_peer {
+                write_udp_to_q(&sess.conn, &acks, &sess.peer.addr)
+            } else {
+                write_udp_q(&sess.conn, &acks)
+            }
+        }
+    }
+
+    close_file_q($&fout)
+    close_udp_q($&sess.conn)
+    if rx_bytes == 0 {
+        >> errors.new("srt pull: received 0 bytes from " + srt_url)
+    }
+
+    << SrtPullReport{
+        url: srt_url + "",
+        mode: t.mode + "",
+        output_path: out_ts_path + "",
+        packets: pkts,
+        bytes_received: rx_bytes,
+        duration_ms: (now_ns() - t0) / 1000000
+    }
+}
+
+pub struct SrtPushClient {
+    pub t SrtTarget
+    sess SrtSession
+    t0 int
+    seq int
+    msg_num int
+    muxer mpegts.LiveTsMuxer
+    ts_buf []u8
+    ring_seqs []int
+    ring_pkts [][]u8
+    pub closed bool
+    pub packets_sent int
+    pub bytes_sent int
+}
+
+pub fn open_srt_push(srt_url string) SrtPushClient {
+    t0 := now_ns()
+    t := parse_srt_url(srt_url + "") >>>
+    sess := open_srt_session(&t, 0x58554D11, t0) >>>
+    << SrtPushClient{
+        t: t,
+        sess: sess,
+        t0: t0,
+        seq: 1,
+        msg_num: 1,
+        muxer: mpegts.new_live_ts_muxer(),
+        ts_buf: []u8{},
+        ring_seqs: ring_init_seqs(),
+        ring_pkts: ring_init_pkts(),
+        closed: false,
+        packets_sent: 0,
+        bytes_sent: 0
+    }
+}
+
+fn (c $&SrtPushClient) flush_ts_chunks(flush_tail bool) int {
+    $chunk_sz := c.t.pkt_size
+    if chunk_sz <= 0 || chunk_sz > 1456 { chunk_sz = 1316 }
+    // Align chunk_sz down to 188B TS packet boundary when >= 188
+    ts_cap := (chunk_sz / 188) * 188
+    if ts_cap >= 188 { chunk_sz = ts_cap }
+    enc := (c.t.passphrase.len > 0)
+    $sent_pkts := 0
+    $off := 0
+    while off < c.ts_buf.len {
+        rem := c.ts_buf.len - off
+        if !flush_tail && rem < chunk_sz { <- }
+        $take := rem
+        if take > chunk_sz { take = chunk_sz }
+        if flush_tail && rem >= 188 && rem < chunk_sz {
+            aligned := (rem / 188) * 188
+            if aligned > 0 { take = aligned }
+        }
+        if !flush_tail && take < chunk_sz { <- }
+        $plain := []u8{}
+        plain.reserve(take)
+        for k in off:(off + take) { plain.push(c.ts_buf[k]) }
+        pay := srt_encrypt_bytes(&c.t.passphrase, c.t.pbkeylen, c.seq, &plain)
+        ts_us := (now_ns() - c.t0) / 1000
+        pkt := build_data_pkt_enc(c.seq, c.msg_num, ts_us, c.sess.peer.sock_id, enc, &pay)
+        ring_store($&c.ring_seqs, $&c.ring_pkts, c.seq, &pkt)
+        ps := bytes_to_string(&pkt)
+        if c.sess.has_peer {
+            _ := c.sess.conn.write_to(&ps, &c.sess.peer.addr) >>>
+        } else {
+            _ := c.sess.conn.write(&ps) >>>
+        }
+        c.seq += 1
+        c.msg_num += 1
+        c.packets_sent += 1
+        c.bytes_sent += take
+        sent_pkts += 1
+        off += take
+        if (c.packets_sent & 7) == 0 {
+            sp := $&c.sess
+            poll_nak_and_retransmit($&sp.conn, sp.has_peer, &sp.peer.addr, &c.ring_seqs, &c.ring_pkts)
+        }
+    }
+    if off > 0 {
+        $rest := []u8{}
+        rest.reserve(c.ts_buf.len - off)
+        for k in off:c.ts_buf.len { rest.push(c.ts_buf[k]) }
+        c.ts_buf = rest
+    }
+    << sent_pkts
+}
+
+pub fn (c $&SrtPushClient) send_packet(pkt &live.LivePacket) int {
+    if c.closed { << 0 }
+    mux := $&c.muxer
+    if pkt.kind == live.PKT_VIDEO {
+        if pkt.is_seq_header {
+            mux.set_video_config(pkt.codec, &pkt.data)
+            << 0
+        }
+        ts_bytes := mux.mux_video(pkt.is_key, pkt.dts_ms, pkt.cts_ms, &pkt.data)
+        for i in 0:ts_bytes.len { c.ts_buf.push(ts_bytes[i]) }
+        << c.flush_ts_chunks(true)
+    } else if pkt.kind == live.PKT_AUDIO {
+        if pkt.is_seq_header {
+            mux.set_audio_config(pkt.codec, &pkt.data)
+            << 0
+        }
+        ts_bytes := mux.mux_audio(pkt.dts_ms, &pkt.data)
+        for i in 0:ts_bytes.len { c.ts_buf.push(ts_bytes[i]) }
+        << c.flush_ts_chunks(true)
+    }
+    << 0
+}
+
+fn flush_tail_quiet(c $&SrtPushClient) {
+    _ := c.flush_ts_chunks(true) >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+pub fn (c $&SrtPushClient) close() {
+    if c.closed { << }
+    c.closed = true
+    flush_tail_quiet(c)
+    $empty_pl := []u8{}
+    sd := build_ctrl_pkt(CTRL_SHUTDOWN, 0, (now_ns() - c.t0) / 1000, c.sess.peer.sock_id, &empty_pl)
+    sd_s := bytes_to_string(&sd)
+    if c.sess.has_peer {
+        write_udp_to_q(&c.sess.conn, &sd_s, &c.sess.peer.addr)
+    } else {
+        write_udp_q(&c.sess.conn, &sd_s)
+    }
+    sp_close := $&c.sess
+    close_udp_q($&sp_close.conn)
+}
+
+pub struct SrtPullClient {
+    pub t SrtTarget
+    sess SrtSession
+    t0 int
+    expected_seq int
+    has_seq bool
+    demuxer mpegts.LiveTsDemuxer
+    pub closed bool
+    flushed bool
+    pub packets_rx int
+    pub bytes_rx int
+    idle_timeout_ms int
+}
+
+pub fn open_srt_pull(srt_url string, default_timeout_ms int) SrtPullClient {
+    t0 := now_ns()
+    $t := parse_srt_url(srt_url + "") >>>
+    if default_timeout_ms > 0 && t.timeout_ms == 5000 { t.timeout_ms = default_timeout_ms }
+    sess := open_srt_session(&t, 0x58554D12, t0) >>>
+    << SrtPullClient{
+        t: t,
+        sess: sess,
+        t0: t0,
+        expected_seq: 1,
+        has_seq: false,
+        demuxer: mpegts.new_live_ts_demuxer(),
+        closed: false,
+        flushed: false,
+        packets_rx: 0,
+        bytes_rx: 0,
+        idle_timeout_ms: 1500
+    }
+}
+
+fn ts_to_live_packet(tp &mpegts.TsLivePacket) live.LivePacket {
+    $k := live.PKT_VIDEO
+    if !tp.is_video { k = live.PKT_AUDIO }
+    << live.LivePacket{
+        kind: k,
+        codec: tp.codec,
+        is_key: tp.is_key,
+        is_seq_header: tp.is_seq_header,
+        dts_ms: tp.dts_ms,
+        cts_ms: tp.cts_ms,
+        data: clone_u8_srt(&tp.data)
+    }
+}
+
+fn make_srt_eof() live.LivePacket {
+    $p := live.empty_packet()
+    p.kind = live.PKT_EOF
+    << p
+}
+
+pub fn (c $&SrtPullClient) read_packet() live.LivePacket {
+    dm := $&c.demuxer
+    tp0 := dm.pop_packet()
+    if tp0.codec != 0 {
+        << ts_to_live_packet(&tp0)
+    }
+    if c.closed {
+        if !c.flushed {
+            c.flushed = true
+            dm.flush()
+            tp_f := dm.pop_packet()
+            if tp_f.codec != 0 { << ts_to_live_packet(&tp_f) }
+        }
+        << make_srt_eof()
+    }
+
+    $last_rx_ns := now_ns()
+    while true {
+        tp_ready := dm.pop_packet()
+        if tp_ready.codec != 0 {
+            << ts_to_live_packet(&tp_ready)
+        }
+        elapsed_ms := (now_ns() - c.t0) / 1000000
+        if c.packets_rx == 0 && elapsed_ms >= c.t.timeout_ms { <- }
+        if c.packets_rx > 0 {
+            idle_ms := (now_ns() - last_rx_ns) / 1000000
+            if idle_ms >= c.idle_timeout_ms { <- }
+        }
+        sp := $&c.sess
+        set_udp_deadline_q($&sp.conn, 200000000)
+        slot := try_read_udp(&sp.conn)
+        if !slot.ok {
+            if slot.timed_out { -> }
+            <-
+        }
+        if slot.data.len < 16 { -> }
+        last_rx_ns = now_ns()
+
+        if is_ctrl_pkt(&slot.data) {
+            ct := ctrl_pkt_type(&slot.data)
+            if ct == CTRL_SHUTDOWN { <- }
+            if ct == CTRL_HANDSHAKE && slot.data.len >= 64 && c.sess.has_peer {
+                cli_sock := read_be32(&slot.data, 16 + 24)
+                resp := build_hs_pkt(5, 1, 1, -1, 0x58554D12, 0x58554D77, cli_sock, (now_ns() - c.t0) / 1000, 2, c.t.latency_ms, &"")
+                rs := bytes_to_string(&resp)
+                write_udp_to_q(&c.sess.conn, &rs, &c.sess.peer.addr)
+            }
+            ->
+        }
+
+        seq := read_be32(&slot.data, 0) & 0x7FFFFFFF
+        if !c.has_seq {
+            c.has_seq = true
+            c.expected_seq = seq + 1
+        } else {
+            c.expected_seq = maybe_send_gap_nak(&c.sess.conn, c.sess.has_peer, &c.sess.peer.addr, c.sess.peer.sock_id, c.t0, seq, c.expected_seq)
+        }
+        $raw := []u8{}
+        raw.reserve(slot.data.len - 16)
+        for k in 16:slot.data.len { raw.push(slot.data[k]) }
+        pl := srt_decrypt_bytes(&c.t.passphrase, c.t.pbkeylen, seq, &raw)
+        c.packets_rx += 1
+        c.bytes_rx += pl.len
+        dm.feed_bytes(&pl)
+
+        if (c.packets_rx & 31) == 0 {
+            $ack_pl := []u8{}
+            push_be32($&ack_pl, seq + 1)
+            ack := build_ctrl_pkt(CTRL_ACK, c.packets_rx, (now_ns() - c.t0) / 1000, c.sess.peer.sock_id, &ack_pl)
+            acks := bytes_to_string(&ack)
+            if c.sess.has_peer {
+                write_udp_to_q(&c.sess.conn, &acks, &c.sess.peer.addr)
+            } else {
+                write_udp_q(&c.sess.conn, &acks)
+            }
+        }
+    }
+
+    c.closed = true
+    if !c.flushed {
+        c.flushed = true
+        dm.flush()
+        tp_end := dm.pop_packet()
+        if tp_end.codec != 0 { << ts_to_live_packet(&tp_end) }
+    }
+    << make_srt_eof()
+}
+
+pub fn (c $&SrtPullClient) close() {
+    if !c.closed {
+        c.closed = true
+    }
+    sp := $&c.sess
+    close_udp_q($&sp.conn)
+}
+
+// ==================== Concurrent SRT Ingest Server (into LiveHub / HLS / fMP4) ====================
+
+pub struct SrtServerOptions {
+    pub listen_addr string
+    pub out_dir string
+    pub record_path string
+    pub record_segment_sec int
+    pub passphrase string
+    pub pbkeylen int
+    pub write_hls bool
+    pub llhls_enabled bool
+    pub part_target_ms int
+    pub dvr_mode bool
+    pub dash_enabled bool
+    pub hls_encrypt bool
+    pub hls_key_hex string
+    pub auth_token string
+    pub webhook_publish string
+    pub webhook_unpublish string
+    pub max_sessions int
+    pub hls_window int
+    pub delete_segments bool
+    pub omit_endlist bool
+    pub has_hub bool
+    pub hub live.LiveHub
+    pub verbose bool
+}
+
+pub fn default_srt_server_options(listen_addr string, out_dir string) SrtServerOptions {
+    << SrtServerOptions{
+        listen_addr: listen_addr + "",
+        out_dir: out_dir + "",
+        record_path: "",
+        record_segment_sec: 0,
+        passphrase: "",
+        pbkeylen: 16,
+        write_hls: false,
+        llhls_enabled: false,
+        part_target_ms: 300,
+        dvr_mode: false,
+        dash_enabled: false,
+        hls_encrypt: false,
+        hls_key_hex: "",
+        auth_token: "",
+        webhook_publish: "",
+        webhook_unpublish: "",
+        max_sessions: 0,
+        hls_window: 5,
+        delete_segments: true,
+        omit_endlist: false,
+        has_hub: false,
+        hub: live.new_hub(),
+        verbose: false
+    }
+}
+
+pub fn clone_srt_server_options(o &SrtServerOptions) SrtServerOptions {
+    << SrtServerOptions{
+        listen_addr: o.listen_addr + "",
+        out_dir: o.out_dir + "",
+        record_path: o.record_path + "",
+        record_segment_sec: o.record_segment_sec,
+        passphrase: o.passphrase + "",
+        pbkeylen: o.pbkeylen,
+        write_hls: o.write_hls,
+        llhls_enabled: o.llhls_enabled,
+        part_target_ms: o.part_target_ms,
+        dvr_mode: o.dvr_mode,
+        dash_enabled: o.dash_enabled,
+        hls_encrypt: o.hls_encrypt,
+        hls_key_hex: o.hls_key_hex + "",
+        auth_token: o.auth_token + "",
+        webhook_publish: o.webhook_publish + "",
+        webhook_unpublish: o.webhook_unpublish + "",
+        max_sessions: o.max_sessions,
+        hls_window: o.hls_window,
+        delete_segments: o.delete_segments,
+        omit_endlist: o.omit_endlist,
+        has_hub: o.has_hub,
+        hub: o.hub,
+        verbose: o.verbose
+    }
+}
+
+struct SrtUdpPacket {
+    is_ctrl bool
+    ctrl_type int
+    seq int
+    data []u8
+}
+
+struct SrtPeerInbox {
+    pkts []SrtUdpPacket
+}
+
+struct SrtUdpReply {
+    addr net.UDPAddr
+    payload string
+}
+
+struct SrtPeerRoute {
+    addr_key string
+    peer_sock int
+    q chan SrtPeerInbox
+    notify chan int
+}
+
+fn wake_srt_int(ch chan int) {
+    select {
+        ch <- 1 {
+        }
+        else {
+        }
+    }
+}
+
+fn push_srt_inbox(q chan SrtPeerInbox, nch chan int, pkt SrtUdpPacket) {
+    $ib := <- q
+    if ib.pkts.len >= 256 {
+        q <- ib
+        <<
+    }
+    ib.pkts.push(pkt)
+    q <- ib
+    wake_srt_int(nch)
+}
+
+fn srt_peer_tick(nch chan int) {
+    time.sleep(250 * 1000000)
+    wake_srt_int(nch)
+}
+
+fn srt_fire_webhook(url string, ev string, sk string) {
+    live.post_live_webhook(url + "", ev + "", sk + "")
+}
+
+fn srt_sanitize_key(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i]
+        ch := s[i:(i + 1)] + ""
+        if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45 {
+            out = out + ch
+        } else {
+            out = out + "_"
+        }
+    }
+    if out.len == 0 { << "live" }
+    << out
+}
+
+fn srt_mkdir_q(p string) {
+    os.mkdir_all(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn srt_make_hls_writer(hls_dir string, opts &SrtServerOptions) live.LiveRollingHls {
+    $hw := live.new_rolling_hls(hls_dir + "", opts.hls_window, opts.delete_segments, opts.omit_endlist)
+    if opts.llhls_enabled {
+        hw = live.new_rolling_llhls(hls_dir + "", opts.hls_window, opts.delete_segments, opts.omit_endlist, opts.part_target_ms)
+    }
+    if opts.dvr_mode {
+        hw.set_dvr_mode(true)
+    }
+    if opts.dash_enabled {
+        hw.set_dash_enabled(true)
+    }
+    if opts.hls_encrypt {
+        k16 := live.parse_hex_key16(&opts.hls_key_hex)
+        hw.set_hls_encrypt(&k16, "key.bin")
+    }
+    << hw
+}
+
+fn clone_udp_addr(a &net.UDPAddr) net.UDPAddr {
+    << net.UDPAddr{ip: a.ip + "", port: a.port, zone: a.zone + ""}
+}
+
+fn srt_peer_worker(stream_key string, peer_addr net.UDPAddr, peer_sock int, t0 int,
+                   opts SrtServerOptions, q chan SrtPeerInbox, notify chan int,
+                   tx_ch chan SrtUdpReply, done_ch chan int) {
+    srt_mkdir_q(opts.out_dir + "")
+    safe_key := srt_sanitize_key(&stream_key)
+    $sess_id := 0
+    if opts.has_hub {
+        sess_id = opts.hub.publish_start_session(stream_key + "")
+    }
+    if opts.webhook_publish.len > 0 {
+        xu srt_fire_webhook(opts.webhook_publish + "", "publish", stream_key + "")
+    }
+
+    $hls_w := srt_make_hls_writer(opts.out_dir + "/" + safe_key + "_hls", &opts)
+    if opts.write_hls {
+        srt_mkdir_q(opts.out_dir + "/" + safe_key + "_hls")
+    }
+    $do_rec := opts.record_path.len > 0 || (!opts.write_hls && !opts.has_hub)
+    $rec_path := opts.out_dir + "/" + safe_key + ".mp4"
+    if opts.record_path.len > 0 && opts.record_path != "auto" {
+        rec_path = opts.record_path + ""
+    }
+    $fmp4_rec := live.new_fmp4_recorder(rec_path + "")
+    if opts.record_segment_sec > 0 { fmp4_rec.set_segment_sec(opts.record_segment_sec) }
+
+    $dm := mpegts.new_live_ts_demuxer()
+    $pkts_rx := 0
+    $v_frames := 0
+    $expected_seq := 1
+    $has_seq := false
+    $last_rx_ns := now_ns()
+    $closed := false
+
+    while !closed {
+        if opts.has_hub && sess_id > 0 && opts.hub.is_kicked(stream_key + "", sess_id) {
+            $empty_pl := []u8{}
+            sd := build_ctrl_pkt(CTRL_SHUTDOWN, 0, (now_ns() - t0) / 1000, peer_sock, &empty_pl)
+            tx_ch <- SrtUdpReply{addr: clone_udp_addr(&peer_addr), payload: bytes_to_string(&sd)}
+            <-
+        }
+
+        $ib := <- q
+        $batch := []SrtUdpPacket{}
+        batch.reserve(ib.pkts.len)
+        for ii in 0:ib.pkts.len {
+            p0 := &ib.pkts[ii]
+            batch.push(SrtUdpPacket{
+                is_ctrl: p0.is_ctrl,
+                ctrl_type: p0.ctrl_type,
+                seq: p0.seq,
+                data: clone_u8_srt(&p0.data)
+            })
+        }
+        ib.pkts = []SrtUdpPacket{}
+        q <- ib
+
+        if batch.len == 0 {
+            idle_ms := (now_ns() - last_rx_ns) / 1000000
+            if idle_ms >= 2000 { <- }
+            xu srt_peer_tick(notify)
+            _ := <- notify
+            ->
+        }
+
+        for bi in 0:batch.len {
+            sp := &batch[bi]
+            last_rx_ns = now_ns()
+            if sp.is_ctrl {
+                if sp.ctrl_type == CTRL_SHUTDOWN {
+                    closed = true
+                    <-
+                }
+                ->
+            }
+            seq := sp.seq
+            if !has_seq {
+                has_seq = true
+                expected_seq = seq + 1
+            } else {
+                if seq > expected_seq && (seq - expected_seq) <= 64 {
+                    $lost := []int{}
+                    $s := expected_seq
+                    while s < seq && lost.len < 16 {
+                        lost.push(s)
+                        s += 1
+                    }
+                    if lost.len > 0 {
+                        nak := build_nak_packet(&lost, (now_ns() - t0) / 1000, peer_sock)
+                        tx_ch <- SrtUdpReply{addr: clone_udp_addr(&peer_addr), payload: bytes_to_string(&nak)}
+                    }
+                }
+                if seq >= expected_seq { expected_seq = seq + 1 }
+            }
+            $pl := srt_decrypt_bytes(&opts.passphrase, opts.pbkeylen, seq, &sp.data) >>> (e) {
+                _ := e.msg()
+                ->
+            }
+            pkts_rx += 1
+            dm.feed_bytes(&pl)
+            if (pkts_rx & 31) == 0 {
+                $ack_pl := []u8{}
+                push_be32($&ack_pl, seq + 1)
+                ack := build_ctrl_pkt(CTRL_ACK, pkts_rx, (now_ns() - t0) / 1000, peer_sock, &ack_pl)
+                tx_ch <- SrtUdpReply{addr: clone_udp_addr(&peer_addr), payload: bytes_to_string(&ack)}
+            }
+        }
+
+        while true {
+            tp := dm.pop_packet()
+            if tp.codec == 0 { <- }
+            pkt := ts_to_live_packet(&tp)
+            if pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header { v_frames += 1 }
+            if opts.has_hub {
+                opts.hub.publish_packet(stream_key + "", &pkt)
+            }
+            if opts.write_hls {
+                if opts.has_hub && pkt.kind == live.PKT_VIDEO && pkt.is_key {
+                    hls_w.set_daterange_tags(&opts.hub.get_daterange_tags(stream_key + ""))
+                }
+                hres := hls_w.feed_packet(&pkt)
+                if hres > 0 && opts.has_hub {
+                    opts.hub.notify_llhls(stream_key + "", hls_w.current_msn(), hls_w.current_part_idx())
+                }
+            }
+            if do_rec {
+                _ := fmp4_rec.feed_packet(&pkt)
+            }
+        }
+    }
+
+    dm.flush()
+    while true {
+        tp := dm.pop_packet()
+        if tp.codec == 0 { <- }
+        pkt := ts_to_live_packet(&tp)
+        if pkt.kind == live.PKT_VIDEO && !pkt.is_seq_header { v_frames += 1 }
+        if opts.has_hub { opts.hub.publish_packet(stream_key + "", &pkt) }
+        if opts.write_hls {
+            hres := hls_w.feed_packet(&pkt)
+            if hres > 0 && opts.has_hub {
+                opts.hub.notify_llhls(stream_key + "", hls_w.current_msn(), hls_w.current_part_idx())
+            }
+        }
+        if do_rec { _ := fmp4_rec.feed_packet(&pkt) }
+    }
+
+    if opts.has_hub {
+        if opts.write_hls {
+            hls_w.set_daterange_tags(&opts.hub.get_daterange_tags(stream_key + ""))
+        }
+        opts.hub.publish_stop(stream_key + "")
+    }
+    if opts.write_hls {
+        _ := hls_w.finish()
+    }
+    if do_rec {
+        _ := fmp4_rec.finish()
+    }
+    if opts.webhook_unpublish.len > 0 {
+        xu srt_fire_webhook(opts.webhook_unpublish + "", "unpublish", stream_key + "")
+    }
+    if opts.verbose {
+        println("xum serve --srt: session closed /" + stream_key + " (" + strconv.itoa(v_frames) + "v frames, " + strconv.itoa(pkts_rx) + " srt pkts)")
+    }
+    done_ch <- v_frames
+}
+
+fn find_srt_route(routes &[]SrtPeerRoute, addr_key &string) int {
+    for i in 0:routes.len {
+        if routes[i].addr_key == *addr_key { << i }
+    }
+    << -1
+}
+
+fn remove_srt_route(routes &[]SrtPeerRoute, addr_key &string) []SrtPeerRoute {
+    $kept := []SrtPeerRoute{}
+    for i in 0:routes.len {
+        if routes[i].addr_key != *addr_key {
+            kept.push(SrtPeerRoute{
+                addr_key: routes[i].addr_key + "",
+                peer_sock: routes[i].peer_sock,
+                q: routes[i].q,
+                notify: routes[i].notify
+            })
+        }
+    }
+    << kept
+}
+
+fn drain_srt_tx(conn &net.PacketConn, tx_ch chan SrtUdpReply) {
+    while true {
+        $did := false
+        select {
+            r := <- tx_ch {
+                did = true
+                write_udp_to_q(conn, &r.payload, &r.addr)
+            }
+            else {
+            }
+        }
+        if !did { <- }
+    }
+}
+
+pub fn serve_srt(opts &SrtServerOptions) int {
+    live.ignore_sigpipe()
+    _ := pool.set_max_procs(8)
+    t0 := now_ns()
+    laddr := net.resolve_udp_addr("udp4", opts.listen_addr + "") >>>
+    $conn := net.listen_udp_config("udp4", laddr, true) >>>
+    println("xum serve --srt: listening on srt://" + opts.listen_addr + " (Concurrent Multi-Stream Listener)")
+
+    cookie := 0x58554D77
+    my_sock_id := 0x58554D50
+    tx_ch := chan SrtUdpReply{cap: 128}
+    done_ch := chan int{cap: 64}
+    $routes := []SrtPeerRoute{}
+    $accepted := 0
+    $finished := 0
+
+    while true {
+        drain_srt_tx(&conn, tx_ch)
+        while true {
+            $d := false
+            select {
+                _ := <- done_ch {
+                    d = true
+                    finished += 1
+                }
+                else {
+                }
+            }
+            if !d { <- }
+        }
+        if opts.max_sessions > 0 && accepted >= opts.max_sessions && finished >= opts.max_sessions { <- }
+
+        set_udp_deadline_q($&conn, 50000000)
+        slot := try_read_udp(&conn)
+        if !slot.ok || slot.data.len < 16 { -> }
+
+        akey := slot.addr.ip + ":" + strconv.itoa(slot.addr.port)
+        if is_ctrl_pkt(&slot.data) {
+            ct := ctrl_pkt_type(&slot.data)
+            if ct == CTRL_HANDSHAKE && slot.data.len >= 64 {
+                req_type := read_be32(&slot.data, 16 + 20)
+                cli_sock := read_be32(&slot.data, 16 + 24)
+                ts := (now_ns() - t0) / 1000
+                if req_type == 1 {
+                    resp := build_hs_pkt(5, 0x4A17, 1, 1, my_sock_id, cookie, cli_sock, ts, 0, 120, &"")
+                    rs := bytes_to_string(&resp)
+                    write_udp_to_q(&conn, &rs, &slot.addr)
+                } else {
+                    sid := parse_hs_streamid(&slot.data)
+                    kt := parse_srt_streamid_key_token(&sid)
+                    skey := kt[0] + ""
+                    tok := kt[1] + ""
+                    $auth_ok := true
+                    if opts.auth_token.len > 0 && tok != opts.auth_token {
+                        auth_ok = false
+                    } else if opts.has_hub {
+                        auth_ok = opts.hub.check_auth_action("publish", skey + "", tok + "")
+                    }
+                    if !auth_ok {
+                        $empty_pl := []u8{}
+                        sd := build_ctrl_pkt(CTRL_SHUTDOWN, 0, ts, cli_sock, &empty_pl)
+                        sds := bytes_to_string(&sd)
+                        write_udp_to_q(&conn, &sds, &slot.addr)
+                        if opts.verbose {
+                            eprintln("xum serve --srt: rejected unauthorized streamid '" + sid + "'")
+                        }
+                        ->
+                    }
+                    resp := build_hs_pkt(5, 1, 1, -1, my_sock_id, cookie, cli_sock, ts, 2, 120, &"")
+                    rs := bytes_to_string(&resp)
+                    write_udp_to_q(&conn, &rs, &slot.addr)
+
+                    old_i := find_srt_route(&routes, &akey)
+                    if old_i >= 0 {
+                        $epl := []u8{}
+                        push_srt_inbox(routes[old_i].q, routes[old_i].notify, SrtUdpPacket{is_ctrl: true, ctrl_type: CTRL_SHUTDOWN, seq: 0, data: epl})
+                        routes = remove_srt_route(&routes, &akey)
+                    }
+                    if opts.max_sessions > 0 && accepted >= opts.max_sessions { -> }
+
+                    qch := chan SrtPeerInbox{cap: 1}
+                    qch <- SrtPeerInbox{pkts: []SrtUdpPacket{}}
+                    nch := chan int{cap: 1}
+                    paddr := net.UDPAddr{ip: slot.addr.ip + "", port: slot.addr.port, zone: slot.addr.zone + ""}
+                    routes.push(SrtPeerRoute{addr_key: akey + "", peer_sock: cli_sock, q: qch, notify: nch})
+                    accepted += 1
+                    xu srt_peer_worker(skey + "", paddr, cli_sock, t0, clone_srt_server_options(opts), qch, nch, tx_ch, done_ch)
+                }
+            } else if ct == CTRL_SHUTDOWN {
+                ri := find_srt_route(&routes, &akey)
+                if ri >= 0 {
+                    $epl := []u8{}
+                    push_srt_inbox(routes[ri].q, routes[ri].notify, SrtUdpPacket{is_ctrl: true, ctrl_type: CTRL_SHUTDOWN, seq: 0, data: epl})
+                    routes = remove_srt_route(&routes, &akey)
+                }
+            }
+            ->
+        }
+
+        ri := find_srt_route(&routes, &akey)
+        if ri < 0 { -> }
+        seq := read_be32(&slot.data, 0) & 0x7FFFFFFF
+        $pay := []u8{}
+        pay.reserve(slot.data.len - 16)
+        for k in 16:slot.data.len { pay.push(slot.data[k]) }
+        push_srt_inbox(routes[ri].q, routes[ri].notify, SrtUdpPacket{is_ctrl: false, ctrl_type: 0, seq: seq, data: pay})
+    }
+
+    drain_srt_tx(&conn, tx_ch)
+    close_udp_q($&conn)
+    << accepted
+}

@@ -1,0 +1,3428 @@
+@"github.com/xulang-org/xum/protocol/httpflv"
+
+#crypto/sha1
+#crypto/tls
+#encoding/base64
+#errors
+#ffi
+#math
+#net
+#os
+#strconv
+#strings
+#sync/pool
+#time
+media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+hw #"github.com/xulang-org/xum/codec/hw"
+audio #"github.com/xulang-org/xum/codec/audio"
+mpegts #"github.com/xulang-org/xum/format/mpegts"
+live #"github.com/xulang-org/xum/protocol/live"
+
+pub struct HttpFlvUrl {
+    pub use_tls bool
+    pub host string
+    pub host_port string
+    pub path string
+}
+
+pub struct HttpFlvPullReport {
+    pub url string
+    pub out_path string
+    pub video_codec string
+    pub video_frames int
+    pub audio_frames int
+    pub bytes_received int
+    pub elapsed_ms f64
+}
+
+pub struct HttpFlvPullClient {
+    fd int
+    use_tls bool
+    tls_ch chan tls.Conn
+    rx []u8
+    rx_pos int
+    chunked bool
+    chunk_rem int
+    eof bool
+    bytes_rx int
+    open bool
+    pub url HttpFlvUrl
+}
+
+fn split_host_only(hp &string) string {
+    for i in 0:hp.len {
+        if hp[i] == 58 { << hp[0:i] + "" }
+    }
+    << hp + ""
+}
+
+pub fn parse_httpflv_url(raw string) HttpFlvUrl {
+    $is_tls := false
+    $rest := ""
+    $def_port := "80"
+    if strings.has_prefix(&raw, "https://") {
+        is_tls = true
+        rest = raw[8:raw.len] + ""
+        def_port = "443"
+    } else if strings.has_prefix(&raw, "http://") {
+        rest = raw[7:raw.len] + ""
+    } else {
+        >> errors.new("httpflv: URL must start with http:// or https://")
+    }
+    $slash := -1
+    for i in 0:rest.len {
+        if rest[i] == 47 {
+            slash = i
+            <-
+        }
+    }
+    $hp := rest + ""
+    $path := "/live/stream.flv"
+    if slash >= 0 {
+        hp = rest[0:slash] + ""
+        path = rest[slash:rest.len] + ""
+    }
+    if !strings.contains(&hp, ":") { hp = hp + ":" + def_port }
+    host := split_host_only(&hp)
+    << HttpFlvUrl{
+        use_tls: is_tls,
+        host: host,
+        host_port: hp,
+        path: path
+    }
+}
+
+fn close_fd_quiet(fd int) {
+    if fd >= 0 {
+        _ := net.conn_close(fd) >>> (e) {
+            _ := e.msg()
+            <<
+        }
+    }
+}
+
+fn write_all_raw(fd int, use_tls bool, tls_ch chan tls.Conn, s &string) int {
+    $off := 0
+    while off < s.len {
+        sub := s[off:s.len] + ""
+        $n := 0
+        if use_tls {
+            $tc := <- tls_ch
+            n = tc.write(&sub) >>> (err) {
+                tls_ch <- tc
+                >> errors.new(err.msg())
+            }
+            tls_ch <- tc
+        } else {
+            n = net.conn_write(fd, &sub) >>>
+        }
+        if n <= 0 { >> errors.new("httpflv: short socket write") }
+        off += n
+    }
+    << s.len
+}
+
+fn (c $&HttpFlvPullClient) fill_rx(need int) int {
+    while c.rx.len - c.rx_pos < need {
+        if c.rx_pos > 0 {
+            rem := c.rx.len - c.rx_pos
+            $nb := []u8{}
+            nb.reserve(rem + 65536)
+            for i in c.rx_pos:c.rx.len { nb.push(c.rx[i]) }
+            c.rx = nb
+            c.rx_pos = 0
+        }
+        $chunk := ""
+        if c.use_tls {
+            $tc := <- c.tls_ch
+            chunk = tc.read(65536) >>> (err) {
+                c.tls_ch <- tc
+                >> errors.new(err.msg())
+            }
+            c.tls_ch <- tc
+        } else {
+            chunk = net.conn_read(c.fd, 65536) >>>
+        }
+        if chunk.len == 0 {
+            >> errors.new("httpflv: EOF")
+        }
+        c.bytes_rx += chunk.len
+        for i in 0:chunk.len { c.rx.push(u8(chunk[i] & 255)) }
+    }
+    << 0
+}
+
+fn (c $&HttpFlvPullClient) read_raw_exact(n int) []u8 {
+    if n <= 0 { << []u8{} }
+    c.fill_rx(n) >>>
+    $out := []u8{}
+    out.reserve(n)
+    for i in 0:n { out.push(c.rx[c.rx_pos + i]) }
+    c.rx_pos += n
+    << out
+}
+
+fn (c $&HttpFlvPullClient) read_raw_line() string {
+    $line := ""
+    while true {
+        c.fill_rx(1) >>>
+        b := int(c.rx[c.rx_pos])
+        c.rx_pos += 1
+        if b == 10 { <- }
+        if b != 13 { line = line + string_from_byte(b) }
+    }
+    << line
+}
+
+fn parse_hex_int(s &string) int {
+    $v := 0
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c >= 48 && c <= 57 { v = (v << 4) + (c - 48) }
+        else if c >= 97 && c <= 102 { v = (v << 4) + 10 + (c - 97) }
+        else if c >= 65 && c <= 70 { v = (v << 4) + 10 + (c - 65) }
+        else { <- }
+    }
+    << v
+}
+
+fn (c $&HttpFlvPullClient) read_body_exact(n int) []u8 {
+    if n <= 0 { << []u8{} }
+    if !c.chunked {
+        << c.read_raw_exact(n) >>>
+    }
+    $out := []u8{}
+    out.reserve(n)
+    while out.len < n {
+        if c.chunk_rem == 0 {
+            $hdr := c.read_raw_line() >>>
+            $trim := strings.trim_space(&hdr)
+            while trim.len == 0 {
+                hdr = c.read_raw_line() >>>
+                trim = strings.trim_space(&hdr)
+            }
+            $semi := strings.split(&trim, ";")
+            sz := parse_hex_int(&semi[0])
+            if sz <= 0 {
+                c.eof = true
+                >> errors.new("httpflv: chunked EOF")
+            }
+            c.chunk_rem = sz
+        }
+        need := n - out.len
+        $take := need
+        if take > c.chunk_rem { take = c.chunk_rem }
+        part := c.read_raw_exact(take) >>>
+        for i in 0:part.len { out.push(part[i]) }
+        c.chunk_rem -= take
+        if c.chunk_rem == 0 {
+            _ := c.read_raw_line() >>> (e) {
+                _ := e.msg()
+                << out
+            }
+        }
+    }
+    << out
+}
+
+pub fn open_httpflv_pull(url_str string, timeout_ms int) HttpFlvPullClient {
+    u := parse_httpflv_url(url_str + "") >>>
+    tch := chan tls.Conn{cap: 1}
+    $fd := -1
+    if u.use_tls {
+        $cfg := tls.new_config(u.host + "")
+        $np := []string{}
+        np.push("http/1.1")
+        cfg.set_next_protos(np)
+        if os.getenv("XUM_TLS_INSECURE") == "1" {
+            cfg.insecure_skip_verify = true
+        }
+        tc := tls.dial("tcp", u.host_port + "", &cfg) >>>
+        tch <- tc
+    } else {
+        $t_ns := timeout_ms * 1000000
+        if t_ns <= 0 { t_ns = 10000 * 1000000 }
+        fd = net.dial_ns(u.host_port + "", t_ns) >>>
+    }
+
+    req := "GET " + u.path + " HTTP/1.1\r\n" +
+           "Host: " + u.host_port + "\r\n" +
+           "User-Agent: xum/0.7\r\n" +
+           "Accept: */*\r\n" +
+           "Connection: close\r\n\r\n"
+    _ := write_all_raw(fd, u.use_tls, tch, &req) >>> (err) {
+        if !u.use_tls { close_fd_quiet(fd) }
+        >> errors.new(err.msg())
+    }
+
+    $cli := HttpFlvPullClient{
+        fd: fd,
+        use_tls: u.use_tls,
+        tls_ch: tch,
+        rx: []u8{},
+        rx_pos: 0,
+        chunked: false,
+        chunk_rem: 0,
+        eof: false,
+        bytes_rx: 0,
+        open: true,
+        url: u
+    }
+
+    status_line := cli.read_raw_line() >>> (err) {
+        cli.close()
+        >> errors.new("httpflv: failed reading status: " + err.msg())
+    }
+    if !strings.contains(&status_line, "200") {
+        cli.close()
+        >> errors.new("httpflv: unexpected HTTP status: " + status_line)
+    }
+    while true {
+        hl := cli.read_raw_line() >>> (err) {
+            cli.close()
+            >> errors.new("httpflv: truncated headers: " + err.msg())
+        }
+        if hl.len == 0 { <- }
+        low := strings.to_lower(&hl)
+        if strings.contains(&low, "transfer-encoding:") && strings.contains(&low, "chunked") {
+            cli.chunked = true
+        }
+    }
+
+    // Consume 9-byte FLV header + 4-byte PreviousTagSize0
+    fh := cli.read_body_exact(13) >>> (err) {
+        cli.close()
+        >> errors.new("httpflv: failed reading FLV header: " + err.msg())
+    }
+    if fh.len < 13 || int(fh[0]) != 70 || int(fh[1]) != 76 || int(fh[2]) != 86 {
+        cli.close()
+        >> errors.new("httpflv: invalid FLV magic header")
+    }
+    << cli
+}
+
+pub fn (c $&HttpFlvPullClient) read_packet() live.LivePacket {
+    if c.eof || !c.open {
+        $e := live.empty_packet()
+        e.kind = live.PKT_EOF
+        << e
+    }
+    while true {
+        hdr := c.read_body_exact(11) >>> (err) {
+            _ := err.msg()
+            c.eof = true
+            $e := live.empty_packet()
+            e.kind = live.PKT_EOF
+            << e
+        }
+        tag_type := int(hdr[0]) & 0x1F
+        data_sz := (int(hdr[1]) << 16) | (int(hdr[2]) << 8) | int(hdr[3])
+        ts_low := (int(hdr[4]) << 16) | (int(hdr[5]) << 8) | int(hdr[6])
+        ts_ext := int(hdr[7])
+        ts_ms := (ts_ext << 24) | ts_low
+
+        payload := c.read_body_exact(data_sz) >>> (err) {
+            _ := err.msg()
+            c.eof = true
+            $e := live.empty_packet()
+            e.kind = live.PKT_EOF
+            << e
+        }
+        // Consume 4-byte PreviousTagSize
+        _ := c.read_body_exact(4) >>> (err) {
+            _ := err.msg()
+            c.eof = true
+            <-
+        }
+
+        if tag_type == 9 || tag_type == 8 {
+            pkt := live.flv_payload_to_packet(tag_type, ts_ms, &payload)
+            if pkt.kind != 0 { << pkt }
+        }
+    }
+    $fallback := live.empty_packet()
+    fallback.kind = live.PKT_EOF
+    << fallback
+}
+
+pub fn (c $&HttpFlvPullClient) close() {
+    if !c.open { << }
+    c.open = false
+    if c.use_tls {
+        $tc := <- c.tls_ch
+        _ := tc.close() >>> (err) {
+            _ := err.msg()
+            c.tls_ch <- tc
+            <<
+        }
+        c.tls_ch <- tc
+    } else if c.fd >= 0 {
+        close_fd_quiet(c.fd)
+        c.fd = -1
+    }
+}
+
+pub fn pull_httpflv_to_mp4(url_str string, out_mp4 string, max_dur_sec f64, timeout_ms int) HttpFlvPullReport {
+    t0 := now_ns()
+    $cli := open_httpflv_pull(url_str + "", timeout_ms) >>>
+    $rec := live.new_fmp4_recorder(out_mp4 + "")
+    $first_dts := -1
+    $vcodec := live.CODEC_H264
+    while true {
+        pkt := cli.read_packet() >>> (err) {
+            _ := err.msg()
+            <-
+        }
+        if pkt.kind == live.PKT_EOF { <- }
+        if pkt.kind == live.PKT_VIDEO && pkt.codec != live.CODEC_UNKNOWN { vcodec = pkt.codec }
+        _ := rec.feed_packet(&pkt)
+        if !pkt.is_seq_header && pkt.kind == live.PKT_VIDEO {
+            if first_dts < 0 { first_dts = pkt.dts_ms }
+            if max_dur_sec > 0.0 && first_dts >= 0 {
+                el_s := f64(pkt.dts_ms - first_dts) / 1000.0
+                if el_s >= max_dur_sec { <- }
+            }
+        }
+    }
+    _ := rec.finish()
+    rx_bytes := cli.bytes_rx
+    cli.close()
+    if !rec.init_written || rec.video_frames == 0 {
+        >> errors.new("httpflv pull: received 0 video frames from " + url_str)
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << HttpFlvPullReport{
+        url: url_str + "",
+        out_path: out_mp4 + "",
+        video_codec: media.codec_name(vcodec),
+        video_frames: rec.video_frames,
+        audio_frames: rec.audio_frames,
+        bytes_received: rx_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+// ==================== Live HTTP/HTTPS-FLV & WSS Server (`GET /live/<key>.flv`) ====================
+
+struct HttpConn {
+    fd int
+    use_tls bool
+    tls_ch chan tls.Conn
+}
+
+fn new_tcp_http_conn(fd int) HttpConn {
+    tch := chan tls.Conn{cap: 1}
+    << HttpConn{fd: fd, use_tls: false, tls_ch: tch}
+}
+
+fn new_tls_http_conn(tc tls.Conn) HttpConn {
+    tch := chan tls.Conn{cap: 1}
+    tch <- tc
+    << HttpConn{fd: -1, use_tls: true, tls_ch: tch}
+}
+
+fn hconn_close_quiet(hc &HttpConn) {
+    if hc.use_tls {
+        $tc := <- hc.tls_ch
+        _ := tc.close() >>> (err) {
+            _ := err.msg()
+            hc.tls_ch <- tc
+            <<
+        }
+        hc.tls_ch <- tc
+        <<
+    }
+    close_fd_quiet(hc.fd)
+}
+
+fn close_tls_ln_quiet_http(ln $&tls.Listener) {
+    _ := ln.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn hconn_read(hc &HttpConn, n int) string {
+    if hc.use_tls {
+        $tc := <- hc.tls_ch
+        chunk := tc.read(n) >>> (err) {
+            hc.tls_ch <- tc
+            >> errors.new(err.msg())
+        }
+        hc.tls_ch <- tc
+        << chunk
+    }
+    << net.conn_read(hc.fd, n) >>>
+}
+
+fn hconn_write_text(hc &HttpConn, s string) int {
+    $off := 0
+    while off < s.len {
+        sub := s[off:s.len] + ""
+        $n := 0
+        if hc.use_tls {
+            $tc := <- hc.tls_ch
+            n = tc.write(&sub) >>> (err) {
+                hc.tls_ch <- tc
+                >> errors.new(err.msg())
+            }
+            hc.tls_ch <- tc
+        } else {
+            n = net.conn_write(hc.fd, &sub) >>>
+        }
+        if n <= 0 { >> errors.new("httpflv text write failed") }
+        off += n
+    }
+    << s.len
+}
+
+fn hconn_write_bytes(hc &HttpConn, data &[]u8) int {
+    if data.len == 0 { << 0 }
+    $s := make_string(data.len)
+    for i in 0:data.len { s[i] = int(data[i]) }
+    << hconn_write_text(hc, s + "") >>>
+}
+
+fn parse_http_f64(s &string, fallback f64) f64 {
+    t := strings.trim_space(s)
+    if t.len == 0 { << fallback }
+    $sign := 1.0
+    $i := 0
+    if t[0] == 45 { sign = -1.0 i = 1 }
+    else if t[0] == 43 { i = 1 }
+    $val := 0.0
+    $div := 1.0
+    $seen_dot := false
+    $digits := 0
+    while i < t.len {
+        c := t[i] & 255
+        if c >= 48 && c <= 57 {
+            d := f64(c - 48)
+            if !seen_dot {
+                val = val * 10.0 + d
+            } else {
+                div = div * 10.0
+                val = val + d / div
+            }
+            digits += 1
+        } else if c == 46 && !seen_dot {
+            seen_dot = true
+        } else {
+            <-
+        }
+        i += 1
+    }
+    if digits == 0 { << fallback }
+    << sign * val
+}
+
+fn parse_req_raw_target(raw_req &string) string {
+    lines := strings.split(raw_req, "\n")
+    if lines.len == 0 { << "/" }
+    parts := strings.split(&lines[0], " ")
+    if parts.len < 2 { << "/" }
+    << parts[1] + ""
+}
+
+fn split_path_and_query(raw &string) []string {
+    for i in 0:raw.len {
+        if raw[i] == 63 {
+            << [raw[0:i] + "", raw[(i + 1):raw.len] + ""]
+        }
+    }
+    << [raw + "", ""]
+}
+
+fn extract_http_query_param(query &string, key string) string {
+    if query.len == 0 { << "" }
+    parts := strings.split(query, "&")
+    for i in 0:parts.len {
+        kv := parts[i] + ""
+        eq := strings.index_of(&kv, "=")
+        if eq > 0 {
+            k := kv[0:eq] + ""
+            if k == key { << kv[(eq + 1):kv.len] + "" }
+        }
+    }
+    << ""
+}
+
+fn parse_http_int(s &string, fallback int) int {
+    if s.len == 0 { << fallback }
+    v := strconv.atoi(s) >>> (e) {
+        _ := e.msg()
+        << fallback
+    }
+    << v
+}
+
+fn http_hex_nib(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+fn url_decode_simple(s &string) string {
+    $out := ""
+    $i := 0
+    while i < s.len {
+        c := s[i] & 255
+        if c == 43 {
+            out = out + " "
+            i += 1
+        } else if c == 37 && i + 2 < s.len {
+            hi := http_hex_nib(s[i + 1] & 255)
+            lo := http_hex_nib(s[i + 2] & 255)
+            if hi >= 0 && lo >= 0 {
+                out = out + string_from_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out = out + "%"
+                i += 1
+            }
+        } else {
+            out = out + string_from_byte(c)
+            i += 1
+        }
+    }
+    << out
+}
+
+fn http_auth_ok_action(hub &live.LiveHub, auth_token &string, query &string, action string, key string) bool {
+    tok := extract_http_query_param(query, "token")
+    sec := hub.get_sign_secret()
+    if sec.len > 0 {
+        if auth_token.len > 0 && tok == *auth_token {
+            << hub.check_auth_action(action + "", key + "", tok + "")
+        }
+        exp_s := extract_http_query_param(query, "exp")
+        sig := extract_http_query_param(query, "sig")
+        if !hub.verify_signed_url(action + "", key + "", exp_s + "", sig + "") {
+            << false
+        }
+        << true
+    }
+    if auth_token.len > 0 && tok != *auth_token { << false }
+    << hub.check_auth_action(action + "", key + "", tok + "")
+}
+
+fn http_auth_ok(hub &live.LiveHub, auth_token &string, query &string) bool {
+    << http_auth_ok_action(hub, auth_token, query, "play", "")
+}
+
+fn send_http_bytes(hc &HttpConn, status string, content_type string, extra_hdrs string, body &[]u8) int {
+    hdr := "HTTP/1.1 " + status + "\r\n" +
+           "Content-Type: " + content_type + "\r\n" +
+           "Access-Control-Allow-Origin: *\r\n" +
+           extra_hdrs +
+           "Content-Length: " + strconv.itoa(body.len) + "\r\n" +
+           "Connection: close\r\n\r\n"
+    _ := hconn_write_text(hc, hdr) >>> (e) {
+        _ := e.msg()
+        hconn_close_quiet(hc)
+        << 0
+    }
+    if body.len > 0 {
+        _ := hconn_write_bytes(hc, body) >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(hc)
+            << 0
+        }
+    }
+    hconn_close_quiet(hc)
+    << 1
+}
+
+fn httpflv_rm_quiet(p string) {
+    os.remove(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn httpflv_mkdir_quiet(p string) {
+    os.mkdir_all(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn render_stream_snapshot_bytes(hub &live.LiveHub, key string, as_jpeg bool) []u8 {
+    kf := hub.get_stream_latest_keyframe(key + "")
+    if kf.len < 2 { << []u8{} }
+    vseq := &kf[0]
+    idr := &kf[1]
+    if idr.data.len == 0 { << []u8{} }
+    $cid := 1
+    if idr.codec == live.CODEC_HEVC { cid = 2 }
+    else if idr.codec == live.CODEC_AV1 { cid = 3 }
+    $st := media.empty_stream(1)
+    if cid == 1 && vseq.data.len >= 7 {
+        bitstream.parse_avcc(&vseq.data, $&st)
+    } else if cid == 2 && vseq.data.len >= 23 {
+        bitstream.parse_hvcc(&vseq.data, $&st)
+    }
+    $sw := st.width
+    $sh := st.height
+    if sw <= 0 { sw = 320 }
+    if sh <= 0 { sh = 180 }
+    $tw := sw
+    $th := sh
+    if tw > 640 {
+        $den := tw
+        if den <= 0 { den = 1 }
+        th = (sh * 640) / den
+        tw = 640
+    }
+    if (tw & 1) != 0 { tw -= 1 }
+    if (th & 1) != 0 { th -= 1 }
+    if tw < 16 { tw = 16 }
+    if th < 16 { th = 16 }
+
+    $rgb := []u8{}
+    rgb.resize_zero(tw * th * 3)
+    $rc := -1
+    unsafe {
+        rc = hw.portable_decode_keyframe_rgb24_ptr(cid, sw, sh, &vseq.data,
+                                                   ffi.bytes_ptr(&idr.data), idr.data.len,
+                                                   tw, th, ffi.bytes_mut_ptr($&rgb))
+    }
+    if rc != 0 { << []u8{} }
+    if !as_jpeg {
+        << hw.portable_img_encode_png_rgb24(&rgb, tw, th)
+    }
+    tmp_jpg := platform.join_path(platform.temp_dir(), "xum_live_snap_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(time.now()) + ".jpg")
+    $jb := hw.portable_img_save_jpeg_rgb24(tmp_jpg + "", &rgb, tw, th, 85)
+    if jb <= 0 {
+        unsafe {
+            jb = hw.apple_save_rgb24_image_ptr(tmp_jpg + "", ffi.bytes_ptr(&rgb), tw, th, true, 85)
+        }
+    }
+    if jb <= 0 {
+        httpflv_rm_quiet(tmp_jpg + "")
+        << []u8{}
+    }
+    raw_s := os.read(tmp_jpg + "") >>> (e) {
+        _ := e.msg()
+        httpflv_rm_quiet(tmp_jpg + "")
+        << []u8{}
+    }
+    httpflv_rm_quiet(tmp_jpg + "")
+    $out := []u8{}
+    out.reserve(raw_s.len)
+    for i in 0:raw_s.len { out.push(u8(raw_s[i] & 255)) }
+    << out
+}
+
+fn mv_glyph_row(ch int, r int) int {
+    $u := ch
+    if u >= 97 && u <= 122 { u -= 32 }
+    if u == 48 {
+        if r == 0 || r == 6 { << 14 }
+        if r == 2 { << 19 }
+        if r == 3 { << 21 }
+        if r == 4 { << 25 }
+        << 17
+    }
+    if u == 49 {
+        if r == 1 { << 12 }
+        if r == 6 { << 31 }
+        << 4
+    }
+    if u == 50 {
+        if r == 0 { << 14 }
+        if r == 1 || r == 2 { << 1 }
+        if r == 3 { << 14 }
+        if r == 4 || r == 5 { << 16 }
+        << 31
+    }
+    if u == 51 {
+        if r == 0 || r == 3 || r == 6 { << 30 }
+        << 1
+    }
+    if u == 52 {
+        if r <= 2 { << 17 }
+        if r == 3 { << 31 }
+        << 1
+    }
+    if u == 53 {
+        if r == 0 || r == 3 || r == 6 { << 31 }
+        if r <= 2 { << 16 }
+        << 1
+    }
+    if u == 54 {
+        if r == 0 || r == 3 || r == 6 { << 14 }
+        if r <= 2 { << 16 }
+        << 17
+    }
+    if u == 55 {
+        if r == 0 { << 31 }
+        if r == 1 { << 1 }
+        if r == 2 { << 2 }
+        if r == 3 { << 4 }
+        << 8
+    }
+    if u == 56 {
+        if r == 0 || r == 3 || r == 6 { << 14 }
+        << 17
+    }
+    if u == 57 {
+        if r == 0 || r == 3 || r == 6 { << 14 }
+        if r <= 2 { << 17 }
+        << 1
+    }
+    if u == 58 { if r == 2 || r == 4 { << 4 } << 0 }
+    if u == 46 { if r == 5 || r == 6 { << 4 } << 0 }
+    if u == 95 { if r == 6 { << 31 } << 0 }
+    if u == 45 { if r == 3 { << 31 } << 0 }
+    if u == 65 { if r == 0 { << 14 } if r == 3 { << 31 } << 17 }
+    if u == 66 { if r == 0 || r == 3 || r == 6 { << 30 } << 17 }
+    if u == 67 { if r == 0 || r == 6 { << 14 } << 16 }
+    if u == 68 { if r == 0 || r == 6 { << 30 } << 17 }
+    if u == 69 { if r == 0 || r == 6 { << 31 } if r == 3 { << 28 } << 16 }
+    if u == 70 { if r == 0 { << 31 } if r == 3 { << 28 } << 16 }
+    if u == 71 { if r == 0 || r == 6 { << 14 } if r == 3 { << 23 } if r >= 4 { << 17 } << 16 }
+    if u == 72 { if r == 3 { << 31 } << 17 }
+    if u == 73 { if r == 0 || r == 6 { << 14 } << 4 }
+    if u == 75 { if r == 3 { << 28 } if r == 2 || r == 4 { << 20 } << 17 }
+    if u == 76 { if r == 6 { << 31 } << 16 }
+    if u == 77 { if r == 0 || r >= 3 { << 17 } if r == 1 { << 27 } << 21 }
+    if u == 78 { if r == 1 { << 25 } if r == 2 { << 21 } if r == 3 { << 19 } << 17 }
+    if u == 79 { if r == 0 || r == 6 { << 14 } << 17 }
+    if u == 80 { if r == 0 || r == 3 { << 30 } if r <= 2 { << 17 } << 16 }
+    if u == 82 { if r == 0 || r == 3 { << 30 } if r == 4 { << 20 } if r >= 5 { << 18 } << 17 }
+    if u == 83 { if r == 0 || r == 3 || r == 6 { << 14 } if r <= 2 { << 16 } << 1 }
+    if u == 84 { if r == 0 { << 31 } << 4 }
+    if u == 85 { if r == 6 { << 14 } << 17 }
+    if u == 86 { if r <= 3 { << 17 } if r <= 5 { << 10 } << 4 }
+    if u == 87 { if r <= 3 || r == 6 { << 17 } if r == 4 { << 21 } << 27 }
+    if u == 88 { if r == 0 || r == 6 { << 17 } if r == 1 || r == 5 { << 10 } << 4 }
+    if u == 89 { if r <= 1 { << 17 } if r == 2 { << 10 } << 4 }
+    if u == 32 { << 0 }
+    if r == 0 || r == 6 { << 14 }
+    << 17
+}
+
+fn mv_draw_label_rgb24(rgb $&[]u8, w int, h int, ox int, oy int, text &string) {
+    if text.len == 0 { << }
+    $bx1 := ox + text.len * 6 + 8
+    $by1 := oy + 11
+    if bx1 > w { bx1 = w }
+    if by1 > h { by1 = h }
+    for py in oy:by1 {
+        for px in ox:bx1 {
+            off := (py * w + px) * 3
+            rgb[off] = u8((int(rgb[off]) * 25) / 100)
+            rgb[off + 1] = u8((int(rgb[off + 1]) * 25) / 100)
+            rgb[off + 2] = u8((int(rgb[off + 2]) * 25) / 100)
+        }
+    }
+    for ci in 0:text.len {
+        ch := int(text[ci])
+        cx := ox + 4 + ci * 6
+        cy := oy + 2
+        for r in 0:7 {
+            bits := mv_glyph_row(ch, r)
+            for c in 0:5 {
+                if ((bits >> (4 - c)) & 1) != 0 {
+                    px := cx + c
+                    py := cy + r
+                    if px >= 0 && px < w && py >= 0 && py < h {
+                        off := (py * w + px) * 3
+                        rgb[off] = u8(255)
+                        rgb[off + 1] = u8(255)
+                        rgb[off + 2] = u8(255)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_multiview_png_bytes(hub &live.LiveHub) []u8 {
+    cw := 640
+    ch := 360
+    tw := 320
+    th := 180
+    $canvas := []u8{}
+    canvas.resize_zero(cw * ch * 3)
+    for i in 0:(cw * ch) {
+        off := i * 3
+        canvas[off] = u8(15)
+        canvas[off + 1] = u8(23)
+        canvas[off + 2] = u8(42)
+    }
+    slots := hub.get_multiview_slots(4)
+    $tile := []u8{}
+    tile.resize_zero(tw * th * 3)
+    for si in 0:slots.len {
+        sl := &slots[si]
+        ox := (si % 2) * tw
+        oy := (si / 2) * th
+        $cid := 1
+        if sl.idr.codec == live.CODEC_HEVC { cid = 2 }
+        else if sl.idr.codec == live.CODEC_AV1 { cid = 3 }
+        $st := media.empty_stream(1)
+        if cid == 1 && sl.vseq.data.len >= 7 {
+            bitstream.parse_avcc(&sl.vseq.data, $&st)
+        } else if cid == 2 && sl.vseq.data.len >= 23 {
+            bitstream.parse_hvcc(&sl.vseq.data, $&st)
+        }
+        $sw := st.width
+        $sh := st.height
+        if sw <= 0 { sw = 320 }
+        if sh <= 0 { sh = 180 }
+        $rc := -1
+        unsafe {
+            rc = hw.portable_decode_keyframe_rgb24_ptr(cid, sw, sh, &sl.vseq.data,
+                                                       ffi.bytes_ptr(&sl.idr.data), sl.idr.data.len,
+                                                       tw, th, ffi.bytes_mut_ptr($&tile))
+        }
+        if rc == 0 {
+            for ty in 0:th {
+                src_row := ty * tw * 3
+                dst_row := ((oy + ty) * cw + ox) * 3
+                for b in 0:(tw * 3) {
+                    canvas[dst_row + b] = tile[src_row + b]
+                }
+            }
+        }
+        $br := u8(34)
+        $bg := u8(197)
+        $bb := u8(94)
+        if sl.health == "degraded" {
+            br = u8(250) bg = u8(204) bb = u8(21)
+        } else if sl.health == "stalled" {
+            br = u8(239) bg = u8(68) bb = u8(68)
+        }
+        for ty in 0:th {
+            for tx in 0:tw {
+                if tx < 3 || tx >= tw - 3 || ty < 3 || ty >= th - 3 {
+                    off := ((oy + ty) * cw + (ox + tx)) * 3
+                    canvas[off] = br
+                    canvas[off + 1] = bg
+                    canvas[off + 2] = bb
+                }
+            }
+        }
+        lbl := sl.key + " " + strconv.itoa(sl.kbps) + "k"
+        mv_draw_label_rgb24($&canvas, cw, ch, ox + 5, oy + 5, &lbl)
+    }
+    << hw.portable_img_encode_png_rgb24(&canvas, cw, ch)
+}
+
+fn render_storyboard_strip_png(hub &live.LiveHub, key string) []u8 {
+    kfs := hub.get_stream_keyframes_sample(key + "", 4)
+    if kfs.len < 2 { << []u8{} }
+    cw := 640
+    ch := 90
+    tw := 160
+    th := 90
+    $canvas := []u8{}
+    canvas.resize_zero(cw * ch * 3)
+    for i in 0:(cw * ch) {
+        off := i * 3
+        canvas[off] = u8(15)
+        canvas[off + 1] = u8(23)
+        canvas[off + 2] = u8(42)
+    }
+    vseq := &kfs[0]
+    $tile := []u8{}
+    tile.resize_zero(tw * th * 3)
+    $cnt := kfs.len - 1
+    if cnt > 4 { cnt = 4 }
+    for si in 0:cnt {
+        kidx := si + 1
+        kf := &kfs[kidx]
+        ox := si * tw
+        $cid := 1
+        if kf.codec == live.CODEC_HEVC { cid = 2 }
+        else if kf.codec == live.CODEC_AV1 { cid = 3 }
+        $st := media.empty_stream(1)
+        if cid == 1 && vseq.data.len >= 7 {
+            bitstream.parse_avcc(&vseq.data, $&st)
+        } else if cid == 2 && vseq.data.len >= 23 {
+            bitstream.parse_hvcc(&vseq.data, $&st)
+        }
+        $sw := st.width
+        $sh := st.height
+        if sw <= 0 { sw = 320 }
+        if sh <= 0 { sh = 180 }
+        $rc := -1
+        unsafe {
+            rc = hw.portable_decode_keyframe_rgb24_ptr(cid, sw, sh, &vseq.data,
+                                                       ffi.bytes_ptr(&kf.data), kf.data.len,
+                                                       tw, th, ffi.bytes_mut_ptr($&tile))
+        }
+        if rc == 0 {
+            for ty in 0:th {
+                src_row := ty * tw * 3
+                dst_row := (ty * cw + ox) * 3
+                for b in 0:(tw * 3) {
+                    canvas[dst_row + b] = tile[src_row + b]
+                }
+            }
+        }
+        lbl := strconv.itoa(kf.dts_ms) + "MS"
+        mv_draw_label_rgb24($&canvas, cw, ch, ox + 4, 4, &lbl)
+    }
+    << hw.portable_img_encode_png_rgb24(&canvas, cw, ch)
+}
+
+fn list_recordings_json(root &string) string {
+    if root.len == 0 { << "[]" }
+    listing := os.read_dir(root + "") >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    if listing.len == 0 { << "[]" }
+    lines := strings.split(&listing, "\n")
+    $out := "["
+    $cnt := 0
+    for i in 0:lines.len {
+        nm := strings.trim_space(&lines[i])
+        if nm.len == 0 { -> }
+        low := strings.to_lower(&nm)
+        if !strings.has_suffix(&low, ".mp4") && !strings.has_suffix(&low, ".ts") { -> }
+        st := os.stat(*root + "/" + nm) >>> (e) {
+            _ := e.msg()
+            ->
+        }
+        if cnt > 0 { out = out + "," }
+        out = out + "{\"name\":\"" + nm + "\",\"size\":" + strconv.itoa(st.size) +
+              ",\"url\":\"/recordings/" + nm + "\"}"
+        cnt += 1
+    }
+    out = out + "]"
+    << out
+}
+
+fn send_file_with_range(hc &HttpConn, fpath string, mime string, range_hdr &string) int {
+    raw_s := os.read(fpath + "") >>> (e) {
+        _ := e.msg()
+        << send_http_simple(hc, "404 Not Found", "text/plain", "", &"recording not found")
+    }
+    total := raw_s.len
+    if total == 0 {
+        << send_http_simple(hc, "200 OK", mime, "Accept-Ranges: bytes\r\n", &"")
+    }
+    $r0 := 0
+    $r1 := total - 1
+    $is_partial := false
+    rlow := strings.to_lower(range_hdr)
+    if strings.has_prefix(&rlow, "bytes=") {
+        spec := rlow[6:rlow.len] + ""
+        dash := strings.index_of(&spec, "-")
+        if dash >= 0 {
+            s0 := strings.trim_space(&(spec[0:dash] + ""))
+            $s1 := ""
+            if dash + 1 < spec.len { s1 = strings.trim_space(&(spec[(dash + 1):spec.len] + "")) }
+            if s0.len > 0 {
+                r0 = parse_http_int(&s0, 0)
+                if s1.len > 0 { r1 = parse_http_int(&s1, total - 1) }
+                if r0 < 0 { r0 = 0 }
+                if r1 >= total { r1 = total - 1 }
+                if r0 <= r1 { is_partial = true }
+            }
+        }
+    }
+    $slice := []u8{}
+    slice.reserve(r1 - r0 + 1)
+    for i in r0:(r1 + 1) { slice.push(u8(raw_s[i] & 255)) }
+    if is_partial {
+        cr := "Accept-Ranges: bytes\r\nContent-Range: bytes " +
+              strconv.itoa(r0) + "-" + strconv.itoa(r1) + "/" + strconv.itoa(total) + "\r\n"
+        << send_http_bytes(hc, "206 Partial Content", mime, cr, &slice)
+    }
+    << send_http_bytes(hc, "200 OK", mime, "Accept-Ranges: bytes\r\n", &slice)
+}
+
+fn inspect_stream_qc_json(hub &live.LiveHub, key string) string {
+    kf := hub.get_stream_latest_keyframe(key + "")
+    if kf.len < 2 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    vseq := &kf[0]
+    idr := &kf[1]
+    if idr.data.len == 0 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    $cid := 1
+    if idr.codec == live.CODEC_HEVC { cid = 2 }
+    else if idr.codec == live.CODEC_AV1 { cid = 3 }
+    $st := media.empty_stream(1)
+    if cid == 1 && vseq.data.len >= 7 {
+        bitstream.parse_avcc(&vseq.data, $&st)
+    } else if cid == 2 && vseq.data.len >= 23 {
+        bitstream.parse_hvcc(&vseq.data, $&st)
+    }
+    $sw := st.width
+    $sh := st.height
+    if sw <= 0 { sw = 320 }
+    if sh <= 0 { sh = 180 }
+    tw := 160
+    th := 90
+    $rgb := []u8{}
+    rgb.resize_zero(tw * th * 3)
+    $rc := -1
+    unsafe {
+        rc = hw.portable_decode_keyframe_rgb24_ptr(cid, sw, sh, &vseq.data,
+                                                   ffi.bytes_ptr(&idr.data), idr.data.len,
+                                                   tw, th, ffi.bytes_mut_ptr($&rgb))
+    }
+    if rc != 0 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    n_px := tw * th
+    $sum_y := 0
+    $fhash := 2166136261
+    for i in 0:n_px {
+        off := i * 3
+        yv := (77 * int(rgb[off]) + 150 * int(rgb[off + 1]) + 29 * int(rgb[off + 2])) >> 8
+        sum_y += yv
+        if (i & 3) == 0 {
+            fhash = ((fhash ^ yv) * 16777619) & 0x7FFFFFFF
+        }
+    }
+    if fhash == 0 { fhash = 1 }
+    luma_mean := sum_y / n_px
+    $sum_dev := 0
+    for i in 0:n_px {
+        off := i * 3
+        yv := (77 * int(rgb[off]) + 150 * int(rgb[off + 1]) + 29 * int(rgb[off + 2])) >> 8
+        $d := yv - luma_mean
+        if d < 0 { d = -d }
+        sum_dev += d
+    }
+    luma_dev := sum_dev / n_px
+    freeze_cnt := hub.update_qc_hash(key + "", fhash)
+    black_f := luma_mean < 16 && luma_dev < 8
+    freeze_f := freeze_cnt >= 2
+    $status := "ok"
+    if black_f { status = "black" }
+    else if freeze_f { status = "frozen" }
+    $bs := "false"
+    if black_f { bs = "true" }
+    $fs := "false"
+    if freeze_f { fs = "true" }
+    << "{\"ok\":true,\"stream\":\"" + key + "\",\"width\":" + strconv.itoa(sw) +
+       ",\"height\":" + strconv.itoa(sh) +
+       ",\"luma_mean\":" + strconv.itoa(luma_mean) +
+       ",\"luma_dev\":" + strconv.itoa(luma_dev) +
+       ",\"freeze_count\":" + strconv.itoa(freeze_cnt) +
+       ",\"black_frame\":" + bs +
+       ",\"freeze_frame\":" + fs +
+       ",\"status\":\"" + status + "\"}"
+}
+
+fn http_aac_sr_from_idx(idx int) int {
+    if idx == 0 { << 96000 }
+    if idx == 1 { << 88200 }
+    if idx == 2 { << 64000 }
+    if idx == 3 { << 48000 }
+    if idx == 4 { << 44100 }
+    if idx == 5 { << 32000 }
+    if idx == 6 { << 24000 }
+    if idx == 7 { << 22050 }
+    if idx == 8 { << 16000 }
+    if idx == 9 { << 12000 }
+    if idx == 10 { << 11025 }
+    if idx == 11 { << 8000 }
+    << 48000
+}
+
+fn http_parse_aac_asc(asc &[]u8, sr $&int, ch $&int) {
+    *sr = 48000
+    *ch = 2
+    if asc.len < 2 { << }
+    b0 := int(asc[0]) & 255
+    b1 := int(asc[1]) & 255
+    sr_idx := ((b0 & 7) << 1) | ((b1 >> 7) & 1)
+    psr := http_aac_sr_from_idx(sr_idx)
+    if psr > 0 { *sr = psr }
+    pch := (b1 >> 3) & 15
+    if pch == 1 || pch == 2 { *ch = pch }
+}
+
+fn fmt_f64_1d(v f64) string {
+    $neg := v < 0.0
+    $a := v
+    if neg { a = -a }
+    x10 := int(a * 10.0 + 0.5)
+    $s := strconv.itoa(x10 / 10) + "." + strconv.itoa(x10 % 10)
+    if neg && x10 > 0 { s = "-" + s }
+    << s
+}
+
+fn inspect_stream_audio_qc_json(hub &live.LiveHub, key string) string {
+    ap := hub.get_stream_recent_audio_packets(key + "", 48)
+    if ap.len < 2 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    aseq := &ap[0]
+    $sr := 48000
+    $ch := 2
+    http_parse_aac_asc(&aseq.data, $&sr, $&ch)
+    $adec := audio.open_decoder(media.CODEC_AAC, sr, ch, &aseq.data) >>> (e) {
+        _ := e.msg()
+        << "{\"ok\":false,\"stream\":\"" + key + "\"}"
+    }
+    dch := adec.channels
+    $sum_sq := 0.0
+    $peak := 0.0
+    $tot_samples := 0
+    $clip_samples := 0
+    unsafe {
+        out_f32 := ffi.calloc(4096 * 2 * 4)
+        for pi in 1:ap.len {
+            pkt := &ap[pi]
+            if pkt.data.len == 0 { -> }
+            nf := adec.decode_ptr(ffi.bytes_ptr(&pkt.data), pkt.data.len, out_f32, 4096)
+            if nf <= 0 { -> }
+            nc := nf * dch
+            for si in 0:nc {
+                s := f64(ffi.read_f32(out_f32, si * 4))
+                $a := s
+                if a < 0.0 { a = -a }
+                sum_sq += s * s
+                if a > peak { peak = a }
+                if a >= 0.99 { clip_samples += 1 }
+                tot_samples += 1
+            }
+        }
+        ffi.free(out_f32)
+    }
+    adec.close()
+    if tot_samples <= 0 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+
+    mean_sq := sum_sq / f64(tot_samples)
+    $rms := 0.0
+    if mean_sq > 0.0 { rms = math.sqrt(mean_sq) }
+    $rms_db := -96.0
+    if rms > 0.0000158 { rms_db = 20.0 * math.log10(rms) }
+    if rms_db < -96.0 { rms_db = -96.0 }
+    if rms_db > 0.0 { rms_db = 0.0 }
+    $peak_db := -96.0
+    if peak > 0.0000158 { peak_db = 20.0 * math.log10(peak) }
+    if peak_db < -96.0 { peak_db = -96.0 }
+    if peak_db > 0.0 { peak_db = 0.0 }
+
+    is_silence := rms_db < -55.0
+    is_clipping := clip_samples > 16 || peak_db >= -0.2
+    $status := "ok"
+    if is_silence { status = "silence" }
+    else if is_clipping { status = "clipping" }
+    $ss := "false"
+    if is_silence { ss = "true" }
+    $cs := "false"
+    if is_clipping { cs = "true" }
+
+    << "{\"ok\":true,\"stream\":\"" + key + "\"" +
+       ",\"samples\":" + strconv.itoa(tot_samples) +
+       ",\"channels\":" + strconv.itoa(dch) +
+       ",\"rms_dbfs\":" + fmt_f64_1d(rms_db) +
+       ",\"peak_dbfs\":" + fmt_f64_1d(peak_db) +
+       ",\"clip_samples\":" + strconv.itoa(clip_samples) +
+       ",\"silence\":" + ss +
+       ",\"clipping\":" + cs +
+       ",\"status\":\"" + status + "\"}"
+}
+
+fn render_audio_waveform_png(hub &live.LiveHub, key string) []u8 {
+    ap := hub.get_stream_recent_audio_packets(key + "", 48)
+    if ap.len < 2 { << []u8{} }
+    aseq := &ap[0]
+    $sr := 48000
+    $ch := 2
+    http_parse_aac_asc(&aseq.data, $&sr, $&ch)
+    $adec := audio.open_decoder(media.CODEC_AAC, sr, ch, &aseq.data) >>> (e) {
+        _ := e.msg()
+        << []u8{}
+    }
+    dch := adec.channels
+    $mono_abs := []f64{}
+    $sum_sq := 0.0
+    unsafe {
+        out_f32 := ffi.calloc(4096 * 2 * 4)
+        for pi in 1:ap.len {
+            pkt := &ap[pi]
+            if pkt.data.len == 0 { -> }
+            nf := adec.decode_ptr(ffi.bytes_ptr(&pkt.data), pkt.data.len, out_f32, 4096)
+            if nf <= 0 { -> }
+            for fi in 0:nf {
+                $v := 0.0
+                if dch == 1 {
+                    v = f64(ffi.read_f32(out_f32, fi * 4))
+                } else {
+                    s0 := f64(ffi.read_f32(out_f32, (fi * dch) * 4))
+                    s1 := f64(ffi.read_f32(out_f32, (fi * dch + 1) * 4))
+                    v = 0.5 * (s0 + s1)
+                }
+                sum_sq += v * v
+                if v < 0.0 { v = -v }
+                mono_abs.push(v)
+            }
+        }
+        ffi.free(out_f32)
+    }
+    adec.close()
+    if mono_abs.len == 0 { << []u8{} }
+
+    w := 320
+    h := 80
+    $canvas := []u8{}
+    canvas.resize_zero(w * h * 3)
+    for i in 0:(w * h) {
+        off := i * 3
+        canvas[off] = u8(11)
+        canvas[off + 1] = u8(16)
+        canvas[off + 2] = u8(32)
+    }
+    mid_y := h / 2
+    for x in 0:w {
+        moff := (mid_y * w + x) * 3
+        canvas[moff] = u8(51)
+        canvas[moff + 1] = u8(65)
+        canvas[moff + 2] = u8(85)
+    }
+    n_smp := mono_abs.len
+    for x in 0:w {
+        $i0 := (x * n_smp) / w
+        $i1 := ((x + 1) * n_smp) / w
+        if i1 <= i0 { i1 = i0 + 1 }
+        if i1 > n_smp { i1 = n_smp }
+        $pk := 0.0
+        for si in i0:i1 {
+            if mono_abs[si] > pk { pk = mono_abs[si] }
+        }
+        if pk > 1.0 { pk = 1.0 }
+        $bar_h := int(pk * f64(mid_y - 4))
+        if bar_h < 1 && pk > 0.001 { bar_h = 1 }
+        $y0 := mid_y - bar_h
+        $y1 := mid_y + bar_h
+        if y0 < 0 { y0 = 0 }
+        if y1 >= h { y1 = h - 1 }
+        for y in y0:(y1 + 1) {
+            off := (y * w + x) * 3
+            if y < mid_y {
+                canvas[off] = u8(52)
+                canvas[off + 1] = u8(211)
+                canvas[off + 2] = u8(153)
+            } else {
+                canvas[off] = u8(56)
+                canvas[off + 1] = u8(189)
+                canvas[off + 2] = u8(248)
+            }
+        }
+    }
+    mean_sq := sum_sq / f64(n_smp)
+    $rms := 0.0
+    if mean_sq > 0.0 { rms = math.sqrt(mean_sq) }
+    $rms_db := -96.0
+    if rms > 0.0000158 { rms_db = 20.0 * math.log10(rms) }
+    lbl := "AUD " + fmt_f64_1d(rms_db) + "DB"
+    mv_draw_label_rgb24($&canvas, w, h, 4, 4, &lbl)
+    << hw.portable_img_encode_png_rgb24(&canvas, w, h)
+}
+
+pub fn http_api_request(host_port string, method string, path_query string) string {
+    fd := net.dial_ns(host_port + "", 5000000000) >>> (e) {
+        << "{\"ok\":false,\"error\":\"connect failed: " + e.msg() + "\"}"
+    }
+    _ := os.set_sock_timeout(fd, 5000000000) >>> (e) {
+        _ := e.msg()
+        close_fd_quiet(fd)
+        << "{\"ok\":false,\"error\":\"sock timeout failed\"}"
+    }
+    $pq := path_query + ""
+    if pq.len == 0 { pq = "/api/live/stats" }
+    req_s := method + " " + pq + " HTTP/1.1\r\n" +
+             "Host: " + host_port + "\r\n" +
+             "Connection: close\r\n\r\n"
+    $off := 0
+    while off < req_s.len {
+        sub := req_s[off:req_s.len] + ""
+        n := net.conn_write(fd, &sub) >>> (e) {
+            close_fd_quiet(fd)
+            << "{\"ok\":false,\"error\":\"write failed: " + e.msg() + "\"}"
+        }
+        if n <= 0 { <- }
+        off += n
+    }
+    $raw := ""
+    for _ in 0:256 {
+        chunk := net.conn_read(fd, 65536) >>> (e) {
+            _ := e.msg()
+            <-
+        }
+        if chunk.len == 0 { <- }
+        raw = raw + chunk
+    }
+    close_fd_quiet(fd)
+    sep := strings.index_of(&raw, "\r\n\r\n")
+    if sep >= 0 && sep + 4 <= raw.len {
+        << raw[(sep + 4):raw.len] + ""
+    }
+    << raw
+}
+
+fn live_player_html(key string, query string) string {
+    $qt := ""
+    if query.len > 0 { qt = "?" + query }
+    $qa := ""
+    if query.len > 0 { qa = "&" + query }
+    << "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
+       "<title>xum Player - " + key + "</title>" +
+       "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#090d1a;color:#e6edf7;margin:0;padding:20px}" +
+       ".wrap{max-width:900px;margin:0 auto}.box{background:#121a2f;border:1px solid #263252;border-radius:12px;padding:16px;margin-bottom:14px}" +
+       ".row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}" +
+       "video,img{width:100%;border-radius:8px;background:#000}" +
+       "button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px;margin-right:6px}</style></head><body>" +
+       "<div class='wrap'><div class='box'><div class='row'><h2 style='margin:0'>" + key + " — xum Broadcast Player</h2>" +
+       "<div><button onclick='mode(\"mp4\")'>HTTP-fMP4</button><button onclick='mode(\"ws\")'>WS-fMP4 MSE</button>" +
+       "<button onclick='mode(\"mjpeg\")'>MJPEG</button><a href='/" + qt + "' style='color:#93c5fd;font-size:12px'>Dashboard</a></div></div>" +
+       "<div id='epg' style='color:#facc15;font-size:13px;margin:8px 0'>EPG: Loading program...</div>" +
+       "<video id='vid' autoplay muted playsinline controls src='/live/" + key + ".mp4" + qt + "'></video>" +
+       "<img id='mj' style='display:none' alt='MJPEG preview'>" +
+       "<div id='cc' style='margin-top:8px;padding:8px 12px;background:#050811;border-radius:6px;font-size:14px;color:#fde047;text-align:center'>Live Closed Captions Ready</div></div>" +
+       "<div class='box'><div class='row'><strong>Live Telemetry & Audio Waveform</strong><span id='tel' style='font-size:12px;color:#93c5fd'>Loading...</span></div>" +
+       "<img id='wv' src='/live/" + key + "_wave.png" + qt + "' style='margin-top:8px;max-height:80px;object-fit:contain'></div></div>" +
+       "<script>const k='" + key + "',qt='" + qt + "',qa='" + qa + "';let ms=null;" +
+       "function mode(m){const v=document.getElementById('vid'),j=document.getElementById('mj');" +
+       "if(m==='mjpeg'){v.style.display='none';v.pause();j.style.display='block';j.src='/live/'+k+'.mjpeg?fps=4'+qa;}" +
+       "else if(m==='ws'){j.style.display='none';v.style.display='block';startWs();}" +
+       "else{j.style.display='none';v.style.display='block';v.src='/live/'+k+'.mp4'+qt;v.play().catch(()=>{});}}" +
+       "function startWs(){const v=document.getElementById('vid');const proto=location.protocol==='https:'?'wss://':'ws://';" +
+       "const u=proto+location.host+'/ws/live/'+k+'.mp4'+qt;if(!window.MediaSource){v.src='/live/'+k+'.mp4'+qt;return;}" +
+       "ms=new MediaSource();v.src=URL.createObjectURL(ms);ms.addEventListener('sourceopen',()=>{const sb=ms.addSourceBuffer('video/mp4; codecs=\"avc1.640028,mp4a.40.2\"');const q=[];" +
+       "const ws=new WebSocket(u);ws.binaryType='arraybuffer';sb.addEventListener('updateend',()=>{if(q.length&&!sb.updating)sb.appendBuffer(q.shift());});" +
+       "ws.onmessage=e=>{if(!sb.updating&&q.length===0)sb.appendBuffer(e.data);else q.push(e.data);};});}" +
+       "async function poll(){const ts=Date.now();document.getElementById('wv').src='/live/'+k+'_wave.png'+(qt?(qt+'&t='+ts):('?t='+ts));" +
+       "try{const [re,rp,rc]=await Promise.all([fetch('/api/live/epg?channel='+encodeURIComponent(k)+qa),fetch('/api/live/report?key='+encodeURIComponent(k)+qa),fetch('/api/live/captions?key='+encodeURIComponent(k)+qa)]);" +
+       "const ej=await re.json(),rj=await rp.json(),cj=await rc.json();" +
+       "if(ej&&ej.length){const p=ej[0];document.getElementById('epg').textContent='NOW PLAYING: '+p.title+' ['+p.category+'] — '+p.description;}" +
+       "if(rj&&rj.ok){document.getElementById('tel').textContent=rj.fps+' fps · '+rj.kbps+' kbps · VQC='+(rj.qc?rj.qc.status:'-')+' · AQC='+(rj.audio_qc?rj.audio_qc.rms_dbfs+'dBFS':'-')+' · GOP='+(rj.gop?rj.gop.jitter_ms+'ms':'-');}" +
+       "if(cj&&cj.length){document.getElementById('cc').textContent=cj[cj.length-1].text;}}catch(_){}}" +
+       "poll();setInterval(poll,2000);</script></body></html>"
+}
+
+fn send_fmp4_chunk_quiet(hc &HttpConn, chunk &[]u8, is_ws bool) bool {
+    if chunk.len == 0 { << true }
+    if is_ws {
+        wf := build_ws_binary_frame(chunk)
+        _ := hconn_write_bytes(hc, &wf) >>> (e) {
+            _ := e.msg()
+            << false
+        }
+        << true
+    }
+    _ := hconn_write_bytes(hc, chunk) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn send_http_simple(hc &HttpConn, status string, content_type string, extra_hdrs string, body &string) int {
+    hdr := "HTTP/1.1 " + status + "\r\n" +
+           "Content-Type: " + content_type + "\r\n" +
+           "Access-Control-Allow-Origin: *\r\n" +
+           extra_hdrs +
+           "Content-Length: " + strconv.itoa(body.len) + "\r\n" +
+           "Connection: close\r\n\r\n"
+    _ := hconn_write_text(hc, hdr) >>> (e) {
+        _ := e.msg()
+        hconn_close_quiet(hc)
+        << 0
+    }
+    if body.len > 0 {
+        _ := hconn_write_text(hc, body + "") >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(hc)
+            << 0
+        }
+    }
+    hconn_close_quiet(hc)
+    << 1
+}
+
+fn extract_live_stream_key(path &string, ext &string) string {
+    $p := path + ""
+    if strings.has_prefix(&p, "/live/") { p = p[6:p.len] + "" }
+    else if strings.has_prefix(&p, "/") { p = p[1:p.len] + "" }
+    if ext.len > 0 && strings.has_suffix(&p, ext + "") { p = p[0:(p.len - ext.len)] + "" }
+    << p
+}
+
+fn extract_flv_stream_key(path &string) string {
+    $p := path + ""
+    if strings.has_prefix(&p, "/ws/live/") { p = p[9:p.len] + "" }
+    << extract_live_stream_key(&p, &".flv")
+}
+
+pub fn ws_accept_key(client_key &string) string {
+    k := strings.trim_space(client_key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    $d := sha1.new()
+    _ := d.write_str(k + "")
+    raw := d.sum_bytes()
+    << base64.encode_to_string(raw)
+}
+
+pub fn build_ws_binary_frame(payload &[]u8) []u8 {
+    n := payload.len
+    $out := []u8{}
+    out.reserve(n + 10)
+    out.push(u8(0x82)) // FIN=1, opcode=2 (binary)
+    if n < 126 {
+        out.push(u8(n))
+    } else if n <= 65535 {
+        out.push(u8(126))
+        out.push(u8((n >> 8) & 255))
+        out.push(u8(n & 255))
+    } else {
+        out.push(u8(127))
+        out.push(u8((n >> 56) & 255))
+        out.push(u8((n >> 48) & 255))
+        out.push(u8((n >> 40) & 255))
+        out.push(u8((n >> 32) & 255))
+        out.push(u8((n >> 24) & 255))
+        out.push(u8((n >> 16) & 255))
+        out.push(u8((n >> 8) & 255))
+        out.push(u8(n & 255))
+    }
+    for i in 0:n { out.push(payload[i]) }
+    << out
+}
+
+fn extract_http_header(raw_req &string, name_lower string) string {
+    lines := strings.split(raw_req, "\n")
+    for i in 1:lines.len {
+        ln := strings.trim_space(&lines[i])
+        if ln.len == 0 { <- }
+        col := strings.index_of(&ln, ":")
+        if col > 0 {
+            hname := strings.to_lower(&(ln[0:col] + ""))
+            if strings.trim_space(&hname) == name_lower {
+                if col + 1 < ln.len {
+                    << strings.trim_space(&(ln[(col + 1):ln.len] + ""))
+                }
+                << ""
+            }
+        }
+    }
+    << ""
+}
+
+fn live_dashboard_html() string {
+    << "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
+       "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
+       "<title>xum Live Studio</title>" +
+       "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#0b1020;color:#e6edf7;margin:0;padding:24px}" +
+       "h1{margin:0 0 8px;font-size:22px}p.sub{color:#93a4c3;margin:0 0 20px;font-size:13px}" +
+       ".grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:16px}" +
+       ".card{background:#151c32;border:1px solid #263252;border-radius:10px;padding:16px}" +
+       ".row{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}" +
+       ".badge{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600}" +
+       ".on{background:#123d2a;color:#4ade80}.warn{background:#422006;color:#facc15}.off{background:#3b1d24;color:#f87171}" +
+       ".bar{background:#151c32;border:1px solid #263252;border-radius:10px;padding:12px 16px;margin-bottom:16px;display:flex;flex-wrap:wrap;gap:12px;align-items:center}" +
+       "input{background:#0b1020;border:1px solid #334155;color:#e6edf7;border-radius:6px;padding:5px 8px;font-size:12px}" +
+       "code{display:block;background:#0b1020;padding:6px 8px;border-radius:6px;font-size:11px;margin:4px 0;word-break:break-all;color:#93c5fd}" +
+       "button{background:#ef4444;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px}" +
+       "button:hover{background:#dc2626}</style></head><body>" +
+       "<h1>xum Live Studio Dashboard 9.0</h1>" +
+       "<p class='sub'>Broadcast Live Gateway (RTMP/SRT/RTSP/UDP-TS/FLV/fMP4/MJPEG/Player/EPG-XMLTV/Scheduler/Policy/SSAI/VFX/Watchdog)</p>" +
+       "<div class='bar'><strong>Pull Stream:</strong>" +
+       "<input id='pk' placeholder='stream key' size='10'><input id='pu' placeholder='rtmp:// or http://.../live.flv' size='24'>" +
+       "<button onclick='doPull()' style='background:#059669'>Start Pull</button>" +
+       "<strong style='margin-left:8px'>Program Switcher:</strong>" +
+       "<input id='sc' placeholder='channel (pgm)' size='9'><input id='ss' placeholder='source key' size='9'><input id='sf' placeholder='fallback key' size='9'>" +
+       "<button onclick='doSwitch()' style='background:#7c3aed'>Cut Live</button>" +
+       "<span id='chinfo' style='color:#93c5fd;font-size:12px'></span></div>" +
+       "<div class='bar'><strong>Safety Delay:</strong>" +
+       "<input id='dc' placeholder='onair' size='7'><input id='ds' placeholder='source' size='7'><input id='dt' placeholder='3' size='3'>" +
+       "<button onclick='doDelay()' style='background:#0284c7'>Delay</button>" +
+       "<button onclick='doDump()' style='background:#b91c1c'>Dump</button>" +
+       "<strong style='margin-left:8px'>ABR:</strong>" +
+       "<input id='tk' placeholder='key' size='7'><input id='ts' placeholder='360p:600,180p:250' size='14'>" +
+       "<button onclick='doTc()' style='background:#0d9488'>Transcode</button>" +
+       "<strong style='margin-left:8px'>Caption:</strong>" +
+       "<input id='ck' placeholder='stream' size='7'><input id='cm' placeholder='Hello Live' size='12'>" +
+       "<button onclick='doCap()' style='background:#9333ea'>CC</button>" +
+       "<strong style='margin-left:8px'>Slate:</strong>" +
+       "<input id='slk' placeholder='standby' size='7'><input id='slt' placeholder='STAND BY' size='10'>" +
+       "<button onclick='doSlate()' style='background:#d97706'>Slate</button></div>" +
+       "<div class='bar'><strong>Live Compositor:</strong>" +
+       "<input id='co' placeholder='mix' size='6'><input id='cm1' placeholder='main' size='7'><input id='cm2' placeholder='sub' size='7'><input id='cl' placeholder='pip|sbs' size='6'>" +
+       "<button onclick='doComp()' style='background:#2563eb'>Mix</button>" +
+       "<strong style='margin-left:8px'>FAST Playout:</strong>" +
+       "<input id='plk' placeholder='tv1' size='6'><input id='plf' placeholder='/a.mp4,/b.mp4' size='16'>" +
+       "<button onclick='doPlayout()' style='background:#059669'>Start</button>" +
+       "<button onclick='doPlaySkip()' style='background:#0284c7'>Skip</button>" +
+       "<strong style='margin-left:8px'>Dynamic GFX:</strong>" +
+       "<input id='gxo' placeholder='gfx_out' size='7'><input id='gxs' placeholder='src' size='6'><input id='gxt' placeholder='BREAKING' size='10'>" +
+       "<button onclick='doOvl()' style='background:#7c3aed'>Add</button>" +
+       "<button onclick='doOvlUpd()' style='background:#9333ea'>Update</button></div>" +
+       "<div class='bar'><strong>Live Audio FX:</strong>" +
+       "<input id='axo' placeholder='mix_aud' size='8'><input id='axs' placeholder='source' size='8'><input id='axg' placeholder='gain_db (0)' size='7'>" +
+       "<button onclick='doAfx()' style='background:#0d9488'>Start FX</button>" +
+       "<button onclick='doMute(1)' style='background:#b91c1c'>Mute</button>" +
+       "<button onclick='doMute(0)' style='background:#15803d'>Unmute</button>" +
+       "<span id='plinfo' style='color:#93c5fd;font-size:12px'></span></div>" +
+       "<div class='bar'><strong>SSAI Ad Break (SCTE-35):</strong>" +
+       "<input id='adc' placeholder='channel' size='8'><input id='adf' placeholder='/tmp/ad.mp4' size='16'><input id='add' placeholder='dur (5)' size='5'>" +
+       "<button onclick='doAdBreak()' style='background:#ea580c'>Insert Ad</button>" +
+       "<strong style='margin-left:8px'>Dual-Lang Dubbing:</strong>" +
+       "<input id='dbo' placeholder='dub_out' size='7'><input id='dbv' placeholder='video' size='6'><input id='dba' placeholder='aud_a' size='6'><input id='dbb' placeholder='aud_b' size='6'>" +
+       "<button onclick='doDub()' style='background:#2563eb'>Start Dub</button>" +
+       "<button onclick='doDubSw(\"a\")' style='background:#0f766e'>Track A</button>" +
+       "<button onclick='doDubSw(\"b\")' style='background:#7c3aed'>Track B</button></div>" +
+       "<div class='bar'><strong>Live Video VFX:</strong>" +
+       "<input id='vfo' placeholder='fx_out' size='7'><input id='vfs' placeholder='source' size='7'><input id='vfe' placeholder='grayscale|sepia|invert|night|blur' size='16'>" +
+       "<button onclick='doVfx()' style='background:#0d9488'>Start VFX</button>" +
+       "<button onclick='doVfxCtrl()' style='background:#0284c7'>Update VFX</button>" +
+       "<strong style='margin-left:8px'>Scene Macro:</strong>" +
+       "<input id='scn' placeholder='alert' size='6'><input id='sca' placeholder='switch:pgm=cam1;caption:cam1|ON' size='18'>" +
+       "<button onclick='doSaveScene()' style='background:#4f46e5'>Save</button>" +
+       "<button onclick='doRunScene()' style='background:#7c3aed'>Run</button>" +
+       "<strong style='margin-left:8px'>MCR Watchdog:</strong>" +
+       "<input id='wdc' placeholder='pgm' size='5'><input id='wdp' placeholder='pri' size='5'><input id='wdf' placeholder='fb' size='5'>" +
+       "<button onclick='doWatchdog()' style='background:#b91c1c'>Arm</button></div>" +
+       "<div class='bar'><strong>Automation Scheduler:</strong>" +
+       "<input id='shn' placeholder='job' size='6'><input id='sha' placeholder='switch:pgm=cam2' size='15'><input id='shd' placeholder='delay ms (1000)' size='9'>" +
+       "<button onclick='doSched()' style='background:#059669'>Schedule</button>" +
+       "<strong style='margin-left:8px'>EPG (<a href='/epg.xml' style='color:#93c5fd'>XMLTV</a>):</strong>" +
+       "<input id='epc' placeholder='ch' size='5'><input id='ept' placeholder='Evening News' size='12'>" +
+       "<button onclick='doEpg()' style='background:#0284c7'>Set EPG</button>" +
+       "<strong style='margin-left:8px'>Policy:</strong>" +
+       "<input id='pld' placeholder='allow referer' size='11'><input id='pli' placeholder='deny ip' size='9'>" +
+       "<button onclick='doPol()' style='background:#b91c1c'>Apply</button></div>" +
+       "<div class='card' style='margin-bottom:16px'><div class='row'><strong>2x2 Live Multi-View Mosaic</strong>" +
+       "<span id='reclist' style='font-size:12px;color:#93c5fd'>Recordings: loading...</span></div>" +
+       "<img id='mv' src='/live/multiview.png' style='max-width:640px;width:100%;border-radius:8px;background:#0b1020'>" +
+       "<div id='evlog' style='margin-top:8px;font-family:monospace;font-size:11px;color:#86efac;background:#0b1020;padding:8px;border-radius:6px;max-height:90px;overflow:auto'>SSE Event Log connected...</div></div>" +
+       "<div id='list' class='grid'>Loading streams...</div>" +
+       "<script>const qs=location.search||'';" +
+       "function qtail(){return qs?'&'+qs.slice(1):'';}" +
+       "async function kick(k){await fetch('/api/live/kick?key='+encodeURIComponent(k)+qtail(),{method:'POST'});refresh();}" +
+       "async function cue(k){const r=await fetch('/api/live/cue?key='+encodeURIComponent(k)+'&type=ad&dur=15&data=ad_break'+qtail(),{method:'POST'});const j=await r.json();alert(j.ok?('Cue '+j.id+' injected @ '+j.pts_ms+'ms'):'Cue failed');}" +
+       "async function clip(k){const r=await fetch('/api/live/clip?key='+encodeURIComponent(k)+'&sec=10'+qtail(),{method:'POST'});const j=await r.json();alert(j.ok?('Saved clip: '+j.path+' ('+j.video_frames+'v frames)'):'Clip failed');}" +
+       "async function qc(k){const r=await fetch('/api/live/qc?key='+encodeURIComponent(k)+qtail());const j=await r.json();alert(j.ok?('QC '+j.status+' luma='+j.luma_mean+' dev='+j.luma_dev+' freeze='+j.freeze_count):'QC unavailable');}" +
+       "async function aqc(k){const r=await fetch('/api/live/audio_qc?key='+encodeURIComponent(k)+qtail());const j=await r.json();alert(j.ok?('AudioQC '+j.status+' rms='+j.rms_dbfs+'dBFS peak='+j.peak_dbfs+'dBFS clip='+j.clip_samples):'AudioQC unavailable');}" +
+       "async function gopInfo(k){const r=await fetch('/api/live/gop?key='+encodeURIComponent(k)+qtail());const j=await r.json();alert(j.ok?('GOP vframes='+j.video_frames+' gop='+j.gop_interval_ms+'ms jitter='+j.jitter_ms+'ms av_drift='+j.av_drift_ms+'ms'):'GOP unavailable');}" +
+       "async function recStart(k){await fetch('/api/live/record_start?key='+encodeURIComponent(k)+qtail(),{method:'POST'});refresh();}" +
+       "async function recStop(k){await fetch('/api/live/record_stop?key='+encodeURIComponent(k)+qtail(),{method:'POST'});refresh();}" +
+       "async function doAdBreak(){const c=document.getElementById('adc').value,f=document.getElementById('adf').value,d=document.getElementById('add').value||'5';if(!c||!f)return;await fetch('/api/live/ad_break?channel='+encodeURIComponent(c)+'&ad_file='+encodeURIComponent(f)+'&dur='+encodeURIComponent(d)+qtail(),{method:'POST'});refresh();}" +
+       "async function doDub(){const o=document.getElementById('dbo').value,v=document.getElementById('dbv').value,a=document.getElementById('dba').value,b=document.getElementById('dbb').value;if(!o||!v)return;await fetch('/api/live/dub?output='+encodeURIComponent(o)+'&video='+encodeURIComponent(v)+'&audio_a='+encodeURIComponent(a)+'&audio_b='+encodeURIComponent(b)+qtail(),{method:'POST'});refresh();}" +
+       "async function doDubSw(t){const o=document.getElementById('dbo').value;if(!o)return;await fetch('/api/live/dub_switch?output='+encodeURIComponent(o)+'&track='+t+qtail(),{method:'POST'});}" +
+       "async function doVfx(){const o=document.getElementById('vfo').value,s=document.getElementById('vfs').value,e=document.getElementById('vfe').value||'none';if(!o||!s)return;await fetch('/api/live/vfx?output='+encodeURIComponent(o)+'&source='+encodeURIComponent(s)+'&effect='+encodeURIComponent(e)+qtail(),{method:'POST'});refresh();}" +
+       "async function doVfxCtrl(){const o=document.getElementById('vfo').value,e=document.getElementById('vfe').value||'none';if(!o)return;await fetch('/api/live/vfx_ctrl?output='+encodeURIComponent(o)+'&effect='+encodeURIComponent(e)+qtail(),{method:'POST'});}" +
+       "async function doSaveScene(){const n=document.getElementById('scn').value,a=document.getElementById('sca').value;if(!n||!a)return;await fetch('/api/live/scene?name='+encodeURIComponent(n)+'&actions='+encodeURIComponent(a)+qtail(),{method:'POST'});}" +
+       "async function doRunScene(){const n=document.getElementById('scn').value;if(!n)return;await fetch('/api/live/scene_run?name='+encodeURIComponent(n)+qtail(),{method:'POST'});refresh();}" +
+       "async function doWatchdog(){const c=document.getElementById('wdc').value,p=document.getElementById('wdp').value,f=document.getElementById('wdf').value;if(!c||!p||!f)return;await fetch('/api/live/watchdog?channel='+encodeURIComponent(c)+'&primary='+encodeURIComponent(p)+'&fallback='+encodeURIComponent(f)+'&check_silence=1'+qtail(),{method:'POST'});}" +
+       "async function doSched(){const n=document.getElementById('shn').value,a=document.getElementById('sha').value,d=document.getElementById('shd').value||'0';if(!n||!a)return;await fetch('/api/live/schedule?name='+encodeURIComponent(n)+'&action='+encodeURIComponent(a)+'&delay_ms='+encodeURIComponent(d)+qtail(),{method:'POST'});}" +
+       "async function doEpg(){const c=document.getElementById('epc').value,t=document.getElementById('ept').value;if(!c||!t)return;await fetch('/api/live/epg?channel='+encodeURIComponent(c)+'&title='+encodeURIComponent(t)+qtail(),{method:'POST'});}" +
+       "async function doPol(){const r=document.getElementById('pld').value,ip=document.getElementById('pli').value;let u='/api/live/policy?';if(r)u+='allow_referer='+encodeURIComponent(r)+'&';if(ip)u+='deny_ip='+encodeURIComponent(ip);await fetch(u+qtail(),{method:'POST'});}" +
+       "async function rpt(k){const r=await fetch('/api/live/report?key='+encodeURIComponent(k)+qtail());const j=await r.json();alert(JSON.stringify(j,null,2));}" +
+       "async function signUrl(k){const r=await fetch('/api/live/sign?key='+encodeURIComponent(k)+'&action=play&ttl=60'+qtail());const j=await r.json();alert(j.ok?('Signed FLV: '+j.flv):('Sign error: '+(j.error||'forbidden')));}" +
+       "async function doPull(){const k=document.getElementById('pk').value,u=document.getElementById('pu').value;if(!k||!u)return;await fetch('/api/live/pull?key='+encodeURIComponent(k)+'&source='+encodeURIComponent(u)+qtail(),{method:'POST'});refresh();}" +
+       "async function doSwitch(){const c=document.getElementById('sc').value,s=document.getElementById('ss').value,f=document.getElementById('sf').value;if(!c||!s)return;await fetch('/api/live/switch?channel='+encodeURIComponent(c)+'&source='+encodeURIComponent(s)+'&fallback='+encodeURIComponent(f)+qtail(),{method:'POST'});refresh();}" +
+       "async function doDelay(){const c=document.getElementById('dc').value,s=document.getElementById('ds').value,sec=document.getElementById('dt').value||'3';if(!c||!s)return;await fetch('/api/live/delay?channel='+encodeURIComponent(c)+'&source='+encodeURIComponent(s)+'&sec='+encodeURIComponent(sec)+qtail(),{method:'POST'});refresh();}" +
+       "async function doDump(){const c=document.getElementById('dc').value;if(!c)return;await fetch('/api/live/delay_dump?channel='+encodeURIComponent(c)+qtail(),{method:'POST'});}" +
+       "async function doTc(){const k=document.getElementById('tk').value,sp=document.getElementById('ts').value||'180p:300';if(!k)return;await fetch('/api/live/transcode?key='+encodeURIComponent(k)+'&specs='+encodeURIComponent(sp)+qtail(),{method:'POST'});refresh();}" +
+       "async function doCap(){const k=document.getElementById('ck').value,m=document.getElementById('cm').value;if(!k||!m)return;await fetch('/api/live/caption?key='+encodeURIComponent(k)+'&text='+encodeURIComponent(m)+qtail(),{method:'POST'});}" +
+       "async function doComp(){const o=document.getElementById('co').value,m=document.getElementById('cm1').value,s=document.getElementById('cm2').value,l=document.getElementById('cl').value||'pip';if(!o||!m)return;await fetch('/api/live/compose?output='+encodeURIComponent(o)+'&main='+encodeURIComponent(m)+'&sub='+encodeURIComponent(s)+'&layout='+encodeURIComponent(l)+qtail(),{method:'POST'});refresh();}" +
+       "async function doSlate(){const k=document.getElementById('slk').value,t=document.getElementById('slt').value||'STAND BY';if(!k)return;await fetch('/api/live/slate?key='+encodeURIComponent(k)+'&text='+encodeURIComponent(t)+qtail(),{method:'POST'});refresh();}" +
+       "async function doPlayout(){const k=document.getElementById('plk').value,f=document.getElementById('plf').value;if(!k||!f)return;await fetch('/api/live/playout?key='+encodeURIComponent(k)+'&files='+encodeURIComponent(f)+qtail(),{method:'POST'});refresh();}" +
+       "async function doPlaySkip(){const k=document.getElementById('plk').value;if(!k)return;await fetch('/api/live/playout_skip?key='+encodeURIComponent(k)+qtail(),{method:'POST'});refresh();}" +
+       "async function doOvl(){const o=document.getElementById('gxo').value,s=document.getElementById('gxs').value,t=document.getElementById('gxt').value;if(!o||!s)return;await fetch('/api/live/overlay?output='+encodeURIComponent(o)+'&source='+encodeURIComponent(s)+'&text='+encodeURIComponent(t)+'&tc=1'+qtail(),{method:'POST'});refresh();}" +
+       "async function doOvlUpd(){const o=document.getElementById('gxo').value,t=document.getElementById('gxt').value;if(!o)return;await fetch('/api/live/overlay_update?output='+encodeURIComponent(o)+'&text='+encodeURIComponent(t)+'&visible=1'+qtail(),{method:'POST'});}" +
+       "async function doAfx(){const o=document.getElementById('axo').value,s=document.getElementById('axs').value,g=document.getElementById('axg').value||'0';if(!o||!s)return;await fetch('/api/live/audio_fx?output='+encodeURIComponent(o)+'&source='+encodeURIComponent(s)+'&gain_db='+encodeURIComponent(g)+qtail(),{method:'POST'});refresh();}" +
+       "async function doMute(m){const o=document.getElementById('axo').value,g=document.getElementById('axg').value||'0';if(!o)return;await fetch('/api/live/audio_ctrl?output='+encodeURIComponent(o)+'&mute='+m+'&gain_db='+encodeURIComponent(g)+qtail(),{method:'POST'});}" +
+       "try{const es=new EventSource('/api/live/events'+qs);const evBox=document.getElementById('evlog');['publish','unpublish','switch','cue','caption','dump','slate','compose','playout','overlay','audio_fx','audio_ctrl'].forEach(ev=>es.addEventListener(ev,e=>{const l=document.createElement('div');l.textContent='['+ev+'] '+e.data;evBox.prepend(l);while(evBox.children.length>8)evBox.removeChild(evBox.lastChild);}));}catch(_){}" +
+       "async function refresh(){try{const [r,rc,rr,rp]=await Promise.all([fetch('/api/live/stats'+qs),fetch('/api/live/channels'+qs),fetch('/api/live/recordings'+qs),fetch('/api/live/playout'+qs)]);const d=await r.json();const chs=await rc.json();const recs=await rr.json();const pls=await rp.json();" +
+       "const ts=Date.now();document.getElementById('mv').src='/live/multiview.png'+(qs?(qs+'&t='+ts):('?t='+ts));" +
+       "document.getElementById('chinfo').textContent=chs.length?('Channels: '+chs.map(c=>c.channel+'='+c.active_source+(c.fallback_source?'(fb:'+c.fallback_source+')':'')).join(', ')):'';" +
+       "document.getElementById('plinfo').textContent=pls.length?('Playout: '+pls.map(p=>p.key+'['+p.current_idx+'/'+p.total_items+']').join(', ')):'';" +
+       "document.getElementById('reclist').innerHTML='Recordings ('+recs.length+'): '+recs.slice(0,5).map(x=>'<a style=\"color:#93c5fd\" href=\"'+x.url+qs+'\">'+x.name+'</a>').join(' · ');" +
+       "el.innerHTML=d.map(function(s){const cls=(!s.active?'off':(s.health==='stalled'?'warn':'on'));const lbl=(s.active?(s.health?s.health.toUpperCase():'LIVE'):'STOPPED');return '<div class=\"card\"><div class=\"row\"><strong>'+s.stream+'</strong>'+" +
+       "'<span class=\"badge '+cls+'\">'+lbl+'</span></div>'+" +
+       "(s.active?'<img src=\"/live/'+s.stream+'.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:4px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
+       "(s.active?'<img src=\"/live/'+s.stream+'_strip.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:4px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
+       "(s.active?'<img src=\"/live/'+s.stream+'_wave.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:8px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
+       "'<div class=\"row\"><span>'+s.vcodec+'/'+s.acodec+' · '+s.fps+' fps · '+s.kbps+' kbps</span><span>viewers: '+s.viewers+' · gop: '+(s.gop_interval_ms||0)+'ms</span></div>'+" +
+       "'<code>HTTP-FLV: /live/'+s.stream+'.flv'+qs+' · MJPEG: /live/'+s.stream+'.mjpeg'+qs+'</code>'+" +
+       "'<code>HTTP-fMP4: /live/'+s.stream+'.mp4'+qs+' · WS-fMP4: /ws/live/'+s.stream+'.mp4'+qs+'</code>'+" +
+       "'<code>LL-HLS: /hls/'+s.stream+'/live.m3u8'+qs+' · DASH: /dash/'+s.stream+'/live.mpd'+qs+'</code>'+" +
+       "(s.active?'<div style=\"display:flex;gap:6px;margin-top:8px;flex-wrap:wrap\"><a href=\"/player/'+s.stream+qs+'\" style=\"background:#059669;color:#fff;padding:6px 10px;border-radius:6px;text-decoration:none;font-size:12px\">Player</a><button onclick=\"qc(\\''+s.stream+'\\')\" style=\"background:#0f766e\">QC</button><button onclick=\"aqc(\\''+s.stream+'\\')\" style=\"background:#0d9488\">AudioQC</button><button onclick=\"gopInfo(\\''+s.stream+'\\')\" style=\"background:#6366f1\">GOP</button><button onclick=\"rpt(\\''+s.stream+'\\')\" style=\"background:#4f46e5\">Report</button><button onclick=\"recStart(\\''+s.stream+'\\')\" style=\"background:#15803d\">Rec</button><button onclick=\"recStop(\\''+s.stream+'\\')\" style=\"background:#991b1b\">StopRec</button><button onclick=\"signUrl(\\''+s.stream+'\\')\" style=\"background:#0284c7\">SignURL</button><button onclick=\"clip(\\''+s.stream+'\\')\" style=\"background:#2563eb\">Clip</button><button onclick=\"cue(\\''+s.stream+'\\')\" style=\"background:#d97706\">Cue</button><button onclick=\"kick(\\''+s.stream+'\\')\">Kick</button></div>':'')+'</div>';}).join('');" +
+       "}catch(e){document.getElementById('list').textContent='Error: '+e;}}" +
+       "refresh();setInterval(refresh,1500);</script></body></html>"
+}
+
+fn hls_mime_type(fname &string) string {
+    if strings.has_suffix(fname, ".m3u8") { << "application/vnd.apple.mpegurl" }
+    if strings.has_suffix(fname, ".vtt") { << "text/vtt; charset=utf-8" }
+    if strings.has_suffix(fname, ".mpd") { << "application/dash+xml" }
+    if strings.has_suffix(fname, ".ts") { << "video/mp2t" }
+    if strings.has_suffix(fname, ".m4s") || strings.has_suffix(fname, ".mp4") { << "video/mp4" }
+    << "application/octet-stream"
+}
+
+fn read_hls_file_quiet(hls_root &string, key &string, fname &string) string {
+    if hls_root.len == 0 { << "" }
+    p1 := *hls_root + "/" + *key + "_hls/" + *fname
+    d1 := os.read(p1 + "") >>> (e1) {
+        _ := e1.msg()
+        p2 := *hls_root + "/" + *key + "/" + *fname
+        d2 := os.read(p2 + "") >>> (e2) {
+            _ := e2.msg()
+            << ""
+        }
+        << d2
+    }
+    << d1
+}
+
+fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_token string, verbose bool, done_ch chan int) {
+    $req := ""
+    for _ in 0:16 {
+        chunk := hconn_read(&hc, 2048) >>> (e) {
+            _ := e.msg()
+            <-
+        }
+        if chunk.len == 0 { <- }
+        req = req + chunk
+        if strings.contains(&req, "\r\n\r\n") || req.len >= 16384 { <- }
+    }
+    raw_target := parse_req_raw_target(&req)
+    pq := split_path_and_query(&raw_target)
+    target := pq[0] + ""
+    query := pq[1] + ""
+    req_ref := extract_http_header(&req, "referer")
+    $req_ip := extract_http_header(&req, "x-forwarded-for")
+    if req_ip.len > 0 {
+        cpos := strings.index_of(&req_ip, ",")
+        if cpos > 0 { req_ip = strings.trim_space(&(req_ip[0:cpos] + "")) }
+        else { req_ip = strings.trim_space(&req_ip) }
+    } else {
+        req_ip = strings.trim_space(&extract_http_header(&req, "x-real-ip"))
+    }
+    if req_ip.len == 0 { req_ip = "127.0.0.1" }
+
+    if target == "/" || target == "/dashboard" {
+        body := live_dashboard_html()
+        ok := send_http_simple(&hc, "200 OK", "text/html; charset=utf-8", "", &body)
+        done_ch <- ok
+        <<
+    }
+    if strings.has_prefix(&target, "/player/") || strings.has_prefix(&target, "/play/") {
+        $pref := 8
+        if strings.has_prefix(&target, "/play/") { pref = 6 }
+        key := target[pref:target.len] + ""
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing key")
+            <<
+        }
+        body := live_player_html(key + "", query + "")
+        done_ch <- send_http_simple(&hc, "200 OK", "text/html; charset=utf-8", "", &body)
+        <<
+    }
+    if target == "/epg.xml" {
+        body := hub.epg_xmltv()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/xml; charset=utf-8", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/healthz" {
+        ok := send_http_simple(&hc, "200 OK", "text/plain", "", &"ok\n")
+        done_ch <- ok
+        <<
+    }
+    if target == "/metrics" {
+        body := hub.prometheus_metrics()
+        ok := send_http_simple(&hc, "200 OK", "text/plain; version=0.0.4; charset=utf-8", "", &body)
+        done_ch <- ok
+        <<
+    }
+    if target == "/api/live/stats" || target == "/api/live/streams" {
+        body := hub.stats_json()
+        ok := send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        done_ch <- ok
+        <<
+    }
+    if target == "/api/live/stream" || strings.has_prefix(&target, "/api/live/streams/") {
+        $key := extract_http_query_param(&query, "key")
+        if key.len == 0 && strings.has_prefix(&target, "/api/live/streams/") {
+            key = target[18:target.len] + ""
+        }
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        body := hub.stream_info_json(key + "")
+        if body.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &"{\"error\":\"stream not found\"}")
+            <<
+        }
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/kick" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if hub.kick_stream(key + "") {
+            body := "{\"kicked\":true,\"stream\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        } else {
+            body := "{\"kicked\":false,\"stream\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
+        }
+        <<
+    }
+    if target == "/api/live/cue" || target == "/api/live/cues" {
+        key := extract_http_query_param(&query, "key")
+        $act := "play"
+        if target == "/api/live/cue" { act = "publish" }
+        if !http_auth_ok_action(&hub, &auth_token, &query, act, key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/cues" {
+            body := hub.cues_json(key + "")
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        ctype_q := url_decode_simple(&extract_http_query_param(&query, "type"))
+        cid_q := url_decode_simple(&extract_http_query_param(&query, "id"))
+        dur_s := extract_http_query_param(&query, "dur")
+        dur_q := parse_http_f64(&dur_s, 15.0)
+        data_q := url_decode_simple(&extract_http_query_param(&query, "data"))
+        ev := hub.inject_cue(key + "", ctype_q + "", cid_q + "", dur_q, data_q + "")
+        if ev.id.len == 0 {
+            body := "{\"ok\":false,\"stream\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
+            <<
+        }
+        body := "{\"ok\":true,\"id\":\"" + ev.id + "\",\"type\":\"" + ev.cue_type +
+                "\",\"start_iso\":\"" + ev.start_iso + "\",\"pts_ms\":" + strconv.itoa(ev.pts_ms) +
+                ",\"data\":\"" + ev.data + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/channels" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := hub.channels_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/switch" || target == "/api/live/unswitch" {
+        ch := extract_http_query_param(&query, "channel")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", ch + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if ch.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing channel\"}")
+            <<
+        }
+        if target == "/api/live/unswitch" {
+            ok := hub.close_channel(ch + "")
+            $os := "false"
+            if ok { os = "true" }
+            body := "{\"ok\":" + os + ",\"closed\":\"" + ch + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        src := extract_http_query_param(&query, "source")
+        fb := extract_http_query_param(&query, "fallback")
+        if src.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
+            <<
+        }
+        ok := hub.switch_channel(ch + "", src + "", fb + "")
+        $os := "false"
+        if ok { os = "true" }
+        body := "{\"ok\":" + os + ",\"channel\":\"" + ch + "\",\"source\":\"" + src + "\",\"fallback\":\"" + fb + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/pull" || target == "/api/live/unpull" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/unpull" {
+            _ := hub.stop_pull_stream(key + "")
+            _ := hub.kick_stream(key + "")
+            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        raw_s := extract_http_query_param(&query, "source")
+        src := url_decode_simple(&raw_s)
+        if src.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
+            <<
+        }
+        pid := hub.add_pull_stream(key + "", src + "")
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(pid) + ",\"stream\":\"" + key + "\",\"source\":\"" + src + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/multiview.png" || target == "/live/multiview.png" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        img_bytes := render_multiview_png_bytes(&hub)
+        if img_bytes.len == 0 {
+            done_ch <- send_http_simple(&hc, "500 Internal Server Error", "text/plain", "", &"multiview failed")
+            <<
+        }
+        done_ch <- send_http_bytes(&hc, "200 OK", "image/png", "Cache-Control: no-cache\r\n", &img_bytes)
+        <<
+    }
+    if target == "/api/live/recordings" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := list_recordings_json(&hls_root)
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if strings.has_prefix(&target, "/recordings/") {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        fname := target[12:target.len] + ""
+        if fname.len == 0 || strings.contains(&fname, "..") || strings.contains(&fname, "/") || strings.contains(&fname, "\\") {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"invalid filename")
+            <<
+        }
+        $mime := "video/mp4"
+        if strings.has_suffix(&fname, ".ts") { mime = "video/mp2t" }
+        range_h := extract_http_header(&req, "range")
+        done_ch <- send_file_with_range(&hc, hls_root + "/" + fname, mime, &range_h)
+        <<
+    }
+    if target == "/api/live/caption" || target == "/api/live/captions" || strings.has_suffix(&target, ".vtt") {
+        $key := extract_http_query_param(&query, "key")
+        if strings.has_suffix(&target, ".vtt") && key.len == 0 {
+            key = extract_live_stream_key(&target, &".vtt")
+        }
+        $act := "play"
+        if target == "/api/live/caption" { act = "publish" }
+        if !http_auth_ok_action(&hub, &auth_token, &query, act, key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if strings.has_suffix(&target, ".vtt") {
+            vtt := hub.webvtt_text(key + "")
+            done_ch <- send_http_simple(&hc, "200 OK", "text/vtt; charset=utf-8", "Cache-Control: no-cache\r\n", &vtt)
+            <<
+        }
+        if target == "/api/live/captions" {
+            body := hub.captions_json(key + "")
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        txt_q := url_decode_simple(&extract_http_query_param(&query, "text"))
+        dur_s := extract_http_query_param(&query, "dur")
+        dur_q := parse_http_f64(&dur_s, 4.0)
+        lang_q := url_decode_simple(&extract_http_query_param(&query, "lang"))
+        if txt_q.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing text\"}")
+            <<
+        }
+        cap := hub.inject_caption(key + "", txt_q + "", dur_q, lang_q + "")
+        if cap.id.len == 0 {
+            body := "{\"ok\":false,\"stream\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
+            <<
+        }
+        body := "{\"ok\":true,\"id\":\"" + cap.id + "\",\"start_ms\":" + strconv.itoa(cap.start_ms) +
+                ",\"end_ms\":" + strconv.itoa(cap.end_ms) + ",\"lang\":\"" + cap.lang + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/transcode" || target == "/api/live/untranscode" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/untranscode" {
+            _ := hub.stop_transcode(key + "")
+            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        raw_sp := url_decode_simple(&extract_http_query_param(&query, "specs"))
+        $sp := raw_sp + ""
+        if sp.len == 0 { sp = "360p:600,180p:250" }
+        tid := hub.add_transcode(key + "", sp + "")
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(tid) + ",\"stream\":\"" + key + "\",\"specs\":\"" + sp + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/delay" || target == "/api/live/delay_dump" || target == "/api/live/undelay" {
+        $ch := extract_http_query_param(&query, "channel")
+        if ch.len == 0 { ch = extract_http_query_param(&query, "key") }
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", ch + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if ch.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing channel\"}")
+            <<
+        }
+        if target == "/api/live/undelay" {
+            _ := hub.stop_delay_channel(ch + "")
+            body := "{\"ok\":true,\"stopped\":\"" + ch + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        if target == "/api/live/delay_dump" {
+            ok := hub.trigger_delay_dump(ch + "")
+            $os := "false"
+            if ok { os = "true" }
+            body := "{\"ok\":" + os + ",\"dumped\":\"" + ch + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        src := extract_http_query_param(&query, "source")
+        if src.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
+            <<
+        }
+        sec_s := extract_http_query_param(&query, "sec")
+        sec_n := parse_http_int(&sec_s, 3)
+        did := hub.add_delay_channel(ch + "", src + "", sec_n * 1000)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(did) + ",\"channel\":\"" + ch + "\",\"source\":\"" + src + "\",\"sec\":" + strconv.itoa(sec_n) + "}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/qc" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        body := inspect_stream_qc_json(&hub, key + "")
+        if strings.contains(&body, "\"ok\":false") {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
+        } else {
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        }
+        <<
+    }
+    if target == "/api/live/compose" || target == "/api/live/uncompose" {
+        out_k := extract_http_query_param(&query, "output")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", out_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if out_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing output\"}")
+            <<
+        }
+        if target == "/api/live/uncompose" {
+            _ := hub.stop_compose(out_k + "")
+            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        m_src := extract_http_query_param(&query, "main")
+        s_src := extract_http_query_param(&query, "sub")
+        if m_src.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing main\"}")
+            <<
+        }
+        $lay := extract_http_query_param(&query, "layout")
+        if lay.len == 0 { lay = "pip" }
+        sz_s := extract_http_query_param(&query, "size")
+        $cw := 320
+        $ch_n := 180
+        xp := strings.index_of(&sz_s, "x")
+        if xp > 0 && xp + 1 < sz_s.len {
+            ws := sz_s[0:xp] + ""
+            hs := sz_s[(xp + 1):sz_s.len] + ""
+            cw = parse_http_int(&ws, 320)
+            ch_n = parse_http_int(&hs, 180)
+        }
+        kb_s := extract_http_query_param(&query, "kbps")
+        kbps := parse_http_int(&kb_s, 450)
+        cid := hub.add_compose(out_k + "", m_src + "", s_src + "", lay + "", cw, ch_n, kbps)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(cid) + ",\"output\":\"" + out_k +
+                "\",\"main\":\"" + m_src + "\",\"sub\":\"" + s_src + "\",\"layout\":\"" + lay + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/slate" || target == "/api/live/unslate" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/unslate" {
+            _ := hub.stop_slate(key + "")
+            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        $txt_s := url_decode_simple(&extract_http_query_param(&query, "text"))
+        if txt_s.len == 0 { txt_s = "STAND BY" }
+        sz_s := extract_http_query_param(&query, "size")
+        $sw := 320
+        $sh := 180
+        xp := strings.index_of(&sz_s, "x")
+        if xp > 0 && xp + 1 < sz_s.len {
+            ws := sz_s[0:xp] + ""
+            hs := sz_s[(xp + 1):sz_s.len] + ""
+            sw = parse_http_int(&ws, 320)
+            sh = parse_http_int(&hs, 180)
+        }
+        fps_s := extract_http_query_param(&query, "fps")
+        fps := parse_http_int(&fps_s, 15)
+        kb_s := extract_http_query_param(&query, "kbps")
+        kbps := parse_http_int(&kb_s, 350)
+        sid := hub.add_slate(key + "", txt_s + "", sw, sh, fps, kbps)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(sid) + ",\"stream\":\"" + key + "\",\"text\":\"" + txt_s + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/events" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        since_s := extract_http_query_param(&query, "since")
+        $last_id := parse_http_int(&since_s, 0)
+        sse_hdr := "HTTP/1.1 200 OK\r\n" +
+                   "Content-Type: text/event-stream\r\n" +
+                   "Cache-Control: no-cache\r\n" +
+                   "Access-Control-Allow-Origin: *\r\n" +
+                   "Connection: keep-alive\r\n\r\n"
+        _ := hconn_write_text(&hc, sse_hdr) >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(&hc)
+            done_ch <- 0
+            <<
+        }
+        $ticks := 0
+        while true {
+            if hub.is_forward_stopped("__shutdown_sse__") { <- }
+            evs := hub.poll_events_since(last_id)
+            $write_ok := true
+            for ei in 0:evs.len {
+                ev := &evs[ei]
+                last_id = ev.id
+                msg := "id: " + strconv.itoa(ev.id) + "\n" +
+                       "event: " + ev.event + "\n" +
+                       "data: {\"id\":" + strconv.itoa(ev.id) + ",\"ts_ms\":" + strconv.itoa(ev.ts_ms) +
+                       ",\"event\":\"" + ev.event + "\",\"stream\":\"" + ev.stream + "\",\"detail\":\"" + ev.detail + "\"}\n\n"
+                _ := hconn_write_text(&hc, msg) >>> (e) {
+                    _ := e.msg()
+                    write_ok = false
+                    <-
+                }
+            }
+            if !write_ok { <- }
+            ticks += 1
+            if (ticks % 30) == 0 {
+                _ := hconn_write_text(&hc, ": ping\n\n") >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+            }
+            time.sleep(150 * 1000000)
+        }
+        hconn_close_quiet(&hc)
+        done_ch <- 1
+        <<
+    }
+    if target == "/api/live/sign" {
+        tok := extract_http_query_param(&query, "token")
+        if auth_token.len > 0 && tok != auth_token {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        sec := hub.get_sign_secret()
+        if sec.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"ok\":false,\"error\":\"sign_secret not configured\"}")
+            <<
+        }
+        key := extract_http_query_param(&query, "key")
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"ok\":false,\"error\":\"missing key\"}")
+            <<
+        }
+        $act := extract_http_query_param(&query, "action")
+        if act.len == 0 { act = "play" }
+        ttl_s := extract_http_query_param(&query, "ttl")
+        $ttl := parse_http_int(&ttl_s, 60)
+        if ttl <= 0 { ttl = 60 }
+        exp_sec := (live.now_ms() / 1000) + ttl
+        sig := hub.sign_live_url(act + "", key + "", exp_sec)
+        qstr := "exp=" + strconv.itoa(exp_sec) + "&sig=" + sig
+        body := "{\"ok\":true,\"action\":\"" + act + "\",\"key\":\"" + key +
+                "\",\"exp\":" + strconv.itoa(exp_sec) + ",\"sig\":\"" + sig +
+                "\",\"query\":\"" + qstr +
+                "\",\"flv\":\"/live/" + key + ".flv?" + qstr +
+                "\",\"mp4\":\"/live/" + key + ".mp4?" + qstr +
+                "\",\"ts\":\"/live/" + key + ".ts?" + qstr +
+                "\",\"hls\":\"/hls/" + key + "/live.m3u8?" + qstr + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/report" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"ok\":false,\"error\":\"missing key\"}")
+            <<
+        }
+        base_j := hub.stream_report_base_json(key + "")
+        if base_j.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &"{\"ok\":false,\"error\":\"stream not found\"}")
+            <<
+        }
+        qc_j := inspect_stream_qc_json(&hub, key + "")
+        aqc_j := inspect_stream_audio_qc_json(&hub, key + "")
+        $gop_j := hub.inspect_gop_json(key + "")
+        if gop_j.len == 0 { gop_j = "{\"ok\":false}" }
+        pl_j := hub.playouts_json()
+        epg_j := hub.epg_json(key + "")
+        body := base_j + ",\"qc\":" + qc_j + ",\"audio_qc\":" + aqc_j + ",\"gop\":" + gop_j + ",\"playouts\":" + pl_j + ",\"epg\":" + epg_j + "}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/epg" {
+        ch_k := extract_http_query_param(&query, "channel")
+        title_q := url_decode_simple(&extract_http_query_param(&query, "title"))
+        if title_q.len == 0 && !strings.has_prefix(&req, "POST ") {
+            if !http_auth_ok_action(&hub, &auth_token, &query, "play", ch_k + "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+            body := hub.epg_json(ch_k + "")
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+            <<
+        }
+        if title_q.len == 0 {
+            if !http_auth_ok_action(&hub, &auth_token, &query, "play", ch_k + "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+            body := hub.epg_json(ch_k + "")
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+            <<
+        }
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", ch_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if ch_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing channel\"}")
+            <<
+        }
+        cat_q := url_decode_simple(&extract_http_query_param(&query, "category"))
+        desc_q := url_decode_simple(&extract_http_query_param(&query, "desc"))
+        dur_s := extract_http_query_param(&query, "dur_min")
+        dur_m := parse_http_int(&dur_s, 30)
+        ok_epg := hub.set_epg_program(ch_k + "", title_q + "", cat_q + "", desc_q + "", dur_m)
+        $bs := "false"
+        if ok_epg { bs = "true" }
+        body := "{\"ok\":" + bs + ",\"channel\":\"" + ch_k + "\",\"title\":\"" + title_q + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/schedules" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := hub.schedules_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/schedule" || target == "/api/live/unschedule" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if target == "/api/live/unschedule" {
+            id_s := extract_http_query_param(&query, "id")
+            sid := parse_http_int(&id_s, 0)
+            ok_c := hub.cancel_schedule(sid)
+            $bs := "false"
+            if ok_c { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"id\":" + strconv.itoa(sid) + "}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        $nm := extract_http_query_param(&query, "name")
+        if nm.len == 0 { nm = "job" }
+        act_q := url_decode_simple(&extract_http_query_param(&query, "action"))
+        if act_q.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing action\"}")
+            <<
+        }
+        dl_s := extract_http_query_param(&query, "delay_ms")
+        dl := parse_http_int(&dl_s, 0)
+        iv_s := extract_http_query_param(&query, "interval_ms")
+        iv := parse_http_int(&iv_s, 0)
+        rp_s := extract_http_query_param(&query, "repeat")
+        rep := parse_http_int(&rp_s, 1)
+        sid := hub.add_schedule(nm + "", act_q + "", dl, iv, rep)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(sid) + ",\"name\":\"" + nm + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/policy" {
+        allow_r := url_decode_simple(&extract_http_query_param(&query, "allow_referer"))
+        deny_i := url_decode_simple(&extract_http_query_param(&query, "deny_ip"))
+        unban_i := url_decode_simple(&extract_http_query_param(&query, "unban_ip"))
+        clr_r := extract_http_query_param(&query, "clear_referers")
+        has_mut := allow_r.len > 0 || deny_i.len > 0 || unban_i.len > 0 || clr_r == "1"
+        if !has_mut && !strings.has_prefix(&req, "POST ") {
+            if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+            body := hub.policy_json()
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+            <<
+        }
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if clr_r == "1" { hub.clear_allowed_referers() }
+        if allow_r.len > 0 { hub.add_allowed_referer(allow_r + "") }
+        if deny_i.len > 0 { hub.add_denied_ip(deny_i + "") }
+        if unban_i.len > 0 { hub.remove_denied_ip(unban_i + "") }
+        body := hub.policy_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/audio_qc" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"ok\":false,\"error\":\"missing key\"}")
+            <<
+        }
+        body := inspect_stream_audio_qc_json(&hub, key + "")
+        if strings.contains(&body, "\"ok\":false") {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
+        } else {
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        }
+        <<
+    }
+    if target == "/api/live/gop" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"ok\":false,\"error\":\"missing key\"}")
+            <<
+        }
+        body := hub.inspect_gop_json(key + "")
+        if body.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &"{\"ok\":false,\"error\":\"stream not found\"}")
+        } else {
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        }
+        <<
+    }
+    if target == "/api/live/record_status" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := hub.records_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/record_start" || target == "/api/live/record_stop" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/record_stop" {
+            _ := hub.stop_record(key + "")
+            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        rec_p := url_decode_simple(&extract_http_query_param(&query, "path"))
+        seg_s := extract_http_query_param(&query, "segment_sec")
+        seg_sec := parse_http_int(&seg_s, 0)
+        rid := hub.add_record(key + "", rec_p + "", seg_sec)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(rid) + ",\"stream\":\"" + key + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/ad_status" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := hub.ad_breaks_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/ad_break" {
+        ch_k := extract_http_query_param(&query, "channel")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", ch_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        ad_f := url_decode_simple(&extract_http_query_param(&query, "ad_file"))
+        if ch_k.len == 0 || ad_f.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing channel or ad_file\"}")
+            <<
+        }
+        ret_s := extract_http_query_param(&query, "return_source")
+        dur_s := extract_http_query_param(&query, "dur")
+        dur_ms := parse_http_int(&dur_s, 5)
+        aid := hub.add_ad_break(ch_k + "", ad_f + "", ret_s + "", f64(dur_ms))
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(aid) + ",\"channel\":\"" + ch_k + "\",\"ad_file\":\"" + ad_f + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/dub" || target == "/api/live/dub_switch" || target == "/api/live/undub" {
+        out_k := extract_http_query_param(&query, "output")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", out_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if out_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing output\"}")
+            <<
+        }
+        if target == "/api/live/undub" {
+            _ := hub.stop_dub(out_k + "")
+            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        $tr_s := extract_http_query_param(&query, "track")
+        if tr_s.len == 0 { tr_s = "a" }
+        if target == "/api/live/dub_switch" {
+            ok_sw := hub.switch_dub_track(out_k + "", tr_s + "")
+            $bs := "false"
+            if ok_sw { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"track\":\"" + tr_s + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        vid_k := extract_http_query_param(&query, "video")
+        $aud_a := extract_http_query_param(&query, "audio_a")
+        aud_b := extract_http_query_param(&query, "audio_b")
+        if vid_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing video\"}")
+            <<
+        }
+        if aud_a.len == 0 { aud_a = vid_k + "" }
+        did := hub.add_dub(out_k + "", vid_k + "", aud_a + "", aud_b + "", tr_s + "")
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(did) + ",\"output\":\"" + out_k + "\",\"track\":\"" + tr_s + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/playout" || target == "/api/live/playout_skip" || target == "/api/live/playout_append" || target == "/api/live/unplayout" {
+        key := extract_http_query_param(&query, "key")
+        if target == "/api/live/playout" && !strings.has_prefix(&req, "POST ") && key.len == 0 {
+            if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+            body := hub.playouts_json()
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+            <<
+        }
+        if target == "/api/live/playout" && key.len == 0 {
+            if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+            body := hub.playouts_json()
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+            <<
+        }
+        files_raw := url_decode_simple(&extract_http_query_param(&query, "files"))
+        if target == "/api/live/playout" && files_raw.len == 0 {
+            if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+            body := hub.playouts_json()
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+            <<
+        }
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/unplayout" {
+            _ := hub.stop_playout(key + "")
+            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        if target == "/api/live/playout_skip" {
+            ok_sk := hub.skip_playout(key + "")
+            $bs := "false"
+            if ok_sk { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"stream\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        if target == "/api/live/playout_append" {
+            fpath := url_decode_simple(&extract_http_query_param(&query, "file"))
+            if fpath.len == 0 {
+                done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing file\"}")
+                <<
+            }
+            ok_ap := hub.append_playout(key + "", fpath + "")
+            $bs := "false"
+            if ok_ap { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"stream\":\"" + key + "\",\"file\":\"" + fpath + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        parts := strings.split(&files_raw, ",")
+        $files := []string{}
+        for i in 0:parts.len {
+            fp := strings.trim_space(&parts[i])
+            if fp.len > 0 { files.push(fp + "") }
+        }
+        if files.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"no files\"}")
+            <<
+        }
+        lp_s := extract_http_query_param(&query, "loop")
+        lp := parse_http_int(&lp_s, 1) != 0
+        n_items := files.len
+        pid := hub.add_playout(key + "", files, lp)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(pid) + ",\"stream\":\"" + key + "\",\"items\":" + strconv.itoa(n_items) + "}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/overlay" || target == "/api/live/overlay_update" || target == "/api/live/unoverlay" {
+        out_k := extract_http_query_param(&query, "output")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", out_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if out_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing output\"}")
+            <<
+        }
+        if target == "/api/live/unoverlay" {
+            _ := hub.stop_overlay(out_k + "")
+            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        txt_s := url_decode_simple(&extract_http_query_param(&query, "text"))
+        tkr_s := url_decode_simple(&extract_http_query_param(&query, "ticker"))
+        tc_s := extract_http_query_param(&query, "tc")
+        show_tc := parse_http_int(&tc_s, 1) != 0
+        vis_s := extract_http_query_param(&query, "visible")
+        vis := parse_http_int(&vis_s, 1) != 0
+        if target == "/api/live/overlay_update" {
+            ok_u := hub.update_overlay(out_k + "", txt_s + "", tkr_s + "", show_tc, vis)
+            $bs := "false"
+            if ok_u { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"text\":\"" + txt_s + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        src_k := extract_http_query_param(&query, "source")
+        if src_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
+            <<
+        }
+        logo_p := url_decode_simple(&extract_http_query_param(&query, "logo"))
+        $logo_pos := extract_http_query_param(&query, "logo_pos")
+        if logo_pos.len == 0 { logo_pos = "tr" }
+        sz_s := extract_http_query_param(&query, "size")
+        $ow := 320
+        $oh := 180
+        xp := strings.index_of(&sz_s, "x")
+        if xp > 0 && xp + 1 < sz_s.len {
+            ws := sz_s[0:xp] + ""
+            hs := sz_s[(xp + 1):sz_s.len] + ""
+            ow = parse_http_int(&ws, 320)
+            oh = parse_http_int(&hs, 180)
+        }
+        kb_s := extract_http_query_param(&query, "kbps")
+        kbps := parse_http_int(&kb_s, 450)
+        oid := hub.add_overlay(out_k + "", src_k + "", txt_s + "", tkr_s + "", logo_p + "", logo_pos + "", show_tc, vis, ow, oh, kbps)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(oid) + ",\"output\":\"" + out_k + "\",\"source\":\"" + src_k + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/audio_fx" || target == "/api/live/audio_ctrl" || target == "/api/live/unaudio_fx" {
+        out_k := extract_http_query_param(&query, "output")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", out_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if out_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing output\"}")
+            <<
+        }
+        if target == "/api/live/unaudio_fx" {
+            _ := hub.stop_audio_fx(out_k + "")
+            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        gdb_s := extract_http_query_param(&query, "gain_db")
+        gdb := parse_http_int(&gdb_s, 0)
+        m_s := extract_http_query_param(&query, "mute")
+        is_mute := parse_http_int(&m_s, 0) != 0
+        bp_s := extract_http_query_param(&query, "bgm_pct")
+        bgm_pct := parse_http_int(&bp_s, 25)
+        if target == "/api/live/audio_ctrl" {
+            ok_c := hub.update_audio_fx(out_k + "", gdb, is_mute, bgm_pct)
+            $bs := "false"
+            if ok_c { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"gain_db\":" + strconv.itoa(gdb) + "}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        src_k := extract_http_query_param(&query, "source")
+        if src_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
+            <<
+        }
+        bgm_p := url_decode_simple(&extract_http_query_param(&query, "bgm"))
+        kb_s := extract_http_query_param(&query, "kbps")
+        kbps := parse_http_int(&kb_s, 128)
+        aid := hub.add_audio_fx(out_k + "", src_k + "", gdb, is_mute, bgm_p + "", bgm_pct, kbps)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(aid) + ",\"output\":\"" + out_k + "\",\"source\":\"" + src_k + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/vfx" || target == "/api/live/vfx_ctrl" || target == "/api/live/unvfx" {
+        out_k := extract_http_query_param(&query, "output")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", out_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if out_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing output\"}")
+            <<
+        }
+        if target == "/api/live/unvfx" {
+            _ := hub.stop_vfx(out_k + "")
+            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        $eff_s := extract_http_query_param(&query, "effect")
+        if eff_s.len == 0 { eff_s = "none" }
+        br_s := extract_http_query_param(&query, "brightness")
+        br := parse_http_int(&br_s, 0)
+        ct_s := extract_http_query_param(&query, "contrast")
+        ct := parse_http_int(&ct_s, 100)
+        mb_s := extract_http_query_param(&query, "block")
+        mb := parse_http_int(&mb_s, 12)
+        if target == "/api/live/vfx_ctrl" {
+            ok_v := hub.update_vfx(out_k + "", eff_s + "", br, ct, mb)
+            $bs := "false"
+            if ok_v { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"effect\":\"" + eff_s + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        src_k := extract_http_query_param(&query, "source")
+        if src_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
+            <<
+        }
+        sz_s := extract_http_query_param(&query, "size")
+        $vw := 320
+        $vh := 180
+        xp := strings.index_of(&sz_s, "x")
+        if xp > 0 && xp + 1 < sz_s.len {
+            ws := sz_s[0:xp] + ""
+            hs := sz_s[(xp + 1):sz_s.len] + ""
+            vw = parse_http_int(&ws, 320)
+            vh = parse_http_int(&hs, 180)
+        }
+        kb_s := extract_http_query_param(&query, "kbps")
+        kbps := parse_http_int(&kb_s, 450)
+        vid := hub.add_vfx(out_k + "", src_k + "", eff_s + "", br, ct, mb, vw, vh, kbps)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(vid) + ",\"output\":\"" + out_k + "\",\"effect\":\"" + eff_s + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/scenes" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := hub.scenes_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/scene" || target == "/api/live/scene_run" || target == "/api/live/scene_delete" {
+        nm := extract_http_query_param(&query, "name")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", nm + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if nm.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing name\"}")
+            <<
+        }
+        if target == "/api/live/scene_delete" {
+            ok_d := hub.delete_scene(nm + "")
+            $bs := "false"
+            if ok_d { bs = "true" }
+            body := "{\"ok\":" + bs + ",\"name\":\"" + nm + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        if target == "/api/live/scene_run" {
+            acts := hub.get_scene_actions(nm + "")
+            if acts.len == 0 {
+                done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &"{\"ok\":false,\"error\":\"scene not found\"}")
+                <<
+            }
+            $exec_cnt := 0
+            for ai in 0:acts.len {
+                if hub.execute_live_action(&acts[ai]) { exec_cnt += 1 }
+            }
+            body := "{\"ok\":true,\"name\":\"" + nm + "\",\"total\":" + strconv.itoa(acts.len) + ",\"executed\":" + strconv.itoa(exec_cnt) + "}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        acts_raw := url_decode_simple(&extract_http_query_param(&query, "actions"))
+        parts := strings.split(&acts_raw, ";")
+        $acts := []string{}
+        for pi in 0:parts.len {
+            p := strings.trim_space(&parts[pi])
+            if p.len > 0 { acts.push(p + "") }
+        }
+        if acts.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"no actions\"}")
+            <<
+        }
+        n_acts := acts.len
+        _ := hub.save_scene(nm + "", acts)
+        body := "{\"ok\":true,\"name\":\"" + nm + "\",\"steps\":" + strconv.itoa(n_acts) + "}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/watchdogs" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        body := hub.watchdogs_json()
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+    if target == "/api/live/watchdog" || target == "/api/live/unwatchdog" {
+        ch_k := extract_http_query_param(&query, "channel")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", ch_k + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if ch_k.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing channel\"}")
+            <<
+        }
+        if target == "/api/live/unwatchdog" {
+            _ := hub.stop_watchdog(ch_k + "")
+            body := "{\"ok\":true,\"stopped\":\"" + ch_k + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        pri := extract_http_query_param(&query, "primary")
+        fb := extract_http_query_param(&query, "fallback")
+        if pri.len == 0 || fb.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing primary or fallback\"}")
+            <<
+        }
+        cb_s := extract_http_query_param(&query, "check_black")
+        cb := parse_http_int(&cb_s, 1) != 0
+        cf_s := extract_http_query_param(&query, "check_freeze")
+        cf := parse_http_int(&cf_s, 1) != 0
+        cs_s := extract_http_query_param(&query, "check_silence")
+        cs := parse_http_int(&cs_s, 1) != 0
+        th_s := extract_http_query_param(&query, "threshold")
+        thr := parse_http_int(&th_s, 2)
+        ar_s := extract_http_query_param(&query, "auto_recover")
+        ar := parse_http_int(&ar_s, 1) != 0
+        wid := hub.add_watchdog(ch_k + "", pri + "", fb + "", cb, cf, cs, thr, ar)
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(wid) + ",\"channel\":\"" + ch_k + "\",\"primary\":\"" + pri + "\",\"fallback\":\"" + fb + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if strings.has_suffix(&target, ".mjpeg") {
+        key := extract_live_stream_key(&target, &".mjpeg")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing key")
+            <<
+        }
+        if !hub.has_active_stream(key + "") {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
+            <<
+        }
+        if !hub.can_accept_viewer(key + "") {
+            done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
+            <<
+        }
+        fps_s := extract_http_query_param(&query, "fps")
+        $mfps := parse_http_int(&fps_s, 2)
+        if mfps < 1 { mfps = 1 }
+        if mfps > 10 { mfps = 10 }
+        sleep_ms := 1000 / mfps
+        m_hdr := "HTTP/1.1 200 OK\r\n" +
+                 "Content-Type: multipart/x-mixed-replace; boundary=xumframe\r\n" +
+                 "Cache-Control: no-cache\r\n" +
+                 "Access-Control-Allow-Origin: *\r\n" +
+                 "Connection: close\r\n\r\n"
+        _ := hconn_write_text(&hc, m_hdr) >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(&hc)
+            done_ch <- 0
+            <<
+        }
+        for _ in 0:600 {
+            if !hub.has_active_stream(key + "") || hub.is_forward_stopped("__shutdown_mjpeg__") { <- }
+            jpg := render_stream_snapshot_bytes(&hub, key + "", true)
+            if jpg.len > 0 {
+                part_hdr := "--xumframe\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                            strconv.itoa(jpg.len) + "\r\n\r\n"
+                _ := hconn_write_text(&hc, part_hdr) >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+                _ := hconn_write_bytes(&hc, &jpg) >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+                _ := hconn_write_text(&hc, "\r\n") >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+            }
+            time.sleep(sleep_ms * 1000000)
+        }
+        hconn_close_quiet(&hc)
+        done_ch <- 1
+        <<
+    }
+    if strings.has_suffix(&target, "_wave.png") {
+        key := extract_live_stream_key(&target, &"_wave.png")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing key")
+            <<
+        }
+        img_bytes := render_audio_waveform_png(&hub, key + "")
+        if img_bytes.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"waveform unavailable")
+            <<
+        }
+        done_ch <- send_http_bytes(&hc, "200 OK", "image/png", "Cache-Control: no-cache\r\n", &img_bytes)
+        <<
+    }
+    if strings.has_suffix(&target, "_strip.png") {
+        key := extract_live_stream_key(&target, &"_strip.png")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing key")
+            <<
+        }
+        img_bytes := render_storyboard_strip_png(&hub, key + "")
+        if img_bytes.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"storyboard unavailable")
+            <<
+        }
+        done_ch <- send_http_bytes(&hc, "200 OK", "image/png", "Cache-Control: no-cache\r\n", &img_bytes)
+        <<
+    }
+    if target == "/api/live/snapshot" || strings.has_suffix(&target, ".png") || strings.has_suffix(&target, ".jpg") {
+        $key := extract_http_query_param(&query, "key")
+        $as_jpg := strings.has_suffix(&target, ".jpg")
+        if strings.has_suffix(&target, ".png") && key.len == 0 {
+            key = extract_live_stream_key(&target, &".png")
+        } else if strings.has_suffix(&target, ".jpg") && key.len == 0 {
+            key = extract_live_stream_key(&target, &".jpg")
+        } else {
+            fmt_s := strings.to_lower(&extract_http_query_param(&query, "fmt"))
+            if fmt_s == "jpg" || fmt_s == "jpeg" { as_jpg = true }
+        }
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing key")
+            <<
+        }
+        img_bytes := render_stream_snapshot_bytes(&hub, key + "", as_jpg)
+        if img_bytes.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"snapshot unavailable")
+            <<
+        }
+        $ctype := "image/png"
+        if as_jpg { ctype = "image/jpeg" }
+        done_ch <- send_http_bytes(&hc, "200 OK", ctype, "Cache-Control: no-cache\r\n", &img_bytes)
+        <<
+    }
+    if target == "/api/live/clip" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        sec_s := extract_http_query_param(&query, "sec")
+        sec := parse_http_int(&sec_s, 10)
+        $base_d := hls_root + ""
+        if base_d.len == 0 { base_d = "." }
+        httpflv_mkdir_quiet(base_d + "")
+        out_p := base_d + "/" + key + "_clip_" + strconv.itoa(live.now_ms()) + ".mp4"
+        res := hub.export_live_clip(key + "", out_p + "", sec)
+        if !res.ok {
+            body := "{\"ok\":false,\"stream\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
+            <<
+        }
+        body := "{\"ok\":true,\"stream\":\"" + key + "\",\"path\":\"" + res.path +
+                "\",\"video_frames\":" + strconv.itoa(res.video_frames) +
+                ",\"audio_frames\":" + strconv.itoa(res.audio_frames) +
+                ",\"bytes\":" + strconv.itoa(res.bytes) + "}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+    if target == "/api/live/forward" || target == "/api/live/unforward" {
+        key := extract_http_query_param(&query, "key")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "publish", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing key\"}")
+            <<
+        }
+        if target == "/api/live/unforward" {
+            _ := hub.stop_dynamic_forward(key + "")
+            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+            <<
+        }
+        raw_t := extract_http_query_param(&query, "target")
+        tgt := url_decode_simple(&raw_t)
+        if tgt.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing target\"}")
+            <<
+        }
+        fid := hub.add_dynamic_forward(key + "", tgt + "")
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(fid) + ",\"stream\":\"" + key + "\",\"target\":\"" + tgt + "\"}"
+        done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
+        <<
+    }
+
+    if strings.has_prefix(&target, "/hls/") || strings.has_prefix(&target, "/dash/") {
+        $pref_len := 5
+        if strings.has_prefix(&target, "/dash/") { pref_len = 6 }
+        rest := target[pref_len:target.len] + ""
+        slash := strings.index_of(&rest, "/")
+        if slash <= 0 || slash + 1 >= rest.len {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"bad path")
+            <<
+        }
+        key := rest[0:slash] + ""
+        fname := rest[(slash + 1):rest.len] + ""
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        if strings.contains(&key, "..") || strings.contains(&fname, "..") || strings.contains(&fname, "/") || strings.contains(&fname, "\\") {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"invalid path")
+            <<
+        }
+        if fname == "subs.m3u8" && pref_len == 5 {
+            sm3u := "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10.000,\n/live/" + key + ".vtt\n"
+            done_ch <- send_http_simple(&hc, "200 OK", "application/vnd.apple.mpegurl", "Cache-Control: no-cache\r\n", &sm3u)
+            <<
+        }
+        if strings.has_suffix(&fname, ".m3u8") {
+            msn_s := extract_http_query_param(&query, "_HLS_msn")
+            if msn_s.len > 0 {
+                req_msn := parse_http_int(&msn_s, -1)
+                part_s := extract_http_query_param(&query, "_HLS_part")
+                req_part := parse_http_int(&part_s, -1)
+                if req_msn >= 0 {
+                    _ := hub.wait_llhls(key + "", req_msn, req_part, 4000)
+                }
+            }
+        }
+        body := read_hls_file_quiet(&hls_root, &key, &fname)
+        if body.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"resource not found")
+            <<
+        }
+        mime := hls_mime_type(&fname)
+        done_ch <- send_http_simple(&hc, "200 OK", mime, "Cache-Control: no-cache\r\n", &body)
+        <<
+    }
+
+    if strings.has_suffix(&target, ".ts") {
+        key := extract_live_stream_key(&target, &".ts")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        for _ in 0:60 {
+            if hub.has_active_stream(key + "") { <- }
+            time.sleep(50 * 1000000)
+        }
+        if !hub.has_active_stream(key + "") {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
+            <<
+        }
+        if !hub.can_accept_viewer(key + "") {
+            done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
+            <<
+        }
+        hdr := "HTTP/1.1 200 OK\r\n" +
+               "Content-Type: video/mp2t\r\n" +
+               "Cache-Control: no-cache\r\n" +
+               "Access-Control-Allow-Origin: *\r\n" +
+               "Connection: close\r\n\r\n"
+        _ := hconn_write_text(&hc, hdr) >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(&hc)
+            done_ch <- 0
+            <<
+        }
+        if verbose {
+            println("xum serve --http-ts: streaming /live/" + key + ".ts")
+        }
+        $tmux := mpegts.new_live_ts_muxer()
+        sub := hub.subscribe(key + "", 128)
+        while true {
+            pkt := sub.recv()
+            if pkt.kind == live.PKT_EOF { <- }
+            if pkt.kind == live.PKT_VIDEO {
+                if pkt.is_seq_header {
+                    tmux.set_video_config(pkt.codec, &pkt.data)
+                } else {
+                    ts_bytes := tmux.mux_video(pkt.is_key, pkt.dts_ms, pkt.cts_ms, &pkt.data)
+                    if ts_bytes.len > 0 {
+                        _ := hconn_write_bytes(&hc, &ts_bytes) >>> (e) {
+                            _ := e.msg()
+                            <-
+                        }
+                    }
+                }
+            } else if pkt.kind == live.PKT_AUDIO {
+                if pkt.is_seq_header {
+                    tmux.set_audio_config(pkt.codec, &pkt.data)
+                } else {
+                    ts_bytes := tmux.mux_audio(pkt.dts_ms, &pkt.data)
+                    if ts_bytes.len > 0 {
+                        _ := hconn_write_bytes(&hc, &ts_bytes) >>> (e) {
+                            _ := e.msg()
+                            <-
+                        }
+                    }
+                }
+            }
+        }
+        hub.unsubscribe(key + "", sub.id)
+        hconn_close_quiet(&hc)
+        done_ch <- 1
+        <<
+    }
+
+    if strings.has_suffix(&target, ".mp4") {
+        $p_mp4 := target + ""
+        if strings.has_prefix(&p_mp4, "/ws/live/") { p_mp4 = p_mp4[9:p_mp4.len] + "" }
+        key := extract_live_stream_key(&p_mp4, &".mp4")
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
+        if !hub.check_access_policy(req_ip + "", req_ref + "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+            <<
+        }
+        for _ in 0:60 {
+            if hub.has_active_stream(key + "") { <- }
+            time.sleep(50 * 1000000)
+        }
+        if !hub.has_active_stream(key + "") {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
+            <<
+        }
+        if !hub.can_accept_viewer(key + "") {
+            done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
+            <<
+        }
+        upg_m := extract_http_header(&req, "upgrade")
+        upg_ml := strings.to_lower(&upg_m)
+        ws_k_m := extract_http_header(&req, "sec-websocket-key")
+        is_ws_m := strings.has_prefix(&target, "/ws/") || (upg_ml == "websocket" && ws_k_m.len > 0)
+        if is_ws_m {
+            if ws_k_m.len == 0 {
+                done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing sec-websocket-key")
+                <<
+            }
+            accept_m := ws_accept_key(&ws_k_m)
+            ws_hdr_m := "HTTP/1.1 101 Switching Protocols\r\n" +
+                        "Upgrade: websocket\r\n" +
+                        "Connection: Upgrade\r\n" +
+                        "Sec-WebSocket-Accept: " + accept_m + "\r\n" +
+                        "Access-Control-Allow-Origin: *\r\n\r\n"
+            _ := hconn_write_text(&hc, ws_hdr_m) >>> (e) {
+                _ := e.msg()
+                hconn_close_quiet(&hc)
+                done_ch <- 0
+                <<
+            }
+            if verbose {
+                println("xum serve --ws-fmp4: streaming /ws/live/" + key + ".mp4")
+            }
+        } else {
+            hdr_m := "HTTP/1.1 200 OK\r\n" +
+                     "Content-Type: video/mp4\r\n" +
+                     "Cache-Control: no-cache\r\n" +
+                     "Access-Control-Allow-Origin: *\r\n" +
+                     "Connection: close\r\n\r\n"
+            _ := hconn_write_text(&hc, hdr_m) >>> (e) {
+                _ := e.msg()
+                hconn_close_quiet(&hc)
+                done_ch <- 0
+                <<
+            }
+            if verbose {
+                println("xum serve --http-fmp4: streaming /live/" + key + ".mp4")
+            }
+        }
+        $fmux := live.new_live_fmp4_muxer()
+        sub := hub.subscribe(key + "", 128)
+        while true {
+            pkt := sub.recv()
+            if pkt.kind == live.PKT_EOF { <- }
+            chunk := fmux.feed_packet(&pkt)
+            if chunk.len > 0 {
+                if !send_fmp4_chunk_quiet(&hc, &chunk, is_ws_m) { <- }
+            }
+        }
+        tail := fmux.flush()
+        if tail.len > 0 {
+            _ := send_fmp4_chunk_quiet(&hc, &tail, is_ws_m)
+        }
+        hub.unsubscribe(key + "", sub.id)
+        hconn_close_quiet(&hc)
+        done_ch <- 1
+        <<
+    }
+
+    if !strings.has_suffix(&target, ".flv") {
+        done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"not found")
+        <<
+    }
+
+    key := extract_flv_stream_key(&target)
+    if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
+        done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+        <<
+    }
+    if !hub.check_access_policy(req_ip + "", req_ref + "") {
+        done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
+        <<
+    }
+
+    for _ in 0:60 {
+        if hub.has_active_stream(key + "") { <- }
+        time.sleep(50 * 1000000)
+    }
+    if !hub.has_active_stream(key + "") {
+        done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
+        <<
+    }
+    if !hub.can_accept_viewer(key + "") {
+        done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
+        <<
+    }
+
+    upg_raw := extract_http_header(&req, "upgrade")
+    upg := strings.to_lower(&upg_raw)
+    ws_key := extract_http_header(&req, "sec-websocket-key")
+    is_ws := strings.has_prefix(&target, "/ws/") || (upg == "websocket" && ws_key.len > 0)
+    if is_ws {
+        if ws_key.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing sec-websocket-key")
+            <<
+        }
+        accept := ws_accept_key(&ws_key)
+        ws_hdr := "HTTP/1.1 101 Switching Protocols\r\n" +
+                  "Upgrade: websocket\r\n" +
+                  "Connection: Upgrade\r\n" +
+                  "Sec-WebSocket-Accept: " + accept + "\r\n" +
+                  "Access-Control-Allow-Origin: *\r\n\r\n"
+        _ := hconn_write_text(&hc, ws_hdr) >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(&hc)
+            done_ch <- 0
+            <<
+        }
+        flv_hdr := live.build_flv_header(true, true)
+        ws_init := build_ws_binary_frame(&flv_hdr)
+        _ := hconn_write_bytes(&hc, &ws_init) >>> (e) {
+            _ := e.msg()
+            hconn_close_quiet(&hc)
+            done_ch <- 0
+            <<
+        }
+        if verbose {
+            println("xum serve --ws-flv: streaming /ws/live/" + key + ".flv")
+        }
+        sub := hub.subscribe(key + "", 128)
+        while true {
+            pkt := sub.recv()
+            if pkt.kind == live.PKT_EOF { <- }
+            if pkt.kind == live.PKT_META && pkt.data.len > 0 {
+                tag := live.build_flv_tag(18, pkt.dts_ms, &pkt.data)
+                wf := build_ws_binary_frame(&tag)
+                _ := hconn_write_bytes(&hc, &wf) >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+            } else if pkt.kind == live.PKT_VIDEO || pkt.kind == live.PKT_AUDIO {
+                pl := live.packet_to_flv_payload(&pkt)
+                $tt := 9
+                if pkt.kind == live.PKT_AUDIO { tt = 8 }
+                tag := live.build_flv_tag(tt, pkt.dts_ms, &pl)
+                wf := build_ws_binary_frame(&tag)
+                _ := hconn_write_bytes(&hc, &wf) >>> (e) {
+                    _ := e.msg()
+                    <-
+                }
+            }
+        }
+        hub.unsubscribe(key + "", sub.id)
+        hconn_close_quiet(&hc)
+        done_ch <- 1
+        <<
+    }
+
+    hdr := "HTTP/1.1 200 OK\r\n" +
+           "Content-Type: video/x-flv\r\n" +
+           "Cache-Control: no-cache\r\n" +
+           "Access-Control-Allow-Origin: *\r\n" +
+           "Connection: close\r\n\r\n"
+    _ := hconn_write_text(&hc, hdr) >>> (e) {
+        _ := e.msg()
+        hconn_close_quiet(&hc)
+        done_ch <- 0
+        <<
+    }
+    flv_hdr := live.build_flv_header(true, true)
+    _ := hconn_write_bytes(&hc, &flv_hdr) >>> (e) {
+        _ := e.msg()
+        hconn_close_quiet(&hc)
+        done_ch <- 0
+        <<
+    }
+
+    if verbose {
+        println("xum serve --http-flv: streaming /live/" + key + ".flv")
+    }
+    sub := hub.subscribe(key + "", 128)
+    while true {
+        pkt := sub.recv()
+        if pkt.kind == live.PKT_EOF { <- }
+        if pkt.kind == live.PKT_META && pkt.data.len > 0 {
+            tag := live.build_flv_tag(18, pkt.dts_ms, &pkt.data)
+            _ := hconn_write_bytes(&hc, &tag) >>> (e) {
+                _ := e.msg()
+                <-
+            }
+        } else if pkt.kind == live.PKT_VIDEO || pkt.kind == live.PKT_AUDIO {
+            pl := live.packet_to_flv_payload(&pkt)
+            $tt := 9
+            if pkt.kind == live.PKT_AUDIO { tt = 8 }
+            tag := live.build_flv_tag(tt, pkt.dts_ms, &pl)
+            _ := hconn_write_bytes(&hc, &tag) >>> (e) {
+                _ := e.msg()
+                <-
+            }
+        }
+    }
+    hub.unsubscribe(key + "", sub.id)
+    hconn_close_quiet(&hc)
+    done_ch <- 1
+}
+
+pub fn serve_live_http(listen_addr string, hub live.LiveHub, hls_root_dir string, auth_token string, max_conns int, verbose bool) int {
+    live.ignore_sigpipe()
+    _ := pool.set_max_procs(8)
+    if auth_token.len > 0 {
+        hub.set_auth_token(auth_token + "")
+    }
+    lfd := net.listen(listen_addr + "") >>>
+    println("xum serve --http-flv: listening on http://" + listen_addr + "/live/<stream>.flv (+ /hls/<stream>/live.m3u8, /api/live/stats, /metrics)")
+    done_ch := chan int{cap: 64}
+    $accepted := 0
+    while true {
+        if max_conns > 0 && accepted >= max_conns { <- }
+        cfd := net.accept(lfd) >>> (err) {
+            close_fd_quiet(lfd)
+            >> errors.new("httpflv server accept failed: " + err.msg())
+        }
+        accepted += 1
+        xu httpflv_conn_worker(new_tcp_http_conn(cfd), hub, hls_root_dir + "", auth_token + "", verbose, done_ch)
+    }
+    for _ in 0:accepted {
+        _ := <- done_ch
+    }
+    close_fd_quiet(lfd)
+    << accepted
+}
+
+pub fn serve_live_https(listen_addr string, cert_path string, key_path string, hub live.LiveHub, hls_root_dir string, auth_token string, max_conns int, verbose bool) int {
+    if cert_path.len == 0 || key_path.len == 0 {
+        >> errors.new("https-flv: cert_path and key_path are required")
+    }
+    live.ignore_sigpipe()
+    _ := pool.set_max_procs(8)
+    if auth_token.len > 0 {
+        hub.set_auth_token(auth_token + "")
+    }
+    cert_pem := os.read(cert_path + "") >>>
+    key_pem := os.read(key_path + "") >>>
+    $cfg := tls.new_config("")
+    cfg.cert_pem = cert_pem + ""
+    cfg.key_pem = key_pem + ""
+    cfg.set_next_protos(["http/1.1"])
+
+    $ln := tls.listen("tcp", listen_addr + "", &cfg) >>>
+    println("xum serve --https-flv: listening on https://" + listen_addr + "/live/<stream>.flv (+ wss://, /hls, /dash, /api/live/*)")
+    done_ch := chan int{cap: 64}
+    $accepted := 0
+    while true {
+        if max_conns > 0 && accepted >= max_conns { <- }
+        tc := ln.accept() >>> (err) {
+            if verbose { eprintln("https-flv accept warn: " + err.msg()) }
+            if strings.contains(&err.msg(), "closed") { <- }
+            time.sleep(10 * 1000000)
+            ->
+        }
+        accepted += 1
+        xu httpflv_conn_worker(new_tls_http_conn(tc), hub, hls_root_dir + "", auth_token + "", verbose, done_ch)
+    }
+    for _ in 0:accepted {
+        _ := <- done_ch
+    }
+    close_tls_ln_quiet_http($&ln)
+    << accepted
+}
+
+pub fn serve_httpflv_with_hub(listen_addr string, hub live.LiveHub, max_conns int, verbose bool) int {
+    << serve_live_http(listen_addr + "", hub, "", "", max_conns, verbose)
+}
