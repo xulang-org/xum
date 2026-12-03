@@ -1539,7 +1539,7 @@ def render_comparison_markdown(snapshots: list[dict[str, Any]]) -> str:
     lines.append(f"## {sec}. 复现方法")
     lines.append("")
     lines.append("```sh")
-    lines.append("python3 bench/run_ffmpeg_benchmark.py --binary v0.2.1=./xum --with-ffmpeg --reports-dir bench/reports")
+    lines.append(f"python3 bench/run_ffmpeg_benchmark.py --binary {latest['xum']['label']}=./xum --with-ffmpeg --reports-dir bench/reports")
     lines.append("```")
     lines.append("")
     return "\n".join(lines)

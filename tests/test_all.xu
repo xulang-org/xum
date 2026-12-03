@@ -2,6 +2,7 @@
 
 #crypto/aes
 #crypto/cipher
+#encoding/json
 #image
 imgcol #image/color
 #image/png
@@ -4652,6 +4653,100 @@ fn test_wave23_scheduler_epg_policy_actions() {
     assert(strings.contains(&pj, "studio.example.com") && strings.contains(&pj, "\"blocked_total\":3"))
 }
 
+fn helper_mcp_list_count(prof string) int {
+    ver := cfmt.XUM_VERSION + ""
+    req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+    resp := mcp.mcp_dispatch_request(&ver, &prof, &req)
+    doc := json.parse(&resp)
+    if !doc.ok() { << -1 }
+    r := doc.get(doc.root(), "result")
+    t := doc.get(r, "tools")
+    << doc.count(t)
+}
+
+fn test_v040_mcp_catalog_parity() {
+    // 1. Strict tools/list counts across agent / core / full profiles
+    assert(helper_mcp_list_count("agent") == 19)
+    assert(helper_mcp_list_count("core") == 36)
+    assert(helper_mcp_list_count("full") == 158)
+
+    // 2. All 31 catalog tools + xum_pull + xum_push + xum_ffprobe dispatch with zero -32601 unknown-tool errors
+    defs_j := catalog.export_tool_defs_json("mcp") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    ddoc := json.parse(&defs_j)
+    assert(ddoc.ok())
+    tlist := ddoc.get(ddoc.root(), "tools")
+    cnt := ddoc.count(tlist)
+    assert(cnt == 31)
+    ver := cfmt.XUM_VERSION + ""
+    prof := "full"
+    $tnames := []string{}
+    for i in 0:cnt {
+        tn := ddoc.get(ddoc.at(tlist, i), "name")
+        nm := ddoc.as_string(tn) >>> (err) {
+            _ := err.msg()
+            assert(false)
+            <<
+        }
+        tnames.push(nm + "")
+    }
+    tnames.push("xum_pull")
+    tnames.push("xum_push")
+    tnames.push("xum_ffprobe")
+    for i in 0:tnames.len {
+        treq := "{\"jsonrpc\":\"2.0\",\"id\":" + strconv.itoa(i + 10) + ",\"method\":\"tools/call\",\"params\":{\"name\":\"" + tnames[i] + "\",\"arguments\":{}}}"
+        tresp := mcp.mcp_dispatch_request(&ver, &prof, &treq)
+        assert(!strings.contains(&tresp, "\"code\":-32601"))
+    }
+
+    // 3. Functional checks: xum_serve, xum_skill, xum_schema
+    srv_req := "{\"jsonrpc\":\"2.0\",\"id\":201,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_serve\",\"arguments\":{\"rtmp\":\"127.0.0.1:1935\",\"ll_hls\":true,\"dry_run\":true}}}"
+    srv_resp := mcp.mcp_dispatch_request(&ver, &prof, &srv_req)
+    assert(strings.contains(&srv_resp, "live-gateway") && strings.contains(&srv_resp, "ready"))
+
+    sk_req := "{\"jsonrpc\":\"2.0\",\"id\":202,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_skill\",\"arguments\":{\"profile\":\"agent\"}}}"
+    sk_resp := mcp.mcp_dispatch_request(&ver, &prof, &sk_req)
+    assert(strings.contains(&sk_resp, "skill_md") && strings.contains(&sk_resp, "--target discord") && !strings.contains(&sk_resp, "--verify"))
+
+    sch_req := "{\"jsonrpc\":\"2.0\",\"id\":203,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_schema\",\"arguments\":{\"command\":\"remux\"}}}"
+    sch_resp := mcp.mcp_dispatch_request(&ver, &prof, &sch_req)
+    assert(strings.contains(&sch_resp, "throughput_mib_s"))
+
+    // 4. End-to-end MCP xum_live -> xum_remux round-trip
+    if hw.apple_available() || hw.portable_video_available() {
+        pdir := os.mkdir_temp(platform.temp_dir(), "xum_mcp_parity_") >>> (err) {
+            _ := err.msg()
+            assert(false)
+            <<
+        }
+        live_mp4 := platform.join_path(pdir + "", "live.mp4")
+        remux_mkv := platform.join_path(pdir + "", "remux.mkv")
+        lreq := "{\"jsonrpc\":\"2.0\",\"id\":204,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_live\",\"arguments\":{\"in\":\"lavfi:testsrc2\",\"size\":\"160x120\",\"fps\":10,\"duration\":0.4,\"out\":\"" + live_mp4 + "\"}}}"
+        lresp := mcp.mcp_dispatch_request(&ver, &prof, &lreq)
+        assert(!strings.contains(&lresp, "\"error\":") && strings.contains(&lresp, "ingest"))
+        linfo := detect.probe_file(live_mp4 + "") >>> (err) {
+            helper_rm_all_quiet(pdir + "")
+            assert(false)
+            <<
+        }
+        assert(linfo.streams.len >= 1)
+
+        rreq := "{\"jsonrpc\":\"2.0\",\"id\":205,\"method\":\"tools/call\",\"params\":{\"name\":\"xum_remux\",\"arguments\":{\"input\":\"" + live_mp4 + "\",\"output\":\"" + remux_mkv + "\"}}}"
+        rresp := mcp.mcp_dispatch_request(&ver, &prof, &rreq)
+        assert(!strings.contains(&rresp, "\"error\":") && strings.contains(&rresp, "mkv"))
+        rinfo := detect.probe_file(remux_mkv + "") >>> (err) {
+            helper_rm_all_quiet(pdir + "")
+            assert(false)
+            <<
+        }
+        assert(rinfo.streams.len >= 1)
+        helper_rm_all_quiet(pdir + "")
+    }
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -4727,6 +4822,7 @@ fn main() int {
     test_wave21_record_audioqc_ssai_gop_dub()
     test_wave22_vfx_scene_watchdog()
     test_wave23_scheduler_epg_policy_actions()
-    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 (Zero-Copy Containers, BSFs, Protocols, Live Broadcast Gateway & Headless VFX) suite passed!")
+    test_v040_mcp_catalog_parity()
+    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

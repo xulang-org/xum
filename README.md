@@ -81,7 +81,7 @@ Measured on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.3`, `FFmpeg 9.0.1`)
 Full per-workload results: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON](bench/reports/ffmpeg_bench_v0.2.1.json)). Reproduce locally with:
 
 ```sh
-python3 bench/run_ffmpeg_benchmark.py --binary v0.2.1=./xum --with-ffmpeg --reports-dir bench/reports
+python3 bench/run_ffmpeg_benchmark.py --binary v0.4.0=./xum --with-ffmpeg --reports-dir bench/reports
 ```
 
 ## Build from Source

@@ -15,8 +15,8 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 Install a specific version or custom directory:
 
 ```sh
-XUM_VERSION=v0.3.1 XUM_BIN_DIR="$HOME/.local/bin" \
-  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.1/install.sh | sh
+XUM_VERSION=v0.4.0 XUM_BIN_DIR="$HOME/.local/bin" \
+  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.4.0/install.sh | sh
 ```
 
 ### Windows (`x64`, PowerShell One-Line Installer)
