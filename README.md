@@ -1,6 +1,6 @@
 # `xum` — GPU-First Multi-Core Media & AI Engine in Xu
 
-`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.4.0`, built with [Xu](https://xulang.org) `v0.16.7`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
+`xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.3.2`, built with [Xu](https://xulang.org) `v0.16.7`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
 [CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
 
@@ -28,7 +28,7 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
 ```
 
-Or download `xum-v0.4.0-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), keep `xum.exe` alongside `native/`, and add the folder to `PATH`.
+Or download `xum-v0.3.2-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases), keep `xum.exe` alongside `native/`, and add the folder to `PATH`.
 
 ### Platform Support
 
@@ -63,25 +63,24 @@ See [docs/CLI.md](docs/CLI.md) for the full command catalog, `--ffmpeg` / `--ffp
 
 ## Benchmarks (`xum` vs `FFmpeg 9.0.1`)
 
-Measured on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.3`, `FFmpeg 9.0.1`)** using deterministic result-equivalent workloads, median wall time, zero-error decode verification, and payload/pixel/LUFS/metric parity (`efficiency = FFmpeg time / xum time`):
+Measured on **Apple M4 (`10` cores, `macOS arm64`, `Xu v0.16.7`, `FFmpeg 9.0.1`)** using deterministic result-equivalent workloads, median wall time, zero-error decode verification, and payload/pixel/LUFS/metric parity (`efficiency = FFmpeg time / xum time`):
 
-- **Native (`34/34` PASS)**: `30/30` (100%) comparable workloads ≥ 1.00×, **3.06×** geometric mean vs `FFmpeg 9.0.1`.
-- **Pure Portable (`XUM_FORCE_PORTABLE=1`, `28/28` PASS)**: `22/24` comparable workloads ≥ 1.00×, **3.06×** geometric mean vs `FFmpeg 9.0.1`.
+- **Native (`34/34` PASS)**: `30/30` (100%) comparable workloads ≥ 1.00×, **3.29×** geometric mean vs `FFmpeg 9.0.1`.
 
 | Category | Workloads | Efficiency vs `FFmpeg 9.0.1` |
 | --- | ---: | ---: |
-| Inspection & Hashing | 3 | **6.79×** |
-| Zero-Copy Containers & Remux | 9 | **4.30×** |
-| GPU / Hardware Video & ABR | 6 | **1.59×** |
+| Inspection & Hashing | 3 | **7.30×** |
+| Zero-Copy Containers & Remux | 9 | **5.80×** |
+| GPU / Hardware Video & ABR | 6 | **1.49×** |
 | Cross-Platform Portable CPU | 2 | **2.29×** |
 | Broadcast Audio DSP | 8 | **2.87×** |
-| Quality, Visuals & Agent Runtime | 6 | **2.67×** |
-| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **3.06×** |
+| Quality, Visuals & Agent Runtime | 6 | **2.52×** |
+| **Overall (`34/34 PASS`, `30/30 ≥ 1.00×`)** | **34** | **3.29×** |
 
-Full per-workload results: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON](bench/reports/ffmpeg_bench_v0.2.1.json)). Reproduce locally with:
+Full per-workload results: [bench/reports/ffmpeg_comparison.md](bench/reports/ffmpeg_comparison.md) ([JSON](bench/reports/ffmpeg_bench_v0.3.2.json)). Reproduce locally with:
 
 ```sh
-python3 bench/run_ffmpeg_benchmark.py --binary v0.4.0=./xum --with-ffmpeg --reports-dir bench/reports
+python3 bench/run_ffmpeg_benchmark.py --binary v0.3.2=./xum --with-ffmpeg --reports-dir bench/reports
 ```
 
 ## Build from Source

@@ -2,7 +2,7 @@
 
 All notable changes to `xum` are documented in this file.
 
-## [0.4.0] - 2026-12-02
+## [0.3.2] - 2026-12-03
 
 ### Highlights
 - **Live Broadcast Gateway, MCR Studio & Real-Time Encoders (Waves 11–23)**:
@@ -15,8 +15,8 @@ All notable changes to `xum` are documented in this file.
   - **21 New A/V Filters & 12 Bitstream Filters (`format/bitstream/bsf.xu`)**: Added `lumakey`, `gradfun`, `deblock`, `fillborders`, `scroll`, `shear`, `prewitt`, `roberts`, `selectivecolor`, `histogram`, `v360`, `haldclut`, `lowshelf`, `highshelf`, `biquad`, `asoftclip`, `acrusher`, `crystalizer`, `stereowiden`, `crossfeed`, `superequalizer`, `firequalizer`, plus BSFs (`h264_metadata`, `hevc_metadata`, `av1_metadata`, `filter_units`, `setts`, `chomp`, `dump_extra`, `remove_extra`, `noise`, `vp9_superframe`, `dca_core`, `truehd_core`).
   - **New Containers, Protocols & Capture**: Pure-Xu `AIFF` (`format/aiff`), Apple `CAF` (`format/caf`), `AVIF` still image (`format/avif`), 192-byte Blu-ray `M2TS` (`format/mpegts`), `MXF` probe (`format/detect/extra.xu`), `RTP`/`SRT` protocols, and native screen/device capture (`avfoundation`, `v4l2`, `x11grab`, `gdigrab`, `dshow`).
 - **Performance Accelerations & 100% Agent/MCP Runtime Parity**:
-  - **Zero-Copy Streaming Muxers & Hardware Hash/SIMD Kernels**: Buffered streaming `FileWriter` + direct `mmap.write_to_file` across `MP4`/`MKV`/`MPEG-TS`/`FLV`/`AVI`, ARMv8 Crypto `SHA2` + portable `SHA-256` bridge, fused multi-row NEON/SSE2 `8×8` SSIM, single-pass audio fusion + warm contact-sheet cache in `xum watch`, precomputed STFT trig LUT + stereo-packed Wiener `enhance`, and 8 headless/portable VFX fallbacks (`animate`, `fps`, `timelapse`, `slate`, `banner`, `captions`, `grid`, `layout`).
-  - **31/31 Catalog & MCP `tools/call` Parity + Headless `stderr` Hygiene**: Wired `xum_remux`, `xum_live` (synthetic/capture/file ingest, ABR LL-HLS, relay, MCR `ctl_*`), `xum_serve` (gateway plan & async job launch), and multi-protocol `xum_push`/`xum_pull` (`RTMP(S)`/`HTTP(S)-FLV`/`SRT`/`RTSP(S)`/`RTP`/`UDP`/`HTTP-HLS`), synchronized all 31 `agent/catalog` schemas & `SKILL.md` flags, and eliminated headless SDL3 GPU `stderr` noise on macOS sandboxed hosts (`0` bytes on `doctor --json` & `gpu-compute --json`).
+  - **Zero-Copy Streaming Muxers & Hardware Hash/SIMD Kernels**: Buffered streaming `FileWriter` + direct `mmap.write_to_file` across `MP4`/`MKV`/`MPEG-TS`/`FLV`/`AVI`, ARMv8 Crypto `SHA2` + portable `SHA-256` bridge, fused multi-row NEON/SSE2 `8×8` SSIM, single-pass audio fusion + warm contact-sheet cache in `xum watch`, precomputed STFT trig LUT + stereo-packed Wiener `enhance`, zero-copy FFI PCM/AAC encode & decode paths + `f32` WSOLA + `aac_coder=fast`, thread-local portable crop-scale/vignette LUT caches, and 8 headless/portable VFX fallbacks (`animate`, `fps`, `timelapse`, `slate`, `banner`, `captions`, `grid`, `layout`).
+  - **31/31 Catalog & MCP `tools/call` Parity + Cross-Platform Stability**: Wired `xum_remux`, `xum_live` (synthetic/capture/file ingest, ABR LL-HLS, relay, MCR `ctl_*`), `xum_serve` (gateway plan & async job launch), and multi-protocol `xum_push`/`xum_pull` (`RTMP(S)`/`HTTP(S)-FLV`/`SRT`/`RTSP(S)`/`RTP`/`UDP`/`HTTP-HLS`), synchronized all 31 `agent/catalog` schemas & `SKILL.md` flags, eliminated headless SDL3 GPU `stderr` noise on macOS sandboxed hosts (`0` bytes on `doctor --json` & `gpu-compute --json`), and aligned `live.now_ms()` to Unix epoch wall-clock milliseconds + portable temp directories across macOS/Linux/Windows.
 
 ## [0.3.1] - 2026-12-02
 
