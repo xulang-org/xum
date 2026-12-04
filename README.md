@@ -4,6 +4,17 @@
 
 [CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
 
+<p align="center">
+  <a href="https://github.com/xulang-org/xum/releases/download/v0.2.1/xum-v0.2.1-promo.mp4">
+    <img src="docs/media/xum-v0.2.1-promo.gif" alt="xum v0.2.1 live 1:1 real-time CLI benchmark promo vs FFmpeg 9.0.2" width="100%" />
+  </a>
+  <br />
+  <sub>
+    Live 1:1 real-time CLI benchmark recorded on Apple M1 Max (<code>xum v0.2.1</code> vs <code>FFmpeg 9.0.2</code>) ·
+    <a href="https://github.com/xulang-org/xum/releases/download/v0.2.1/xum-v0.2.1-promo.mp4"><strong>Watch / Download Full 1080p60 MP4 with Audio (10.2 MiB)</strong></a>
+  </sub>
+</p>
+
 ## Highlights
 
 - **Zero-Copy Containers & Inspection**: Pure-Xu MP4/MOV/fMP4 (faststart), MKV/WebM, MPEG-TS/M2TS, FLV, AVI, Ogg, AIFF, CAF, AVIF, and CMAF/HLS/DASH; sub-10 ms `probe`, `inspect`, `bitrate`, `hash`, `remux`, `concat`, `split`, `loop`, `tag`, `fix`, `mux`, and `tracks`.
