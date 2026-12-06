@@ -1001,11 +1001,39 @@ XUM_EXPORT void *xum_aac_enc_create(int64_t sample_rate, int64_t channels, int64
 
     UInt32 br = (bitrate_bps > 0) ? (UInt32)bitrate_bps : (ch == 1 ? 96000u : 128000u);
     if (ch == 1) {
-        if (br < 32000u) br = 32000u;
+        if (br < 16000u) br = 16000u;
         if (br > 192000u) br = 192000u;
     } else {
-        if (br < 64000u) br = 64000u;
+        if (br < 32000u) br = 32000u;
         if (br > 320000u) br = 320000u;
+    }
+    UInt32 br_info_sz = 0;
+    if (AudioConverterGetPropertyInfo(conv, kAudioConverterApplicableEncodeBitRates, &br_info_sz, NULL) == noErr &&
+        br_info_sz >= sizeof(AudioValueRange)) {
+        AudioValueRange *ranges = (AudioValueRange *)malloc(br_info_sz);
+        if (ranges) {
+            if (AudioConverterGetProperty(conv, kAudioConverterApplicableEncodeBitRates, &br_info_sz, ranges) == noErr) {
+                size_t n_ranges = br_info_sz / sizeof(AudioValueRange);
+                double target = (double)br;
+                double best_dist = -1.0;
+                UInt32 best_br = 0;
+                for (size_t i = 0; i < n_ranges; i++) {
+                    double lo = ranges[i].mMinimum;
+                    double hi = ranges[i].mMaximum < lo ? lo : ranges[i].mMaximum;
+                    if (hi <= 0.0) continue;
+                    double cand = target;
+                    if (cand < lo) cand = lo;
+                    if (cand > hi) cand = hi;
+                    double dist = (cand > target) ? (cand - target) : (target - cand);
+                    if (best_dist < 0.0 || dist < best_dist) {
+                        best_dist = dist;
+                        best_br = (UInt32)(cand + 0.5);
+                    }
+                }
+                if (best_dist >= 0.0 && best_br > 0) br = best_br;
+            }
+            free(ranges);
+        }
     }
     AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate, sizeof(br), &br);
 

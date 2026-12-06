@@ -212,6 +212,7 @@ pub struct RemuxMetaOps {
     pub strip_metadata bool
     pub strip_chapters bool
     pub stream_tags []RemuxStreamTag
+    pub container_tags []media.TagEntry
     pub itsscale f64
     pub video_tag string
     pub sar_num int
@@ -224,6 +225,7 @@ pub struct RemuxMetaOps {
     pub disp_sub int
     pub start_at_zero bool
     pub avoid_neg_ts bool
+    pub copyts bool
     pub bsf_v string
     pub bsf_a string
 }
@@ -255,7 +257,7 @@ fn infer_output_format(opts &RemuxOptions, in_fmt &string) string {
 
 // Trim a stream to [start_ms, end_ms), snapping video start back to the nearest
 // preceding keyframe so output playback always begins cleanly on an IDR frame.
-fn append_sliced_stream(src &media.StreamInfo, end_ms int, actual_start_ms int, out_streams $&[]media.StreamInfo) int {
+fn append_sliced_stream(src &media.StreamInfo, end_ms int, actual_start_ms int, keep_ts bool, out_streams $&[]media.StreamInfo) int {
     $out := media.clone_stream_meta(src)
     out.edts_raw = []u8{}
     if src.samples.len == 0 { << 0 }
@@ -272,7 +274,7 @@ fn append_sliced_stream(src &media.StreamInfo, end_ms int, actual_start_ms int, 
                     if ms < actual_start_ms { -> }
                 }
             }
-            base_dts = ent.dts
+            if !keep_ts { base_dts = ent.dts }
             has_base = true
         }
         if end_ms > 0 && rational.to_ms(ent.dts, src.timebase) >= end_ms { <- }
@@ -326,6 +328,7 @@ pub fn remux_file_advanced(opts &RemuxOptions, primaries int, transfer int, matr
         strip_metadata: false,
         strip_chapters: false,
         stream_tags: []RemuxStreamTag{},
+        container_tags: []media.TagEntry{},
         itsscale: 1.0,
         video_tag: "",
         sar_num: 0,
@@ -338,6 +341,7 @@ pub fn remux_file_advanced(opts &RemuxOptions, primaries int, transfer int, matr
         disp_sub: -1,
         start_at_zero: false,
         avoid_neg_ts: false,
+        copyts: false,
         bsf_v: "",
         bsf_a: ""
     }
@@ -359,7 +363,7 @@ fn remove_file_quiet(p string) {
     os.remove(p + "") >>> (err) { << }
 }
 
-fn apply_remux_stream_offset(st $&media.StreamInfo, offset_ms int) {
+pub fn apply_remux_stream_offset(st $&media.StreamInfo, offset_ms int) {
     if offset_ms == 0 || st.samples.len == 0 { << }
     $ts := 1000
     if st.timebase.is_valid() && st.timebase.num == 1 && st.timebase.den > 0 { ts = st.timebase.den }
@@ -543,10 +547,10 @@ fn write_remux_output(src &mmap.Mapping, out_fmt &string, streams &[]media.Strea
         << mp4.write_fragmented_mp4(src, streams, out_path + "") >>>
     }
     if *out_fmt == "mkv" {
-        << mkv.write_mkv_with_chapters(src, streams, out_path + "", false, chapters) >>>
+        << mkv.write_mkv_with_meta(src, streams, out_path + "", false, chapters, tags) >>>
     }
     if *out_fmt == "webm" {
-        << mkv.write_mkv(src, streams, out_path + "", true) >>>
+        << mkv.write_mkv_with_meta(src, streams, out_path + "", true, chapters, tags) >>>
     }
     if *out_fmt == "m2ts" {
         << mpegts.write_m2ts(src, streams, out_path + "") >>>
@@ -598,7 +602,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
        meta_ops.disp_video < 0 && meta_ops.disp_audio < 0 && meta_ops.disp_sub < 0 &&
        !meta_ops.start_at_zero && !meta_ops.avoid_neg_ts &&
        primaries <= 0 && transfer <= 0 && matrix <= 0 && full_range < 0 &&
-       !meta_ops.strip_metadata && meta_ops.stream_tags.len == 0 &&
+       !meta_ops.strip_metadata && meta_ops.stream_tags.len == 0 && meta_ops.container_tags.len == 0 &&
        meta_ops.bsf_v.len == 0 && meta_ops.bsf_a.len == 0 && info.streams.len > 0 {
         $all_muxable := true
         $fast_samples := 0
@@ -641,45 +645,65 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
     }
 
     // Filter streams (single clone on normal untrimmed remux; slice only when trimming)
+    $selected := []media.StreamInfo{}
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if opts.track_id > 0 && s.id != opts.track_id { -> }
+        if opts.no_video && s.kind == media.TRACK_VIDEO { -> }
+        if opts.no_audio && s.kind == media.TRACK_AUDIO { -> }
+        if opts.no_sub && s.kind == media.TRACK_SUBTITLE { -> }
+        if s.kind == media.TRACK_DATA || s.kind == media.TRACK_UNKNOWN { -> }
+        if s.samples.len == 0 { -> }
+        selected.push(media.clone_stream(s))
+    }
+    if selected.len == 0 {
+        if tmp_es_path.len > 0 { os.remove(tmp_es_path + "") >>> (e) { >> errors.new("xum remux: no matching media streams with samples") } }
+        >> errors.new("xum remux: no matching media streams with samples")
+    }
+    << remux_selected_streams(
+        m, $&selected, opts.output_path + "", out_fmt + "",
+        info.format_name + "", info.file_size, &info.chapters, &info.tags,
+        opts.start_ms, opts.duration_ms, primaries, transfer, matrix, full_range,
+        max_bytes, itsoffset_ms, meta_ops, tmp_es_path + ""
+    ) >>>
+}
+
+pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, out_path string, out_fmt_in string,
+                                  in_fmt_name string, in_file_size int, in_chapters &[]media.ChapterEntry,
+                                  in_tags &[]media.TagEntry, start_ms int, duration_ms int,
+                                  primaries int, transfer int, matrix int, full_range int,
+                                  max_bytes int, itsoffset_ms int, meta_ops &RemuxMetaOps, tmp_es_in string) RemuxReport {
+    $tmp_es_path := tmp_es_in + ""
+    $out_fmt := out_fmt_in + ""
+    if out_fmt.len == 0 {
+        dummy := RemuxOptions{
+            input_path: "",
+            output_path: out_path + "",
+            output_format: "",
+            no_video: false,
+            no_audio: false,
+            no_sub: false,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }
+        out_fmt = infer_output_format(&dummy, &in_fmt_name)
+    }
+
     $final_streams := []media.StreamInfo{}
     $total_samples := 0
-    if opts.start_ms > 0 || opts.duration_ms > 0 {
-        $selected := []media.StreamInfo{}
-        for i in 0:info.streams.len {
-            s := &info.streams[i]
-            if opts.track_id > 0 && s.id != opts.track_id { -> }
-            if opts.no_video && s.kind == media.TRACK_VIDEO { -> }
-            if opts.no_audio && s.kind == media.TRACK_AUDIO { -> }
-            if opts.no_sub && s.kind == media.TRACK_SUBTITLE { -> }
-            if s.kind == media.TRACK_DATA || s.kind == media.TRACK_UNKNOWN { -> }
-            if s.samples.len == 0 { -> }
-            selected.push(media.clone_stream(s))
-        }
-        if selected.len == 0 {
-            if tmp_es_path.len > 0 { os.remove(tmp_es_path + "") >>> (e) { >> errors.new("xum remux: no matching media streams with samples") } }
-            >> errors.new("xum remux: no matching media streams with samples")
-        }
-        snap_start := find_keyframe_start_ms(&selected, opts.start_ms)
+    if start_ms > 0 || duration_ms > 0 {
+        snap_start := find_keyframe_start_ms(selected, start_ms)
+        keep_ts := meta_ops.copyts && !meta_ops.start_at_zero
         $end_ms := 0
-        if opts.duration_ms > 0 { end_ms = snap_start + opts.duration_ms }
+        if duration_ms > 0 { end_ms = snap_start + duration_ms }
         for i in 0:selected.len {
-            total_samples += append_sliced_stream(&selected[i], end_ms, snap_start, $&final_streams)
+            total_samples += append_sliced_stream(&selected[i], end_ms, snap_start, keep_ts, $&final_streams)
         }
     } else {
-        for i in 0:info.streams.len {
-            s := &info.streams[i]
-            if opts.track_id > 0 && s.id != opts.track_id { -> }
-            if opts.no_video && s.kind == media.TRACK_VIDEO { -> }
-            if opts.no_audio && s.kind == media.TRACK_AUDIO { -> }
-            if opts.no_sub && s.kind == media.TRACK_SUBTITLE { -> }
-            if s.kind == media.TRACK_DATA || s.kind == media.TRACK_UNKNOWN { -> }
-            if s.samples.len == 0 { -> }
-            total_samples += s.samples.len
-            final_streams.push(media.clone_stream(s))
-        }
-        if final_streams.len == 0 {
-            if tmp_es_path.len > 0 { os.remove(tmp_es_path + "") >>> (e) { >> errors.new("xum remux: no matching media streams with samples") } }
-            >> errors.new("xum remux: no matching media streams with samples")
+        for i in 0:selected.len {
+            total_samples += selected[i].samples.len
+            final_streams.push(media.clone_stream(&selected[i]))
         }
     }
 
@@ -815,7 +839,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
     }
 
     if meta_ops.bsf_v.len > 0 || meta_ops.bsf_a.len > 0 {
-        tmp_bsf_path := opts.output_path + ".xum_bsf_" + strconv.itoa(os.getpid()) + ".tmp"
+        tmp_bsf_path := out_path + ".xum_bsf_" + strconv.itoa(os.getpid()) + ".tmp"
         $did_bsf := false
         if tmp_es_path.len > 0 {
             $old_es_map := mmap.open(tmp_es_path + "") >>> (err) {
@@ -846,14 +870,31 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
 
     $out_chapters := []media.ChapterEntry{}
     if !meta_ops.strip_chapters {
-        for ci in 0:info.chapters.len {
-            out_chapters.push(media.ChapterEntry{start_ms: info.chapters[ci].start_ms, title: info.chapters[ci].title + ""})
+        for ci in 0:in_chapters.len {
+            out_chapters.push(media.ChapterEntry{start_ms: in_chapters[ci].start_ms, title: in_chapters[ci].title + ""})
         }
     }
     $out_tags := []media.TagEntry{}
     if !meta_ops.strip_metadata {
-        for ti in 0:info.tags.len {
-            out_tags.push(media.TagEntry{key: info.tags[ti].key + "", value: info.tags[ti].value + ""})
+        for ti in 0:in_tags.len {
+            out_tags.push(media.TagEntry{key: in_tags[ti].key + "", value: in_tags[ti].value + ""})
+        }
+    }
+    if meta_ops.container_tags.len > 0 {
+        for ci in 0:meta_ops.container_tags.len {
+            ct := &meta_ops.container_tags[ci]
+            ct_kl := strings.to_lower(&ct.key)
+            $replaced := false
+            for oi in 0:out_tags.len {
+                if strings.to_lower(&out_tags[oi].key) == ct_kl {
+                    out_tags[oi].value = ct.value + ""
+                    replaced = true
+                    <-
+                }
+            }
+            if !replaced {
+                out_tags.push(media.TagEntry{key: ct.key + "", value: ct.value + ""})
+            }
         }
     }
 
@@ -871,7 +912,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
                 os.remove(tmp_es_path + "") >>> (e) { >> errors.new(err.msg()) }
                 >> errors.new(err.msg())
             }
-            written = write_remux_output(&es_map, &out_fmt, &active_streams, &out_chapters, &out_tags, opts.output_path + "") >>> (err) {
+            written = write_remux_output(&es_map, &out_fmt, &active_streams, &out_chapters, &out_tags, out_path + "") >>> (err) {
                 es_map.close() >>> (e) { >> errors.new(err.msg()) }
                 os.remove(tmp_es_path + "") >>> (e) { >> errors.new(err.msg()) }
                 >> errors.new(err.msg())
@@ -885,7 +926,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
                     $nb := max_bytes - ov
                     if nb < 256 { nb = 256 }
                     active_streams = truncate_streams_to_budget(&final_streams, nb)
-                    written = write_remux_output(&es_map, &out_fmt, &active_streams, &out_chapters, &out_tags, opts.output_path + "") >>> (err) {
+                    written = write_remux_output(&es_map, &out_fmt, &active_streams, &out_chapters, &out_tags, out_path + "") >>> (err) {
                         es_map.close() >>> (e) { >> errors.new(err.msg()) }
                         os.remove(tmp_es_path + "") >>> (e) { >> errors.new(err.msg()) }
                         >> errors.new(err.msg())
@@ -895,7 +936,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
             close_map_quiet($&es_map)
             remove_file_quiet(tmp_es_path + "")
         } else {
-            written = write_remux_output(m, &out_fmt, &active_streams, &out_chapters, &out_tags, opts.output_path + "") >>>
+            written = write_remux_output(m, &out_fmt, &active_streams, &out_chapters, &out_tags, out_path + "") >>>
             if written > max_bytes {
                 for _ in 0:2 {
                     if written <= max_bytes { <- }
@@ -905,7 +946,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
                     $nb := max_bytes - ov
                     if nb < 256 { nb = 256 }
                     active_streams = truncate_streams_to_budget(&final_streams, nb)
-                    written = write_remux_output(m, &out_fmt, &active_streams, &out_chapters, &out_tags, opts.output_path + "") >>>
+                    written = write_remux_output(m, &out_fmt, &active_streams, &out_chapters, &out_tags, out_path + "") >>>
                 }
             }
         }
@@ -917,7 +958,7 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
                 os.remove(tmp_es_path + "") >>> (e) { >> errors.new(err.msg()) }
                 >> errors.new(err.msg())
             }
-            written = write_remux_output(&es_map, &out_fmt, &final_streams, &out_chapters, &out_tags, opts.output_path + "") >>> (err) {
+            written = write_remux_output(&es_map, &out_fmt, &final_streams, &out_chapters, &out_tags, out_path + "") >>> (err) {
                 es_map.close() >>> (e) { >> errors.new(err.msg()) }
                 os.remove(tmp_es_path + "") >>> (e) { >> errors.new(err.msg()) }
                 >> errors.new(err.msg())
@@ -925,15 +966,15 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
             close_map_quiet($&es_map)
             remove_file_quiet(tmp_es_path + "")
         } else {
-            written = write_remux_output(m, &out_fmt, &final_streams, &out_chapters, &out_tags, opts.output_path + "") >>>
+            written = write_remux_output(m, &out_fmt, &final_streams, &out_chapters, &out_tags, out_path + "") >>>
         }
         for si in 0:final_streams.len { rep_samples += final_streams[si].samples.len }
     }
 
     << RemuxReport{
-        input_format: info.format_name + "",
+        input_format: in_fmt_name + "",
         output_format: out_fmt + "",
-        input_bytes: info.file_size,
+        input_bytes: in_file_size,
         output_bytes: written,
         streams_copied: copied_streams,
         samples_copied: rep_samples,

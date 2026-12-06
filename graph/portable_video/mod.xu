@@ -17,6 +17,7 @@ mp4 #"github.com/xulang-org/xum/format/mp4"
 mkv #"github.com/xulang-org/xum/format/mkv"
 ir #"github.com/xulang-org/xum/graph/ir"
 hw #"github.com/xulang-org/xum/codec/hw"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
 audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
 
 // Cross-Platform Portable Video Transcode Pipeline (Linux / Windows / macOS fallback):
@@ -757,6 +758,27 @@ fn slice_audio_stream_p(src &media.StreamInfo, start_ms int, dur_ms int) media.S
     << out
 }
 
+fn slice_pcm_ms_p(pcm &[]f32, sr int, ch int, start_ms int, dur_ms int) []f32 {
+    if pcm.len == 0 || sr <= 0 || ch <= 0 { << []f32{} }
+    n_frames := pcm.len / ch
+    $sf := (start_ms * sr) / 1000
+    if sf < 0 { sf = 0 }
+    if sf >= n_frames { << []f32{} }
+    $ef := n_frames
+    if dur_ms > 0 {
+        $df := (dur_ms * sr) / 1000
+        if df < 1 { df = 1 }
+        if sf + df < ef { ef = sf + df }
+    }
+    $out := []f32{}
+    out.reserve((ef - sf) * ch)
+    for fi in sf:ef {
+        off := fi * ch
+        for c in 0:ch { out.push(pcm[off + c]) }
+    }
+    << out
+}
+
 pub fn run_portable_transcode(spec &ir.TranscodeSpec) PortableVideoReport {
     t_start := now_ns()
     if !hw.portable_video_available() {
@@ -1057,6 +1079,7 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
             end_ms := eff_trim_start_ms + eff_trim_dur_ms
             $ei := feed_start
             while ei < vs.samples.len && rational.to_ms(vs.samples[ei].dts, vs.timebase) < end_ms { ei += 1 }
+            if ei + 4 <= vs.samples.len { ei += 4 } else { ei = vs.samples.len }
             if ei > feed_start { feed_end = ei }
         }
     }
@@ -1149,7 +1172,26 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
         pvenc.close()
         pvdec.close()
     } else {
-        eff_opts := build_portable_pipe_opts(spec)
+        $eff_opts := build_portable_pipe_opts(spec)
+        if has_trim {
+            $ts_f := 1000.0
+            if vs.timebase.is_valid() && vs.timebase.num > 0 && vs.timebase.den > 0 {
+                ts_f = f64(vs.timebase.den) / f64(vs.timebase.num)
+            }
+            base_dts := vs.samples[0].dts
+            s_pts_src := base_dts + int((f64(spec.trim_start_ms) / 1000.0) * ts_f + 0.5)
+            if spec.trim_start_ms > 0 {
+                r_start := rescale_to_enc_tb(s_pts_src, vs.timebase, setup.fps_num, setup.fps_den)
+                if eff_opts.len > 0 { eff_opts = eff_opts + ";" }
+                eff_opts = eff_opts + "xum_trim_start=" + strconv.itoa(r_start)
+            }
+            if spec.trim_duration_ms > 0 {
+                e_pts_src := s_pts_src + int((f64(spec.trim_duration_ms) / 1000.0) * ts_f + 0.5)
+                r_end := rescale_to_enc_tb(e_pts_src, vs.timebase, setup.fps_num, setup.fps_den)
+                if eff_opts.len > 0 { eff_opts = eff_opts + ";" }
+                eff_opts = eff_opts + "xum_trim_end=" + strconv.itoa(r_end)
+            }
+        }
         $pipe := hw.open_portable_pipe_ex(&pipe_cfg, &vs.extradata, vdat_path + "", eff_opts + "") >>>
         $loop_err := ""
 
@@ -1236,28 +1278,49 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
     out_fmt := infer_out_fmt_p(spec)
     webm_needs_opus := (out_fmt == "webm" && spec.copy_audio && spec.acodec == "copy" && has_audio_in &&
                         in_audio_codec != media.CODEC_OPUS && in_audio_codec != media.CODEC_VORBIS)
-    need_audio_enc := spec.copy_audio && spec.acodec != "none" && has_audio_in &&
-                      (is_audio_reencode_codec_p(&spec.acodec) || spec.loudnorm_lufs < 0.0 || webm_needs_opus)
+    $need_audio_enc := spec.copy_audio && spec.acodec != "none" && has_audio_in &&
+                       (is_audio_reencode_codec_p(&spec.acodec) || spec.loudnorm_lufs < 0.0 || webm_needs_opus)
     if need_audio_enc {
         adat_path = spec.output_path + ".xum_padat_" + strconv.itoa(os.getpid()) + ".tmp"
         $target_ac := spec.acodec + ""
         if target_ac == "copy" || target_ac.len == 0 {
             if out_fmt == "mp4" { target_ac = "aac" } else { target_ac = "opus" }
         }
-        aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
-            remove_file_p(vdat_path + "")
-            >> errors.new(err.msg())
+        if has_trim {
+            da := loudness.decode_file_audio_f32(spec.input_path + "") >>> (err) {
+                remove_file_p(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            cut_pcm := slice_pcm_ms_p(&da.pcm, da.sample_rate, da.channels, spec.trim_start_ms, spec.trim_duration_ms)
+            if cut_pcm.len > 0 {
+                aenc := audio_enc.encode_pcm_audio(&cut_pcm, da.sample_rate, da.channels, adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
+                    remove_file_p(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+                out_streams.push(media.clone_stream(&aenc.stream))
+                stream_srcs.push(1)
+                audio_copied = 1
+                audio_codec_out = aenc.codec_name + ""
+                loudnorm_gain = aenc.applied_gain_db
+            } else {
+                need_audio_enc = false
+            }
+        } else {
+            aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
+                remove_file_p(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            out_streams.push(media.clone_stream(&aenc.stream))
+            stream_srcs.push(1)
+            audio_copied = 1
+            audio_codec_out = aenc.codec_name + ""
+            loudnorm_gain = aenc.applied_gain_db
         }
-        out_streams.push(media.clone_stream(&aenc.stream))
-        stream_srcs.push(1)
-        audio_copied = 1
-        audio_codec_out = aenc.codec_name + ""
-        loudnorm_gain = aenc.applied_gain_db
     } else if spec.copy_audio && spec.acodec != "none" {
         for i in 0:info.streams.len {
             if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
                 if has_trim {
-                    out_streams.push(slice_audio_stream_p(&info.streams[i], eff_trim_start_ms, eff_trim_dur_ms))
+                    out_streams.push(slice_audio_stream_p(&info.streams[i], spec.trim_start_ms, spec.trim_duration_ms))
                 } else {
                     out_streams.push(media.clone_stream(&info.streams[i]))
                 }

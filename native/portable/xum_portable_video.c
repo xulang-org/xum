@@ -2614,6 +2614,10 @@ typedef struct {
     int      reframe_mode;
     int      ff_eq_mode;
     float    hue_deg;
+    int      has_trim_start;
+    int64_t  trim_start_pts;
+    int      has_trim_end;
+    int64_t  trim_end_pts;
 
     // Encoder state (encoder thread only until flush/join)
     void           *enc_ctx;
@@ -2836,6 +2840,10 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     int32_t fmt = rd_i32(p->dec_frame, OFF_FRAME_FORMAT);
     int64_t fpts = rd_i64(p->dec_frame, OFF_FRAME_PTS);
     if (fw <= 0 || fh <= 0) return;
+    if (fpts != INT64_MIN) {
+        if (p->has_trim_start && fpts < p->trim_start_pts) return;
+        if (p->has_trim_end && fpts >= p->trim_end_pts) return;
+    }
 
     const uint8_t *p0 = (const uint8_t *)rd_ptr(p->dec_frame, OFF_FRAME_DATA + 0);
     const uint8_t *p1 = (const uint8_t *)rd_ptr(p->dec_frame, OFF_FRAME_DATA + 8);
@@ -3244,6 +3252,13 @@ XUM_EXPORT void *xum_pvpipe_create_ex(const XumPvPipeConfig *cfg,
                     else if (strcmp(ok, "xum_reframe") == 0) p->reframe_mode = atoi(ov);
                     else if (strcmp(ok, "xum_ff_eq") == 0) p->ff_eq_mode = (atoi(ov) != 0);
                     else if (strcmp(ok, "xum_hue_deg") == 0) p->hue_deg = (float)atof(ov);
+                    else if (strcmp(ok, "xum_trim_start") == 0) {
+                        p->has_trim_start = 1;
+                        p->trim_start_pts = strtoll(ov, NULL, 10);
+                    } else if (strcmp(ok, "xum_trim_end") == 0) {
+                        p->has_trim_end = 1;
+                        p->trim_end_pts = strtoll(ov, NULL, 10);
+                    }
                 }
             }
             if (!semi) break;
