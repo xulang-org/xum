@@ -1,4 +1,4 @@
-# `xum` CLI Help & User Guide (`v0.3.2`)
+# `xum` CLI Help & User Guide (`v0.3.3`)
 
 `xum` is a GPU-first, zero-GC, AOT-compiled multimedia & AI engine written in [Xu](https://xulang.org) with native cross-platform bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
@@ -15,8 +15,8 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 Install a specific version or custom directory:
 
 ```sh
-XUM_VERSION=v0.3.2 XUM_BIN_DIR="$HOME/.local/bin" \
-  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.2/install.sh | sh
+XUM_VERSION=v0.3.3 XUM_BIN_DIR="$HOME/.local/bin" \
+  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.3/install.sh | sh
 ```
 
 ### Windows (`x64`, PowerShell One-Line Installer)
@@ -27,7 +27,7 @@ irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
 
 Or manually:
 
-1. Download `xum-v0.3.2-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
+1. Download `xum-v0.3.3-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
 2. Extract the archive keeping `xum.exe` and the `native\` directory together.
 3. Add the extracted directory to your `PATH`, then run `xum.exe --version`.
 
@@ -592,7 +592,7 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 
 ## 6. Building from Source & Running Benchmarks
 
-Requires **Xu SDK `v0.16.7`** (pinned in `xu.xun`) and a host C/ObjC compiler (`clang` on macOS, `gcc`/`clang` on Linux, MinGW-w64 `gcc` on Windows).
+Requires **Xu SDK `v0.17.1`** (pinned in `xu.xun`) and a host C/ObjC compiler (`clang` on macOS, `gcc`/`clang` on Linux, MinGW-w64 `gcc` on Windows).
 
 ```sh
 # Build host native bridges + xum binary

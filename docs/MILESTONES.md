@@ -4,9 +4,9 @@ Archive of internal engineering milestones (`M0–M49`), co-designed `xu` upgrad
 
 [README](../README.md) · [CLI Guide](CLI.md) · [Changelog](../CHANGELOG.md) · [FFmpeg Benchmarks](../bench/reports/ffmpeg_comparison.md)
 
-## Implemented & Verified Milestones (M0 – M49 · `v0.3.2` · Live Broadcast Gateway, Zero-Copy Streaming Muxers, Waves 1–23 FFmpeg/MCR Parity & 3-Profile MCP 2.0)
+## Implemented & Verified Milestones (M0 – M49 · `v0.3.3` · Xu `v0.17.1` Optimization Pass, Reusable JPEG Encoder, Cancelable Live Ingest & Broadcast Gateway)
 
-> Version policy: `xum` follows pre-1.0 SemVer aligned with [xu.xun](../xu.xun) (`0.3.2`) and `xu` (`0.16.7`), with single source of truth `cfmt.XUM_VERSION = "0.3.2"`. `M0–M49` are internal engineering milestone identifiers only.
+> Version policy: `xum` follows pre-1.0 SemVer aligned with [xu.xun](../xu.xun) (`0.3.3`) and `xu` (`0.17.1`), with single source of truth `cfmt.XUM_VERSION = "0.3.3"`. `M0–M49` are internal engineering milestone identifiers only.
 
 ### Co-designed `xu-dev` Upgrades
 - **U3**: `#os/mmap` (zero-copy memory-mapped file + kernel `write_to_file`), `#bytes/aligned` (64B/page-aligned buffers & YUV420/NV12 layouts), `#ffi` bulk `memcpy` helpers, `#math/bits` (`reverse_bytes32`, `bit_extract`).
