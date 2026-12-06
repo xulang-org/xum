@@ -2621,7 +2621,122 @@ def main():
         assert "matroska" in j_71c["format"]["format_name"] and not [s for s in j_71c["streams"] if s["codec_type"] == "audio"] and 0.5 <= float(j_71c["format"]["duration"]) <= 1.1 and j_71c["format"]["tags"].get("title") == "FpsMkv", j_71c
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/71 groups")
+        # 72. Phase Z: audio_dsp trim sync + container/meta post-remux, extract aiff/opus/tagged m4a, tag.run_tag mkv meta
+        out_72a = os.path.join(tmp, "w72_adsp_trim_sync.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-ss", "0.5", "-t", "1.0", "-i", clip_a, "-af", "volume=-6dB", out_72a], label="w72-adsp-trim-sync")
+        ffmpeg_decode_check(out_72a)
+        j_72a = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration:format=duration", "-of", "json", out_72a], capture_output=True, text=True, check=True).stdout)
+        v_72a = [s for s in j_72a["streams"] if s["codec_type"] == "video"]
+        a_72a = [s for s in j_72a["streams"] if s["codec_type"] == "audio"]
+        assert v_72a and a_72a and 0.7 <= float(v_72a[0]["duration"]) <= 1.5 and 0.7 <= float(a_72a[0]["duration"]) <= 1.5, j_72a
+
+        out_72b = os.path.join(tmp, "w72_adsp_meta.mov")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-af", "volume=-6dB", "-metadata", "title=QuietMix", out_72b], label="w72-adsp-meta-mov")
+        ffmpeg_decode_check(out_72b)
+        j_72b = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=major_brand,title", "-of", "json", out_72b], capture_output=True, text=True, check=True).stdout)
+        assert j_72b["format"]["tags"].get("major_brand", "").strip() == "qt" and j_72b["format"]["tags"].get("title") == "QuietMix", j_72b
+
+        out_72c_aif = os.path.join(tmp, "w72_ext.aiff")
+        out_72c_ops = os.path.join(tmp, "w72_ext.opus")
+        out_72c_m4a = os.path.join(tmp, "w72_ext.m4a")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vn", out_72c_aif], label="w72-extract-aiff")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vn", out_72c_ops], label="w72-extract-opus")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vn", "-metadata", "title=Track72", out_72c_m4a], label="w72-extract-m4a-tag")
+        j_72_aif = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "json", out_72c_aif], capture_output=True, text=True, check=True).stdout)
+        j_72_ops = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:stream=codec_name", "-of", "json", out_72c_ops], capture_output=True, text=True, check=True).stdout)
+        j_72_m4a = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=title", "-of", "json", out_72c_m4a], capture_output=True, text=True, check=True).stdout)
+        assert "aiff" in j_72_aif["format"]["format_name"] and j_72_ops["streams"][0]["codec_name"] == "opus" and j_72_m4a["format"]["tags"].get("title") == "Track72", (j_72_aif, j_72_ops, j_72_m4a)
+
+        out_72d = os.path.join(tmp, "w72_tag_sub.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-i", sub_srt, "-c", "copy", "-metadata", "title=MkvSubTag", out_72d], label="w72-tag-mkv")
+        ffmpeg_decode_check(out_72d)
+        j_72d = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:format_tags=title:stream=codec_type", "-of", "json", out_72d], capture_output=True, text=True, check=True).stdout)
+        assert "matroska" in j_72d["format"]["format_name"] and j_72d["format"]["tags"].get("title") == "MkvSubTag" and any(s["codec_type"] == "subtitle" for s in j_72d["streams"]), j_72d
+        passed += 1
+
+        # 73. Phase AA: multi-stage pipeline with dyn_expr stage_a, hue+volume, and DAG metadata
+        out_73a = os.path.join(tmp, "w73_pad_speed.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vf", "pad=720:480:40:60:black,setpts=0.5*PTS", "-metadata", "title=PadFast", out_73a], label="w73-pipe-pad-speed-meta")
+        ffmpeg_decode_check(out_73a)
+        j_73a = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration:format_tags=title:stream=codec_type,width,height", "-of", "json", out_73a], capture_output=True, text=True, check=True).stdout)
+        v_73a = [s for s in j_73a["streams"] if s["codec_type"] == "video"]
+        assert "matroska" in j_73a["format"]["format_name"] and v_73a and int(v_73a[0]["width"]) == 720 and int(v_73a[0]["height"]) == 480 and 0.9 <= float(j_73a["format"]["duration"]) <= 1.6 and j_73a["format"]["tags"].get("title") == "PadFast", j_73a
+
+        out_73b = os.path.join(tmp, "w73_hue_vol.flv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vf", "hue=h=90", "-af", "volume=-6dB", out_73b], label="w73-pipe-hue-vol-flv")
+        ffmpeg_decode_check(out_73b)
+        j_73b = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:stream=codec_type", "-of", "json", out_73b], capture_output=True, text=True, check=True).stdout)
+        assert "flv" in j_73b["format"]["format_name"] and any(s["codec_type"] == "video" for s in j_73b["streams"]) and any(s["codec_type"] == "audio" for s in j_73b["streams"]), j_73b
+
+        out_73c = os.path.join(tmp, "w73_dag_meta.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-filter_complex", "[0:v]scale=320:180[v];[0:a]volume=-3dB[a]", "-map", "[v]", "-map", "[a]", "-metadata", "title=DagTag", out_73c], label="w73-dag-meta")
+        ffmpeg_decode_check(out_73c)
+        j_73c = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=title:stream=codec_type,width,height", "-of", "json", out_73c], capture_output=True, text=True, check=True).stdout)
+        v_73c = [s for s in j_73c["streams"] if s["codec_type"] == "video"]
+        assert v_73c and int(v_73c[0]["width"]) == 320 and int(v_73c[0]["height"]) == 180 and j_73c["format"]["tags"].get("title") == "DagTag", j_73c
+        passed += 1
+
+        # 74. Phase AB: filter/alias parity, dyn_expr mov/meta, trim mov, vcopy+acodec meta, master trim+meta
+        out_74a = os.path.join(tmp, "w74_filter_fixes.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-codec:v", "libx264", "-codec:a", "aac", "-filter_threads", "2", "-vf", "crop=160:120,drawtext=text='Show timecode':fontsize=20", "-af", "volume=eval=frame:volume=-6dB,adelay=200:all=1", out_74a], label="w74-filter-fixes")
+        ffmpeg_decode_check(out_74a)
+        j_74a = ffprobe_dims_and_streams(out_74a)
+        v_74a = [s for s in j_74a["streams"] if s["codec_type"] == "video"]
+        assert v_74a and int(v_74a[0]["width"]) == 160 and int(v_74a[0]["height"]) == 120 and any(s["codec_type"] == "audio" for s in j_74a["streams"]), j_74a
+
+        out_74b = os.path.join(tmp, "w74_dyn_box.mov")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vf", "drawbox=x=8:y=8:w=40:h=40:color=red", "-metadata", "title=BoxMov", out_74b], label="w74-dyn-expr-meta-mov")
+        ffmpeg_decode_check(out_74b)
+        j_74b = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=major_brand,title", "-of", "json", out_74b], capture_output=True, text=True, check=True).stdout)
+        assert j_74b["format"]["tags"].get("major_brand", "").strip() == "qt" and j_74b["format"]["tags"].get("title") == "BoxMov", j_74b
+
+        out_74c = os.path.join(tmp, "w74_trim.mov")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-ss", "0.5", "-t", "1.0", "-i", clip_a, out_74c], label="w74-trim-mov")
+        ffmpeg_decode_check(out_74c)
+        j_74c = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:format_tags=major_brand", "-of", "json", out_74c], capture_output=True, text=True, check=True).stdout)
+        assert j_74c["format"]["tags"].get("major_brand", "").strip() == "qt" and 0.7 <= float(j_74c["format"]["duration"]) <= 1.4, j_74c
+
+        out_74d = os.path.join(tmp, "w74_vcopy_acodec.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c:v", "copy", "-c:a", "aac", "-metadata", "title=VcopyAac", out_74d], label="w74-vcopy-acodec-meta")
+        ffmpeg_decode_check(out_74d)
+        j_74d = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=title", "-of", "json", out_74d], capture_output=True, text=True, check=True).stdout)
+        assert j_74d["format"]["tags"].get("title") == "VcopyAac", j_74d
+
+        out_74e = os.path.join(tmp, "w74_master_trim.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-ss", "0.3", "-t", "0.8", "-i", clip_a, "-af", "dynaudnorm", "-metadata", "title=MasterTrim", out_74e], label="w74-master-trim-meta")
+        ffmpeg_decode_check(out_74e)
+        j_74e = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration:format_tags=title", "-of", "json", out_74e], capture_output=True, text=True, check=True).stdout)
+        assert "matroska" in j_74e["format"]["format_name"] and 0.5 <= float(j_74e["format"]["duration"]) <= 1.2 and j_74e["format"]["tags"].get("title") == "MasterTrim", j_74e
+        passed += 1
+
+        # 75. Phase AC: MP4/MKV SAR/DAR round-trip, MKV FlagDefault/FlagForced, ffprobe multi-interval & compact tags
+        out_75_mp4 = os.path.join(tmp, "w75_sar.mp4")
+        out_75_mkv = os.path.join(tmp, "w75_sar.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vf", "setsar=4/3", out_75_mp4], label="w75-sar-mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vf", "setsar=4/3", out_75_mkv], label="w75-sar-mkv")
+        p_75_mp4, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json", "-show_streams", out_75_mp4], label="w75-ffprobe-sar-mp4")
+        p_75_mkv, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-select_streams", "v:0", "-of", "json", "-show_streams", out_75_mkv], label="w75-ffprobe-sar-mkv")
+        s_75_mp4 = json.loads(p_75_mp4.stdout)["streams"][0]
+        s_75_mkv = json.loads(p_75_mkv.stdout)["streams"][0]
+        assert s_75_mp4.get("sample_aspect_ratio") == "4:3" and s_75_mp4.get("display_aspect_ratio") == "64:27", s_75_mp4
+        assert s_75_mkv.get("sample_aspect_ratio") == "4:3" and s_75_mkv.get("display_aspect_ratio") == "64:27", s_75_mkv
+
+        out_75_d0 = os.path.join(tmp, "w75_disp0.mkv")
+        out_75_df = os.path.join(tmp, "w75_dispf.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-disposition:a", "0", out_75_d0], label="w75-mkv-disp0")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-disposition:a", "forced", out_75_df], label="w75-mkv-dispf")
+        p_75_d0, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-select_streams", "a:0", "-of", "json", "-show_streams", out_75_d0], label="w75-ffprobe-disp0")
+        p_75_df, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-select_streams", "a:0", "-of", "json", "-show_streams", out_75_df], label="w75-ffprobe-dispf")
+        assert json.loads(p_75_d0.stdout)["streams"][0]["disposition"]["default"] == 0
+        assert json.loads(p_75_df.stdout)["streams"][0]["disposition"]["forced"] == 1
+
+        p_75_ri, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_packets", "-read_intervals", "00:00:00%+#2,00:00:01%+#2", "-of", "json", clip_a], label="w75-ffprobe-ri")
+        assert len(json.loads(p_75_ri.stdout)["packets"]) == 4, p_75_ri.stdout
+        p_75_cmp, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_format", "-of", "compact", out_74d], label="w75-ffprobe-compact-tags")
+        assert "tag:title=VcopyAac" in p_75_cmp.stdout, p_75_cmp.stdout
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/75 groups")
 
 
 if __name__ == "__main__":

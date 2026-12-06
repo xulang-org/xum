@@ -150,6 +150,20 @@ fn ffp_format_ticks_sec6(ticks int, tb rational.Rational) string {
     << neg + strconv.itoa(sec) + "." + rs
 }
 
+fn ffp_gcd(a int, b int) int {
+    $x := a
+    $y := b
+    if x < 0 { x = 0 - x }
+    if y < 0 { y = 0 - y }
+    while y != 0 {
+        t := x % y
+        x = y
+        y = t
+    }
+    if x <= 0 { << 1 }
+    << x
+}
+
 fn ffp_pix_fmt(s &media.StreamInfo) string {
     if s.codec == media.CODEC_PRORES && (s.codec_tag == "ap4h" || s.codec_tag == "ap4x") {
         << "yuva444p10le"
@@ -355,6 +369,27 @@ fn ffp_collect_stream_fields(info &media.ContainerInfo, idx int, ef &FfpEntriesF
             raw.push(FfpField{key: "height", val: strconv.itoa(s.height), is_num: true, is_raw_json: false})
             raw.push(FfpField{key: "coded_width", val: strconv.itoa(s.width), is_num: true, is_raw_json: false})
             raw.push(FfpField{key: "coded_height", val: strconv.itoa(s.height), is_num: true, is_raw_json: false})
+            $sn := s.sar_num
+            $sd := s.sar_den
+            if sn <= 0 || sd <= 0 {
+                sn = 1
+                sd = 1
+            } else {
+                sg := ffp_gcd(sn, sd)
+                if sg > 0 {
+                    sn = sn / sg
+                    sd = sd / sg
+                }
+            }
+            raw.push(FfpField{key: "sample_aspect_ratio", val: strconv.itoa(sn) + ":" + strconv.itoa(sd), is_num: false, is_raw_json: false})
+            if s.width > 0 && s.height > 0 {
+                dn := s.width * sn
+                dd := s.height * sd
+                dg := ffp_gcd(dn, dd)
+                if dg > 0 {
+                    raw.push(FfpField{key: "display_aspect_ratio", val: strconv.itoa(dn / dg) + ":" + strconv.itoa(dd / dg), is_num: false, is_raw_json: false})
+                }
+            }
             raw.push(FfpField{key: "pix_fmt", val: ffp_pix_fmt(s), is_num: false, is_raw_json: false})
             raw.push(FfpField{key: "color_primaries", val: color.primaries_name(s.color.primaries), is_num: false, is_raw_json: false})
             raw.push(FfpField{key: "color_transfer", val: color.transfer_name(s.color.transfer), is_num: false, is_raw_json: false})
@@ -480,13 +515,17 @@ fn ffp_collect_chapter_fields(info &media.ContainerInfo, idx int, sf &FfpSection
     << filtered
 }
 
-struct FfpReadInterval {
-    has_limit bool
+struct FfpReadSpan {
     start_ms int
     has_end bool
     end_ms int
     has_count bool
     max_count int
+}
+
+struct FfpReadInterval {
+    has_limit bool
+    spans []FfpReadSpan
 }
 
 struct FfpItemRef {
@@ -498,6 +537,9 @@ struct FfpItemRef {
 fn ffp_parse_sec_to_ms(tok &string) int {
     t := strings.trim_space(tok)
     if t.len == 0 { << 0 }
+    if strings.contains(&t, ":") {
+        << cfmt.parse_time_ms(&t)
+    }
     v := cfmt.parse_f64(&t)
     if v <= 0.0 { << 0 }
     << int(v * 1000.0 + 0.5)
@@ -511,91 +553,111 @@ fn ffp_atoi_or(tok &string, def int) int {
     }
 }
 
-fn ffp_parse_read_intervals(raw &string) FfpReadInterval {
-    $ri := FfpReadInterval{has_limit: false, start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0}
-    tr := strings.trim_space(raw)
-    if tr.len == 0 { << ri }
-    segs := strings.split(&tr, ",")
-    first := strings.trim_space(&segs[0])
-    if first.len == 0 { << ri }
-    ri.has_limit = true
-    pct := strings.index_of(&first, "%")
+fn ffp_parse_single_read_span(seg &string) FfpReadSpan {
+    $sp := FfpReadSpan{start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0}
+    pct := strings.index_of(seg, "%")
     $left := ""
     $right := ""
     if pct >= 0 {
-        left = first[0:pct] + ""
-        right = first[(pct + 1):first.len] + ""
+        left = (*seg)[0:pct] + ""
+        right = (*seg)[(pct + 1):seg.len] + ""
     } else {
-        left = first + ""
+        left = *seg + ""
     }
     lt := strings.trim_space(&left)
-    if lt.len > 0 { ri.start_ms = ffp_parse_sec_to_ms(&lt) }
+    if lt.len > 0 { sp.start_ms = ffp_parse_sec_to_ms(&lt) }
     rt := strings.trim_space(&right)
     if rt.len > 0 {
         if strings.has_prefix(&rt, "+#") {
             ns := rt[2:rt.len] + ""
             c := ffp_atoi_or(&ns, 0)
             if c > 0 {
-                ri.has_count = true
-                ri.max_count = c
+                sp.has_count = true
+                sp.max_count = c
             }
         } else if strings.has_prefix(&rt, "+") {
             ds := rt[1:rt.len] + ""
             d_ms := ffp_parse_sec_to_ms(&ds)
             if d_ms > 0 {
-                ri.has_end = true
-                ri.end_ms = ri.start_ms + d_ms
+                sp.has_end = true
+                sp.end_ms = sp.start_ms + d_ms
             }
         } else {
             e_ms := ffp_parse_sec_to_ms(&rt)
             if e_ms > 0 {
-                ri.has_end = true
-                ri.end_ms = e_ms
+                sp.has_end = true
+                sp.end_ms = e_ms
             }
         }
+    }
+    << sp
+}
+
+fn ffp_parse_read_intervals(raw &string) FfpReadInterval {
+    $ri := FfpReadInterval{has_limit: false, spans: []FfpReadSpan{}}
+    tr := strings.trim_space(raw)
+    if tr.len == 0 { << ri }
+    segs := strings.split(&tr, ",")
+    for si in 0:segs.len {
+        seg := strings.trim_space(&segs[si])
+        if seg.len == 0 { -> }
+        ri.spans.push(ffp_parse_single_read_span(&seg))
+        ri.has_limit = true
     }
     << ri
 }
 
 fn ffp_collect_packet_refs(info &media.ContainerInfo, select_stream &string, ri &FfpReadInterval) []FfpItemRef {
     $refs := []FfpItemRef{}
-    $cursors := []int{}
+    $eff_spans := []FfpReadSpan{}
+    if !ri.has_limit || ri.spans.len == 0 {
+        eff_spans.push(FfpReadSpan{start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0})
+    } else {
+        for k in 0:ri.spans.len { eff_spans.push(ri.spans[k]) }
+    }
     $active := []bool{}
     for si in 0:info.streams.len {
-        ok := ffp_stream_matches(info, si, select_stream) && info.streams[si].samples.len > 0
-        active.push(ok)
-        $c := 0
-        if ok && ri.has_limit && ri.start_ms > 0 {
-            s := &info.streams[si]
-            while c < s.samples.len && rational.to_ms(s.samples[c].dts, s.timebase) < ri.start_ms {
-                c += 1
-            }
-        }
-        cursors.push(c)
+        active.push(ffp_stream_matches(info, si, select_stream) && info.streams[si].samples.len > 0)
     }
-    while true {
-        if ri.has_count && refs.len >= ri.max_count { <- }
-        $best_s := -1
-        $best_off := 0
-        $best_ms := 0
+    for sp_i in 0:eff_spans.len {
+        sp := &eff_spans[sp_i]
+        $cursors := []int{}
         for si in 0:info.streams.len {
-            if !active[si] { -> }
-            c := cursors[si]
-            s := &info.streams[si]
-            if c >= s.samples.len { -> }
-            ent := s.samples[c]
-            dts_ms := rational.to_ms(ent.dts, s.timebase)
-            if ri.has_end && dts_ms >= ri.end_ms { -> }
-            if best_s < 0 || ent.offset < best_off || (ent.offset == best_off && dts_ms < best_ms) {
-                best_s = si
-                best_off = ent.offset
-                best_ms = dts_ms
+            $c := 0
+            if active[si] && sp.start_ms > 0 {
+                s := &info.streams[si]
+                while c < s.samples.len && rational.to_ms(s.samples[c].dts, s.timebase) < sp.start_ms {
+                    c += 1
+                }
             }
+            cursors.push(c)
         }
-        if best_s < 0 { <- }
-        idx := cursors[best_s]
-        cursors[best_s] = idx + 1
-        refs.push(FfpItemRef{stream_idx: best_s, sample_idx: idx, pict_type: ""})
+        $sp_cnt := 0
+        while true {
+            if sp.has_count && sp_cnt >= sp.max_count { <- }
+            $best_s := -1
+            $best_off := 0
+            $best_ms := 0
+            for si in 0:info.streams.len {
+                if !active[si] { -> }
+                c := cursors[si]
+                s := &info.streams[si]
+                if c >= s.samples.len { -> }
+                ent := s.samples[c]
+                dts_ms := rational.to_ms(ent.dts, s.timebase)
+                if sp.has_end && dts_ms >= sp.end_ms { -> }
+                if best_s < 0 || ent.offset < best_off || (ent.offset == best_off && dts_ms < best_ms) {
+                    best_s = si
+                    best_off = ent.offset
+                    best_ms = dts_ms
+                }
+            }
+            if best_s < 0 { <- }
+            idx := cursors[best_s]
+            cursors[best_s] = idx + 1
+            refs.push(FfpItemRef{stream_idx: best_s, sample_idx: idx, pict_type: ""})
+            sp_cnt += 1
+        }
     }
     << refs
 }
@@ -641,7 +703,6 @@ fn ffp_collect_frame_refs(info &media.ContainerInfo, select_stream &string, ri &
     $refs := []FfpItemRef{}
     $ords := [][]int{}
     $ptypes := [][]string{}
-    $cursors := []int{}
     $active := []bool{}
     for si in 0:info.streams.len {
         s := &info.streams[si]
@@ -650,41 +711,56 @@ fn ffp_collect_frame_refs(info &media.ContainerInfo, select_stream &string, ri &
         active.push(ok)
         $ord := []int{}
         $pt := []string{}
-        $c := 0
         if ok {
             ffp_sort_stream_pts(s, $&ord, $&pt)
-            if ri.has_limit && ri.start_ms > 0 {
-                while c < ord.len && rational.to_ms(s.samples[ord[c]].pts, s.timebase) < ri.start_ms {
-                    c += 1
-                }
-            }
         }
         ords.push(ord)
         ptypes.push(pt)
-        cursors.push(c)
     }
-    while true {
-        if ri.has_count && refs.len >= ri.max_count { <- }
-        $best_s := -1
-        $best_ms := 0
+    $eff_spans := []FfpReadSpan{}
+    if !ri.has_limit || ri.spans.len == 0 {
+        eff_spans.push(FfpReadSpan{start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0})
+    } else {
+        for k in 0:ri.spans.len { eff_spans.push(ri.spans[k]) }
+    }
+    for sp_i in 0:eff_spans.len {
+        sp := &eff_spans[sp_i]
+        $cursors := []int{}
         for si in 0:info.streams.len {
-            if !active[si] { -> }
-            c := cursors[si]
-            if c >= ords[si].len { -> }
-            s := &info.streams[si]
-            idx := ords[si][c]
-            pts_ms := rational.to_ms(s.samples[idx].pts, s.timebase)
-            if ri.has_end && pts_ms >= ri.end_ms { -> }
-            if best_s < 0 || pts_ms < best_ms {
-                best_s = si
-                best_ms = pts_ms
+            $c := 0
+            if active[si] && sp.start_ms > 0 {
+                s := &info.streams[si]
+                while c < ords[si].len && rational.to_ms(s.samples[ords[si][c]].pts, s.timebase) < sp.start_ms {
+                    c += 1
+                }
             }
+            cursors.push(c)
         }
-        if best_s < 0 { <- }
-        c := cursors[best_s]
-        idx := ords[best_s][c]
-        cursors[best_s] = c + 1
-        refs.push(FfpItemRef{stream_idx: best_s, sample_idx: idx, pict_type: ptypes[best_s][idx] + ""})
+        $sp_cnt := 0
+        while true {
+            if sp.has_count && sp_cnt >= sp.max_count { <- }
+            $best_s := -1
+            $best_ms := 0
+            for si in 0:info.streams.len {
+                if !active[si] { -> }
+                c := cursors[si]
+                if c >= ords[si].len { -> }
+                s := &info.streams[si]
+                idx := ords[si][c]
+                pts_ms := rational.to_ms(s.samples[idx].pts, s.timebase)
+                if sp.has_end && pts_ms >= sp.end_ms { -> }
+                if best_s < 0 || pts_ms < best_ms {
+                    best_s = si
+                    best_ms = pts_ms
+                }
+            }
+            if best_s < 0 { <- }
+            c := cursors[best_s]
+            idx := ords[best_s][c]
+            cursors[best_s] = c + 1
+            refs.push(FfpItemRef{stream_idx: best_s, sample_idx: idx, pict_type: ptypes[best_s][idx] + ""})
+            sp_cnt += 1
+        }
     }
     << refs
 }
@@ -1001,7 +1077,7 @@ pub fn format_ffprobe_json(info &media.ContainerInfo, select_stream string, entr
             show_f = true
         }
     }
-    ri := FfpReadInterval{has_limit: false, start_ms: 0, has_end: false, end_ms: 0, has_count: false, max_count: 0}
+    ri := FfpReadInterval{has_limit: false, spans: []FfpReadSpan{}}
     << ffp_format_json_with_sections(info, select_stream + "", entries_spec + "",
         show_s, show_f, show_c, show_p, show_fr, false, false, false, &ri, false, false, false)
 }
@@ -1924,9 +2000,9 @@ pub fn run_ffprobe_compat(args &[]string) int {
                 $fs := ffp_collect_stream_fields(&info, si, &ef, count_packets, count_frames)
                 ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
                 $s_disp := []FfpField{}
-                if ef.stream_disposition.has_filter { s_disp = ffp_stream_disp_entries(&info.streams[si], &ef.stream_disposition) }
+                if want_s_disp { s_disp = ffp_stream_disp_entries(&info.streams[si], &ef.stream_disposition) }
                 $s_tags := []media.TagEntry{}
-                if ef.stream_tags.has_filter {
+                if want_s_tags {
                     raw_st_tags := ffp_stream_tags_entries(&info.streams[si])
                     s_tags = ffp_filter_tags(&raw_st_tags, &ef.stream_tags)
                 }
@@ -1945,7 +2021,7 @@ pub fn run_ffprobe_compat(args &[]string) int {
             ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
             no_d := []FfpField{}
             $f_tags := []media.TagEntry{}
-            if ef.format_tags.has_filter { f_tags = ffp_filter_tags(&info.tags, &ef.format_tags) }
+            if want_f_tags { f_tags = ffp_filter_tags(&info.tags, &ef.format_tags) }
             ffp_render_csv_row_ex($&lines, "format", &fs, &no_d, &f_tags, &fmt_spec)
         }
     } else if fmt_spec.kind == "flat" {

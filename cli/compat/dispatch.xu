@@ -145,11 +145,20 @@ pub fn resolve_compat_mode(plan &FfPlan) string {
     }
     if plan.is_remux && plan.inputs.len > 1 && (plan.map_rules.len == 0 || is_classic_mux_maps(plan)) && !is_meta_input_idx(plan, 1) && plan.map_metadata_idx < 1 && plan.map_chapters_idx < 1 { << "mux" }
     if plan.is_audio_only { << "audio_dsp" }
+    low_out_rcm := strings.to_lower(&plan.output_path)
     if plan.is_extract {
         if plan.has_acodec && plan.spec.acodec == "copy" && !has_audio_dsp_stage(plan) && plan.ac <= 0 && plan.ar <= 0 && plan.aframes <= 0 && !plan.is_audio_only {
             << "remux"
         }
-        if has_audio_dsp_stage(plan) || plan.ac == 1 || plan.ac == 2 || plan.ar > 0 || plan.aframes > 0 ||
+        ext_fmt_l := strings.to_lower(&plan.output_format)
+        ext_need_adsp := plan_has_remux_meta(plan) ||
+                         ext_fmt_l == "aiff" || ext_fmt_l == "caf" || ext_fmt_l == "ogg" ||
+                         ext_fmt_l == "opus" || ext_fmt_l == "ac3" || ext_fmt_l == "eac3" ||
+                         strings.has_suffix(&low_out_rcm, ".aif") || strings.has_suffix(&low_out_rcm, ".aiff") ||
+                         strings.has_suffix(&low_out_rcm, ".caf") || strings.has_suffix(&low_out_rcm, ".ogg") ||
+                         strings.has_suffix(&low_out_rcm, ".opus") || strings.has_suffix(&low_out_rcm, ".ac3") ||
+                         strings.has_suffix(&low_out_rcm, ".eac3") || strings.has_suffix(&low_out_rcm, ".ec3")
+        if ext_need_adsp || has_audio_dsp_stage(plan) || plan.ac == 1 || plan.ac == 2 || plan.ar > 0 || plan.aframes > 0 ||
            plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0 ||
            (plan.inputs.len > 0 && (plan.inputs[0].ss_ms > 0 || plan.inputs[0].t_ms > 0)) {
             << "audio_dsp"
@@ -161,7 +170,6 @@ pub fn resolve_compat_mode(plan &FfPlan) string {
         sc := plan.inputs[ii].itsscale
         if plan.inputs[ii].itsoffset_ms != 0 || (sc > 0.0001 && (sc < 0.999999 || sc > 1.000001)) { any_its = true <- }
     }
-    low_out_rcm := strings.to_lower(&plan.output_path)
     if plan.is_remux {
         is_mp4_tag_out := (plan.output_format.len == 0 || plan.output_format == "mp4" || plan.output_format == "mov" || plan.output_format == "m4a") &&
                           (strings.has_suffix(&low_out_rcm, ".mp4") || strings.has_suffix(&low_out_rcm, ".mov") || strings.has_suffix(&low_out_rcm, ".m4a"))
@@ -213,6 +221,9 @@ pub fn resolve_compat_mode(plan &FfPlan) string {
        plan.output_format != "webm" && !strings.has_suffix(&low_out_rcm, ".webm") &&
        plan.output_format != "ts" && !strings.has_suffix(&low_out_rcm, ".ts") &&
        plan.output_format != "m2ts" && !strings.has_suffix(&low_out_rcm, ".m2ts") &&
+       plan.output_format != "mov" && !strings.has_suffix(&low_out_rcm, ".mov") &&
+       plan.output_format != "3gp" && !strings.has_suffix(&low_out_rcm, ".3gp") &&
+       plan.output_format != "3g2" && !strings.has_suffix(&low_out_rcm, ".3g2") &&
        !plan.is_fmp4 && plan.color_primaries == 0 && plan.color_trc == 0 &&
        plan.color_matrix == 0 && plan.color_full_range < 0 && plan.ac != 1 && plan.ac != 2 &&
        plan.sar_num == 0 && plan.dar_num == 0 && plan.audio_tag.len == 0 &&
@@ -1222,6 +1233,56 @@ fn run_pre_trim_tmp(plan &FfPlan, in_path &string, out_ref &string, prefix strin
     << tmp_p
 }
 
+fn audio_fx_needs_wav_out(out &string, out_fmt &string) bool {
+    low_o := strings.to_lower(out)
+    low_f := strings.to_lower(out_fmt)
+    << strings.has_suffix(&low_o, ".mp3") || low_f == "mp3" ||
+       strings.has_suffix(&low_o, ".flac") || low_f == "flac" ||
+       strings.has_suffix(&low_o, ".ogg") || low_f == "ogg" ||
+       strings.has_suffix(&low_o, ".opus") || low_f == "opus" ||
+       strings.has_suffix(&low_o, ".aif") || strings.has_suffix(&low_o, ".aiff") || low_f == "aiff" ||
+       strings.has_suffix(&low_o, ".caf") || low_f == "caf" ||
+       strings.has_suffix(&low_o, ".ac3") || low_f == "ac3" ||
+       strings.has_suffix(&low_o, ".eac3") || strings.has_suffix(&low_o, ".ec3") || low_f == "eac3" ||
+       is_raw_pcm_fmt(&low_f)
+}
+
+fn audio_fx_needs_post(plan &FfPlan, out &string, need_wav bool) bool {
+    if need_wav { << false }
+    low_o := strings.to_lower(out)
+    low_f := strings.to_lower(&plan.output_format)
+    if strings.has_suffix(&low_o, ".wav") || low_f == "wav" { << false }
+    << needs_final_container_remux(out, &plan.output_format, plan.is_fmp4, false) ||
+       plan_has_remux_meta(plan) || plan.max_file_size_bytes > 0
+}
+
+fn finalize_audio_fx_out(plan &FfPlan, fx_in &string, fx_out &string, final_out &string,
+                         need_wav bool, need_post bool, did_pre_trim bool) int {
+    if need_wav {
+        da := loudness.decode_file_audio_f32(fx_out + "") >>> (err) {
+            rm_all_q(fx_out + "")
+            >> err
+        }
+        rm_all_q(fx_out + "")
+        if da.channels <= 0 || da.sample_rate <= 0 {
+            >> errors.new("xum --ffmpeg [audio-fx]: invalid decoded audio output")
+        }
+        if did_pre_trim {
+            << write_processed_pcm(plan, &da.pcm, da.sample_rate, da.channels, fx_in + "", final_out + "") >>>
+        }
+        pcm := trim_audio_range(&da, plan)
+        << write_processed_pcm(plan, &pcm, da.sample_rate, da.channels, fx_in + "", final_out + "") >>>
+    }
+    if need_post {
+        _ := post_remux_plan_tmp(plan, fx_out, final_out, plan.no_video, false, true, 0, 0) >>> (err) {
+            rm_all_q(fx_out + "")
+            >> err
+        }
+        rm_all_q(fx_out + "")
+    }
+    << 0
+}
+
 fn make_plain_ff_input(p string) FfInput {
     << FfInput{
         path: p + "",
@@ -1587,17 +1648,23 @@ fn execute_run_body(plan_in $&FfPlan) int {
     if need_mono {
         saved_trim_ss := plan_in.spec.trim_start_ms
         saved_trim_dur := plan_in.spec.trim_duration_ms
+        saved_out_fmt := plan_in.output_format + ""
         if !has_xmap {
             plan_in.spec.trim_start_ms = 0
             plan_in.spec.trim_duration_ms = 0
         }
+        if need_post_remux {
+            plan_in.output_format = ""
+        }
         _ := execute_audio_dsp(plan_in, tmp_mono_mp4 + "", final_target + "") >>> (err) {
+            plan_in.output_format = saved_out_fmt + ""
             plan_in.spec.trim_start_ms = saved_trim_ss
             plan_in.spec.trim_duration_ms = saved_trim_dur
             rm_all_q(tmp_mono_mp4 + "")
             if tmp_post_mp4.len > 0 { rm_all_q(tmp_post_mp4 + "") }
             >> err
         }
+        plan_in.output_format = saved_out_fmt + ""
         plan_in.spec.trim_start_ms = saved_trim_ss
         plan_in.spec.trim_duration_ms = saved_trim_dur
         rm_all_q(tmp_mono_mp4 + "")
@@ -2749,7 +2816,23 @@ fn write_processed_pcm(plan &FfPlan, cut_pcm &[]f32, src_sr int, src_ch int, in0
     }
 
     in_is_lavfi := plan.inputs.len > 0 && strings.to_lower(&plan.inputs[0].fmt) == "lavfi"
-    $has_vid_keep := !plan.no_video && !plan.is_raw_pcm_in && !in_is_lavfi && in0.len > 0 && !is_ogg_out && !has_audio_ext(&low_out) && !has_audio_ext(&low_in) && low_fmt != "mp3" && low_fmt != "flac" && low_fmt != "wav"
+    $has_vid_keep := !plan.no_video && !plan.is_raw_pcm_in && !in_is_lavfi && in0.len > 0 && !is_ogg_out && !has_audio_ext(&low_out) && !has_audio_ext(&low_in) && low_fmt != "mp3" && low_fmt != "flac" && low_fmt != "wav" && low_fmt != "aiff" && low_fmt != "caf"
+    has_col_pcm := plan.color_primaries > 0 || plan.color_trc > 0 || plan.color_matrix > 0 || plan.color_full_range >= 0
+    need_pcm_post := !is_ogg_out && !strings.has_suffix(&low_out, ".tmp") &&
+                     (needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, has_col_pcm) ||
+                      plan_has_remux_meta(plan) || plan.max_file_size_bytes > 0)
+    $tmp_ext_pcm := ".mp4"
+    if strings.has_suffix(&low_out, ".mkv") || strings.has_suffix(&low_out, ".webm") ||
+       low_fmt == "mkv" || low_fmt == "matroska" || low_fmt == "webm" || ac_label == "vorbis" {
+        tmp_ext_pcm = ".mkv"
+    }
+    $mux_dst_pcm := out + ""
+    $tmp_pcm_out := ""
+    if need_pcm_post {
+        tmp_pcm_out = compat_tmp_path("xum_adsp_post_", &out, tmp_ext_pcm)
+        mux_dst_pcm = tmp_pcm_out + ""
+    }
+    $wrote_vid_pcm := false
     $wb := 0
     if has_vid_keep {
         $in_m := mmap.open(in0 + "") >>> (err) {
@@ -2780,32 +2863,46 @@ fn write_processed_pcm(plan &FfPlan, cut_pcm &[]f32, src_sr int, src_ch int, in0
             >> errors.new(err.msg())
         }
         if streams.len > 0 {
+            wrote_vid_pcm = true
             $au := media.clone_stream(&aenc.stream)
             au.id = 2
             streams.push(au)
             srcs.push(1)
-            if strings.has_suffix(&low_out, ".mkv") || strings.has_suffix(&low_out, ".webm") || low_fmt == "mkv" || low_fmt == "webm" {
-                wb = mkv.write_mkv_dual(&in_m, &amap, &streams, &srcs, out + "", strings.has_suffix(&low_out, ".webm") || low_fmt == "webm") >>> (err) {
+            if tmp_ext_pcm == ".mkv" {
+                wb = mkv.write_mkv_dual(&in_m, &amap, &streams, &srcs, mux_dst_pcm + "", strings.has_suffix(&low_out, ".webm") || low_fmt == "webm") >>> (err) {
                     close_m_q($&amap)
                     close_m_q($&in_m)
                     rm_all_q(adat + "")
+                    if tmp_pcm_out.len > 0 { rm_all_q(tmp_pcm_out + "") }
                     >> errors.new(err.msg())
                 }
             } else {
-                wb = mp4.write_faststart_dual(&in_m, &amap, &streams, &srcs, out + "") >>> (err) {
+                wb = mp4.write_faststart_dual(&in_m, &amap, &streams, &srcs, mux_dst_pcm + "") >>> (err) {
                     close_m_q($&amap)
                     close_m_q($&in_m)
                     rm_all_q(adat + "")
+                    if tmp_pcm_out.len > 0 { rm_all_q(tmp_pcm_out + "") }
                     >> errors.new(err.msg())
                 }
             }
         } else {
             $ast := [media.clone_stream(&aenc.stream)]
-            wb = mp4.write_faststart(&amap, &ast, out + "") >>> (err) {
-                close_m_q($&amap)
-                close_m_q($&in_m)
-                rm_all_q(adat + "")
-                >> errors.new(err.msg())
+            if tmp_ext_pcm == ".mkv" {
+                wb = mkv.write_mkv(&amap, &ast, mux_dst_pcm + "", strings.has_suffix(&low_out, ".webm") || low_fmt == "webm") >>> (err) {
+                    close_m_q($&amap)
+                    close_m_q($&in_m)
+                    rm_all_q(adat + "")
+                    if tmp_pcm_out.len > 0 { rm_all_q(tmp_pcm_out + "") }
+                    >> errors.new(err.msg())
+                }
+            } else {
+                wb = mp4.write_faststart(&amap, &ast, mux_dst_pcm + "") >>> (err) {
+                    close_m_q($&amap)
+                    close_m_q($&in_m)
+                    rm_all_q(adat + "")
+                    if tmp_pcm_out.len > 0 { rm_all_q(tmp_pcm_out + "") }
+                    >> errors.new(err.msg())
+                }
             }
         }
         close_m_q($&amap)
@@ -2822,22 +2919,32 @@ fn write_processed_pcm(plan &FfPlan, cut_pcm &[]f32, src_sr int, src_ch int, in0
                 rm_all_q(adat + "")
                 >> errors.new(err.msg())
             }
-        } else if strings.has_suffix(&low_out, ".mkv") || low_fmt == "mkv" {
-            wb = mkv.write_mkv(&amap, &ast, out + "", false) >>> (err) {
+        } else if tmp_ext_pcm == ".mkv" {
+            wb = mkv.write_mkv(&amap, &ast, mux_dst_pcm + "", strings.has_suffix(&low_out, ".webm") || low_fmt == "webm") >>> (err) {
                 close_m_q($&amap)
                 rm_all_q(adat + "")
+                if tmp_pcm_out.len > 0 { rm_all_q(tmp_pcm_out + "") }
                 >> errors.new(err.msg())
             }
         } else {
-            wb = mp4.write_faststart(&amap, &ast, out + "") >>> (err) {
+            wb = mp4.write_faststart(&amap, &ast, mux_dst_pcm + "") >>> (err) {
                 close_m_q($&amap)
                 rm_all_q(adat + "")
+                if tmp_pcm_out.len > 0 { rm_all_q(tmp_pcm_out + "") }
                 >> errors.new(err.msg())
             }
         }
         close_m_q($&amap)
     }
     rm_all_q(adat + "")
+    if need_pcm_post {
+        rem_pcm := post_remux_plan_tmp(plan, &tmp_pcm_out, &out, !wrote_vid_pcm, false, true, 0, 0) >>> (err) {
+            rm_all_q(tmp_pcm_out + "")
+            >> err
+        }
+        rm_all_q(tmp_pcm_out + "")
+        wb = rem_pcm.output_bytes
+    }
     compat_log(plan, "xum --ffmpeg [audio-dsp]: " + ac_label + " (" + strconv.itoa(wb) + " B) -> " + out)
     << 0
 }
@@ -4238,16 +4345,34 @@ fn execute_leaf_plan(plan $&FfPlan) int {
         }
         $to := trim.default_trim_options()
         to.input_path = in0
-        to.output_path = out
+        need_ts_post := needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, false) ||
+                        plan_has_remux_meta(plan) || plan.max_file_size_bytes > 0
+        $tmp_ts_out := ""
+        if need_ts_post {
+            tmp_ts_out = compat_tmp_path("xum_trims_", &out, ".mp4")
+            to.output_path = tmp_ts_out + ""
+        } else {
+            to.output_path = out
+        }
         to.remove_silence = true
         to.accurate = true
         to.threshold_db = plan.silence_thresh_db
         to.min_silence_sec = plan.silence_min_sec
         if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" { to.acodec = plan.spec.acodec + "" }
         if plan.spec.abitrate_kbps > 0 { to.abitrate_kbps = plan.spec.abitrate_kbps }
-        rep := trim.run_trim(&to) >>>
+        rep := trim.run_trim(&to) >>> (err) {
+            if tmp_ts_out.len > 0 { rm_all_q(tmp_ts_out + "") }
+            >> err
+        }
+        if need_ts_post {
+            _ := post_remux_plan_tmp(plan, &tmp_ts_out, &out, plan.no_video, plan.no_audio || plan.spec.acodec == "none", true, 0, 0) >>> (err) {
+                rm_all_q(tmp_ts_out + "")
+                >> err
+            }
+            rm_all_q(tmp_ts_out + "")
+        }
         compat_log(plan, "xum --ffmpeg [silenceremove]: kept " + cfmt.format_f2(rep.kept_duration_sec) +
-            "s, removed=" + strconv.itoa(rep.silent_spans_removed) + " spans -> " + rep.output_path)
+            "s, removed=" + strconv.itoa(rep.silent_spans_removed) + " spans -> " + out)
         << 0
     }
 
@@ -4265,14 +4390,36 @@ fn execute_leaf_plan(plan $&FfPlan) int {
             $mo := mux.default_mux_options()
             mo.video_path = plan.inputs[plan.map_video_input].path + ""
             mo.audio_path = plan.inputs[plan.map_audio_input].path + ""
-            mo.output_path = out
+            need_rmap_post := plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0 ||
+                              plan_has_remux_meta(plan) ||
+                              needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, false) ||
+                              plan.max_file_size_bytes > 0
+            $tmp_rm_mx := ""
+            if need_rmap_post {
+                tmp_rm_mx = compat_tmp_path("xum_rmap_", &out, ".mp4")
+                mo.output_path = tmp_rm_mx + ""
+            } else {
+                mo.output_path = out
+            }
             mo.video_delay_ms = plan.inputs[plan.map_video_input].itsoffset_ms
             mo.audio_delay_ms = plan.inputs[plan.map_audio_input].itsoffset_ms
             mo.shortest = plan.shortest
-            rep := mux.run_mux(&mo) >>>
-            _ := enforce_fs_cap_if_exceeded(out + "", plan.max_file_size_bytes, plan) >>>
+            rep := mux.run_mux(&mo) >>> (err) {
+                if tmp_rm_mx.len > 0 { rm_all_q(tmp_rm_mx + "") }
+                >> err
+            }
+            $rep_bytes := rep.output_bytes
+            if need_rmap_post {
+                rem_r := post_remux_plan_tmp(plan, &tmp_rm_mx, &out, false, false, plan.no_sub,
+                                             plan.spec.trim_start_ms, plan.spec.trim_duration_ms) >>> (err) {
+                    rm_all_q(tmp_rm_mx + "")
+                    >> err
+                }
+                rm_all_q(tmp_rm_mx + "")
+                rep_bytes = rem_r.output_bytes
+            }
             compat_log(plan, "xum --ffmpeg [remux+map]: " + strconv.itoa(rep.track_count) + " tracks (" +
-                strconv.itoa(rep.output_bytes) + " B) -> " + rep.output_path)
+                strconv.itoa(rep_bytes) + " B) -> " + out)
             << 0
         }
         if plan.map_audio_stream > 0 || plan.map_video_stream > 0 {
@@ -4312,7 +4459,8 @@ fn execute_leaf_plan(plan $&FfPlan) int {
                 vid_in = tmp_v + ""
             }
             has_color_p := plan.color_primaries > 0 || plan.color_trc > 0 || plan.color_matrix > 0 || plan.color_full_range >= 0
-            need_post := needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, has_color_p)
+            need_post := needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, has_color_p) ||
+                         plan_has_remux_meta(plan) || plan.max_file_size_bytes > 0
             $tmp_mx := ""
             $mx_out := out + ""
             if need_post {
@@ -4335,14 +4483,14 @@ fn execute_leaf_plan(plan $&FfPlan) int {
             rm_all_q(tmp_wav + "")
             if tmp_v.len > 0 { rm_all_q(tmp_v + "") }
             if need_post {
-                _ := remux_to_final_container(&tmp_mx, &out, &plan.output_format, plan.no_video, plan.no_audio,
-                                              plan.is_fmp4, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range) >>> (err) {
+                _ := post_remux_plan_tmp(plan, &tmp_mx, &out, plan.no_video, plan.no_audio, true, 0, 0) >>> (err) {
                     rm_all_q(tmp_mx + "")
                     >> err
                 }
                 rm_all_q(tmp_mx + "")
+            } else {
+                _ := enforce_fs_cap_if_exceeded(out + "", plan.max_file_size_bytes, plan) >>>
             }
-            _ := enforce_fs_cap_if_exceeded(out + "", plan.max_file_size_bytes, plan) >>>
             compat_log(plan, "xum --ffmpeg [vcopy+acodec]: " + plan.spec.acodec + " (" +
                 strconv.itoa(rep_mx.output_bytes) + " B) -> " + out)
             << 0
@@ -4743,14 +4891,29 @@ fn execute_leaf_plan(plan $&FfPlan) int {
     }
 
     if m == "pitch" {
+        $fx_in := in0 + ""
+        $tmp_fx_in := ""
+        low_in_pt := strings.to_lower(&in0)
+        if !has_audio_ext(&low_in_pt) && (plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0) {
+            tmp_fx_in = run_pre_trim_tmp(plan, &in0, &out, "xum_pt_in_") >>>
+            fx_in = tmp_fx_in + ""
+        }
+        need_wav := audio_fx_needs_wav_out(&out, &plan.output_format)
+        need_post := audio_fx_needs_post(plan, &out, need_wav)
+        $fx_out := out + ""
+        if need_wav { fx_out = compat_tmp_path("xum_ptw_", &out, ".wav") }
+        else if need_post { fx_out = compat_tmp_path("xum_ptp_", &out, ".mp4") }
         $po := speed.default_pitch_options()
-        po.input_path = in0
-        po.output_path = out
+        po.input_path = fx_in + ""
+        po.output_path = fx_out + ""
         $semis := plan.pitch_semitones
         if plan.asetrate_hz > 100.0 {
-            $native_sr := probe_audio_sr_compat(in0 + "")
+            $native_sr := probe_audio_sr_compat(fx_in + "")
             if native_sr <= 0 {
-                da := loudness.decode_file_audio_f32(in0 + "") >>>
+                da := loudness.decode_file_audio_f32(fx_in + "") >>> (err) {
+                    if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+                    >> err
+                }
                 native_sr = da.sample_rate
             }
             if native_sr > 0 {
@@ -4758,11 +4921,22 @@ fn execute_leaf_plan(plan $&FfPlan) int {
             }
         }
         po.semitones = semis
-        if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" {
+        if need_wav { po.acodec = "wav" }
+        else if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" {
             po.acodec = plan.spec.acodec + ""
         }
-        rep := speed.run_pitch(&po) >>>
-        compat_log(plan, "xum --ffmpeg [pitch]: semitones=" + cfmt.format_f2(rep.semitones) + " -> " + rep.output_path)
+        if plan.spec.abitrate_kbps > 0 { po.abitrate_kbps = plan.spec.abitrate_kbps }
+        rep := speed.run_pitch(&po) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            if need_wav || need_post { rm_all_q(fx_out + "") }
+            >> err
+        }
+        _ := finalize_audio_fx_out(plan, &fx_in, &fx_out, &out, need_wav, need_post, tmp_fx_in.len > 0) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            >> err
+        }
+        if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+        compat_log(plan, "xum --ffmpeg [pitch]: semitones=" + cfmt.format_f2(rep.semitones) + " -> " + out)
         << 0
     }
 
@@ -5151,36 +5325,105 @@ fn execute_leaf_plan(plan $&FfPlan) int {
     }
 
     if m == "enhance" {
+        $fx_in := in0 + ""
+        $tmp_fx_in := ""
+        low_in_en := strings.to_lower(&in0)
+        if !has_audio_ext(&low_in_en) && (plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0) {
+            tmp_fx_in = run_pre_trim_tmp(plan, &in0, &out, "xum_enh_in_") >>>
+            fx_in = tmp_fx_in + ""
+        }
+        need_wav := audio_fx_needs_wav_out(&out, &plan.output_format)
+        need_post := audio_fx_needs_post(plan, &out, need_wav)
+        $fx_out := out + ""
+        if need_wav { fx_out = compat_tmp_path("xum_enhw_", &out, ".wav") }
+        else if need_post { fx_out = compat_tmp_path("xum_enhp_", &out, ".mp4") }
         $eo := enhance.default_enhance_options()
-        eo.input_path = in0
-        eo.output_path = out
-        if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { eo.acodec = plan.spec.acodec + "" }
+        eo.input_path = fx_in + ""
+        eo.output_path = fx_out + ""
+        if need_wav { eo.acodec = "wav" }
+        else if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { eo.acodec = plan.spec.acodec + "" }
+        if plan.spec.abitrate_kbps > 0 { eo.abitrate_kbps = plan.spec.abitrate_kbps }
         if plan.spec.loudnorm_lufs < 0.0 { eo.loudnorm_lufs = plan.spec.loudnorm_lufs }
-        rep := enhance.run_enhance(&eo) >>>
-        compat_log(plan, "xum --ffmpeg [enhance]: " + cfmt.format_f2(rep.noise_reduction_db) + " dB NR -> " + rep.output_path)
+        rep := enhance.run_enhance(&eo) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            if need_wav || need_post { rm_all_q(fx_out + "") }
+            >> err
+        }
+        _ := finalize_audio_fx_out(plan, &fx_in, &fx_out, &out, need_wav, need_post, tmp_fx_in.len > 0) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            >> err
+        }
+        if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+        compat_log(plan, "xum --ffmpeg [enhance]: " + cfmt.format_f2(rep.noise_reduction_db) + " dB NR -> " + out)
         << 0
     }
 
     if m == "spatial" {
+        $fx_in := in0 + ""
+        $tmp_fx_in := ""
+        low_in_sp := strings.to_lower(&in0)
+        if !has_audio_ext(&low_in_sp) && (plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0) {
+            tmp_fx_in = run_pre_trim_tmp(plan, &in0, &out, "xum_spat_in_") >>>
+            fx_in = tmp_fx_in + ""
+        }
+        need_wav := audio_fx_needs_wav_out(&out, &plan.output_format)
+        need_post := audio_fx_needs_post(plan, &out, need_wav)
+        $fx_out := out + ""
+        if need_wav { fx_out = compat_tmp_path("xum_spatw_", &out, ".wav") }
+        else if need_post { fx_out = compat_tmp_path("xum_spatp_", &out, ".mp4") }
         $so := spatial.default_spatial_options()
-        so.input_path = in0
-        so.output_path = out
+        so.input_path = fx_in + ""
+        so.output_path = fx_out + ""
         so.width = 1.4
         so.reverb = 0.25
-        if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { so.acodec = plan.spec.acodec + "" }
-        rep := spatial.run_spatial(&so) >>>
-        compat_log(plan, "xum --ffmpeg [spatial]: width=" + cfmt.format_f2(rep.width) + " -> " + rep.output_path)
+        if need_wav { so.acodec = "wav" }
+        else if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { so.acodec = plan.spec.acodec + "" }
+        if plan.spec.abitrate_kbps > 0 { so.abitrate_kbps = plan.spec.abitrate_kbps }
+        rep := spatial.run_spatial(&so) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            if need_wav || need_post { rm_all_q(fx_out + "") }
+            >> err
+        }
+        _ := finalize_audio_fx_out(plan, &fx_in, &fx_out, &out, need_wav, need_post, tmp_fx_in.len > 0) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            >> err
+        }
+        if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+        compat_log(plan, "xum --ffmpeg [spatial]: width=" + cfmt.format_f2(rep.width) + " -> " + out)
         << 0
     }
 
     if m == "master" {
+        $fx_in := in0 + ""
+        $tmp_fx_in := ""
+        low_in_ms := strings.to_lower(&in0)
+        if !has_audio_ext(&low_in_ms) && (plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0) {
+            tmp_fx_in = run_pre_trim_tmp(plan, &in0, &out, "xum_mast_in_") >>>
+            fx_in = tmp_fx_in + ""
+        }
+        need_wav := audio_fx_needs_wav_out(&out, &plan.output_format)
+        need_post := audio_fx_needs_post(plan, &out, need_wav)
+        $fx_out := out + ""
+        if need_wav { fx_out = compat_tmp_path("xum_mastw_", &out, ".wav") }
+        else if need_post { fx_out = compat_tmp_path("xum_mastp_", &out, ".mp4") }
         $mo := master.default_master_options()
-        mo.input_path = in0
-        mo.output_path = out
+        mo.input_path = fx_in + ""
+        mo.output_path = fx_out + ""
         if plan.spec.loudnorm_lufs < 0.0 { mo.target_lufs = plan.spec.loudnorm_lufs }
-        if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { mo.acodec = plan.spec.acodec + "" }
-        rep := master.run_master(&mo) >>>
-        compat_log(plan, "xum --ffmpeg [master]: " + cfmt.format_f2(rep.output_lufs) + " LUFS -> " + rep.output_path)
+        if need_wav { mo.acodec = "wav" }
+        else if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { mo.acodec = plan.spec.acodec + "" }
+        if plan.spec.abitrate_kbps > 0 { mo.abitrate_kbps = plan.spec.abitrate_kbps }
+        rep := master.run_master(&mo) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            if need_wav || need_post { rm_all_q(fx_out + "") }
+            >> err
+        }
+        _ := finalize_audio_fx_out(plan, &fx_in, &fx_out, &out, need_wav, need_post, tmp_fx_in.len > 0) >>> (err) {
+            if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+            >> err
+        }
+        if tmp_fx_in.len > 0 { rm_all_q(tmp_fx_in + "") }
+        compat_log(plan, "xum --ffmpeg [master]: " + cfmt.format_f2(rep.output_lufs) + " LUFS -> " + out)
         << 0
     }
 
@@ -5208,7 +5451,9 @@ fn execute_leaf_plan(plan $&FfPlan) int {
         $so := visual.default_scopes_options()
         so.input_path = in0
         so.output_path = out
-        if plan.inputs.len > 0 && plan.inputs[0].ss_ms > 0 { so.time_sec = f64(plan.inputs[0].ss_ms) / 1000.0 }
+        $sc_ss := plan.spec.trim_start_ms
+        if sc_ss <= 0 && plan.inputs.len > 0 { sc_ss = plan.inputs[0].ss_ms }
+        if sc_ss > 0 { so.time_sec = f64(sc_ss) / 1000.0 }
         rep := visual.generate_scopes(&so) >>>
         compat_log(plan, "xum --ffmpeg [scopes]: avg_luma_ire=" + cfmt.format_f2(rep.avg_luma_ire) + " -> " + rep.output_path)
         << 0
@@ -5321,7 +5566,16 @@ fn execute_leaf_plan(plan $&FfPlan) int {
     }
 
     if m == "hls" || m == "dash" {
-        info := detect.probe_file(in0 + "") >>>
+        $hls_in := in0 + ""
+        $tmp_hls_in := ""
+        if plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0 {
+            tmp_hls_in = run_pre_trim_tmp(plan, &in0, &out, "xum_hls_in_") >>>
+            hls_in = tmp_hls_in + ""
+        }
+        info := detect.probe_file(hls_in + "") >>> (err) {
+            if tmp_hls_in.len > 0 { rm_all_q(tmp_hls_in + "") }
+            >> err
+        }
         $sw := 1280
         $sh := 720
         for i in 0:info.streams.len {
@@ -5346,7 +5600,7 @@ fn execute_leaf_plan(plan $&FfPlan) int {
             if out_dir.len == 0 { out_dir = "." }
         }
         pspec := scheduler.AbrPackageSpec{
-            input_path: in0,
+            input_path: hls_in + "",
             output_dir: out_dir + "",
             renditions: [scheduler.AbrRenditionSpec{width: dw, height: dh, bitrate_kbps: br, vcodec: vc}],
             seg_sec: plan.hls_time,
@@ -5358,7 +5612,11 @@ fn execute_leaf_plan(plan $&FfPlan) int {
             hls_playlist_type: plan.hls_playlist_type + "",
             hls_list_size: plan.hls_list_size
         }
-        rep := scheduler.run_abr_package(&pspec) >>>
+        rep := scheduler.run_abr_package(&pspec) >>> (err) {
+            if tmp_hls_in.len > 0 { rm_all_q(tmp_hls_in + "") }
+            >> err
+        }
+        if tmp_hls_in.len > 0 { rm_all_q(tmp_hls_in + "") }
         if strings.has_suffix(&low_o, ".m3u8") && rep.master_playlist != out && rep.master_playlist.len > 0 {
             _ := copy_file_zerocopy(&rep.master_playlist, &out) >>>
         } else if strings.has_suffix(&low_o, ".mpd") && rep.dash_manifest != out && rep.dash_manifest.len > 0 {
@@ -5449,7 +5707,16 @@ fn execute_leaf_plan(plan $&FfPlan) int {
         $mo := mixer.default_mix_options()
         mo.main_path = in0
         mo.bgm_path = plan.inputs[1].path + ""
-        mo.output_path = out
+        need_mix_post := plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0 ||
+                         needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, false) ||
+                         plan_has_remux_meta(plan) || plan.max_file_size_bytes > 0
+        $tmp_mix_out := ""
+        if need_mix_post {
+            tmp_mix_out = compat_tmp_path("xum_mixp_", &out, ".mp4")
+            mo.output_path = tmp_mix_out + ""
+        } else {
+            mo.output_path = out
+        }
         if plan.compose_mode == "duck" { mo.duck_db = -12.0 } else { mo.duck_db = 0.0 }
         mo.bgm_gain_db = 0.0
         mo.fade_in_sec = 0.0
@@ -5458,15 +5725,34 @@ fn execute_leaf_plan(plan $&FfPlan) int {
         if plan.spec.acodec == "opus" || plan.spec.acodec == "aac" || plan.spec.acodec == "wav" { mo.acodec = plan.spec.acodec + "" }
         if plan.spec.abitrate_kbps > 0 { mo.abitrate_kbps = plan.spec.abitrate_kbps }
         if plan.spec.loudnorm_lufs < 0.0 { mo.loudnorm_lufs = plan.spec.loudnorm_lufs }
-        rep := mixer.run_mix(&mo) >>>
-        compat_log(plan, "xum --ffmpeg [mix]: " + cfmt.format_f2(rep.duration_sec) + "s -> " + rep.output_path)
+        rep := mixer.run_mix(&mo) >>> (err) {
+            if tmp_mix_out.len > 0 { rm_all_q(tmp_mix_out + "") }
+            >> err
+        }
+        if need_mix_post {
+            _ := post_remux_plan_tmp(plan, &tmp_mix_out, &out, false, plan.no_audio || plan.spec.acodec == "none",
+                                      true, plan.spec.trim_start_ms, plan.spec.trim_duration_ms) >>> (err) {
+                rm_all_q(tmp_mix_out + "")
+                >> err
+            }
+            rm_all_q(tmp_mix_out + "")
+        }
+        compat_log(plan, "xum --ffmpeg [mix]: " + cfmt.format_f2(rep.duration_sec) + "s -> " + out)
         << 0
     }
 
     if m == "tracks" {
         $to := tracks.default_tracks_options()
         to.input_path = in0
-        to.output_path = out
+        need_trk_post := needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, false) ||
+                         plan_has_remux_meta(plan) || plan.max_file_size_bytes > 0
+        $tmp_trk_out := ""
+        if need_trk_post {
+            tmp_trk_out = compat_tmp_path("xum_trkp_", &out, ".mp4")
+            to.output_path = tmp_trk_out + ""
+        } else {
+            to.output_path = out
+        }
         for k in 1:plan.inputs.len {
             p := plan.inputs[k].path + ""
             lp := strings.to_lower(&p)
@@ -5476,9 +5762,20 @@ fn execute_leaf_plan(plan $&FfPlan) int {
                 to.add_audios.push(tracks.TrackAddSpec{lang: "eng", path: p})
             }
         }
-        rep := tracks.run_tracks(&to) >>>
+        rep := tracks.run_tracks(&to) >>> (err) {
+            if tmp_trk_out.len > 0 { rm_all_q(tmp_trk_out + "") }
+            >> err
+        }
+        if need_trk_post {
+            _ := post_remux_plan_tmp(plan, &tmp_trk_out, &out, plan.no_video, plan.no_audio || plan.spec.acodec == "none",
+                                      false, 0, 0) >>> (err) {
+                rm_all_q(tmp_trk_out + "")
+                >> err
+            }
+            rm_all_q(tmp_trk_out + "")
+        }
         compat_log(plan, "xum --ffmpeg [tracks]: v=" + strconv.itoa(rep.video_tracks) + " a=" +
-            strconv.itoa(rep.audio_tracks) + " s=" + strconv.itoa(rep.subtitle_tracks) + " -> " + rep.output_path)
+            strconv.itoa(rep.audio_tracks) + " s=" + strconv.itoa(rep.subtitle_tracks) + " -> " + out)
         << 0
     }
 
@@ -5497,6 +5794,50 @@ fn execute_leaf_plan(plan $&FfPlan) int {
     }
 
     if m == "audio_dsp" {
+        low_in_ad := strings.to_lower(&in0)
+        low_out_ad := strings.to_lower(&out)
+        low_fmt_ad := strings.to_lower(&plan.output_format)
+        in_is_lav_ad := plan.inputs.len > 0 && strings.to_lower(&plan.inputs[0].fmt) == "lavfi"
+        keeps_vid_ad := !plan.no_video && !plan.is_raw_pcm_in && !in_is_lav_ad && in0.len > 0 &&
+                        !has_audio_ext(&low_in_ad) && !has_audio_ext(&low_out_ad) &&
+                        low_fmt_ad != "ogg" && low_fmt_ad != "opus" && low_fmt_ad != "mp3" &&
+                        low_fmt_ad != "flac" && low_fmt_ad != "wav" && low_fmt_ad != "aiff" &&
+                        low_fmt_ad != "caf" && !is_raw_pcm_fmt(&low_fmt_ad)
+        has_ad_trim := plan.spec.trim_start_ms > 0 || plan.spec.trim_duration_ms > 0 ||
+                       (plan.inputs.len > 0 && (plan.inputs[0].ss_ms > 0 || plan.inputs[0].t_ms > 0))
+        if keeps_vid_ad && has_ad_trim {
+            tmp_ad_in := run_pre_trim_tmp(plan, &in0, &out, "xum_adsp_in_") >>>
+            saved_ss := plan.spec.trim_start_ms
+            saved_dur := plan.spec.trim_duration_ms
+            $saved_in_ss := 0
+            $saved_in_t := 0
+            if plan.inputs.len > 0 {
+                saved_in_ss = plan.inputs[0].ss_ms
+                saved_in_t = plan.inputs[0].t_ms
+                plan.inputs[0].ss_ms = 0
+                plan.inputs[0].t_ms = 0
+            }
+            plan.spec.trim_start_ms = 0
+            if plan.apad_dur_sec >= 0.0 { plan.spec.trim_duration_ms = 0 }
+            rc_ad := execute_audio_dsp(plan, tmp_ad_in + "", out) >>> (err) {
+                plan.spec.trim_start_ms = saved_ss
+                plan.spec.trim_duration_ms = saved_dur
+                if plan.inputs.len > 0 {
+                    plan.inputs[0].ss_ms = saved_in_ss
+                    plan.inputs[0].t_ms = saved_in_t
+                }
+                rm_all_q(tmp_ad_in + "")
+                >> err
+            }
+            plan.spec.trim_start_ms = saved_ss
+            plan.spec.trim_duration_ms = saved_dur
+            if plan.inputs.len > 0 {
+                plan.inputs[0].ss_ms = saved_in_ss
+                plan.inputs[0].t_ms = saved_in_t
+            }
+            rm_all_q(tmp_ad_in + "")
+            << rc_ad
+        }
         << execute_audio_dsp(plan, in0, out) >>>
     }
 
@@ -5689,6 +6030,9 @@ fn execute_leaf_plan(plan $&FfPlan) int {
     }
 
     if m == "imgfx" {
+        if plan.crop_deferred || plan.scale_deferred {
+            _ := prepare_run_spec(plan) >>>
+        }
         $io := imgfx.default_imgfx_options()
         io.input_path = in0
         io.output_path = out
@@ -5780,35 +6124,44 @@ fn execute_leaf_plan(plan $&FfPlan) int {
     if m == "idet" { << execute_idet(plan) >>> }
     if m == "signalstats" { << execute_signalstats(plan) >>> }
     if m == "dyn_expr" {
-        rc_dyn := execute_dyn_expr_video(plan) >>>
-        has_post := plan.sar_num > 0 || plan.dar_num > 0 || plan.audio_tag.len == 4 ||
-                    plan.disp_video >= 0 || plan.disp_audio >= 0 || plan.disp_sub >= 0 ||
-                    plan.start_at_zero || plan.avoid_neg_ts.len > 0 || plan.strip_metadata ||
-                    plan.strip_chapters || plan.stream_tags.len > 0 || plan.video_tag.len == 4
         low_dyn_out := strings.to_lower(&out)
-        if has_post && !plan.is_null_out && !strings.has_suffix(&low_dyn_out, ".gif") &&
-           !strings.has_suffix(&low_dyn_out, ".webp") && !strings.has_suffix(&low_dyn_out, ".apng") &&
-           !strings.has_suffix(&low_dyn_out, ".png") && !strings.has_suffix(&low_dyn_out, ".jpg") {
-            tmp_dyn := out + ".xum_dmeta_" + strconv.itoa(os.getpid()) + ".mp4.tmp"
-            _ := copy_file_zerocopy(&out, &tmp_dyn) >>>
-            rmux_d := detect.RemuxOptions{
-                input_path: tmp_dyn + "",
-                output_path: out + "",
-                output_format: plan.output_format + "",
-                no_video: plan.no_video,
-                no_audio: plan.no_audio || plan.spec.acodec == "none",
-                no_sub: plan.no_sub,
-                track_id: 0,
-                start_ms: 0,
-                duration_ms: 0
-            }
-            mops_d := build_remux_meta_ops(plan)
-            _ := detect.remux_file_with_meta(&rmux_d, plan.color_primaries, plan.color_trc, plan.color_matrix, plan.color_full_range, 0, 0, &mops_d) >>> (err) {
-                rm_all_q(tmp_dyn + "")
-                >> err
-            }
-            rm_all_q(tmp_dyn + "")
+        is_img_dyn := plan.is_null_out || strings.has_suffix(&low_dyn_out, ".gif") ||
+                      strings.has_suffix(&low_dyn_out, ".webp") || strings.has_suffix(&low_dyn_out, ".apng") ||
+                      strings.has_suffix(&low_dyn_out, ".png") || strings.has_suffix(&low_dyn_out, ".jpg") ||
+                      strings.has_suffix(&low_dyn_out, ".jpeg")
+        has_post := !is_img_dyn && (plan_has_remux_meta(plan) ||
+                    needs_final_container_remux(&out, &plan.output_format, plan.is_fmp4, false) ||
+                    plan.start_at_zero || plan.avoid_neg_ts.len > 0 || plan.copyts || plan.max_file_size_bytes > 0)
+        if !has_post {
+            << execute_dyn_expr_video(plan) >>>
         }
+        tmp_dyn := compat_tmp_path("xum_dyn_out_", &out, ".mp4")
+        orig_d_out := plan.output_path + ""
+        orig_d_sout := plan.spec.output_path + ""
+        orig_d_fmt := plan.output_format + ""
+        orig_d_sfmt := plan.spec.output_format + ""
+        plan.output_path = tmp_dyn + ""
+        plan.spec.output_path = tmp_dyn + ""
+        plan.output_format = "mp4"
+        plan.spec.output_format = "mp4"
+        rc_dyn := execute_dyn_expr_video(plan) >>> (err) {
+            plan.output_path = orig_d_out + ""
+            plan.spec.output_path = orig_d_sout + ""
+            plan.output_format = orig_d_fmt + ""
+            plan.spec.output_format = orig_d_sfmt + ""
+            rm_all_q(tmp_dyn + "")
+            >> err
+        }
+        plan.output_path = orig_d_out + ""
+        plan.spec.output_path = orig_d_sout + ""
+        plan.output_format = orig_d_fmt + ""
+        plan.spec.output_format = orig_d_sfmt + ""
+        _ := post_remux_plan_tmp(plan, &tmp_dyn, &out, plan.no_video, plan.no_audio || plan.spec.acodec == "none",
+                                  plan.no_sub, 0, 0) >>> (err) {
+            rm_all_q(tmp_dyn + "")
+            >> err
+        }
+        rm_all_q(tmp_dyn + "")
         << rc_dyn
     }
     if m == "img_seq_in" { << execute_img_seq_in(plan) >>> }
