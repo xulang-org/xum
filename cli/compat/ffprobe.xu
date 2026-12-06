@@ -811,9 +811,37 @@ fn ffp_collect_program_fields(info &media.ContainerInfo, sf &FfpSectionFilter) [
     << filtered
 }
 
+fn ffp_compact_json(src &string) string {
+    $out := ""
+    $in_str := false
+    $esc := false
+    for i in 0:src.len {
+        b := src[i] & 255
+        if in_str {
+            out.push_byte(b)
+            if esc {
+                esc = false
+            } else if b == 92 {
+                esc = true
+            } else if b == 34 {
+                in_str = false
+            }
+        } else {
+            if b == 34 {
+                in_str = true
+                out.push_byte(b)
+            } else if b != 32 && b != 10 && b != 13 && b != 9 {
+                out.push_byte(b)
+            }
+        }
+    }
+    << out
+}
+
 fn ffp_emit_error_output(code int, msg string, spec &FfpFormatSpec) {
     if spec.kind == "json" {
-        println("{\n    \"error\": {\n        \"code\": " + strconv.itoa(code) + ",\n        \"string\": " + cfmt.json_escape(&msg) + "\n    }\n}")
+        err_j := "{\n    \"error\": {\n        \"code\": " + strconv.itoa(code) + ",\n        \"string\": " + cfmt.json_escape(&msg) + "\n    }\n}"
+        if spec.compact_json { println(ffp_compact_json(&err_j)) } else { println(err_j) }
         <<
     }
     if spec.kind == "xml" {
@@ -829,7 +857,7 @@ fn ffp_emit_error_output(code int, msg string, spec &FfpFormatSpec) {
     } else if spec.kind == "csv" || spec.kind == "compact" {
         ffp_render_csv_row($&lines, "error", &fs, spec)
     } else if spec.kind == "flat" {
-        ffp_render_flat_section($&lines, "error", &fs)
+        ffp_render_flat_section($&lines, "error", &fs, spec)
     } else {
         ffp_render_default_section($&lines, "ERROR", &fs, spec)
     }
@@ -981,11 +1009,14 @@ pub fn format_ffprobe_json(info &media.ContainerInfo, select_stream string, entr
 // ==================== Other Output Formats (default / csv / compact / flat) ====================
 
 struct FfpFormatSpec {
-    kind string // "json" | "default" | "csv" | "compact" | "flat"
+    kind string // "json" | "default" | "csv" | "compact" | "flat" | "ini" | "xml"
     noprint_wrappers bool
     nokey bool
     print_section bool
     sep string
+    compact_json bool
+    flat_sep string
+    flat_hier bool
 }
 
 fn ffp_parse_print_format(raw &string) FfpFormatSpec {
@@ -995,7 +1026,10 @@ fn ffp_parse_print_format(raw &string) FfpFormatSpec {
         noprint_wrappers: false,
         nokey: false,
         print_section: true,
-        sep: ","
+        sep: ",",
+        compact_json: false,
+        flat_sep: ".",
+        flat_hier: true
     }
     if t.len == 0 { << spec }
     eq := strings.index_of(&t, "=")
@@ -1016,15 +1050,22 @@ fn ffp_parse_print_format(raw &string) FfpFormatSpec {
             keq := strings.index_of(&kv, "=")
             if keq <= 0 { -> }
             k := strings.to_lower(&(kv[0:keq] + ""))
-            v := strings.to_lower(&(kv[(keq + 1):kv.len] + ""))
+            raw_v := kv[(keq + 1):kv.len] + ""
+            v := strings.to_lower(&raw_v)
             if k == "noprint_wrappers" || k == "nw" {
                 spec.noprint_wrappers = (v == "1" || v == "true")
             } else if k == "nokey" || k == "nk" {
                 spec.nokey = (v == "1" || v == "true")
             } else if k == "print_section" || k == "p" {
                 spec.print_section = (v == "1" || v == "true")
+            } else if k == "compact" || k == "c" {
+                spec.compact_json = (v == "1" || v == "true")
+            } else if k == "hierarchical" || k == "h" {
+                spec.flat_hier = (v == "1" || v == "true")
+            } else if k == "sep_char" || (lname == "flat" && k == "s") {
+                if raw_v.len > 0 { spec.flat_sep = raw_v + "" }
             } else if k == "item_sep" || k == "s" {
-                spec.sep = kv[(keq + 1):kv.len] + ""
+                spec.sep = raw_v + ""
             }
         }
     }
@@ -1142,31 +1183,49 @@ fn ffp_render_csv_row(out $&[]string, sec_name string, fields &[]FfpField, spec 
     ffp_render_csv_row_ex(out, sec_name, fields, &no_d, &no_t, spec)
 }
 
+fn ffp_flat_prefix(prefix &string, sep &string) string {
+    if *sep == "." { << *prefix + "" }
+    << strings.replace_all(prefix, ".", sep + "")
+}
+
+fn ffp_flat_key(prefix &string, sub &string, key &string, spec &FfpFormatSpec) string {
+    if !spec.flat_hier {
+        if sub.len > 0 { << sub + spec.flat_sep + *key }
+        << *key + ""
+    }
+    p := ffp_flat_prefix(prefix, &spec.flat_sep)
+    if sub.len > 0 { << p + spec.flat_sep + sub + spec.flat_sep + *key }
+    << p + spec.flat_sep + *key
+}
+
 fn ffp_render_flat_section_ex(out $&[]string, prefix string, fields &[]FfpField,
-                              disp_fields &[]FfpField, tag_entries &[]media.TagEntry) {
+                              disp_fields &[]FfpField, tag_entries &[]media.TagEntry, spec &FfpFormatSpec) {
     for i in 0:fields.len {
         f := &fields[i]
         if ffp_is_nested_json_key(&f.key) { -> }
+        k_out := ffp_flat_key(&prefix, &"", &f.key, spec)
         if f.is_num {
-            out.push(prefix + "." + f.key + "=" + f.val)
+            out.push(k_out + "=" + f.val)
         } else {
-            out.push(prefix + "." + f.key + "=" + cfmt.json_escape(&f.val))
+            out.push(k_out + "=" + cfmt.json_escape(&f.val))
         }
     }
     for i in 0:disp_fields.len {
         d := &disp_fields[i]
-        out.push(prefix + ".disposition." + d.key + "=" + d.val)
+        k_out := ffp_flat_key(&prefix, &"disposition", &d.key, spec)
+        out.push(k_out + "=" + d.val)
     }
     for i in 0:tag_entries.len {
         t := &tag_entries[i]
-        out.push(prefix + ".tags." + t.key + "=" + cfmt.json_escape(&t.value))
+        k_out := ffp_flat_key(&prefix, &"tags", &t.key, spec)
+        out.push(k_out + "=" + cfmt.json_escape(&t.value))
     }
 }
 
-fn ffp_render_flat_section(out $&[]string, prefix string, fields &[]FfpField) {
+fn ffp_render_flat_section(out $&[]string, prefix string, fields &[]FfpField, spec &FfpFormatSpec) {
     no_d := []FfpField{}
     no_t := []media.TagEntry{}
-    ffp_render_flat_section_ex(out, prefix, fields, &no_d, &no_t)
+    ffp_render_flat_section_ex(out, prefix, fields, &no_d, &no_t, spec)
 }
 
 fn ffp_ini_escape(v &string) string {
@@ -1333,7 +1392,7 @@ fn ffp_emit_pixel_formats(fmt_spec &FfpFormatSpec) {
         } else if fmt_spec.kind == "csv" || fmt_spec.kind == "compact" {
             ffp_render_csv_row($&lines, "pixel_format", &fs, fmt_spec)
         } else if fmt_spec.kind == "flat" {
-            ffp_render_flat_section($&lines, "pixel_formats.pixel_format." + strconv.itoa(i), &fs)
+            ffp_render_flat_section($&lines, "pixel_formats.pixel_format." + strconv.itoa(i), &fs, fmt_spec)
         } else {
             ffp_render_default_section($&lines, "PIXEL_FORMAT", &fs, fmt_spec)
         }
@@ -1612,6 +1671,12 @@ pub fn run_ffprobe_compat(args &[]string) int {
         } else if flag_name == "f" {
             if has_inline { in_fmt_hint = inline_val + "" }
             else if i + 1 < args.len { i += 1 in_fmt_hint = args[i] + "" }
+        } else if flag_name == "bitexact" || flag_name == "show_private_data" || flag_name == "private" ||
+                  flag_name == "noprivate" || flag_name == "show_versions" || flag_name == "show_program_version" ||
+                  flag_name == "show_library_versions" || flag_name == "byte_binary_prefix" ||
+                  flag_name == "show_data" || flag_name == "find_stream_info" ||
+                  flag_name == "report" || flag_name == "nostdin" {
+            // Known boolean ffprobe flag (takes no argument)
         } else if flag_name == "i" {
             if has_inline { input_path = inline_val + "" }
             else if i + 1 < args.len { i += 1 input_path = args[i] + "" }
@@ -1624,6 +1689,8 @@ pub fn run_ffprobe_compat(args &[]string) int {
         }
         i += 1
     }
+
+    if input_path.len > 0 { input_path = unwrap_file_uri(&input_path) }
 
     fmt_spec0 := ffp_parse_print_format(&print_fmt)
     if show_pixel_formats && input_path.len == 0 {
@@ -1705,9 +1772,10 @@ pub fn run_ffprobe_compat(args &[]string) int {
 
     fmt_spec := ffp_parse_print_format(&print_fmt)
     if fmt_spec.kind == "json" {
-        println(ffp_format_json_with_sections(&info, select_stream + "", entries_spec + "",
+        out_j := ffp_format_json_with_sections(&info, select_stream + "", entries_spec + "",
             show_streams, show_format, show_chapters, show_packets, show_frames, show_programs,
-            count_packets, count_frames, &ri, do_unit, do_prefix, do_sexagesimal))
+            count_packets, count_frames, &ri, do_unit, do_prefix, do_sexagesimal)
+        if fmt_spec.compact_json { println(ffp_compact_json(&out_j)) } else { println(out_j) }
         << 0
     }
     if fmt_spec.kind == "xml" {
@@ -1884,14 +1952,14 @@ pub fn run_ffprobe_compat(args &[]string) int {
         if show_programs {
             $pfs := ffp_collect_program_fields(&info, &ef.program)
             ffp_apply_pretty_fields($&pfs, do_unit, do_prefix, do_sexagesimal)
-            ffp_render_flat_section($&lines, "programs.program.0", &pfs)
+            ffp_render_flat_section($&lines, "programs.program.0", &pfs, &fmt_spec)
         }
         if show_packets {
             prefs := ffp_collect_packet_refs(&info, &select_stream, &ri)
             for pi in 0:prefs.len {
                 $fs := ffp_collect_packet_fields(&info, &prefs[pi], &ef.packet)
                 ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
-                ffp_render_flat_section($&lines, "packets.packet." + strconv.itoa(pi), &fs)
+                ffp_render_flat_section($&lines, "packets.packet." + strconv.itoa(pi), &fs, &fmt_spec)
             }
         }
         if show_frames {
@@ -1899,7 +1967,7 @@ pub fn run_ffprobe_compat(args &[]string) int {
             for fi in 0:frefs.len {
                 $fs := ffp_collect_frame_fields(&info, &frefs[fi], &ef.frame)
                 ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
-                ffp_render_flat_section($&lines, "frames.frame." + strconv.itoa(fi), &fs)
+                ffp_render_flat_section($&lines, "frames.frame." + strconv.itoa(fi), &fs, &fmt_spec)
             }
         }
         if show_streams {
@@ -1914,14 +1982,14 @@ pub fn run_ffprobe_compat(args &[]string) int {
                     raw_st_tags := ffp_stream_tags_entries(&info.streams[si])
                     s_tags = ffp_filter_tags(&raw_st_tags, &ef.stream_tags)
                 }
-                ffp_render_flat_section_ex($&lines, "streams.stream." + strconv.itoa(si), &fs, &s_disp, &s_tags)
+                ffp_render_flat_section_ex($&lines, "streams.stream." + strconv.itoa(si), &fs, &s_disp, &s_tags, &fmt_spec)
             }
         }
         if show_chapters {
             for ci in 0:info.chapters.len {
                 $fs := ffp_collect_chapter_fields(&info, ci, &ef.chapter)
                 ffp_apply_pretty_fields($&fs, do_unit, do_prefix, do_sexagesimal)
-                ffp_render_flat_section($&lines, "chapters.chapter." + strconv.itoa(ci), &fs)
+                ffp_render_flat_section($&lines, "chapters.chapter." + strconv.itoa(ci), &fs, &fmt_spec)
             }
         }
         if show_format {
@@ -1930,7 +1998,7 @@ pub fn run_ffprobe_compat(args &[]string) int {
             no_d := []FfpField{}
             $f_tags := []media.TagEntry{}
             if want_f_tags { f_tags = ffp_filter_tags(&info.tags, &ef.format_tags) }
-            ffp_render_flat_section_ex($&lines, "format", &fs, &no_d, &f_tags)
+            ffp_render_flat_section_ex($&lines, "format", &fs, &no_d, &f_tags, &fmt_spec)
         }
     } else {
         if !quiet { eprintln("xum ffprobe: unsupported print_format '" + print_fmt + "'") }

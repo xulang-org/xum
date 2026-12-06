@@ -2542,7 +2542,86 @@ def main():
         assert v_68e and int(v_68e[0]["width"]) == 240 and float(j_68e["format"]["duration"]) <= 1.0, j_68e
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/68 groups")
+        # 69. Phase V: stream vs container metadata isolation, .mov tags, generate MKV+meta
+        out_69a = os.path.join(tmp, "w69_meta_iso.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-metadata", "title=ContOnly", "-metadata:s:a:0", "language=deu", "-metadata:s:a:0", "title=AudName", out_69a], label="w69-meta-iso")
+        ffmpeg_decode_check(out_69a)
+        j_69a = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags:stream=codec_type:stream_tags=language", "-of", "json", out_69a], capture_output=True, text=True, check=True).stdout)
+        a_69a = [s for s in j_69a["streams"] if s["codec_type"] == "audio"]
+        assert j_69a["format"]["tags"].get("title") == "ContOnly" and "language" not in j_69a["format"]["tags"], j_69a
+        assert a_69a and a_69a[0]["tags"].get("language") == "deu", j_69a
+
+        out_69b = os.path.join(tmp, "w69_mov_tag.mov")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-metadata", "title=MovTag", out_69b], label="w69-mov-tag")
+        ffmpeg_decode_check(out_69b)
+        j_69b = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:format_tags=title", "-of", "json", out_69b], capture_output=True, text=True, check=True).stdout)
+        assert "mov" in j_69b["format"]["format_name"] and j_69b["format"]["tags"].get("title") == "MovTag", j_69b
+
+        out_69c = os.path.join(tmp, "w69_gen_mkv.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x180:rate=25", "-metadata", "title=GenMkv", out_69c], label="w69-gen-mkv")
+        ffmpeg_decode_check(out_69c)
+        j_69c = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:format_tags=title:stream=codec_type,width,height", "-of", "json", out_69c], capture_output=True, text=True, check=True).stdout)
+        v_69c = [s for s in j_69c["streams"] if s["codec_type"] == "video"]
+        assert "matroska" in j_69c["format"]["format_name"] and v_69c and int(v_69c[0]["width"]) == 320 and j_69c["format"]["tags"].get("title") == "GenMkv", j_69c
+        passed += 1
+
+        # 70. Phase W: ffprobe bool flags/json=c=1/flat=s=_:h=0/file://, loop+vf+mkv, compose mkv+meta, still_loop+crop/hflip
+        res_70a = run_cmd([XUM, "--ffprobe", "-v", "error", "-bitexact", "-show_entries", "format=format_name", "-of", "json=c=1", f"file://{clip_a}"], label="w70-ffprobe-cjson")[0].stdout.strip()
+        assert "\n" not in res_70a and json.loads(res_70a)["format"]["format_name"], res_70a
+
+        res_70b = run_cmd([XUM, "--ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "flat=s=_:h=0", clip_a], label="w70-ffprobe-flat-nh")[0].stdout.strip().splitlines()
+        assert "width=640" in res_70b and "height=360" in res_70b and not any(ln.startswith("streams.") for ln in res_70b), res_70b
+
+        out_70c = os.path.join(tmp, "w70_loop_scale.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-stream_loop", "1", "-i", clip_a, "-vf", "scale=320:180", "-metadata", "title=LoopScale", out_70c], label="w70-loop-scale")
+        ffmpeg_decode_check(out_70c)
+        j_70c = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration:format_tags=title:stream=codec_type,width,height", "-of", "json", out_70c], capture_output=True, text=True, check=True).stdout)
+        v_70c = [s for s in j_70c["streams"] if s["codec_type"] == "video"]
+        assert "matroska" in j_70c["format"]["format_name"] and v_70c and int(v_70c[0]["width"]) == 320 and float(j_70c["format"]["duration"]) >= 3.5 and j_70c["format"]["tags"].get("title") == "LoopScale", j_70c
+
+        out_70d = os.path.join(tmp, "w70_comp_mkv.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-i", clip_b, "-filter_complex", "hstack", "-t", "0.8", "-metadata", "title=CompMkv", out_70d], label="w70-comp-mkv")
+        ffmpeg_decode_check(out_70d)
+        j_70d = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration:format_tags=title:stream=codec_type,width", "-of", "json", out_70d], capture_output=True, text=True, check=True).stdout)
+        v_70d = [s for s in j_70d["streams"] if s["codec_type"] == "video"]
+        assert "matroska" in j_70d["format"]["format_name"] and v_70d and int(v_70d[0]["width"]) >= 1280 and float(j_70d["format"]["duration"]) <= 1.15 and j_70d["format"]["tags"].get("title") == "CompMkv", j_70d
+
+        out_70e = os.path.join(tmp, "w70_still_loop_crop.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-loop", "1", "-i", in_png, "-i", audio_m4a, "-vf", "crop=160:90:0:0,hflip", "-t", "0.8", "-shortest", out_70e], label="w70-still-loop-crop")
+        ffmpeg_decode_check(out_70e)
+        j_70e = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height", "-of", "json", out_70e], capture_output=True, text=True, check=True).stdout)
+        v_70e = [s for s in j_70e["streams"] if s["codec_type"] == "video"]
+        a_70e = [s for s in j_70e["streams"] if s["codec_type"] == "audio"]
+        assert v_70e and int(v_70e[0]["width"]) == 160 and int(v_70e[0]["height"]) == 90 and a_70e and 0.55 <= float(j_70e["format"]["duration"]) <= 1.1, j_70e
+        passed += 1
+
+        # 71. Phase X: concat inpoint/outpoint + single-entry list, fps with trim+-an+mkv+meta
+        cat_list_71a = os.path.join(tmp, "w71_in_out.txt")
+        with open(cat_list_71a, "w", encoding="utf-8") as cf:
+            cf.write(f"file '{clip_a}'\ninpoint 0.5\noutpoint 1.1\nfile '{clip_a}'\ninpoint 0.8\noutpoint 1.4\n")
+        out_71a = os.path.join(tmp, "w71_cat_inout.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-f", "concat", "-safe", "0", "-i", cat_list_71a, "-c", "copy", out_71a], label="w71-cat-inout")
+        ffmpeg_decode_check(out_71a)
+        dur_71a = float(json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", out_71a], capture_output=True, text=True, check=True).stdout)["format"]["duration"])
+        assert 0.9 <= dur_71a <= 1.6, dur_71a
+
+        cat_list_71b = os.path.join(tmp, "w71_single.txt")
+        with open(cat_list_71b, "w", encoding="utf-8") as cf:
+            cf.write(f"file '{clip_a}'\ninpoint 0.5\noutpoint 1.2\n")
+        out_71b = os.path.join(tmp, "w71_cat_single.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-f", "concat", "-safe", "0", "-i", cat_list_71b, "-c", "copy", out_71b], label="w71-cat-single")
+        ffmpeg_decode_check(out_71b)
+        dur_71b = float(json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", out_71b], capture_output=True, text=True, check=True).stdout)["format"]["duration"])
+        assert 0.45 <= dur_71b <= 1.0, dur_71b
+
+        out_71c = os.path.join(tmp, "w71_fps_mkv_an.mkv")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-ss", "0.5", "-t", "0.8", "-vf", "fps=15", "-an", "-metadata", "title=FpsMkv", out_71c], label="w71-fps-mkv-an")
+        ffmpeg_decode_check(out_71c)
+        j_71c = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration:format_tags=title:stream=codec_type", "-of", "json", out_71c], capture_output=True, text=True, check=True).stdout)
+        assert "matroska" in j_71c["format"]["format_name"] and not [s for s in j_71c["streams"] if s["codec_type"] == "audio"] and 0.5 <= float(j_71c["format"]["duration"]) <= 1.1 and j_71c["format"]["tags"].get("title") == "FpsMkv", j_71c
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/71 groups")
 
 
 if __name__ == "__main__":
