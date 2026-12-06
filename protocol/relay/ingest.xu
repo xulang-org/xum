@@ -43,6 +43,7 @@ pub struct LiveIngestConfig {
     pub sinks []LiveSinkSpec
     pub timeout_ms int
     pub verbose bool
+    pub continuous bool
 }
 
 pub struct LiveAbrRendition {
@@ -746,7 +747,25 @@ fn pump_audio_up_to(aud_active bool, req_ch chan int, pkt_ch chan live.LivePacke
     << 0
 }
 
+fn poll_stop_ch(stop_ch chan int, has_stop bool) bool {
+    if !has_stop { << false }
+    $stopped := false
+    select {
+        _ := <- stop_ch {
+            stopped = true
+        }
+        else {
+        }
+    }
+    << stopped
+}
+
 pub fn run_live_ingest(cfg &LiveIngestConfig) live.LiveStats {
+    dummy := chan int{cap: 1}
+    << run_live_ingest_cancelable(cfg, dummy, false) >>>
+}
+
+pub fn run_live_ingest_cancelable(cfg &LiveIngestConfig, stop_ch chan int, has_stop bool) live.LiveStats {
     live.ignore_sigpipe()
     $w := cfg.width
     $h := cfg.height
@@ -794,9 +813,15 @@ pub fn run_live_ingest(cfg &LiveIngestConfig) live.LiveStats {
     }
 
     $dur_sec := cfg.duration_sec
-    if dur_sec <= 0.0 { dur_sec = 5.0 }
-    $nframes := int(dur_sec * f64(eff_fps) + 0.5)
-    if nframes < 1 { nframes = 1 }
+    $nframes := -1
+    if dur_sec > 0.0 {
+        nframes = int(dur_sec * f64(eff_fps) + 0.5)
+        if nframes < 1 { nframes = 1 }
+    } else if !cfg.continuous {
+        dur_sec = 5.0
+        nframes = int(dur_sec * f64(eff_fps) + 0.5)
+        if nframes < 1 { nframes = 1 }
+    }
 
     use_apple := hw.apple_available()
     use_portable := !use_apple && hw.portable_video_available() && ((hw.portable_video_codec_caps() & 8) != 0)
@@ -841,7 +866,9 @@ pub fn run_live_ingest(cfg &LiveIngestConfig) live.LiveStats {
             close_sink_bundle($&bundle)
             >> err
         }
-        for fi in 0:nframes {
+        $fi := 0
+        while nframes < 0 || fi < nframes {
+            if poll_stop_ch(stop_ch, has_stop) { <- }
             if use_capture {
                 $rc := -3
                 if eff_cap_fmt == "avfoundation" && platform.is_macos() {
@@ -910,11 +937,12 @@ pub fn run_live_ingest(cfg &LiveIngestConfig) live.LiveStats {
                     }
                 }
             }
-            if cfg.realtime && (fi + 1) < nframes {
+            if cfg.realtime && (nframes < 0 || (fi + 1) < nframes) {
                 target_ns := t_start + (fi + 1) * frame_ns
                 rem_ns := target_ns - time.now()
                 if rem_ns > 1000000 { time.sleep(rem_ns) }
             }
+            fi += 1
         }
         _ := ale.flush()
         while true {
@@ -933,7 +961,9 @@ pub fn run_live_ingest(cfg &LiveIngestConfig) live.LiveStats {
             close_sink_bundle($&bundle)
             >> err
         }
-        for fi in 0:nframes {
+        $fi := 0
+        while nframes < 0 || fi < nframes {
+            if poll_stop_ch(stop_ch, has_stop) { <- }
             if use_capture {
                 $rc := hw.portable_capture_frame_rgba(eff_cap_fmt + "", dev_str + "", 0, 0, 0, 0, $&rgba, w, h)
                 if rc != 0 {
@@ -973,11 +1003,12 @@ pub fn run_live_ingest(cfg &LiveIngestConfig) live.LiveStats {
                     >> err
                 }
             }
-            if cfg.realtime && (fi + 1) < nframes {
+            if cfg.realtime && (nframes < 0 || (fi + 1) < nframes) {
                 target_ns := t_start + (fi + 1) * frame_ns
                 rem_ns := target_ns - time.now()
                 if rem_ns > 1000000 { time.sleep(rem_ns) }
             }
+            fi += 1
         }
         _ := ple.flush()
         while true {

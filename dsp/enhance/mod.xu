@@ -1,9 +1,11 @@
 @"github.com/xulang-org/xum/dsp/enhance"
 
 #errors
+#ffi
 #math
 #os
 #os/mmap
+#simd
 #strconv
 #strings
 media #"github.com/xulang-org/xum/core/media"
@@ -151,6 +153,25 @@ fn build_twiddles_e(n int, tw_r $&[]f64, tw_i $&[]f64) {
     }
 }
 
+pub struct FftPlan {
+    pub n int
+    pub bitrev []int
+    pub tw_r []f64
+    pub tw_i []f64
+}
+
+pub fn make_fft_plan(n int) FftPlan {
+    bitrev := build_bitrev_e(n)
+    $tw_r := []f64{}
+    $tw_i := []f64{}
+    build_twiddles_e(n, $&tw_r, $&tw_i)
+    << FftPlan{n: n, bitrev: bitrev, tw_r: tw_r, tw_i: tw_i}
+}
+
+pub fn fft_with_plan(re $&[]f64, im $&[]f64, plan &FftPlan, invert bool) {
+    fft_rad2_lut_e(re, im, &plan.bitrev, &plan.tw_r, &plan.tw_i, invert)
+}
+
 fn fft_rad2_lut_e(re $&[]f64, im $&[]f64, bitrev &[]int, tw_r &[]f64, tw_i &[]f64, invert bool) {
     n := re.len
     if n <= 1 || im.len != n { << }
@@ -161,8 +182,47 @@ fn fft_rad2_lut_e(re $&[]f64, im $&[]f64, bitrev &[]int, tw_r &[]f64, tw_i &[]f6
             ti := im[i] im[i] = im[j] im[j] = ti
         }
     }
-    $len := 2
+    // Stage len == 2 (twiddle is always 1 + 0i)
+    if n >= 2 {
+        $i := 0
+        while i < n {
+            i1 := i + 1
+            ur := re[i]
+            ui := im[i]
+            vr := re[i1]
+            vi := im[i1]
+            re[i] = ur + vr
+            im[i] = ui + vi
+            re[i1] = ur - vr
+            im[i1] = ui - vi
+            i += 2
+        }
+    }
     if !invert {
+        // Stage len == 4 (k=0: (1,0), k=1: (0,-1))
+        if n >= 4 {
+            $i := 0
+            while i < n {
+                i1 := i + 1
+                i2 := i + 2
+                i3 := i + 3
+                u0r := re[i] u0i := im[i]
+                v0r := re[i2] v0i := im[i2]
+                re[i] = u0r + v0r
+                im[i] = u0i + v0i
+                re[i2] = u0r - v0r
+                im[i2] = u0i - v0i
+
+                u1r := re[i1] u1i := im[i1]
+                v1r := im[i3] v1i := 0.0 - re[i3]
+                re[i1] = u1r + v1r
+                im[i1] = u1i + v1i
+                re[i3] = u1r - v1r
+                im[i3] = u1i - v1i
+                i += 4
+            }
+        }
+        $len := 8
         while len <= n {
             half := len >> 1
             $i := 0
@@ -188,6 +248,30 @@ fn fft_rad2_lut_e(re $&[]f64, im $&[]f64, bitrev &[]int, tw_r &[]f64, tw_i &[]f6
             len = len << 1
         }
     } else {
+        // Stage len == 4 (k=0: (1,0), k=1: (0,+1))
+        if n >= 4 {
+            $i := 0
+            while i < n {
+                i1 := i + 1
+                i2 := i + 2
+                i3 := i + 3
+                u0r := re[i] u0i := im[i]
+                v0r := re[i2] v0i := im[i2]
+                re[i] = u0r + v0r
+                im[i] = u0i + v0i
+                re[i2] = u0r - v0r
+                im[i2] = u0i - v0i
+
+                u1r := re[i1] u1i := im[i1]
+                v1r := 0.0 - im[i3] v1i := re[i3]
+                re[i1] = u1r + v1r
+                im[i1] = u1i + v1i
+                re[i3] = u1r - v1r
+                im[i3] = u1i - v1i
+                i += 4
+            }
+        }
+        $len := 8
         while len <= n {
             half := len >> 1
             $i := 0
@@ -260,39 +344,12 @@ pub fn estimate_noise_floor_db(pcm &[]f32, sr int, ch int) f64 {
     $rms_list := []f64{}
     rms_list.resize_zero(n_wins)
     inv_wc := 1.0 / f64(win * ch)
-    if ch == 1 {
+    win_floats := win * ch
+    unsafe {
+        base := ffi.f32_ptr(pcm)
         for wi in 0:n_wins {
-            pos := wi * win
-            $e := 0.0
-            for i in 0:win {
-                v := f64(pcm[pos + i])
-                e = e + v * v
-            }
-            rms_list[wi] = math.sqrt(e * inv_wc)
-        }
-    } else if ch == 2 {
-        for wi in 0:n_wins {
-            pos := (wi * win) * 2
-            $e := 0.0
-            for i in 0:win {
-                idx := pos + i * 2
-                v0 := f64(pcm[idx])
-                v1 := f64(pcm[idx + 1])
-                e = e + v0 * v0 + v1 * v1
-            }
-            rms_list[wi] = math.sqrt(e * inv_wc)
-        }
-    } else {
-        for wi in 0:n_wins {
-            pos := wi * win
-            $e := 0.0
-            for i in 0:win {
-                base := (pos + i) * ch
-                for c in 0:ch {
-                    v := f64(pcm[base + c])
-                    e = e + v * v
-                }
-            }
+            p := ffi.offset(base, wi * win_floats * 4)
+            e := f64(simd.sum_sq_f32_ptr(p, win_floats))
             rms_list[wi] = math.sqrt(e * inv_wc)
         }
     }
@@ -346,17 +403,43 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
     im.resize_zero(n_fft)
 
     // Pass 1: Estimate stationary noise PSD per frequency bin using quantile of quiet frames
+    n_blks := n_stft + 3
+    $blk_e := []f64{}
+    blk_e.resize_zero(n_blks)
+    if ch == 1 {
+        unsafe {
+            base := ffi.f32_ptr(pcm)
+            for b in 0:n_blks {
+                blk_e[b] = f64(simd.sum_sq_f32_ptr(ffi.offset(base, b * hop * 4), hop))
+            }
+        }
+    } else if ch == 2 {
+        for b in 0:n_blks {
+            st_b := b * hop * 2
+            $e := 0.0
+            for i in 0:hop {
+                v := f64(pcm[st_b + i * 2])
+                e = e + v * v
+            }
+            blk_e[b] = e
+        }
+    } else {
+        for b in 0:n_blks {
+            st_b := b * hop
+            $e := 0.0
+            for i in 0:hop {
+                v := f64(pcm[(st_b + i) * ch])
+                e = e + v * v
+            }
+            blk_e[b] = e
+        }
+    }
     $frame_e := []f64{}
     frame_e.resize_zero(n_stft)
     $sorted_e := []f64{}
     sorted_e.resize_zero(n_stft)
     for fi in 0:n_stft {
-        st := fi * hop
-        $e := 0.0
-        for i in 0:n_fft {
-            v := f64(pcm[(st + i) * ch])
-            e = e + v * v
-        }
+        e := blk_e[fi] + blk_e[fi + 1] + blk_e[fi + 2] + blk_e[fi + 3]
         frame_e[fi] = e
         sorted_e[fi] = e
     }
@@ -425,6 +508,15 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
         }
     }
 
+    // Precompute noise_over[b] = max(noise_psd[b] * over_sub, 1e-18)
+    $noise_over := []f64{}
+    noise_over.resize_zero(bins)
+    for b in 0:bins {
+        $np := noise_psd[b] * over_sub
+        if np < 1e-18 { np = 1e-18 }
+        noise_over[b] = np
+    }
+
     // Pass 2: Per-channel STFT Wiener / Ephraim-Malah smoothed spectral gain
     if ch == 2 {
         $prev0 := []f64{}
@@ -456,14 +548,14 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
                 x1r := im[b]
                 p0 := x0r * x0r
                 p1 := x1r * x1r
-                np := noise_psd[b] * over_sub
+                np := noise_over[b]
                 $g0 := spec_floor
-                if p0 > 1e-18 && p0 > np {
+                if p0 > np {
                     g0 = math.sqrt((p0 - np) / p0)
                     if g0 < spec_floor { g0 = spec_floor }
                 }
                 $g1 := spec_floor
-                if p1 > 1e-18 && p1 > np {
+                if p1 > np {
                     g1 = math.sqrt((p1 - np) / p1)
                     if g1 < spec_floor { g1 = spec_floor }
                 }
@@ -483,14 +575,14 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
                 x1r := 0.5 * (zi1 + zi2) x1i := 0.5 * (zr2 - zr1)
                 p0 := x0r * x0r + x0i * x0i
                 p1 := x1r * x1r + x1i * x1i
-                np := noise_psd[b] * over_sub
+                np := noise_over[b]
                 $g0 := spec_floor
-                if p0 > 1e-18 && p0 > np {
+                if p0 > np {
                     g0 = math.sqrt((p0 - np) / p0)
                     if g0 < spec_floor { g0 = spec_floor }
                 }
                 $g1 := spec_floor
-                if p1 > 1e-18 && p1 > np {
+                if p1 > np {
                     g1 = math.sqrt((p1 - np) / p1)
                     if g1 < spec_floor { g1 = spec_floor }
                 }
@@ -539,9 +631,9 @@ pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
 
             for b in 0:bins {
                 p := re[b] * re[b] + im[b] * im[b]
-                np := noise_psd[b] * over_sub
+                np := noise_over[b]
                 $g := spec_floor
-                if p > 1e-18 && p > np {
+                if p > np {
                     g = math.sqrt((p - np) / p)
                     if g < spec_floor { g = spec_floor }
                 }
@@ -631,17 +723,79 @@ fn biquad_highshelf(sr int, f0 f64, gain_db f64) Biquad {
 fn apply_biquad_inplace(pcm $&[]f32, ch int, bq &Biquad) {
     if ch <= 0 || pcm.len == 0 { << }
     n_frames := pcm.len / ch
+    b0 := bq.b0
+    b1 := bq.b1
+    b2 := bq.b2
+    a1 := bq.a1
+    a2 := bq.a2
+    if ch == 2 {
+        $z1_0 := 0.0
+        $z2_0 := 0.0
+        $z1_1 := 0.0
+        $z2_1 := 0.0
+        for i in 0:n_frames {
+            idx := i * 2
+            x0 := f64(pcm[idx])
+            y0 := b0 * x0 + z1_0
+            z1_0 = b1 * x0 - a1 * y0 + z2_0
+            z2_0 = b2 * x0 - a2 * y0
+            pcm[idx] = f32(y0)
+
+            x1 := f64(pcm[idx + 1])
+            y1 := b0 * x1 + z1_1
+            z1_1 = b1 * x1 - a1 * y1 + z2_1
+            z2_1 = b2 * x1 - a2 * y1
+            pcm[idx + 1] = f32(y1)
+        }
+        <<
+    }
     for c in 0:ch {
         $z1 := 0.0
         $z2 := 0.0
         for i in 0:n_frames {
             idx := i * ch + c
             x := f64(pcm[idx])
-            y := bq.b0 * x + z1
-            z1 = bq.b1 * x - bq.a1 * y + z2
-            z2 = bq.b2 * x - bq.a2 * y
+            y := b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
             pcm[idx] = f32(y)
         }
+    }
+}
+
+fn apply_biquad_pair_inplace(pcm $&[]f32, ch int, q1 &Biquad, q2 &Biquad) {
+    if ch <= 0 || pcm.len == 0 { << }
+    if ch != 2 {
+        apply_biquad_inplace(pcm, ch, q1)
+        apply_biquad_inplace(pcm, ch, q2)
+        <<
+    }
+    n_frames := pcm.len / 2
+    b0_1 := q1.b0 b1_1 := q1.b1 b2_1 := q1.b2 a1_1 := q1.a1 a2_1 := q1.a2
+    b0_2 := q2.b0 b1_2 := q2.b1 b2_2 := q2.b2 a1_2 := q2.a1 a2_2 := q2.a2
+    $z1_1_0 := 0.0 $z2_1_0 := 0.0
+    $z1_1_1 := 0.0 $z2_1_1 := 0.0
+    $z1_2_0 := 0.0 $z2_2_0 := 0.0
+    $z1_2_1 := 0.0 $z2_2_1 := 0.0
+    for i in 0:n_frames {
+        idx := i * 2
+        x0 := f64(pcm[idx])
+        t0 := b0_1 * x0 + z1_1_0
+        z1_1_0 = b1_1 * x0 - a1_1 * t0 + z2_1_0
+        z2_1_0 = b2_1 * x0 - a2_1 * t0
+        y0 := b0_2 * t0 + z1_2_0
+        z1_2_0 = b1_2 * t0 - a1_2 * y0 + z2_2_0
+        z2_2_0 = b2_2 * t0 - a2_2 * y0
+        pcm[idx] = f32(y0)
+
+        x1 := f64(pcm[idx + 1])
+        t1 := b0_1 * x1 + z1_1_1
+        z1_1_1 = b1_1 * x1 - a1_1 * t1 + z2_1_1
+        z2_1_1 = b2_1 * x1 - a2_1 * t1
+        y1 := b0_2 * t1 + z1_2_1
+        z1_2_1 = b1_2 * t1 - a1_2 * y1 + z2_2_1
+        z2_2_1 = b2_2 * t1 - a2_2 * y1
+        pcm[idx + 1] = f32(y1)
     }
 }
 
@@ -656,8 +810,84 @@ fn apply_dynamics_inplace(pcm $&[]f32, sr int, ch int, gate_db f64, thresh_db f6
     n_frames := pcm.len / ch
     att_c := math.exp(-1.0 / (0.008 * f64(sr))) // 8 ms attack
     rel_c := math.exp(-1.0 / (0.120 * f64(sr))) // 120 ms release
+    one_m_att := 1.0 - att_c
+    one_m_rel := 1.0 - rel_c
+    thresh_lin := math.pow_f64(10.0, thresh_db / 20.0)
+    inv_thresh := 1.0 / thresh_lin
+    comp_exp := -(1.0 - 1.0 / ratio)
+    gate_lin := math.pow_f64(10.0, gate_db / 20.0)
     $env := 0.0
     $gain_s := 1.0
+
+    if ch == 2 {
+        for i in 0:n_frames {
+            base := i * 2
+            v0 := f64(pcm[base])
+            v1 := f64(pcm[base + 1])
+            lvl := math.sqrt((v0 * v0 + v1 * v1) * 0.5)
+            if lvl > env { env = att_c * env + one_m_att * lvl }
+            else { env = rel_c * env + one_m_rel * lvl }
+
+            $target_g := 1.0
+            comp_hit := use_comp && env > thresh_lin
+            gate_hit := use_gate && env < gate_lin
+            if comp_hit && !gate_hit {
+                target_g = math.exp(comp_exp * math.log(env * inv_thresh))
+            } else if comp_hit || gate_hit {
+                $lvl_db := -120.0
+                if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
+                $gr_db := 0.0
+                if comp_hit {
+                    gr_db = gr_db - (lvl_db - thresh_db) * (1.0 - 1.0 / ratio)
+                }
+                if gate_hit {
+                    $att_g := (gate_db - lvl_db) * 2.0
+                    if att_g > 36.0 { att_g = 36.0 }
+                    gr_db = gr_db - att_g
+                }
+                target_g = math.pow_f64(10.0, gr_db / 20.0)
+            }
+            gain_s = 0.90 * gain_s + 0.10 * target_g
+            pcm[base] = f32(v0 * gain_s)
+            pcm[base + 1] = f32(v1 * gain_s)
+        }
+        <<
+    }
+
+    if ch == 1 {
+        for i in 0:n_frames {
+            v0 := f64(pcm[i])
+            $lvl := v0
+            if lvl < 0.0 { lvl = 0.0 - lvl }
+            if lvl > env { env = att_c * env + one_m_att * lvl }
+            else { env = rel_c * env + one_m_rel * lvl }
+
+            $target_g := 1.0
+            comp_hit := use_comp && env > thresh_lin
+            gate_hit := use_gate && env < gate_lin
+            if comp_hit && !gate_hit {
+                target_g = math.exp(comp_exp * math.log(env * inv_thresh))
+            } else if comp_hit || gate_hit {
+                $lvl_db := -120.0
+                if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
+                $gr_db := 0.0
+                if comp_hit {
+                    gr_db = gr_db - (lvl_db - thresh_db) * (1.0 - 1.0 / ratio)
+                }
+                if gate_hit {
+                    $att_g := (gate_db - lvl_db) * 2.0
+                    if att_g > 36.0 { att_g = 36.0 }
+                    gr_db = gr_db - att_g
+                }
+                target_g = math.pow_f64(10.0, gr_db / 20.0)
+            }
+            gain_s = 0.90 * gain_s + 0.10 * target_g
+            pcm[i] = f32(v0 * gain_s)
+        }
+        <<
+    }
+
+    inv_ch := 1.0 / f64(ch)
     for i in 0:n_frames {
         $sq := 0.0
         base := i * ch
@@ -665,25 +895,29 @@ fn apply_dynamics_inplace(pcm $&[]f32, sr int, ch int, gate_db f64, thresh_db f6
             v := f64(pcm[base + c])
             sq = sq + v * v
         }
-        lvl := math.sqrt(sq / f64(ch))
-        if lvl > env { env = att_c * env + (1.0 - att_c) * lvl }
-        else { env = rel_c * env + (1.0 - rel_c) * lvl }
+        lvl := math.sqrt(sq * inv_ch)
+        if lvl > env { env = att_c * env + one_m_att * lvl }
+        else { env = rel_c * env + one_m_rel * lvl }
 
-        $lvl_db := -120.0
-        if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
-
-        $gr_db := 0.0
-        if use_comp && lvl_db > thresh_db {
-            over := lvl_db - thresh_db
-            gr_db = gr_db - over * (1.0 - 1.0 / ratio)
+        $target_g := 1.0
+        comp_hit := use_comp && env > thresh_lin
+        gate_hit := use_gate && env < gate_lin
+        if comp_hit && !gate_hit {
+            target_g = math.exp(comp_exp * math.log(env * inv_thresh))
+        } else if comp_hit || gate_hit {
+            $lvl_db := -120.0
+            if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
+            $gr_db := 0.0
+            if comp_hit {
+                gr_db = gr_db - (lvl_db - thresh_db) * (1.0 - 1.0 / ratio)
+            }
+            if gate_hit {
+                $att_g := (gate_db - lvl_db) * 2.0
+                if att_g > 36.0 { att_g = 36.0 }
+                gr_db = gr_db - att_g
+            }
+            target_g = math.pow_f64(10.0, gr_db / 20.0)
         }
-        if use_gate && lvl_db < gate_db {
-            below := gate_db - lvl_db
-            $att_g := below * 2.0
-            if att_g > 36.0 { att_g = 36.0 }
-            gr_db = gr_db - att_g
-        }
-        target_g := math.pow_f64(10.0, gr_db / 20.0)
         gain_s = 0.90 * gain_s + 0.10 * target_g
         for c in 0:ch {
             pcm[base + c] = f32(f64(pcm[base + c]) * gain_s)
@@ -728,11 +962,16 @@ pub fn run_enhance(opts_in &EnhanceOptions) EnhanceReport {
     }
 
     // 3. Vocal Presence & Air Shelf Parametric EQ
-    if opts.presence_db > 0.05 || opts.presence_db < -0.05 {
+    has_pres := opts.presence_db > 0.05 || opts.presence_db < -0.05
+    has_air := opts.air_db > 0.05 || opts.air_db < -0.05
+    if has_pres && has_air {
+        pk := biquad_peaking(sr, 3200.0, 1.2, opts.presence_db)
+        sh := biquad_highshelf(sr, 10000.0, opts.air_db)
+        apply_biquad_pair_inplace($&da.pcm, ch, &pk, &sh)
+    } else if has_pres {
         pk := biquad_peaking(sr, 3200.0, 1.2, opts.presence_db)
         apply_biquad_inplace($&da.pcm, ch, &pk)
-    }
-    if opts.air_db > 0.05 || opts.air_db < -0.05 {
+    } else if has_air {
         sh := biquad_highshelf(sr, 10000.0, opts.air_db)
         apply_biquad_inplace($&da.pcm, ch, &sh)
     }

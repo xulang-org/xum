@@ -1,9 +1,11 @@
 @"github.com/xulang-org/xum/dsp/key"
 
 #errors
+#ffi
 #math
 #strings
 loudness #"github.com/xulang-org/xum/dsp/loudness"
+enhance #"github.com/xulang-org/xum/dsp/enhance"
 
 const NOTE_NAMES [12]string = [12]string{
     "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
@@ -89,76 +91,6 @@ fn open_key_code(pc int, is_minor bool) string {
     << OPEN_KEY_MAJOR[p]
 }
 
-// Precompute bit-reversal table and per-stage twiddle LUTs once for N=4096
-fn build_bitrev_table_k(n int) []int {
-    $rev := []int{}
-    rev.resize_zero(n)
-    $j := 0
-    for i in 1:n {
-        $bit := n >> 1
-        while (j & bit) != 0 {
-            j = j ^ bit
-            bit = bit >> 1
-        }
-        j = j ^ bit
-        rev[i] = j
-    }
-    << rev
-}
-
-fn build_twiddle_tables_k(n int, tw_re $&[]f64, tw_im $&[]f64) {
-    tw_re.resize_zero(n)
-    tw_im.resize_zero(n)
-    $len := 2
-    while len <= n {
-        half := len >> 1
-        ang := -2.0 * 3.141592653589793 / f64(len)
-        for k in 0:half {
-            ak := ang * f64(k)
-            tw_re[half + k] = math.cos(ak)
-            tw_im[half + k] = math.sin(ak)
-        }
-        len = len << 1
-    }
-}
-
-fn fft_fwd_lut_k(re $&[]f64, im $&[]f64, rev &[]int, tw_re &[]f64, tw_im &[]f64) {
-    n := re.len
-    if n <= 1 { << }
-    for i in 1:n {
-        j := rev[i]
-        if i < j {
-            tr := re[i] re[i] = re[j] re[j] = tr
-            ti := im[i] im[i] = im[j] im[j] = ti
-        }
-    }
-    $len := 2
-    while len <= n {
-        half := len >> 1
-        $i := 0
-        while i < n {
-            for k in 0:half {
-                wr := tw_re[half + k]
-                wi := tw_im[half + k]
-                u := i + k
-                v := u + half
-                ur := re[u]
-                ui := im[u]
-                rv := re[v]
-                iv := im[v]
-                vr := rv * wr - iv * wi
-                vi := rv * wi + iv * wr
-                re[u] = ur + vr
-                im[u] = ui + vi
-                re[v] = ur - vr
-                im[v] = ui - vi
-            }
-            i += len
-        }
-        len = len << 1
-    }
-}
-
 fn pearson_rot(chroma &[]f64, is_minor bool, shift int) f64 {
     $mc := 0.0
     $mp := 0.0
@@ -206,16 +138,22 @@ pub fn analyze_key_pcm(pcm &[]f32, sr int, ch int, tuning_hz f64, max_sec f64, i
         if use_frames > cap_f { use_frames = cap_f }
     }
 
-    // Build mono buffer for fast FFT windowing
-    $mono := []f64{}
+    // Build f32 mono buffer for fast FFT windowing
+    $mono := []f32{}
     mono.resize_zero(use_frames)
-    if ch >= 2 {
+    if ch == 2 {
+        half_f := f32(0.5)
         for i in 0:use_frames {
-            mono[i] = (f64(pcm[i * ch]) + f64(pcm[i * ch + 1])) * 0.5
+            mono[i] = (pcm[i * 2] + pcm[i * 2 + 1]) * half_f
+        }
+    } else if ch == 1 {
+        unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&mono), ffi.f32_ptr(pcm), use_frames * 4)
         }
     } else {
+        half_f := f32(0.5)
         for i in 0:use_frames {
-            mono[i] = f64(pcm[i])
+            mono[i] = (pcm[i * ch] + pcm[i * ch + 1]) * half_f
         }
     }
 
@@ -227,10 +165,7 @@ pub fn analyze_key_pcm(pcm &[]f32, sr int, ch int, tuning_hz f64, max_sec f64, i
     for i in 0:nfft {
         win[i] = 0.5 * (1.0 - math.cos(twopi * f64(i) / f64(nfft)))
     }
-    rev := build_bitrev_table_k(nfft)
-    $tw_re := []f64{}
-    $tw_im := []f64{}
-    build_twiddle_tables_k(nfft, $&tw_re, $&tw_im)
+    plan := enhance.make_fft_plan(nfft)
 
     // Precompute active bin list (62 Hz .. 2400 Hz) so inner frame loop visits only ~200 bins instead of 2048
     half := nfft / 2
@@ -267,14 +202,22 @@ pub fn analyze_key_pcm(pcm &[]f32, sr int, ch int, tuning_hz f64, max_sec f64, i
         pos1 := pos + hop
         has_second := (use_frames > nfft) && (pos1 < use_frames)
         if has_second {
-            for i in 0:nfft {
-                idx0 := pos + i
-                idx1 := pos1 + i
-                w := win[i]
-                if idx0 < use_frames { re[i] = mono[idx0] * w } else { re[i] = 0.0 }
-                if idx1 < use_frames { im[i] = mono[idx1] * w } else { im[i] = 0.0 }
+            if pos1 + nfft <= use_frames {
+                for i in 0:nfft {
+                    w := win[i]
+                    re[i] = f64(mono[pos + i]) * w
+                    im[i] = f64(mono[pos1 + i]) * w
+                }
+            } else {
+                for i in 0:nfft {
+                    idx0 := pos + i
+                    idx1 := pos1 + i
+                    w := win[i]
+                    if idx0 < use_frames { re[i] = f64(mono[idx0]) * w } else { re[i] = 0.0 }
+                    if idx1 < use_frames { im[i] = f64(mono[idx1]) * w } else { im[i] = 0.0 }
+                }
             }
-            fft_fwd_lut_k($&re, $&im, &rev, &tw_re, &tw_im)
+            enhance.fft_with_plan($&re, $&im, &plan, false)
             for ai in 0:n_act {
                 k := act_k[ai]
                 nk := nfft - k
@@ -296,10 +239,10 @@ pub fn analyze_key_pcm(pcm &[]f32, sr int, ch int, tuning_hz f64, max_sec f64, i
         } else {
             for i in 0:nfft {
                 idx0 := pos + i
-                if idx0 < use_frames { re[i] = mono[idx0] * win[i] } else { re[i] = 0.0 }
+                if idx0 < use_frames { re[i] = f64(mono[idx0]) * win[i] } else { re[i] = 0.0 }
                 im[i] = 0.0
             }
-            fft_fwd_lut_k($&re, $&im, &rev, &tw_re, &tw_im)
+            enhance.fft_with_plan($&re, $&im, &plan, false)
             for ai in 0:n_act {
                 k := act_k[ai]
                 pc := act_pc[ai]

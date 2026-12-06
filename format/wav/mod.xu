@@ -71,7 +71,7 @@ pub fn read_wav_file(path string) WavAudio {
         if (pos & 1) == 1 { pos += 1 }
     }
 
-    if data_off < 0 || ch <= 0 || sr <= 0 {
+    if data_off < 0 || data_sz < 0 || data_off + data_sz > sz || ch <= 0 || sr <= 0 {
         m.close() >>> (e) { >> errors.new("wav: missing fmt or data chunk") }
         >> errors.new("wav: missing fmt or data chunk")
     }
@@ -79,41 +79,34 @@ pub fn read_wav_file(path string) WavAudio {
     $out := []f32{}
     if fmt_tag == 1 && bps == 16 {
         cnt := data_sz / 2
-        out.reserve(cnt)
-        inv := 1.0 / 32768.0
-        for i in 0:cnt {
-            u := rd_u16_le(&m, data_off + i * 2)
-            $s := u
-            if s >= 32768 { s -= 65536 }
-            out.push(f32(f64(s) * inv))
+        out.resize_zero(cnt)
+        inv := f32(1.0 / 32768.0)
+        unsafe {
+            base := ffi.offset(m.raw_ptr(), data_off)
+            for i in 0:cnt {
+                out[i] = f32(int(ffi.read_i16(base, i * 2))) * inv
+            }
         }
     } else if fmt_tag == 1 && bps == 24 {
         cnt := data_sz / 3
-        out.reserve(cnt)
-        inv := 1.0 / 8388608.0
-        for i in 0:cnt {
-            o := data_off + i * 3
-            $s := rd_u8(&m, o) | (rd_u8(&m, o + 1) << 8) | (rd_u8(&m, o + 2) << 16)
-            if s >= 8388608 { s -= 16777216 }
-            out.push(f32(f64(s) * inv))
+        out.resize_zero(cnt)
+        inv := f32(1.0 / 8388608.0)
+        unsafe {
+            base := ffi.offset(m.raw_ptr(), data_off)
+            for i in 0:cnt {
+                o := i * 3
+                $s := int(ffi.read_u8(base, o)) | (int(ffi.read_u8(base, o + 1)) << 8) | (int(ffi.read_u8(base, o + 2)) << 16)
+                if s >= 8388608 { s -= 16777216 }
+                out[i] = f32(s) * inv
+            }
         }
     } else if fmt_tag == 3 && bps == 32 {
         cnt := data_sz / 4
-        out.reserve(cnt)
-        for i in 0:cnt {
-            bits := rd_u32_le(&m, data_off + i * 4)
-            // IEEE 754 f32 bit decode
-            sign := (bits >> 31) & 1
-            exp := (bits >> 23) & 255
-            frac := bits & 0x7fffff
-            $v := 0.0
-            if exp == 0 {
-                v = f64(frac) * math.pow_f64(2.0, -149.0)
-            } else if exp < 255 {
-                v = (1.0 + f64(frac) / 8388608.0) * math.pow_f64(2.0, f64(exp - 127))
+        out.resize_zero(cnt)
+        if cnt > 0 {
+            unsafe {
+                ffi.memcpy(ffi.f32_mut_ptr($&out), ffi.offset(m.raw_ptr(), data_off), cnt * 4)
             }
-            if sign != 0 { v = 0.0 - v }
-            out.push(f32(v))
         }
     } else {
         m.close() >>> (e) { >> errors.new("wav: unsupported format=" + strconv.itoa(fmt_tag) + " bps=" + strconv.itoa(bps)) }
@@ -151,19 +144,21 @@ pub fn write_wav_pcm16(path string, sr int, channels int, samples &[]f32) int {
     buf[36] = 100 buf[37] = 97 buf[38] = 116 buf[39] = 97
     buf[40] = data_bytes & 255 buf[41] = (data_bytes >> 8) & 255 buf[42] = (data_bytes >> 16) & 255 buf[43] = (data_bytes >> 24) & 255
 
-    for i in 0:samples.len {
-        $v := f64(samples[i])
-        if v > 1.0 { v = 1.0 }
-        if v < -1.0 { v = -1.0 }
-        $iv := int(v * 32767.0)
-        if iv < -32768 { iv = -32768 }
-        if iv > 32767 { iv = 32767 }
-        if iv < 0 { iv += 65536 }
-        o := 44 + i * 2
-        buf[o] = iv & 255
-        buf[o + 1] = (iv >> 8) & 255
+    if samples.len > 0 {
+        unsafe {
+            dst := ffi.offset(ffi.string_ptr(&buf), 44)
+            for i in 0:samples.len {
+                $v := samples[i]
+                if v > f32(1.0) { v = f32(1.0) }
+                if v < f32(-1.0) { v = f32(-1.0) }
+                $iv := int(v * f32(32767.0))
+                if iv < -32768 { iv = -32768 }
+                if iv > 32767 { iv = 32767 }
+                ffi.write_i16(dst, i * 2, i16(iv))
+            }
+        }
     }
-    os.write(path + "", buf + "") >>>
+    os.write(path + "", buf) >>>
     << total
 }
 
@@ -176,7 +171,7 @@ pub fn write_raw_pcm(path string, fmt &string, samples &[]f32) int {
                 ffi.memcpy(ffi.string_ptr(&buf), ffi.f32_ptr(samples), n * 4)
             }
         }
-        os.write(path + "", buf + "") >>>
+        os.write(path + "", buf) >>>
         << n * 4
     }
     if *fmt == "u8" {
@@ -190,7 +185,7 @@ pub fn write_raw_pcm(path string, fmt &string, samples &[]f32) int {
             if iv > 255 { iv = 255 }
             buf[i] = iv
         }
-        os.write(path + "", buf + "") >>>
+        os.write(path + "", buf) >>>
         << n
     }
     if *fmt == "s24le" {
@@ -208,7 +203,7 @@ pub fn write_raw_pcm(path string, fmt &string, samples &[]f32) int {
             buf[o + 1] = (iv >> 8) & 255
             buf[o + 2] = (iv >> 16) & 255
         }
-        os.write(path + "", buf + "") >>>
+        os.write(path + "", buf) >>>
         << n * 3
     }
     if *fmt == "s32le" {
@@ -226,7 +221,7 @@ pub fn write_raw_pcm(path string, fmt &string, samples &[]f32) int {
             buf[o + 2] = (iv >> 16) & 255
             buf[o + 3] = (iv >> 24) & 255
         }
-        os.write(path + "", buf + "") >>>
+        os.write(path + "", buf) >>>
         << n * 4
     }
     is_be := (*fmt == "s16be")
@@ -248,7 +243,7 @@ pub fn write_raw_pcm(path string, fmt &string, samples &[]f32) int {
             buf[o + 1] = (iv >> 8) & 255
         }
     }
-    os.write(path + "", buf + "") >>>
+    os.write(path + "", buf) >>>
     << n * 2
 }
 
@@ -258,64 +253,66 @@ pub fn read_raw_pcm(path string, fmt &string) []f32 {
     $out := []f32{}
     if *fmt == "f32le" {
         cnt := sz / 4
-        out.reserve(cnt)
-        for i in 0:cnt {
-            bits := rd_u32_le(&m, i * 4)
-            sign := (bits >> 31) & 1
-            exp := (bits >> 23) & 255
-            frac := bits & 0x7fffff
-            $v := 0.0
-            if exp == 0 {
-                v = f64(frac) * math.pow_f64(2.0, -149.0)
-            } else if exp < 255 {
-                v = (1.0 + f64(frac) / 8388608.0) * math.pow_f64(2.0, f64(exp - 127))
+        out.resize_zero(cnt)
+        if cnt > 0 {
+            unsafe {
+                ffi.memcpy(ffi.f32_mut_ptr($&out), m.raw_ptr(), cnt * 4)
             }
-            if sign != 0 { v = 0.0 - v }
-            out.push(f32(v))
         }
     } else if *fmt == "u8" {
-        out.reserve(sz)
-        for i in 0:sz {
-            u := rd_u8(&m, i)
-            out.push(f32((f64(u) - 128.0) / 128.0))
+        out.resize_zero(sz)
+        inv := f32(1.0 / 128.0)
+        unsafe {
+            base := m.raw_ptr()
+            for i in 0:sz {
+                out[i] = f32(int(ffi.read_u8(base, i)) - 128) * inv
+            }
         }
     } else if *fmt == "s16le" {
         cnt := sz / 2
-        out.reserve(cnt)
-        inv := 1.0 / 32768.0
-        for i in 0:cnt {
-            $u := rd_u16_le(&m, i * 2)
-            if u >= 32768 { u -= 65536 }
-            out.push(f32(f64(u) * inv))
+        out.resize_zero(cnt)
+        inv := f32(1.0 / 32768.0)
+        unsafe {
+            base := m.raw_ptr()
+            for i in 0:cnt {
+                out[i] = f32(int(ffi.read_i16(base, i * 2))) * inv
+            }
         }
     } else if *fmt == "s16be" {
         cnt := sz / 2
-        out.reserve(cnt)
-        inv := 1.0 / 32768.0
-        for i in 0:cnt {
-            o := i * 2
-            $u := (rd_u8(&m, o) << 8) | rd_u8(&m, o + 1)
-            if u >= 32768 { u -= 65536 }
-            out.push(f32(f64(u) * inv))
+        out.resize_zero(cnt)
+        inv := f32(1.0 / 32768.0)
+        unsafe {
+            base := m.raw_ptr()
+            for i in 0:cnt {
+                o := i * 2
+                $u := (int(ffi.read_u8(base, o)) << 8) | int(ffi.read_u8(base, o + 1))
+                if u >= 32768 { u -= 65536 }
+                out[i] = f32(u) * inv
+            }
         }
     } else if *fmt == "s24le" {
         cnt := sz / 3
-        out.reserve(cnt)
-        inv := 1.0 / 8388608.0
-        for i in 0:cnt {
-            o := i * 3
-            $s := rd_u8(&m, o) | (rd_u8(&m, o + 1) << 8) | (rd_u8(&m, o + 2) << 16)
-            if s >= 8388608 { s -= 16777216 }
-            out.push(f32(f64(s) * inv))
+        out.resize_zero(cnt)
+        inv := f32(1.0 / 8388608.0)
+        unsafe {
+            base := m.raw_ptr()
+            for i in 0:cnt {
+                o := i * 3
+                $s := int(ffi.read_u8(base, o)) | (int(ffi.read_u8(base, o + 1)) << 8) | (int(ffi.read_u8(base, o + 2)) << 16)
+                if s >= 8388608 { s -= 16777216 }
+                out[i] = f32(s) * inv
+            }
         }
     } else if *fmt == "s32le" {
         cnt := sz / 4
-        out.reserve(cnt)
+        out.resize_zero(cnt)
         inv := 1.0 / 2147483648.0
-        for i in 0:cnt {
-            $s := rd_u32_le(&m, i * 4)
-            if s >= 2147483648 { s -= 4294967296 }
-            out.push(f32(f64(s) * inv))
+        unsafe {
+            base := m.raw_ptr()
+            for i in 0:cnt {
+                out[i] = f32(f64(int(ffi.read_i32(base, i * 4))) * inv)
+            }
         }
     } else {
         m.close() >>> (e) { >> errors.new("wav: unsupported raw pcm format '" + *fmt + "'") }
@@ -323,4 +320,156 @@ pub fn read_raw_pcm(path string, fmt &string) []f32 {
     }
     m.close() >>> (e) { << out }
     << out
+}
+
+pub fn raw_pcm_sample_bytes(fmt &string) int {
+    if *fmt == "u8" { << 1 }
+    if *fmt == "s24le" { << 3 }
+    if *fmt == "f32le" || *fmt == "s32le" { << 4 }
+    << 2
+}
+
+pub fn decode_raw_pcm_bytes(raw &[]u8, nbytes int, fmt &string, out $&[]f32) {
+    $sz := nbytes
+    if sz > raw.len { sz = raw.len }
+    if sz <= 0 { << }
+    if *fmt == "f32le" {
+        cnt := sz / 4
+        if cnt <= 0 { << }
+        base_out := out.len
+        out.resize_zero(base_out + cnt)
+        unsafe {
+            ffi.memcpy(ffi.offset(ffi.f32_mut_ptr(out), base_out * 4), ffi.bytes_ptr(raw), cnt * 4)
+        }
+    } else if *fmt == "u8" {
+        inv := f32(1.0 / 128.0)
+        out.reserve(out.len + sz)
+        for i in 0:sz {
+            out.push(f32((int(raw[i]) & 255) - 128) * inv)
+        }
+    } else if *fmt == "s16be" {
+        cnt := sz / 2
+        inv := f32(1.0 / 32768.0)
+        out.reserve(out.len + cnt)
+        for i in 0:cnt {
+            o := i * 2
+            $u := ((int(raw[o]) & 255) << 8) | (int(raw[o + 1]) & 255)
+            if u >= 32768 { u -= 65536 }
+            out.push(f32(u) * inv)
+        }
+    } else if *fmt == "s24le" {
+        cnt := sz / 3
+        inv := f32(1.0 / 8388608.0)
+        out.reserve(out.len + cnt)
+        for i in 0:cnt {
+            o := i * 3
+            $s := (int(raw[o]) & 255) | ((int(raw[o + 1]) & 255) << 8) | ((int(raw[o + 2]) & 255) << 16)
+            if s >= 8388608 { s -= 16777216 }
+            out.push(f32(s) * inv)
+        }
+    } else if *fmt == "s32le" {
+        cnt := sz / 4
+        inv := 1.0 / 2147483648.0
+        out.reserve(out.len + cnt)
+        unsafe {
+            base := ffi.bytes_ptr(raw)
+            for i in 0:cnt {
+                out.push(f32(f64(int(ffi.read_i32(base, i * 4))) * inv))
+            }
+        }
+    } else {
+        cnt := sz / 2
+        inv := f32(1.0 / 32768.0)
+        out.reserve(out.len + cnt)
+        unsafe {
+            base := ffi.bytes_ptr(raw)
+            for i in 0:cnt {
+                out.push(f32(int(ffi.read_i16(base, i * 2))) * inv)
+            }
+        }
+    }
+}
+
+pub fn encode_raw_pcm_bytes(fmt &string, samples &[]f32, start int, count int, out $&[]u8) int {
+    if count <= 0 || start >= samples.len { << 0 }
+    $n := count
+    if start + n > samples.len { n = samples.len - start }
+    if *fmt == "f32le" {
+        need := n * 4
+        if out.len < need { out.resize_zero(need) }
+        unsafe {
+            ffi.memcpy(ffi.bytes_mut_ptr(out), ffi.offset(ffi.f32_ptr(samples), start * 4), need)
+        }
+        << need
+    }
+    if *fmt == "u8" {
+        if out.len < n { out.resize_zero(n) }
+        for i in 0:n {
+            $v := f64(samples[start + i])
+            if v > 1.0 { v = 1.0 }
+            if v < -1.0 { v = -1.0 }
+            $iv := int((v + 1.0) * 127.5 + 0.5)
+            if iv < 0 { iv = 0 }
+            if iv > 255 { iv = 255 }
+            out[i] = u8(iv)
+        }
+        << n
+    }
+    if *fmt == "s24le" {
+        need := n * 3
+        if out.len < need { out.resize_zero(need) }
+        for i in 0:n {
+            $v := f64(samples[start + i])
+            if v > 1.0 { v = 1.0 }
+            if v < -1.0 { v = -1.0 }
+            $iv := int(v * 8388607.0)
+            if iv < -8388608 { iv = -8388608 }
+            if iv > 8388607 { iv = 8388607 }
+            if iv < 0 { iv += 16777216 }
+            o := i * 3
+            out[o] = u8(iv & 255)
+            out[o + 1] = u8((iv >> 8) & 255)
+            out[o + 2] = u8((iv >> 16) & 255)
+        }
+        << need
+    }
+    if *fmt == "s32le" {
+        need := n * 4
+        if out.len < need { out.resize_zero(need) }
+        for i in 0:n {
+            $v := f64(samples[start + i])
+            if v > 1.0 { v = 1.0 }
+            if v < -1.0 { v = -1.0 }
+            $iv := int(v * 2147483647.0)
+            if iv < -2147483648 { iv = -2147483648 }
+            if iv > 2147483647 { iv = 2147483647 }
+            o := i * 4
+            out[o] = u8(iv & 255)
+            out[o + 1] = u8((iv >> 8) & 255)
+            out[o + 2] = u8((iv >> 16) & 255)
+            out[o + 3] = u8((iv >> 24) & 255)
+        }
+        << need
+    }
+    is_be := (*fmt == "s16be")
+    need := n * 2
+    if out.len < need { out.resize_zero(need) }
+    for i in 0:n {
+        $v := f64(samples[start + i])
+        if v > 1.0 { v = 1.0 }
+        if v < -1.0 { v = -1.0 }
+        $iv := int(v * 32767.0)
+        if iv < -32768 { iv = -32768 }
+        if iv > 32767 { iv = 32767 }
+        if iv < 0 { iv += 65536 }
+        o := i * 2
+        if is_be {
+            out[o] = u8((iv >> 8) & 255)
+            out[o + 1] = u8(iv & 255)
+        } else {
+            out[o] = u8(iv & 255)
+            out[o + 1] = u8((iv >> 8) & 255)
+        }
+    }
+    << need
 }

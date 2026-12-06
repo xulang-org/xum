@@ -112,9 +112,15 @@ const PSYM_PVENC_CREATE_LIVE = 64
 const PSYM_PVENC_POP_PACKET = 65
 const PSYM_PVENC_SET_BITRATE = 66
 const PSYM_PORT_RGB24_LERP = 67
-const PSYM_LAST = 67
+const PSYM_JPEG_ENC_CREATE = 68
+const PSYM_JPEG_ENC_RGBA = 69
+const PSYM_JPEG_ENC_RGB24 = 70
+const PSYM_JPEG_ENC_DESTROY = 71
+const PSYM_STDIN_READ = 72
+const PSYM_STDOUT_WRITE = 73
+const PSYM_LAST = 73
 
-const PORT_SYM_NAMES [68]string = [68]string{
+const PORT_SYM_NAMES [74]string = [74]string{
     "xum_port_available",
     "xum_port_hw_caps",
     "xum_port_gpu_name",
@@ -182,7 +188,13 @@ const PORT_SYM_NAMES [68]string = [68]string{
     "xum_pvenc_create_live",
     "xum_pvenc_pop_packet",
     "xum_pvenc_set_bitrate",
-    "xum_port_rgb24_lerp"
+    "xum_port_rgb24_lerp",
+    "xum_port_jpeg_enc_create",
+    "xum_port_jpeg_enc_rgba",
+    "xum_port_jpeg_enc_rgb24",
+    "xum_port_jpeg_enc_destroy",
+    "xum_port_stdin_read",
+    "xum_port_stdout_write"
 }
 
 extern "C" fn c_port_available(fn_ptr c_ptr) int = dynamic
@@ -294,6 +306,8 @@ extern "C" fn c_port_img_save_png_i64rgba_file(fn_ptr c_ptr, path c_ptr, pix_i64
 extern "C" fn c_pvpipe_create_ex(fn_ptr c_ptr, cfg &NativePvPipeConfig, src_extra c_ptr, src_extra_len int, vdat_path c_ptr, enc_opts c_ptr) c_ptr = dynamic
 extern "C" fn c_port_stdin_to_file(fn_ptr c_ptr, path c_ptr) int = dynamic
 extern "C" fn c_port_file_to_stdout(fn_ptr c_ptr, path c_ptr) int = dynamic
+extern "C" fn c_port_stdin_read(fn_ptr c_ptr, buf c_ptr, len int) int = dynamic
+extern "C" fn c_port_stdout_write(fn_ptr c_ptr, buf c_ptr, len int) int = dynamic
 extern "C" fn c_pvdec_create_y(fn_ptr c_ptr, codec_id int, src_w int, src_h int,
                                extradata c_ptr, extra_len int,
                                out_w int, out_h int) c_ptr = dynamic
@@ -324,6 +338,12 @@ extern "C" fn c_pvenc_set_bitrate(fn_ptr c_ptr, handle c_ptr, bitrate_kbps int,
                                   maxrate_kbps int, bufsize_kbps int) int = dynamic
 extern "C" fn c_port_rgb24_lerp(fn_ptr c_ptr, a_rgb c_ptr, b_rgb c_ptr,
                                 dst_rgb c_ptr, nbytes int, wb_q8 int) int = dynamic
+extern "C" fn c_port_jpeg_enc_create(fn_ptr c_ptr) c_ptr = dynamic
+extern "C" fn c_port_jpeg_enc_rgba(fn_ptr c_ptr, handle c_ptr, rgba c_ptr, w int, h int,
+                                   quality int, dst c_ptr, dst_cap int) int = dynamic
+extern "C" fn c_port_jpeg_enc_rgb24(fn_ptr c_ptr, handle c_ptr, rgb c_ptr, w int, h int,
+                                    quality int, dst c_ptr, dst_cap int) int = dynamic
+extern "C" fn c_port_jpeg_enc_destroy(fn_ptr c_ptr, handle c_ptr) = dynamic
 
 fn port_sym_names() []string {
     $names := []string{}
@@ -910,6 +930,46 @@ pub fn file_to_stdout(path string) int {
     }
     if rc < 0 { >> errors.new("hw/portable: file_to_stdout failed (" + strconv.itoa(rc) + ")") }
     << rc
+}
+
+pub fn stdin_read_exact(buf $&[]u8, n int) int {
+    if n <= 0 { << 0 }
+    if !port_ensure_loaded() {
+        >> errors.new("hw/portable: " + platform.lib_filename("xum_portable_media") + " unavailable")
+    }
+    if buf.len < n { buf.resize_zero(n) }
+    $rc := -1
+    unsafe {
+        rc = c_port_stdin_read(port_sym(PSYM_STDIN_READ), ffi.bytes_mut_ptr(buf), n)
+    }
+    if rc < 0 { >> errors.new("hw/portable: stdin_read failed (" + strconv.itoa(rc) + ")") }
+    << rc
+}
+
+pub fn stdout_write_bytes(buf &[]u8, n int) int {
+    if n <= 0 { << 0 }
+    if !port_ensure_loaded() {
+        >> errors.new("hw/portable: " + platform.lib_filename("xum_portable_media") + " unavailable")
+    }
+    $wn := n
+    if wn > buf.len { wn = buf.len }
+    if wn <= 0 { << 0 }
+    $rc := -1
+    unsafe {
+        rc = c_port_stdout_write(port_sym(PSYM_STDOUT_WRITE), ffi.bytes_ptr(buf), wn)
+    }
+    if rc < wn { >> errors.new("hw/portable: stdout_write failed (" + strconv.itoa(rc) + ")") }
+    << rc
+}
+
+pub fn stdout_write_str(s &string) int {
+    if s.len <= 0 { << 0 }
+    $buf := []u8{}
+    buf.reserve(s.len)
+    for i in 0:s.len {
+        buf.push(u8(s[i]))
+    }
+    << stdout_write_bytes(&buf, s.len) >>>
 }
 
 pub unsafe fn (p &PortableVideoPipe) feed_ptr(ptr c_ptr, size int, pts int, dts int) int {
@@ -1563,3 +1623,62 @@ pub fn (e $&PortableLiveEncoder) close() {
 }
 
 fn (e $&PortableLiveEncoder) drop() { e.close() }
+
+pub struct PortableJpegEncoder {
+    handle c_ptr
+    pub active bool
+}
+
+pub fn portable_jpeg_enc_create() PortableJpegEncoder {
+    if !port_ensure_loaded() { >> errors.new("portable: bridge unavailable") }
+    $hp := ffi.null()
+    unsafe { hp = c_port_jpeg_enc_create(port_sym(PSYM_JPEG_ENC_CREATE)) }
+    if ffi.is_null(hp) { >> errors.new("portable: libturbojpeg unavailable for jpeg encoder") }
+    << PortableJpegEncoder{handle: hp, active: true}
+}
+
+pub fn (e &PortableJpegEncoder) encode_rgba(rgba &[]u8, w int, h int, quality int, out_buf $&[]u8) int {
+    if !e.active || ffi.is_null(e.handle) { << -1 }
+    if w <= 0 || h <= 0 || rgba.len < w * h * 4 { << -2 }
+    $need := w * h * 3 + 65536
+    if need < 131072 { need = 131072 }
+    if out_buf.len < need { out_buf.resize_zero(need) }
+    $rc := -1
+    unsafe {
+        rc = c_port_jpeg_enc_rgba(
+            port_sym(PSYM_JPEG_ENC_RGBA), e.handle,
+            ffi.bytes_ptr(rgba), w, h, quality,
+            ffi.bytes_mut_ptr(out_buf), out_buf.len
+        )
+    }
+    << rc
+}
+
+pub fn (e &PortableJpegEncoder) encode_rgb24(rgb &[]u8, w int, h int, quality int, out_buf $&[]u8) int {
+    if !e.active || ffi.is_null(e.handle) { << -1 }
+    if w <= 0 || h <= 0 || rgb.len < w * h * 3 { << -2 }
+    $need := w * h * 3 + 65536
+    if need < 131072 { need = 131072 }
+    if out_buf.len < need { out_buf.resize_zero(need) }
+    $rc := -1
+    unsafe {
+        rc = c_port_jpeg_enc_rgb24(
+            port_sym(PSYM_JPEG_ENC_RGB24), e.handle,
+            ffi.bytes_ptr(rgb), w, h, quality,
+            ffi.bytes_mut_ptr(out_buf), out_buf.len
+        )
+    }
+    << rc
+}
+
+pub fn (e $&PortableJpegEncoder) close() {
+    if !e.active { << }
+    h := e.handle
+    e.handle = ffi.null()
+    e.active = false
+    if !ffi.is_null(h) {
+        unsafe { c_port_jpeg_enc_destroy(port_sym(PSYM_JPEG_ENC_DESTROY), h) }
+    }
+}
+
+fn (e $&PortableJpegEncoder) drop() { e.close() }

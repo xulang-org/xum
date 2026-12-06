@@ -17,6 +17,9 @@
 #if XUM_OS_WINDOWS
   #include <io.h>
   #include <fcntl.h>
+#else
+  #include <errno.h>
+  #include <unistd.h>
 #endif
 
 #if defined(__aarch64__) || defined(_M_ARM64)
@@ -3405,6 +3408,75 @@ XUM_EXPORT int64_t xum_port_file_to_stdout(const char *path) {
     free(buf);
     fclose(fp);
     return total;
+}
+
+XUM_EXPORT int64_t xum_port_stdin_read(uint8_t *buf, int64_t len) {
+    if (len == 0) return 0;
+    if (!buf || len < 0) return -1;
+#if XUM_OS_WINDOWS
+    static int in_bin = 0;
+    if (!in_bin) {
+        (void)_setmode(0, _O_BINARY);
+        in_bin = 1;
+    }
+    int64_t got = 0;
+    while (got < len) {
+        int64_t rem = len - got;
+        unsigned int chunk = rem > (int64_t)(1u << 30) ? (1u << 30) : (unsigned int)rem;
+        int nr = _read(0, buf + got, chunk);
+        if (nr < 0) return -2;
+        if (nr == 0) break;
+        got += (int64_t)nr;
+    }
+    return got;
+#else
+    int64_t got = 0;
+    while (got < len) {
+        int64_t rem = len - got;
+        ssize_t nr = read(0, buf + got, (size_t)rem);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
+            return -2;
+        }
+        if (nr == 0) break;
+        got += (int64_t)nr;
+    }
+    return got;
+#endif
+}
+
+XUM_EXPORT int64_t xum_port_stdout_write(const uint8_t *buf, int64_t len) {
+    if (len == 0) return 0;
+    if (!buf || len < 0) return -1;
+#if XUM_OS_WINDOWS
+    static int out_bin = 0;
+    if (!out_bin) {
+        (void)_setmode(1, _O_BINARY);
+        out_bin = 1;
+    }
+    int64_t sent = 0;
+    while (sent < len) {
+        int64_t rem = len - sent;
+        unsigned int chunk = rem > (int64_t)(1u << 30) ? (1u << 30) : (unsigned int)rem;
+        int nw = _write(1, buf + sent, chunk);
+        if (nw <= 0) return -2;
+        sent += (int64_t)nw;
+    }
+    return sent;
+#else
+    int64_t sent = 0;
+    while (sent < len) {
+        int64_t rem = len - sent;
+        ssize_t nw = write(1, buf + sent, (size_t)rem);
+        if (nw < 0) {
+            if (errno == EINTR) continue;
+            return -2;
+        }
+        if (nw == 0) return -2;
+        sent += (int64_t)nw;
+    }
+    return sent;
+#endif
 }
 
 // ===================== Hardware-Accelerated SHA-256 & 8x8 SSIM =====================
