@@ -250,10 +250,28 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
         >> errors.new("xum mux: requires <video> and -o <output.mp4>")
     }
 
-    $vm := mmap.open(opts.video_path + "") >>>
-    vinfo := detect.probe_mapping(&vm, opts.video_path + "") >>> (err) {
+    $eff_vpath := opts.video_path + ""
+    $vm := mmap.open(eff_vpath + "") >>>
+    $vinfo := detect.probe_mapping(&vm, eff_vpath + "") >>> (err) {
         close_m_mx($&vm)
         >> errors.new(err.msg())
+    }
+    $tmp_vts := detect.remux_ts_to_temp_mp4(eff_vpath + "", &vinfo, opts.output_path + ".mx_v") >>> (err) {
+        close_m_mx($&vm)
+        >> errors.new(err.msg())
+    }
+    if tmp_vts.len > 0 {
+        close_m_mx($&vm)
+        eff_vpath = tmp_vts + ""
+        vm = mmap.open(eff_vpath + "") >>> (err) {
+            rm_q_mx(tmp_vts + "")
+            >> errors.new(err.msg())
+        }
+        vinfo = detect.probe_mapping(&vm, eff_vpath + "") >>> (err) {
+            close_m_mx($&vm)
+            rm_q_mx(tmp_vts + "")
+            >> errors.new(err.msg())
+        }
     }
 
     $vidx := -1
@@ -264,6 +282,7 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
     }
     if vidx < 0 {
         close_m_mx($&vm)
+        if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
         >> errors.new("xum mux: primary input has no video stream")
     }
 
@@ -272,7 +291,7 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
     $stream_fids := []int{}
 
     // File 0: primary video source (zero-copy!)
-    file_paths.push(opts.video_path + "")
+    file_paths.push(eff_vpath + "")
     $vstream := media.clone_stream(&vinfo.streams[vidx])
     vstream.id = 1
     apply_stream_offset($&vstream, opts.video_delay_ms)
@@ -282,6 +301,7 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
     $audio_zc := false
     $has_audio := false
     $tmp_audio := ""
+    $tmp_ats := ""
     $tmp_sub := ""
 
     // Audio track: external `--audio` (zero-copy MP4/M4A OR WAV->AAC), else keep primary audio
@@ -289,6 +309,7 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
         if is_wav_ext(&opts.audio_path) {
             dec := loudness.decode_file_audio_f32(opts.audio_path + "") >>> (err) {
                 close_m_mx($&vm)
+                if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
                 >> errors.new("xum mux --audio: " + err.msg())
             }
             shifted_pcm := shift_pcm_delay(&dec.pcm, dec.sample_rate, dec.channels, opts.audio_delay_ms)
@@ -300,6 +321,7 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
             aenc := audio_enc.encode_pcm_audio(&shifted_pcm, dec.sample_rate, dec.channels,
                                                tmp_audio + "", ac, abr, 0.0, 2) >>> (err) {
                 close_m_mx($&vm)
+                if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
                 >> errors.new(err.msg())
             }
             $ast := media.clone_stream(&aenc.stream)
@@ -311,16 +333,41 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
             has_audio = true
             audio_zc = false
         } else {
-            $am := mmap.open(opts.audio_path + "") >>> (err) {
+            $eff_apath := opts.audio_path + ""
+            $am := mmap.open(eff_apath + "") >>> (err) {
                 close_m_mx($&vm)
+                if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
                 >> errors.new("xum mux --audio: " + err.msg())
             }
-            ainfo := detect.probe_mapping(&am, opts.audio_path + "") >>> (err) {
+            $ainfo := detect.probe_mapping(&am, eff_apath + "") >>> (err) {
                 close_m_mx($&am)
                 close_m_mx($&vm)
+                if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
                 >> errors.new("xum mux --audio: " + err.msg())
             }
             close_m_mx($&am)
+            tmp_ats = detect.remux_ts_to_temp_mp4(eff_apath + "", &ainfo, opts.output_path + ".mx_a") >>> (err) {
+                close_m_mx($&vm)
+                if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
+                >> errors.new("xum mux --audio: " + err.msg())
+            }
+            if tmp_ats.len > 0 {
+                eff_apath = tmp_ats + ""
+                $am2 := mmap.open(eff_apath + "") >>> (err) {
+                    close_m_mx($&vm)
+                    rm_q_mx(tmp_ats + "")
+                    if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
+                    >> errors.new("xum mux --audio: " + err.msg())
+                }
+                ainfo = detect.probe_mapping(&am2, eff_apath + "") >>> (err) {
+                    close_m_mx($&am2)
+                    close_m_mx($&vm)
+                    rm_q_mx(tmp_ats + "")
+                    if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
+                    >> errors.new("xum mux --audio: " + err.msg())
+                }
+                close_m_mx($&am2)
+            }
             $eaidx := -1
             for i in 0:ainfo.streams.len {
                 if ainfo.streams[i].kind == media.TRACK_AUDIO && ainfo.streams[i].samples.len > 0 {
@@ -330,13 +377,15 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
             }
             if eaidx < 0 {
                 close_m_mx($&vm)
+                if tmp_ats.len > 0 { rm_q_mx(tmp_ats + "") }
+                if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
                 >> errors.new("xum mux --audio: input has no audio stream")
             }
             $ast := media.clone_stream(&ainfo.streams[eaidx])
             ast.id = 2
             apply_stream_offset($&ast, opts.audio_delay_ms)
             fid := file_paths.len
-            file_paths.push(opts.audio_path + "")
+            file_paths.push(eff_apath + "")
             out_streams.push(ast)
             stream_fids.push(fid)
             has_audio = true
@@ -378,12 +427,16 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
     if opts.sub_path.len > 0 {
         cues := subtitle.load_subtitle_file(opts.sub_path + "") >>> (err) {
             if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+            if tmp_ats.len > 0 { rm_q_mx(tmp_ats + "") }
+            if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
             >> errors.new("xum mux --sub: " + err.msg())
         }
         sub_cues = cues.len
         tmp_sub = opts.output_path + ".xum_mxs_" + strconv.itoa(os.getpid()) + ".tmp"
         sub_st := build_tx3g_mux(&cues, opts.sub_lang + "", out_streams.len + 1, tmp_sub + "") >>> (err) {
             if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+            if tmp_ats.len > 0 { rm_q_mx(tmp_ats + "") }
+            if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
             >> errors.new(err.msg())
         }
         fid := file_paths.len
@@ -406,10 +459,14 @@ pub fn run_mux(opts &MuxOptions) MuxReport {
 
     out_bytes := mp4.write_faststart_multi(&file_paths, &sample_fids, &out_streams, opts.output_path + "") >>> (err) {
         if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+        if tmp_ats.len > 0 { rm_q_mx(tmp_ats + "") }
+        if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
         if tmp_sub.len > 0 { rm_q_mx(tmp_sub + "") }
         >> errors.new(err.msg())
     }
     if tmp_audio.len > 0 { rm_q_mx(tmp_audio + "") }
+    if tmp_ats.len > 0 { rm_q_mx(tmp_ats + "") }
+    if tmp_vts.len > 0 { rm_q_mx(tmp_vts + "") }
     if tmp_sub.len > 0 { rm_q_mx(tmp_sub + "") }
 
     $dur_ms := out_streams[0].duration_ms

@@ -549,8 +549,7 @@ fn write_mpegts_impl(src &mmap.Mapping, streams &[]media.StreamInfo, out_path st
     $v_param_sets := [][]u8{}
     $adts_list := []AdtsParams{}
     $pcr_pid := -1
-    $next_vpid := PID_VIDEO
-    $next_apid := PID_AUDIO
+    $next_pid := PID_VIDEO
     $max_pay_need := 65536
 
     for i in 0:streams.len {
@@ -560,17 +559,20 @@ fn write_mpegts_impl(src &mmap.Mapping, streams &[]media.StreamInfo, out_path st
         sel.push(i)
         stypes.push(st)
         $ps := []u8{}
+        pids.push(next_pid)
+        cur_pid := next_pid
+        next_pid += 1
         if s.kind == media.TRACK_VIDEO {
-            pids.push(next_vpid)
-            if pcr_pid < 0 { pcr_pid = next_vpid }
-            next_vpid += 1
+            if pcr_pid < 0 { pcr_pid = cur_pid }
             stream_ids.push(0xE0)
             ps = extract_param_sets_annexb(s)
             adts_list.push(AdtsParams{profile: 1, sr_idx: 3, ch_cfg: 2})
         } else {
-            pids.push(next_apid)
-            next_apid += 1
-            stream_ids.push(0xC0)
+            if s.codec == media.CODEC_AC3 || s.codec == media.CODEC_EAC3 {
+                stream_ids.push(0xBD)
+            } else {
+                stream_ids.push(0xC0)
+            }
             adts_list.push(get_adts_params(s))
         }
         for j in 0:s.samples.len {
@@ -827,52 +829,77 @@ fn flush_pes_unit(tr $&TsTrackAcc, collect_es bool) {
     }
 
     if tr.kind == media.TRACK_VIDEO {
-        // Parse Annex-B NAL units, capture VPS/SPS/PPS, detect IDR/CRA keyframes, convert to AVCC/HVCC if extracting
+        // Parse Annex-B NAL units (or MPEG-2 start codes), detect keyframes, convert to AVCC/HVCC if extracting
         $is_key := false
         $avcc_pkt := []u8{}
         if collect_es { avcc_pkt.reserve(buf.len - pay_start + 16) }
 
-        $pos := find_annexb_start(buf, pay_start)
-        while pos >= 0 && pos < buf.len {
-            $sc_len := 3
-            if pos + 3 < buf.len && buf[pos + 2] == u8(0) && buf[pos + 3] == u8(1) { sc_len = 4 }
-            nal_start := pos + sc_len
-            next_sc := find_annexb_start(buf, nal_start)
-            $nal_end := buf.len
-            if next_sc >= 0 { nal_end = next_sc }
-            // Trim trailing zero padding bytes
-            while nal_end > nal_start && buf[nal_end - 1] == u8(0) && next_sc < 0 { nal_end -= 1 }
-            nlen := nal_end - nal_start
-            if nlen > 0 {
-                if tr.codec == media.CODEC_H264 {
-                    nt := int(buf[nal_start]) & 0x1f
-                    if nt == 5 { is_key = true }
-                    if nt == 7 && tr.sps.len == 0 {
-                        for k in nal_start:nal_end { tr.sps.push(buf[k]) }
-                    } else if nt == 8 && tr.pps.len == 0 {
-                        for k in nal_start:nal_end { tr.pps.push(buf[k]) }
+        if tr.codec == media.CODEC_MPEG2 {
+            $mp := pay_start
+            while mp + 4 <= buf.len {
+                if buf[mp] == u8(0) && buf[mp + 1] == u8(0) && buf[mp + 2] == u8(1) {
+                    sc := int(buf[mp + 3])
+                    if sc == 0xB3 && mp + 7 <= buf.len {
+                        is_key = true
+                        if tr.stream.width == 0 {
+                            tr.stream.width = (int(buf[mp + 4]) << 4) | ((int(buf[mp + 5]) >> 4) & 0x0f)
+                            tr.stream.height = ((int(buf[mp + 5]) & 0x0f) << 8) | int(buf[mp + 6])
+                        }
+                    } else if sc == 0x00 && mp + 6 <= buf.len {
+                        ptype := (int(buf[mp + 5]) >> 3) & 0x07
+                        if ptype == 1 { is_key = true }
                     }
-                    if collect_es && nt != 9 { // drop AUD when converting to MP4 AVCC
-                        push_u32_be($&avcc_pkt, nlen)
-                        for k in nal_start:nal_end { avcc_pkt.push(buf[k]) }
-                    }
-                } else if tr.codec == media.CODEC_HEVC {
-                    nt := (int(buf[nal_start]) >> 1) & 0x3f
-                    if nt >= 16 && nt <= 21 { is_key = true }
-                    if nt == 32 && tr.vps.len == 0 {
-                        for k in nal_start:nal_end { tr.vps.push(buf[k]) }
-                    } else if nt == 33 && tr.sps.len == 0 {
-                        for k in nal_start:nal_end { tr.sps.push(buf[k]) }
-                    } else if nt == 34 && tr.pps.len == 0 {
-                        for k in nal_start:nal_end { tr.pps.push(buf[k]) }
-                    }
-                    if collect_es && nt != 35 { // drop AUD
-                        push_u32_be($&avcc_pkt, nlen)
-                        for k in nal_start:nal_end { avcc_pkt.push(buf[k]) }
-                    }
+                    mp += 4
+                } else {
+                    mp += 1
                 }
             }
-            pos = next_sc
+            if collect_es {
+                for k in pay_start:buf.len { avcc_pkt.push(buf[k]) }
+            }
+        } else {
+            $pos := find_annexb_start(buf, pay_start)
+            while pos >= 0 && pos < buf.len {
+                $sc_len := 3
+                if pos + 3 < buf.len && buf[pos + 2] == u8(0) && buf[pos + 3] == u8(1) { sc_len = 4 }
+                nal_start := pos + sc_len
+                next_sc := find_annexb_start(buf, nal_start)
+                $nal_end := buf.len
+                if next_sc >= 0 { nal_end = next_sc }
+                // Trim trailing zero padding bytes
+                while nal_end > nal_start && buf[nal_end - 1] == u8(0) && next_sc < 0 { nal_end -= 1 }
+                nlen := nal_end - nal_start
+                if nlen > 0 {
+                    if tr.codec == media.CODEC_H264 {
+                        nt := int(buf[nal_start]) & 0x1f
+                        if nt == 5 { is_key = true }
+                        if nt == 7 && tr.sps.len == 0 {
+                            for k in nal_start:nal_end { tr.sps.push(buf[k]) }
+                        } else if nt == 8 && tr.pps.len == 0 {
+                            for k in nal_start:nal_end { tr.pps.push(buf[k]) }
+                        }
+                        if collect_es && nt != 9 { // drop AUD when converting to MP4 AVCC
+                            push_u32_be($&avcc_pkt, nlen)
+                            for k in nal_start:nal_end { avcc_pkt.push(buf[k]) }
+                        }
+                    } else if tr.codec == media.CODEC_HEVC {
+                        nt := (int(buf[nal_start]) >> 1) & 0x3f
+                        if nt >= 16 && nt <= 21 { is_key = true }
+                        if nt == 32 && tr.vps.len == 0 {
+                            for k in nal_start:nal_end { tr.vps.push(buf[k]) }
+                        } else if nt == 33 && tr.sps.len == 0 {
+                            for k in nal_start:nal_end { tr.sps.push(buf[k]) }
+                        } else if nt == 34 && tr.pps.len == 0 {
+                            for k in nal_start:nal_end { tr.pps.push(buf[k]) }
+                        }
+                        if collect_es && nt != 35 { // drop AUD
+                            push_u32_be($&avcc_pkt, nlen)
+                            for k in nal_start:nal_end { avcc_pkt.push(buf[k]) }
+                        }
+                    }
+                }
+                pos = next_sc
+            }
         }
 
         if collect_es {

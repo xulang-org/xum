@@ -432,6 +432,76 @@ fn scan_h264_annexb_bytes(buf &[]u8, sps $&[]u8, pps $&[]u8) bool {
     << has_idr
 }
 
+fn scan_hevc_annexb_bytes(buf &[]u8, vps $&[]u8, sps $&[]u8, pps $&[]u8) bool {
+    $has_irap := false
+    $pos := find_annexb_sc(buf, 0)
+    while pos >= 0 && pos < buf.len {
+        $sc_len := 3
+        if pos + 3 < buf.len && buf[pos + 2] == u8(0) && buf[pos + 3] == u8(1) { sc_len = 4 }
+        nal_start := pos + sc_len
+        next_sc := find_annexb_sc(buf, nal_start)
+        $nal_end := buf.len
+        if next_sc >= 0 { nal_end = next_sc }
+        if nal_end > nal_start {
+            nt := (int(buf[nal_start]) >> 1) & 0x3f
+            if nt >= 16 && nt <= 21 { has_irap = true }
+            if nt == 32 && vps.len == 0 {
+                for k in nal_start:nal_end { vps.push(buf[k]) }
+            } else if nt == 33 && sps.len == 0 {
+                for k in nal_start:nal_end { sps.push(buf[k]) }
+            } else if nt == 34 && pps.len == 0 {
+                for k in nal_start:nal_end { pps.push(buf[k]) }
+            }
+        }
+        pos = next_sc
+    }
+    << has_irap
+}
+
+fn push_u16_be_avi(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn build_hvcc_from_vps_sps_pps(vps &[]u8, sps &[]u8, pps &[]u8) []u8 {
+    if sps.len < 6 || pps.len == 0 { << []u8{} }
+    $raw := []u8{}
+    for i in 2:sps.len { raw.push(sps[i]) }
+    rbsp := bitstream.ebsp_to_rbsp(&raw)
+    $b := []u8{}
+    b.push(u8(1))
+    if rbsp.len >= 13 {
+        for i in 1:13 { b.push(rbsp[i]) }
+    } else {
+        for i in 0:12 { b.push(u8(0)) }
+    }
+    push_u16_be_avi($&b, 0xF000)
+    b.push(u8(0xFC))
+    b.push(u8(0xFD))
+    b.push(u8(0xF8))
+    b.push(u8(0xF8))
+    push_u16_be_avi($&b, 0)
+    b.push(u8(0x0F))
+    $narr := 2
+    if vps.len > 0 { narr = 3 }
+    b.push(u8(narr))
+    if vps.len > 0 {
+        b.push(u8(0xA0 | 32))
+        push_u16_be_avi($&b, 1)
+        push_u16_be_avi($&b, vps.len)
+        for i in 0:vps.len { b.push(vps[i]) }
+    }
+    b.push(u8(0xA0 | 33))
+    push_u16_be_avi($&b, 1)
+    push_u16_be_avi($&b, sps.len)
+    for i in 0:sps.len { b.push(sps[i]) }
+    b.push(u8(0xA0 | 34))
+    push_u16_be_avi($&b, 1)
+    push_u16_be_avi($&b, pps.len)
+    for i in 0:pps.len { b.push(pps[i]) }
+    << b
+}
+
 struct AviTrackMeta {
     scale int
     rate int
@@ -497,6 +567,25 @@ fn parse_strl(m &mmap.Mapping, start int, end int, streams $&[]media.StreamInfo,
                                 s.extradata = build_avcc_from_sps_pps(&sps, &pps)
                                 s.extradata_box = "avcC"
                                 bitstream.parse_avcc(&s.extradata, $&s)
+                            }
+                        }
+                    } else if extra.len > 0 && s.codec == media.CODEC_HEVC {
+                        if extra[0] == u8(1) && extra.len >= 23 {
+                            s.extradata = []u8{}
+                            for i in 0:extra.len { s.extradata.push(extra[i]) }
+                            s.extradata_box = "hvcC"
+                            bitstream.parse_hvcc(&s.extradata, $&s)
+                        } else if is_annexb_buf(&extra) {
+                            $vps := []u8{}
+                            $sps := []u8{}
+                            $pps := []u8{}
+                            _ := scan_hevc_annexb_bytes(&extra, $&vps, $&sps, $&pps)
+                            if sps.len >= 6 && pps.len > 0 {
+                                s.extradata = build_hvcc_from_vps_sps_pps(&vps, &sps, &pps)
+                                if s.extradata.len > 0 {
+                                    s.extradata_box = "hvcC"
+                                    bitstream.parse_hvcc(&s.extradata, $&s)
+                                }
                             }
                         }
                     }
@@ -596,11 +685,12 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
         >> errors.new("avi: not a RIFF/AVI file")
     }
     riff_sz := rd_u32_le(m, 4)
+    $first_riff_end := sz
+    if riff_sz > 4 && riff_sz + 8 < sz { first_riff_end = riff_sz + 8 }
     $limit := sz
-    if riff_sz > 4 && riff_sz + 8 < limit { limit = riff_sz + 8 }
 
     $info := media.empty_container(path + "", "avi", sz)
-    info.box_tree.push("RIFF AVI  (" + strconv.itoa(limit) + "B)")
+    info.box_tree.push("RIFF AVI  (" + strconv.itoa(first_riff_end) + "B)")
 
     $streams := []media.StreamInfo{}
     $tmeta := []AviTrackMeta{}
@@ -615,6 +705,7 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
     $pos := 12
     while pos + 8 <= limit {
         cid := rd_str(m, pos, 4)
+        if pos >= first_riff_end && cid != "RIFF" { <- }
         $csz := rd_u32_le(m, pos + 4)
         body := pos + 8
         if csz < 0 || body + csz > limit { csz = limit - body }
@@ -762,6 +853,45 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                     }
                     if !any_k { s.samples[0].is_key = true }
                 }
+            } else if s.codec == media.CODEC_HEVC {
+                $vps := []u8{}
+                $sps := []u8{}
+                $pps := []u8{}
+                $scan_lim := s.samples.len
+                if s.extradata.len > 0 && has_idx1 {
+                    scan_lim = 0
+                } else if has_idx1 && scan_lim > 16 {
+                    scan_lim = 16
+                }
+                for k in 0:scan_lim {
+                    ent := s.samples[k]
+                    if ent.size > 0 && ent.size <= 16777216 {
+                        raw := read_bytes_or_empty(m, ent.offset, ent.size)
+                        if raw.len > 0 && is_annexb_buf(&raw) {
+                            irap := scan_hevc_annexb_bytes(&raw, $&vps, $&sps, $&pps)
+                            if !has_idx1 && irap {
+                                s.samples[k].is_key = true
+                            }
+                        }
+                    }
+                    if has_idx1 && sps.len > 0 && pps.len > 0 { <- }
+                }
+                if s.extradata.len == 0 && sps.len >= 6 && pps.len > 0 {
+                    hvcc := build_hvcc_from_vps_sps_pps(&vps, &sps, &pps)
+                    if hvcc.len > 0 {
+                        s.extradata = []u8{}
+                        for bi in 0:hvcc.len { s.extradata.push(hvcc[bi]) }
+                        s.extradata_box = "hvcC"
+                        bitstream.parse_hvcc(&s.extradata, s)
+                    }
+                }
+                if !has_idx1 && s.samples.len > 0 {
+                    $any_k := false
+                    for k in 0:s.samples.len {
+                        if s.samples[k].is_key { any_k = true <- }
+                    }
+                    if !any_k { s.samples[0].is_key = true }
+                }
             }
 
             tm := tmeta[si]
@@ -844,7 +974,7 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
 
 // ==================== AVI Elementary Extraction (for MP4/MKV Remux) ====================
 
-fn convert_annexb_pkt_to_avcc(raw &[]u8) []u8 {
+fn convert_annexb_pkt_to_len_prefixed(raw &[]u8, is_hevc bool) []u8 {
     $out := []u8{}
     out.reserve(raw.len + 16)
     $pos := find_annexb_sc(raw, 0)
@@ -856,9 +986,15 @@ fn convert_annexb_pkt_to_avcc(raw &[]u8) []u8 {
         $nal_end := raw.len
         if next_sc >= 0 { nal_end = next_sc }
         if nal_end > nal_start {
-            nt := int(raw[nal_start]) & 0x1f
-            // Keep video slice/SEI/etc NALs, skip AUD (9)
-            if nt != 9 {
+            $drop_aud := false
+            if is_hevc {
+                nt := (int(raw[nal_start]) >> 1) & 0x3f
+                if nt == 35 { drop_aud = true }
+            } else {
+                nt := int(raw[nal_start]) & 0x1f
+                if nt == 9 { drop_aud = true }
+            }
+            if !drop_aud {
                 nlen := nal_end - nal_start
                 out.push(u8((nlen >> 24) & 255))
                 out.push(u8((nlen >> 16) & 255))
@@ -875,7 +1011,7 @@ fn convert_annexb_pkt_to_avcc(raw &[]u8) []u8 {
 pub fn has_annexb_video(m &mmap.Mapping, info &media.ContainerInfo) bool {
     for i in 0:info.streams.len {
         s := &info.streams[i]
-        if s.kind == media.TRACK_VIDEO && s.codec == media.CODEC_H264 && s.samples.len > 0 {
+        if s.kind == media.TRACK_VIDEO && (s.codec == media.CODEC_H264 || s.codec == media.CODEC_HEVC) && s.samples.len > 0 {
             ent := s.samples[0]
             if ent.size >= 4 {
                 $rlen := ent.size
@@ -893,13 +1029,14 @@ pub fn extract_to_avcc_es(m &mmap.Mapping, info $&media.ContainerInfo, es_out_pa
     $file_off := 0
     for si in 0:info.streams.len {
         s := $&info.streams[si]
-        if s.kind == media.TRACK_VIDEO && s.codec == media.CODEC_H264 {
+        if s.kind == media.TRACK_VIDEO && (s.codec == media.CODEC_H264 || s.codec == media.CODEC_HEVC) {
+            is_h265 := (s.codec == media.CODEC_HEVC)
             for k in 0:s.samples.len {
                 ent := s.samples[k]
                 if ent.size > 0 {
                     raw := read_bytes_or_empty(m, ent.offset, ent.size)
                     if raw.len > 0 && is_annexb_buf(&raw) {
-                        avcc_pkt := convert_annexb_pkt_to_avcc(&raw)
+                        avcc_pkt := convert_annexb_pkt_to_len_prefixed(&raw, is_h265)
                         _ := write_all_u8(&fout, &avcc_pkt) >>> (err) {
                             close_file_quiet($&fout)
                             >> errors.new(err.msg())

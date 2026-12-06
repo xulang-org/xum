@@ -14,6 +14,7 @@ pub struct AudioEqBand {
     pub freq_hz f64
     pub gain_db f64
     pub q f64
+    pub is_slope bool
 }
 
 pub struct StreamTagSpec {
@@ -919,6 +920,7 @@ pub struct FfPlan {
     pub dry_run bool
     pub sandbox_dir string
     pub no_clobber bool
+    pub guard_no_clobber bool
     pub no_network bool
     pub help_requested bool
     pub parse_error string
@@ -1317,6 +1319,7 @@ pub fn default_ff_plan() FfPlan {
         dry_run: false,
         sandbox_dir: "",
         no_clobber: false,
+        guard_no_clobber: false,
         no_network: false,
         help_requested: false,
         parse_error: "",
@@ -1383,13 +1386,18 @@ pub fn clone_spec(s &ir.TranscodeSpec) ir.TranscodeSpec {
     c.flip_h = s.flip_h
     c.flip_v = s.flip_v
     c.overlay_path = s.overlay_path + ""
+    c.overlay_badge = s.overlay_badge
     c.overlay_x = s.overlay_x
     c.overlay_y = s.overlay_y
+    c.overlay_w = s.overlay_w
+    c.overlay_h = s.overlay_h
     c.overlay_opacity = s.overlay_opacity
     c.subtitle_path = s.subtitle_path + ""
     for i in 0:s.sub_cues_start.len { c.sub_cues_start.push(s.sub_cues_start[i]) }
     for i in 0:s.sub_cues_end.len { c.sub_cues_end.push(s.sub_cues_end[i]) }
     for i in 0:s.sub_cues_text.len { c.sub_cues_text.push(s.sub_cues_text[i] + "") }
+    c.sub_font_size = s.sub_font_size
+    c.sub_margin_bottom = s.sub_margin_bottom
     c.jobs = s.jobs
     c.jobs_explicit = s.jobs_explicit
     c.trim_start_ms = s.trim_start_ms
@@ -1419,7 +1427,8 @@ fn snapshot_output(p &FfPlan, out_ss int, out_t int, out_to int) FfOutput {
             kind: p.eq_bands[i].kind,
             freq_hz: p.eq_bands[i].freq_hz,
             gain_db: p.eq_bands[i].gain_db,
-            q: p.eq_bands[i].q
+            q: p.eq_bands[i].q,
+            is_slope: p.eq_bands[i].is_slope
         })
     }
     $db_sp := []string{}
@@ -1967,7 +1976,8 @@ pub fn apply_output_to_plan(plan $&FfPlan, o &FfOutput) {
             kind: o.eq_bands[i].kind,
             freq_hz: o.eq_bands[i].freq_hz,
             gain_db: o.eq_bands[i].gain_db,
-            q: o.eq_bands[i].q
+            q: o.eq_bands[i].q,
+            is_slope: o.eq_bands[i].is_slope
         })
     }
     plan.is_acrossfade = o.is_acrossfade
@@ -2754,70 +2764,122 @@ fn apply_hwaccel_flag(val &string, plan $&FfPlan) {
     }
 }
 
+fn is_known_vcodec_name(vc_in &string) bool {
+    vc := strings.to_lower(vc_in)
+    << vc == "libx264" || vc == "h264" || vc == "h264_videotoolbox" ||
+       vc == "h264_nvenc" || vc == "h264_qsv" || vc == "h264_vaapi" ||
+       vc == "h264_amf" || vc == "h264_d3d11va" || vc == "h264_v4l2m2m" ||
+       vc == "libx265" || vc == "hevc" || vc == "hevc_videotoolbox" ||
+       vc == "hevc_nvenc" || vc == "hevc_qsv" || vc == "hevc_vaapi" ||
+       vc == "hevc_amf" || vc == "hevc_v4l2m2m" ||
+       vc == "libsvtav1" || vc == "av1" || vc == "libaom-av1" ||
+       vc == "av1_videotoolbox" || vc == "av1_nvenc" || vc == "av1_qsv" ||
+       vc == "av1_vaapi" || vc == "av1_amf" ||
+       vc == "libvpx-vp9" || vc == "vp9" || vc == "libvpx" || vc == "vp8" ||
+       vc == "mpeg2video" || vc == "mpeg2" ||
+       vc == "prores" || vc == "prores_ks" || vc == "prores_aw" || vc == "prores_videotoolbox" ||
+       vc == "dnxhd" || vc == "dnxhr" || vc == "qtrle" || vc == "rle" ||
+       vc == "gif" || vc == "libwebp" || vc == "webp" || vc == "apng" ||
+       vc == "png" || vc == "mjpeg"
+}
+
+fn is_known_acodec_name(ac_in &string) bool {
+    ac := strings.to_lower(ac_in)
+    << ac == "libopus" || ac == "opus" ||
+       ac == "aac" || ac == "aac_at" || ac == "libfdk_aac" ||
+       ac == "libmp3lame" || ac == "mp3" ||
+       ac == "flac" || ac == "alac" || ac == "alac_at" ||
+       ac == "ac3" || ac == "eac3" || ac == "ec3" ||
+       ac == "libvorbis" || ac == "vorbis" ||
+       strings.has_prefix(&ac, "pcm_") || ac == "none"
+}
+
+fn apply_scodec(sc_in &string, wp $&FfPlan, plan $&FfPlan) {
+    sc := strings.to_lower(sc_in)
+    if sc == "mov_text" || sc == "tx3g" {
+        wp.sub_out_fmt = sc + ""
+        wp.is_soft_sub = true
+    } else if sc == "srt" || sc == "subrip" {
+        wp.sub_out_fmt = "srt"
+        if wp.inputs.len >= 2 { wp.is_soft_sub = true }
+    } else if sc == "webvtt" || sc == "vtt" {
+        wp.sub_out_fmt = "vtt"
+        if wp.inputs.len >= 2 { wp.is_soft_sub = true }
+    } else if sc == "ass" || sc == "ssa" {
+        wp.sub_out_fmt = "ass"
+        if wp.inputs.len >= 2 { wp.is_soft_sub = true }
+    } else if sc != "copy" {
+        push_unique_str($&plan.warnings, "unsupported subtitle codec '-c:s " + sc + "'")
+    }
+}
+
 fn apply_vcodec(vc_in &string, plan $&FfPlan) {
     vc := strings.to_lower(vc_in)
     plan.has_vcodec = true
     plan.vcodec_raw = vc + ""
     if vc == "copy" {
         plan.is_remux = true
-    } else if vc == "libx264" || vc == "h264" || vc == "h264_videotoolbox" ||
-              vc == "h264_nvenc" || vc == "h264_qsv" || vc == "h264_vaapi" ||
-              vc == "h264_amf" || vc == "h264_d3d11va" || vc == "h264_v4l2m2m" {
-        plan.spec.vcodec = "h264"
-        if vc == "h264_videotoolbox" {
-            plan.spec.backend = "apple"
-            plan.spec.hw_enc = "on"
-        } else if vc != "libx264" && vc != "h264" {
-            plan.spec.hw_enc = "on"
-        }
-    } else if vc == "libx265" || vc == "hevc" || vc == "hevc_videotoolbox" ||
-              vc == "hevc_nvenc" || vc == "hevc_qsv" || vc == "hevc_vaapi" ||
-              vc == "hevc_amf" || vc == "hevc_v4l2m2m" {
-        plan.spec.vcodec = "hevc"
-        if vc == "hevc_videotoolbox" {
-            plan.spec.backend = "apple"
-            plan.spec.hw_enc = "on"
-        } else if vc != "libx265" && vc != "hevc" {
-            plan.spec.hw_enc = "on"
-        }
-    } else if vc == "libsvtav1" || vc == "av1" || vc == "libaom-av1" ||
-              vc == "av1_videotoolbox" || vc == "av1_nvenc" || vc == "av1_qsv" ||
-              vc == "av1_vaapi" || vc == "av1_amf" {
-        plan.spec.vcodec = "av1"
-        if vc == "av1_videotoolbox" {
-            plan.spec.backend = "apple"
-            plan.spec.hw_enc = "on"
-        } else if vc != "libsvtav1" && vc != "av1" && vc != "libaom-av1" {
-            plan.spec.hw_enc = "on"
-        }
-    } else if vc == "libvpx-vp9" || vc == "vp9" {
-        plan.spec.vcodec = "vp9"
-    } else if vc == "libvpx" || vc == "vp8" {
-        plan.spec.vcodec = "vp8"
-    } else if vc == "mpeg2video" || vc == "mpeg2" {
-        plan.spec.vcodec = "mpeg2"
-    } else if vc == "prores" || vc == "prores_ks" || vc == "prores_aw" || vc == "prores_videotoolbox" {
-        plan.spec.vcodec = "prores"
-        if vc == "prores_videotoolbox" {
-            plan.spec.backend = "apple"
-            plan.spec.hw_enc = "on"
-        }
-    } else if vc == "dnxhd" || vc == "dnxhr" {
-        plan.spec.vcodec = "dnxhd"
-    } else if vc == "qtrle" || vc == "rle" {
-        plan.spec.vcodec = "qtrle"
-    } else if vc == "gif" {
-        plan.is_gif = true
-    } else if vc == "libwebp" || vc == "webp" {
-        plan.is_webp = true
-    } else if vc == "apng" {
-        plan.is_apng = true
-    } else if vc == "png" {
-        plan.spec.vcodec = "png"
-    } else if vc == "mjpeg" {
-        plan.is_frames = true
     } else {
-        push_unique_str($&plan.warnings, "unsupported video codec '-c:v " + vc + "' (using " + plan.spec.vcodec + ")")
+        plan.is_remux = false
+        if vc == "libx264" || vc == "h264" || vc == "h264_videotoolbox" ||
+           vc == "h264_nvenc" || vc == "h264_qsv" || vc == "h264_vaapi" ||
+           vc == "h264_amf" || vc == "h264_d3d11va" || vc == "h264_v4l2m2m" {
+            plan.spec.vcodec = "h264"
+            if vc == "h264_videotoolbox" {
+                plan.spec.backend = "apple"
+                plan.spec.hw_enc = "on"
+            } else if vc != "libx264" && vc != "h264" {
+                plan.spec.hw_enc = "on"
+            }
+        } else if vc == "libx265" || vc == "hevc" || vc == "hevc_videotoolbox" ||
+                  vc == "hevc_nvenc" || vc == "hevc_qsv" || vc == "hevc_vaapi" ||
+                  vc == "hevc_amf" || vc == "hevc_v4l2m2m" {
+            plan.spec.vcodec = "hevc"
+            if vc == "hevc_videotoolbox" {
+                plan.spec.backend = "apple"
+                plan.spec.hw_enc = "on"
+            } else if vc != "libx265" && vc != "hevc" {
+                plan.spec.hw_enc = "on"
+            }
+        } else if vc == "libsvtav1" || vc == "av1" || vc == "libaom-av1" ||
+                  vc == "av1_videotoolbox" || vc == "av1_nvenc" || vc == "av1_qsv" ||
+                  vc == "av1_vaapi" || vc == "av1_amf" {
+            plan.spec.vcodec = "av1"
+            if vc == "av1_videotoolbox" {
+                plan.spec.backend = "apple"
+                plan.spec.hw_enc = "on"
+            } else if vc != "libsvtav1" && vc != "av1" && vc != "libaom-av1" {
+                plan.spec.hw_enc = "on"
+            }
+        } else if vc == "libvpx-vp9" || vc == "vp9" {
+            plan.spec.vcodec = "vp9"
+        } else if vc == "libvpx" || vc == "vp8" {
+            plan.spec.vcodec = "vp8"
+        } else if vc == "mpeg2video" || vc == "mpeg2" {
+            plan.spec.vcodec = "mpeg2"
+        } else if vc == "prores" || vc == "prores_ks" || vc == "prores_aw" || vc == "prores_videotoolbox" {
+            plan.spec.vcodec = "prores"
+            if vc == "prores_videotoolbox" {
+                plan.spec.backend = "apple"
+                plan.spec.hw_enc = "on"
+            }
+        } else if vc == "dnxhd" || vc == "dnxhr" {
+            plan.spec.vcodec = "dnxhd"
+        } else if vc == "qtrle" || vc == "rle" {
+            plan.spec.vcodec = "qtrle"
+        } else if vc == "gif" {
+            plan.is_gif = true
+        } else if vc == "libwebp" || vc == "webp" {
+            plan.is_webp = true
+        } else if vc == "apng" {
+            plan.is_apng = true
+        } else if vc == "png" {
+            plan.spec.vcodec = "png"
+        } else if vc == "mjpeg" {
+            plan.is_frames = true
+        } else {
+            push_unique_str($&plan.warnings, "unsupported video codec '-c:v " + vc + "' (using " + plan.spec.vcodec + ")")
+        }
     }
 }
 
@@ -2960,14 +3022,6 @@ fn apply_map_spec(raw &string, plan $&FfPlan) {
     })
 
     if neg {
-        if kind == media.TRACK_AUDIO && st_i < 0 {
-            plan.no_audio = true
-            plan.spec.copy_audio = false
-        } else if kind == media.TRACK_VIDEO && st_i < 0 {
-            plan.no_video = true
-        } else if kind == media.TRACK_SUBTITLE && st_i < 0 {
-            plan.no_sub = true
-        }
         <<
     }
 
@@ -3090,6 +3144,130 @@ fn unwrap_file_uri(raw &string) string {
     << raw + ""
 }
 
+pub fn parse_ff_rational_or_f64(raw &string) f64 {
+    $s := strings.trim_space(raw)
+    if s.len >= 2 {
+        c0 := s[0] & 255
+        c1 := s[s.len - 1] & 255
+        if (c0 == 39 && c1 == 39) || (c0 == 34 && c1 == 34) {
+            s = strings.trim_space(&(s[1:(s.len - 1)] + ""))
+        }
+    }
+    if s.len >= 2 && (s[0] & 255) == 40 && (s[s.len - 1] & 255) == 41 {
+        s = strings.trim_space(&(s[1:(s.len - 1)] + ""))
+    }
+    sl := strings.index_of(&s, "/")
+    if sl > 0 && sl + 1 < s.len {
+        nu := cfmt.parse_f64(&(s[0:sl] + ""))
+        de := cfmt.parse_f64(&(s[(sl + 1):s.len] + ""))
+        if de != 0.0 { << nu / de }
+        << 0.0
+    }
+    << cfmt.parse_f64(&s)
+}
+
+pub fn parse_ff_bitrate_kbps(raw &string) int {
+    $s := strings.to_lower(&strings.trim_space(raw))
+    if s.len == 0 { << 0 }
+    if strings.has_suffix(&s, "bps") && s.len > 3 {
+        s = s[0:(s.len - 3)] + ""
+    } else if strings.has_suffix(&s, "b/s") && s.len > 3 {
+        s = s[0:(s.len - 3)] + ""
+    }
+    last := s[s.len - 1] & 255
+    if last == 103 && s.len > 1 { // 'g'
+        sub := s[0:(s.len - 1)] + ""
+        << int(cfmt.parse_f64(&sub) * 1000000.0 + 0.5)
+    }
+    if last == 109 && s.len > 1 { // 'm'
+        sub := s[0:(s.len - 1)] + ""
+        << int(cfmt.parse_f64(&sub) * 1000.0 + 0.5)
+    }
+    if last == 107 && s.len > 1 { // 'k'
+        sub := s[0:(s.len - 1)] + ""
+        << int(cfmt.parse_f64(&sub) + 0.5)
+    }
+    v := cfmt.parse_f64(&s)
+    if v <= 0.0 { << 0 }
+    kbps := int((v + 500.0) / 1000.0)
+    if kbps < 1 { << 1 }
+    << kbps
+}
+
+fn input_excluded_by_neg_map(wp &FfPlan, in_idx int, kind int) bool {
+    for ri in 0:wp.map_rules.len {
+        r := &wp.map_rules[ri]
+        if r.negative && r.in_idx == in_idx && r.stream_idx < 0 && (r.kind == kind || r.kind < 0) {
+            << true
+        }
+    }
+    << false
+}
+
+fn resolve_negative_map_flags(wp $&FfPlan) {
+    if wp.map_rules.len == 0 { << }
+    $has_neg := false
+    $has_pos := false
+    for ri in 0:wp.map_rules.len {
+        if wp.map_rules[ri].negative { has_neg = true }
+        else { has_pos = true }
+    }
+    if !has_neg { << }
+
+    kinds := [media.TRACK_VIDEO, media.TRACK_AUDIO, media.TRACK_SUBTITLE]
+    for ki in 0:3 {
+        k := kinds[ki]
+        $has_neg_k := false
+        for ri in 0:wp.map_rules.len {
+            r := &wp.map_rules[ri]
+            if r.negative && r.stream_idx < 0 && (r.kind == k || r.kind < 0) {
+                has_neg_k = true
+                <-
+            }
+        }
+        if !has_neg_k { -> }
+        $supplied := false
+        $first_in := -1
+        $first_st := 0
+        if has_pos {
+            for ri in 0:wp.map_rules.len {
+                r := &wp.map_rules[ri]
+                if !r.negative && (r.kind == k || r.kind < 0) {
+                    if !input_excluded_by_neg_map(wp, r.in_idx, k) {
+                        supplied = true
+                        if first_in < 0 {
+                            first_in = r.in_idx
+                            if r.stream_idx >= 0 { first_st = r.stream_idx }
+                        }
+                    }
+                }
+            }
+        } else if wp.inputs.len > 0 {
+            if !input_excluded_by_neg_map(wp, 0, k) {
+                supplied = true
+            }
+        }
+        if !supplied {
+            if k == media.TRACK_AUDIO {
+                wp.no_audio = true
+                wp.spec.copy_audio = false
+            } else if k == media.TRACK_VIDEO {
+                wp.no_video = true
+            } else if k == media.TRACK_SUBTITLE {
+                wp.no_sub = true
+            }
+        } else if first_in >= 0 {
+            if k == media.TRACK_AUDIO && input_excluded_by_neg_map(wp, wp.map_audio_input, k) {
+                wp.map_audio_input = first_in
+                wp.map_audio_stream = first_st
+            } else if k == media.TRACK_VIDEO && input_excluded_by_neg_map(wp, wp.map_video_input, k) {
+                wp.map_video_input = first_in
+                wp.map_video_stream = first_st
+            }
+        }
+    }
+}
+
 pub fn parse_ff_time_ms(raw &string) int {
     s := strings.trim_space(raw)
     if s.len == 0 { << 0 }
@@ -3125,6 +3303,7 @@ pub fn parse_ff_signed_time_ms(raw &string) int {
 
 fn finalize_output_into_plan(wp $&FfPlan, global_fc &[]string, out_vf &[]string, out_af &[]string,
                               out_ss int, out_t int, out_to int, has_crf bool, maxrate_kbps int) FfOutput {
+    resolve_negative_map_flags(wp)
     if wp.inputs.len > 0 {
         wp.spec.input_path = wp.inputs[0].path + ""
         in_ss := wp.inputs[0].ss_ms
@@ -3610,8 +3789,14 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
             else if nm == "emit-workflow" { plan.emit_workflow = true }
             else if nm == "dry-run" { plan.dry_run = true }
             else if nm == "sandbox-dir" { plan.sandbox_dir = val + "" }
-            else if nm == "no-clobber" || nm == "n" { plan.no_clobber = true }
-            else if nm == "y" { plan.no_clobber = false }
+            else if nm == "no-clobber" {
+                plan.no_clobber = true
+                plan.guard_no_clobber = true
+            }
+            else if nm == "n" { plan.no_clobber = true }
+            else if nm == "y" {
+                if !plan.guard_no_clobber { plan.no_clobber = false }
+            }
             else if nm == "no-network" { plan.no_network = true }
             else if nm == "progress" { plan.progress_target = val + "" }
             else if nm == "loglevel" { plan.log_level = parse_ff_loglevel(&val) }
@@ -3775,10 +3960,10 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
                     if strings.has_prefix(&vtrim, "-") { sign = -1 vtrim = vtrim[1:vtrim.len] + "" }
                     p_its = parse_ff_time_ms(&vtrim) * sign
                 } else if nm == "itsscale" {
-                    sc := cfmt.parse_f64(&val)
+                    sc := parse_ff_rational_or_f64(&val)
                     if sc > 0.0 { p_itsscale = sc }
                 } else if nm == "r" {
-                    p_fps = cfmt.parse_f64(&val)
+                    p_fps = parse_ff_rational_or_f64(&val)
                 } else if nm == "s" || nm == "video_size" {
                     parse_size_pair(&val, $&p_w, $&p_h)
                 } else if nm == "start_number" {
@@ -4032,7 +4217,7 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
             wp.is_loop = true
             if lp > 0 { wp.loop_count = lp + 1 } else if lp < 0 { wp.loop_count = 0 }
         } else if nm == "r" {
-            fv := cfmt.parse_f64(&val)
+            fv := parse_ff_rational_or_f64(&val)
             wp.out_fps = fv
             if fv >= 1.0 && fv <= 120.0 { wp.fps_target = int(fv + 0.5) }
         } else if nm == "s" || nm == "video_size" {
@@ -4045,35 +4230,44 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
                 wp.gif_width = sw
             }
         } else if nm == "c" {
-            apply_vcodec(&val, $&wp)
-            if strings.to_lower(&val) != "copy" { apply_acodec(&val, $&wp) }
+            low_raw := strings.to_lower(&raw_nm)
+            lv := strings.to_lower(&val)
+            if strings.contains(&low_raw, ":v") {
+                apply_vcodec(&val, $&wp)
+            } else if strings.contains(&low_raw, ":a") {
+                apply_acodec(&val, $&wp)
+            } else if strings.contains(&low_raw, ":s") {
+                apply_scodec(&val, $&wp, $&plan)
+            } else if strings.contains(&low_raw, ":") {
+                if lv == "copy" {
+                    if strings.has_suffix(&low_raw, ":0") { apply_vcodec(&val, $&wp) }
+                    else { apply_acodec(&val, $&wp) }
+                } else if is_known_vcodec_name(&lv) {
+                    apply_vcodec(&val, $&wp)
+                } else if is_known_acodec_name(&lv) {
+                    apply_acodec(&val, $&wp)
+                } else if lv == "mov_text" || lv == "tx3g" || lv == "srt" || lv == "subrip" || lv == "webvtt" || lv == "vtt" || lv == "ass" || lv == "ssa" {
+                    apply_scodec(&val, $&wp, $&plan)
+                } else {
+                    apply_vcodec(&val, $&wp)
+                }
+            } else {
+                apply_vcodec(&val, $&wp)
+                if lv != "copy" { apply_acodec(&val, $&wp) }
+                else { apply_acodec(&val, $&wp) }
+            }
         } else if nm == "c:v" {
             apply_vcodec(&val, $&wp)
         } else if nm == "c:a" {
             apply_acodec(&val, $&wp)
         } else if nm == "c:s" {
-            sc := strings.to_lower(&val)
-            if sc == "mov_text" || sc == "tx3g" {
-                wp.sub_out_fmt = sc + ""
-                wp.is_soft_sub = true
-            } else if sc == "srt" || sc == "subrip" {
-                wp.sub_out_fmt = "srt"
-                if wp.inputs.len >= 2 { wp.is_soft_sub = true }
-            } else if sc == "webvtt" || sc == "vtt" {
-                wp.sub_out_fmt = "vtt"
-                if wp.inputs.len >= 2 { wp.is_soft_sub = true }
-            } else if sc == "ass" || sc == "ssa" {
-                wp.sub_out_fmt = "ass"
-                if wp.inputs.len >= 2 { wp.is_soft_sub = true }
-            } else if sc != "copy" {
-                push_unique_str($&plan.warnings, "unsupported subtitle codec '-c:s " + sc + "'")
-            }
+            apply_scodec(&val, $&wp, $&plan)
         } else if nm == "b:v" || nm == "b" {
-            wp.spec.bitrate_kbps = dsl.parse_bitrate_kbps(&val)
+            wp.spec.bitrate_kbps = parse_ff_bitrate_kbps(&val)
         } else if nm == "b:a" {
-            wp.spec.abitrate_kbps = dsl.parse_bitrate_kbps(&val)
+            wp.spec.abitrate_kbps = parse_ff_bitrate_kbps(&val)
         } else if nm == "maxrate" {
-            maxrate_kbps = dsl.parse_bitrate_kbps(&val)
+            maxrate_kbps = parse_ff_bitrate_kbps(&val)
             wp.maxrate_kbps = maxrate_kbps
             if maxrate_kbps > 0 { append_enc_opt($&wp, "maxrate", strconv.itoa(maxrate_kbps * 1000)) }
         } else if nm == "crf" {
@@ -4097,14 +4291,19 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
                 wp.spec.av1_preset = pv
             }
         } else if nm == "profile:v" {
-            append_enc_opt($&wp, "profile", val + "")
+            low_raw := strings.to_lower(&raw_nm)
+            if strings.contains(&low_raw, ":a") {
+                append_enc_opt($&wp, "profile:a", val + "")
+            } else {
+                append_enc_opt($&wp, "profile", val + "")
+            }
         } else if nm == "level" {
             append_enc_opt($&wp, "level", val + "")
         } else if nm == "tune" {
             wp.tune = strings.to_lower(&val)
             append_enc_opt($&wp, "tune", val + "")
         } else if nm == "bufsize" {
-            bk := dsl.parse_bitrate_kbps(&val)
+            bk := parse_ff_bitrate_kbps(&val)
             if bk > 0 { wp.bufsize_kbps = bk }
             b_bps := bk * 1000
             if b_bps > 0 { append_enc_opt($&wp, "bufsize", strconv.itoa(b_bps)) }
@@ -4212,7 +4411,7 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
         } else if nm == "n" {
             plan.no_clobber = true
         } else if nm == "y" {
-            plan.no_clobber = false
+            if !plan.guard_no_clobber { plan.no_clobber = false }
         } else if nm == "noautorotate" {
             wp.no_autorotate = true
         } else if nm == "fs" {
@@ -4222,7 +4421,14 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
         } else if nm == "ac" {
             wp.ac = atoi_or(&val, 0)
         } else if nm == "vframes" {
-            wp.vframes = atoi_or(&val, 0)
+            low_raw := strings.to_lower(&raw_nm)
+            if strings.contains(&low_raw, ":a") {
+                wp.aframes = atoi_or(&val, 0)
+            } else if strings.contains(&low_raw, ":s") || strings.contains(&low_raw, ":d") {
+                // accepted subtitle/data frame limit
+            } else {
+                wp.vframes = atoi_or(&val, 0)
+            }
         } else if nm == "aframes" {
             wp.aframes = atoi_or(&val, 0)
         } else if nm == "segment_time" {
@@ -4273,7 +4479,12 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
         } else if nm == "hash" {
             wp.hash_algo = strings.to_lower(&val)
         } else if nm == "tag:v" {
-            if val.len == 4 { wp.video_tag = val + "" }
+            low_raw := strings.to_lower(&raw_nm)
+            if strings.contains(&low_raw, ":a") {
+                if val.len == 4 { wp.audio_tag = val + "" }
+            } else if !strings.contains(&low_raw, ":s") {
+                if val.len == 4 { wp.video_tag = val + "" }
+            }
         } else if nm == "tag:a" {
             if val.len == 4 { wp.audio_tag = val + "" }
         } else if nm == "sws_flags" {

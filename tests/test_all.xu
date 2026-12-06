@@ -2594,6 +2594,18 @@ fn test_compat_ffmpeg_and_flag() {
 
     p_fc_post := ff_parse(["-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "[0:v][1:v]overlay=10:10,null[v]", "-map", "[v]", "out.mp4"])
     assert(p_fc_post.compose_mode == "pip")
+
+    // Batch 1 (Phase AD/AE) unit checks: guard precedence & mode resolution priority
+    p_nc_y := ff_parse(["--no-clobber", "-y", "-i", "in.mp4", "out.mp4"])
+    assert(p_nc_y.guard_no_clobber && p_nc_y.no_clobber)
+    p_dyn_y4m := ff_parse(["-i", "in.mp4", "-vf", "drawbox=x=8:y=8:w=20:h=20:color=red", "-f", "yuv4mpegpipe", "out.y4m"])
+    assert(compat.resolve_compat_mode(&p_dyn_y4m) == "y4m_out")
+    p_dyn_raw := ff_parse(["-i", "in.mp4", "-vf", "drawbox=x=8:y=8:w=20:h=20:color=red", "-f", "rawvideo", "-pix_fmt", "yuv444p", "out.raw"])
+    assert(compat.resolve_compat_mode(&p_dyn_raw) == "rawvideo_out")
+    p_dyn_si := ff_parse(["-i", "in.mp4", "-vf", "yadif,showinfo", "-f", "null", "-"])
+    assert(compat.resolve_compat_mode(&p_dyn_si) == "showinfo")
+    p_mp3_cp := ff_parse(["-i", "in.mkv", "-vn", "-c:a", "copy", "out.mp3"])
+    assert(compat.resolve_compat_mode(&p_mp3_cp) == "extract")
 }
 
 fn helper_ffmeta_roundtrip_ok(meta_txt &string) bool {
@@ -4843,6 +4855,113 @@ fn test_v040_mcp_catalog_parity() {
     }
 }
 
+fn test_wave24_phase_af_ag_parity() {
+    // AF-12: lowercase w/h stays iw/ih outside overlay unless W/H or overlay helper is used
+    v_dt_w := compat.eval_ff_expr(&"(w-text_w)/2", 640.0, 360.0, 100.0, 40.0, 0.0)
+    assert(v_dt_w > 269.99 && v_dt_w < 270.01)
+    v_cr_w := compat.eval_ff_expr(&"(w-ow)/2", 640.0, 360.0, 320.0, 180.0, 0.0)
+    assert(v_cr_w > 159.99 && v_cr_w < 160.01)
+    v_ov_w := compat.eval_ff_overlay_expr(&"main_w-w-10", 640.0, 360.0, 96.0, 48.0, 0.0)
+    assert(v_ov_w > 533.99 && v_ov_w < 534.01)
+
+    // AF-13: -c copy override, colon stream specifiers, clone_spec subtitle styles, per-input negative map
+    a_cc := ["xum", "--ffmpeg", "-i", "in.mp4", "-c", "copy", "-c:v", "libx264", "out.mp4"]
+    p_cc := compat.parse_ffmpeg_args(&a_cc)
+    assert(!p_cc.is_remux && p_cc.spec.vcodec == "h264" && p_cc.spec.acodec == "copy")
+
+    a_cs := ["xum", "--ffmpeg", "-i", "in.mp4", "-c:0", "libx264", "-c:1", "aac", "-profile:a", "aac_low", "-frames:s", "5", "out.mp4"]
+    p_cs := compat.parse_ffmpeg_args(&a_cs)
+    assert(p_cs.warnings.len == 0 && p_cs.spec.vcodec == "h264" && p_cs.spec.acodec == "aac" && p_cs.vframes == 0)
+    assert(!strings.contains(&p_cs.spec.encoder_opts, "profile=aac_low"))
+
+    a_sub_fs := ["xum", "--ffmpeg", "-i", "in.mp4", "-vf", "subtitles=s.srt:force_style='FontSize=28,MarginV=40'", "out.mp4"]
+    p_sub_fs := compat.parse_ffmpeg_args(&a_sub_fs)
+    c_sub_fs := compat.clone_spec(&p_sub_fs.spec)
+    assert(c_sub_fs.sub_font_size == 28 && c_sub_fs.sub_margin_bottom == 40)
+
+    a_neg1 := ["xum", "--ffmpeg", "-i", "a.mp4", "-map", "0", "-map", "-0:a", "-c", "copy", "out.mp4"]
+    p_neg1 := compat.parse_ffmpeg_args(&a_neg1)
+    assert(p_neg1.no_audio)
+
+    a_neg2 := ["xum", "--ffmpeg", "-i", "a.mp4", "-i", "b.mp4", "-map", "0", "-map", "-0:a", "-map", "1:a", "-c", "copy", "out.mp4"]
+    p_neg2 := compat.parse_ffmpeg_args(&a_neg2)
+    assert(!p_neg2.no_audio && p_neg2.map_audio_input == 1)
+
+    // AF-14/15/16: rational fps/filters, bps bitrate, duration units, quoted/named filter options
+    a_rb := ["xum", "--ffmpeg", "-i", "in.mp4", "-r", "30000/1001", "-b:v", "2000000", "-b:a", "128000", "out.mp4"]
+    p_rb := compat.parse_ffmpeg_args(&a_rb)
+    assert(p_rb.out_fps > 29.96 && p_rb.out_fps < 29.98 && p_rb.spec.bitrate_kbps == 2000 && p_rb.spec.abitrate_kbps == 128)
+
+    a_flt := ["xum", "--ffmpeg", "-i", "in.mp4", "-vf", "setpts=1/2*PTS,fade=t=in:st=500ms:d=1500ms,lut3d=file=test.cube:interp=tetrahedral,select='e=gt(n,2)'", "-af", "atempo=3/2,volume=1/2,afade=t=in:st=250ms:d=750ms,channelmap=FL-FR|FR-FL:channel_layout=stereo,aresample=48000:async=1,silencedetect=n=0.001:d=500ms", "out.mp4"]
+    p_flt := compat.parse_ffmpeg_args(&a_flt)
+    assert(p_flt.warnings.len == 0)
+    assert(p_flt.video_speed_rate > 1.99 && p_flt.video_speed_rate < 2.01)
+    assert(p_flt.audio_speed_rate > 1.49 && p_flt.audio_speed_rate < 1.51)
+    assert(p_flt.volume_db > -6.1 && p_flt.volume_db < -5.9)
+    assert(p_flt.fade_in_start > 0.49 && p_flt.fade_in_start < 0.51 && p_flt.fade_in_sec > 1.49 && p_flt.fade_in_sec < 1.51)
+    assert(p_flt.afade_in_start > 0.24 && p_flt.afade_in_start < 0.26 && p_flt.afade_in_sec > 0.74 && p_flt.afade_in_sec < 0.76)
+    assert(p_flt.spec.lut_path == "test.cube" && p_flt.select_expr == "gt(n,2)" && p_flt.ar == 48000)
+    assert(p_flt.silence_thresh_db > -60.1 && p_flt.silence_thresh_db < -59.9 && p_flt.silence_min_sec > 0.49 && p_flt.silence_min_sec < 0.51)
+    assert(strings.contains(&p_flt.pan_spec, "FR=FL|FL=FR") && !strings.contains(&p_flt.pan_spec, "cFL"))
+
+    // AG-18: AudioEqBand slope vs Q distinction
+    a_eq_s := ["xum", "--ffmpeg", "-i", "in.wav", "-af", "bass=f=200:g=6:t=s:w=0.2", "out.wav"]
+    p_eq_s := compat.parse_ffmpeg_args(&a_eq_s)
+    assert(p_eq_s.eq_bands.len == 1 && p_eq_s.eq_bands[0].is_slope && p_eq_s.eq_bands[0].q < 0.25)
+
+    a_eq_q := ["xum", "--ffmpeg", "-i", "in.wav", "-af", "bass=f=200:g=6:t=q:w=2.0", "out.wav"]
+    p_eq_q := compat.parse_ffmpeg_args(&a_eq_q)
+    assert(p_eq_q.eq_bands.len == 1 && !p_eq_q.eq_bands[0].is_slope && p_eq_q.eq_bands[0].q > 1.99)
+}
+
+fn helper_ffmeta_multiline_ok() bool {
+    $ci := media.empty_container("in.mp4", "mp4", 1024)
+    ci.duration_ms = 2000
+    ci.tags.push(media.TagEntry{key: "comment", value: "Line 1\nLine 2"})
+    ci.tags.push(media.TagEntry{key: "trail", value: "End\\"})
+    ci.tags.push(media.TagEntry{key: "after", value: "Kept"})
+    txt := compat.format_ffmetadata(&ci)
+    p := platform.join_path(platform.temp_dir(), "xum_ffmeta_ml_" + strconv.itoa(os.getpid()) + ".txt")
+    _ := os.write(p + "", txt + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    $ptags := []media.TagEntry{}
+    $pchaps := []media.ChapterEntry{}
+    _ := compat.parse_ffmetadata_file(&p, $&ptags, $&pchaps) >>> (err) {
+        _ := err.msg()
+        helper_rm_quiet(p + "")
+        << false
+    }
+    helper_rm_quiet(p + "")
+    << ptags.len == 3 && ptags[0].value == "Line 1\nLine 2" && ptags[1].value == "End\\" && ptags[2].value == "Kept"
+}
+
+fn test_wave25_phase_ah_parity() {
+    // AH-21: ffmetadata multiline \\\n + escaped trailing backslash round-trip
+    assert(helper_ffmeta_multiline_ok())
+
+    // AH-22: subcommand alias `xum ffmpeg ... --emit-workflow` strips `ffmpeg` from steps[0].args
+    a_wf := ["xum", "ffmpeg", "-i", "in.mp4", "out.mp4", "--emit-workflow"]
+    p_wf := compat.parse_ffmpeg_args(&a_wf)
+    wf_j := compat.format_workflow_from_ffmpeg(&p_wf, &a_wf)
+    assert(strings.contains(&wf_j, "\"args\":[\"-i\",\"") && !strings.contains(&wf_j, "\"args\":[\"ffmpeg\""))
+
+    // AH-20: format_ffprobe_json empty `-show_entries stream=` & `stream=:stream_tags=language`
+    $ci := media.empty_container("in.mp4", "mp4", 2048)
+    $st := media.empty_stream(1)
+    st.kind = media.TRACK_VIDEO
+    st.codec = media.CODEC_H264
+    st.width = 320
+    st.height = 180
+    st.language = "eng"
+    ci.streams.push(st)
+    j_emp := compat.format_ffprobe_json(&ci, "", "stream=")
+    assert(!strings.contains(&j_emp, "\"streams\"") && !strings.contains(&j_emp, "\"format\""))
+    j_tags := compat.format_ffprobe_json(&ci, "", "stream=:stream_tags=language")
+    assert(strings.contains(&j_tags, "\"streams\"") && !strings.contains(&j_tags, "\"width\"") && strings.contains(&j_tags, "\"language\": \"eng\""))
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -4920,6 +5039,8 @@ fn main() int {
     test_wave23_scheduler_epg_policy_actions()
     test_v040_mcp_catalog_parity()
     test_reusable_jpeg_encoder()
+    test_wave24_phase_af_ag_parity()
+    test_wave25_phase_ah_parity()
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

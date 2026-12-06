@@ -463,11 +463,11 @@ fn mux_video_and_optional_audio(plan &FfPlan, vdat_path string, vstream_in media
     $copy_aud_path := ""
     want_audio := audio_in_path.len > 0 && !plan.no_audio && plan.spec.acodec != "none"
     if want_audio {
-        apply_trim_ss := plan.inputs.len > 0 && audio_in_path == plan.inputs[0].path && plan.spec.trim_start_ms > 0
+        apply_trim_ss := plan.spec.trim_start_ms > 0 && ((plan.inputs.len > 0 && audio_in_path == plan.inputs[0].path) || (plan.inputs.len > 0 && has_image_ext(&plan.inputs[0].path)))
         $aud_start_ms := 0
         if apply_trim_ss { aud_start_ms = plan.spec.trim_start_ms }
         $copied := false
-        if plan.spec.acodec == "copy" && !need_post_cont && plan.ar <= 0 && plan.ac <= 0 &&
+        if plan.spec.acodec == "copy" && !need_post_cont && !has_audio_dsp_stage(plan) && plan.ar <= 0 && plan.ac <= 0 &&
            plan.highpass_hz <= 0.0 && plan.lowpass_hz <= 0.0 && !plan.has_acompressor && !plan.has_volume {
             $am := mmap.open(audio_in_path + "") >>> (err) {
                 rm_all_q(vdat_path + "")
@@ -528,11 +528,24 @@ fn mux_video_and_optional_audio(plan &FfPlan, vdat_path string, vstream_in media
             }
             if da.sample_rate > 0 && da.channels > 0 && da.pcm.len > 0 {
                 $out_ch := da.channels
-                if plan.ac == 1 || plan.ac == 2 { out_ch = plan.ac }
-                if out_ch <= 0 { out_ch = 2 }
                 $out_sr := da.sample_rate
-                if plan.ar > 0 { out_sr = plan.ar }
-                $pcm := resample_and_mix_pcm(&da.pcm, da.sample_rate, da.channels, out_sr, out_ch, plan.adelay_ms)
+                $pcm := []f32{}
+                if !plan.has_dyn_expr && has_audio_dsp_stage(plan) {
+                    $work_sr := da.sample_rate
+                    $work_ch := da.channels
+                    apcm := apply_compat_audio_dsp_chain(plan, &da.pcm, da.sample_rate, da.channels, $&work_sr, $&work_ch)
+                    out_ch = work_ch
+                    if plan.ac == 1 || plan.ac == 2 { out_ch = plan.ac }
+                    if out_ch <= 0 { out_ch = 2 }
+                    out_sr = work_sr
+                    if plan.ar > 0 { out_sr = plan.ar }
+                    pcm = resample_and_mix_pcm(&apcm, work_sr, work_ch, out_sr, out_ch, plan.adelay_ms)
+                } else {
+                    if plan.ac == 1 || plan.ac == 2 { out_ch = plan.ac }
+                    if out_ch <= 0 { out_ch = 2 }
+                    if plan.ar > 0 { out_sr = plan.ar }
+                    pcm = resample_and_mix_pcm(&da.pcm, da.sample_rate, da.channels, out_sr, out_ch, plan.adelay_ms)
+                }
                 $tgt_f := int(dur_sec * f64(out_sr) + 0.5)
                 in_f := pcm.len / out_ch
                 $start_f := (aud_start_ms * out_sr) / 1000
@@ -1194,6 +1207,63 @@ fn convert_rgb24_to_pix_fmt(rgb &[]u8, w int, h int, pf &string) []u8 {
             << out
         }
     }
+    if *pf == "yuv444p" {
+        $out := []u8{}
+        out.resize_zero(npix * 3)
+        u_off := npix
+        v_off := npix * 2
+        for i in 0:npix {
+            idx := i * 3
+            r := int(rgb[idx])
+            g := int(rgb[idx + 1])
+            b := int(rgb[idx + 2])
+            $yv := ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16
+            $uv := ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128
+            $vv := ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128
+            if yv < 0 { yv = 0 } else if yv > 255 { yv = 255 }
+            if uv < 0 { uv = 0 } else if uv > 255 { uv = 255 }
+            if vv < 0 { vv = 0 } else if vv > 255 { vv = 255 }
+            out[i] = u8(yv)
+            out[u_off + i] = u8(uv)
+            out[v_off + i] = u8(vv)
+        }
+        << out
+    }
+    if *pf == "yuv422p" {
+        uv_w := w / 2
+        uv_sz := uv_w * h
+        $out := []u8{}
+        out.resize_zero(npix + uv_sz * 2)
+        u_off := npix
+        v_off := npix + uv_sz
+        for y_row in 0:h {
+            for x_col in 0:w {
+                idx := (y_row * w + x_col) * 3
+                r := int(rgb[idx])
+                g := int(rgb[idx + 1])
+                b := int(rgb[idx + 2])
+                $yv := ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16
+                if yv < 0 { yv = 0 } else if yv > 255 { yv = 255 }
+                out[y_row * w + x_col] = u8(yv)
+            }
+            for cx in 0:uv_w {
+                x0 := cx * 2
+                x1 := x0 + 1
+                p0 := (y_row * w + x0) * 3
+                p1 := (y_row * w + x1) * 3
+                r := (int(rgb[p0]) + int(rgb[p1]) + 1) >> 1
+                g := (int(rgb[p0 + 1]) + int(rgb[p1 + 1]) + 1) >> 1
+                b := (int(rgb[p0 + 2]) + int(rgb[p1 + 2]) + 1) >> 1
+                $u := ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128
+                $v := ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128
+                if u < 0 { u = 0 } else if u > 255 { u = 255 }
+                if v < 0 { v = 0 } else if v > 255 { v = 255 }
+                out[u_off + y_row * uv_w + cx] = u8(u)
+                out[v_off + y_row * uv_w + cx] = u8(v)
+            }
+        }
+        << out
+    }
     uv_w := w / 2
     uv_h := h / 2
     uv_sz := uv_w * uv_h
@@ -1358,7 +1428,15 @@ fn y4m_fps_ratio_p2(f f64, num_out $&int, den_out $&int) {
     *den_out = 1000
 }
 
-fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool, is_y4m bool) int {
+fn try_prepare_run_spec_p2(plan $&FfPlan) {
+    _ := prepare_run_spec(plan) >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn pipe_decode_video_frames(plan $&FfPlan, is_raw bool, pf string, want_jpeg bool, is_y4m bool) int {
+    try_prepare_run_spec_p2(plan)
     in0 := plan.inputs[0].path + ""
     out := plan.output_path + ""
     to_stdout := is_pipe_output(&out)
@@ -1526,7 +1604,8 @@ fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool
             base_ptr := m.raw_ptr()
             $si := 0
             $flushed := false
-            while written_frames < limit {
+            $hit_end := false
+            while written_frames < limit && !hit_end {
                 if si < vs.samples.len {
                     ent := vs.samples[si]
                     si += 1
@@ -1542,7 +1621,7 @@ fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool
                     if got < frame_bytes { <- }
                     t_cur := f64(dec_idx) / src_fps
                     dec_idx += 1
-                    if has_end && t_cur >= end_s - 0.0005 { <- }
+                    if has_end && t_cur >= end_s - 0.0005 { hit_end = true <- }
                     if t_cur + 0.0005 < next_t { -> }
                     if dt > 0.0 { next_t = next_t + dt } else { next_t = -1.0 }
 
@@ -1582,19 +1661,94 @@ fn pipe_decode_video_frames(plan &FfPlan, is_raw bool, pf string, want_jpeg bool
     << written_frames
 }
 
+fn has_pixel_filters_p2(plan &FfPlan) bool {
+    << plan.has_dyn_expr || plan.spec.flip_h || plan.spec.flip_v || plan.spec.rotate_deg != 0 ||
+       plan.spec.has_crop || plan.crop_deferred || plan.has_hue || plan.spec.ff_eq_mode ||
+       plan.has_overlay_img || plan.drawtext_str.len > 0 || plan.spec.lut_path.len > 0 ||
+       plan.spec.subtitle_path.len > 0 || plan.wave9_vfilters.len > 0
+}
+
+fn write_rgba_frames_to_pipe_out(plan $&FfPlan, is_raw bool, pf &string, want_jpeg bool, is_y4m bool) int {
+    $dw := 0
+    $dh := 0
+    $fps_f := 25.0
+    $has_alpha := false
+    frames := collect_compat_rgba_frames(plan, is_y4m || *pf == "yuv420p" || *pf == "nv12", $&dw, $&dh, $&fps_f, $&has_alpha) >>>
+    out := plan.output_path + ""
+    to_stdout := is_pipe_output(&out)
+    $fouts := []os.File{}
+    if !to_stdout {
+        f := os.create(out + "") >>>
+        fouts.push(f)
+    }
+    if is_y4m {
+        $fn_y := 25
+        $fd_y := 1
+        y4m_fps_ratio_p2(fps_f, $&fn_y, $&fd_y)
+        hdr := "YUV4MPEG2 W" + strconv.itoa(dw) + " H" + strconv.itoa(dh) + " F" + strconv.itoa(fn_y) + ":" + strconv.itoa(fd_y) + " Ip A1:1 C420jpeg\n"
+        _ := pipe_write_str_p2(&fouts, to_stdout, hdr) >>> (err) {
+            close_fouts_p2($&fouts)
+            >> errors.new(err.msg())
+        }
+    }
+    $jencs := []hw.PortableJpegEncoder{}
+    $jpg_buf := []u8{}
+    $tmp_jpg := ""
+    if !is_raw && want_jpeg {
+        jencs = try_open_jpeg_enc_p2()
+        if jencs.len == 0 {
+            tmp_jpg = compat_tmp_path("xum_i2pj_", &out, ".jpg.tmp")
+        }
+    }
+    for i in 0:frames.len {
+        if is_y4m {
+            _ := pipe_write_str_p2(&fouts, to_stdout, "FRAME\n") >>> (err) {
+                if tmp_jpg.len > 0 { rm_all_q(tmp_jpg + "") }
+                close_jencs_p2($&jencs)
+                close_fouts_p2($&fouts)
+                >> errors.new(err.msg())
+            }
+        }
+        rgb := rgba_to_rgb24_p4(&frames[i], dw, dh)
+        _ := emit_decoded_frame_to_sink(&fouts, to_stdout, plan, &rgb, dw, dh, is_raw, pf, want_jpeg, &jencs, $&jpg_buf, &tmp_jpg) >>> (err) {
+            if tmp_jpg.len > 0 { rm_all_q(tmp_jpg + "") }
+            close_jencs_p2($&jencs)
+            close_fouts_p2($&fouts)
+            >> errors.new(err.msg())
+        }
+    }
+    close_jencs_p2($&jencs)
+    if tmp_jpg.len > 0 { rm_all_q(tmp_jpg + "") }
+    if fouts.len > 0 {
+        _ := close_f_err_p2($&fouts[0]) >>>
+    }
+    << frames.len
+}
+
+fn run_pipe_out_p2(plan $&FfPlan, is_raw bool, pf string, want_jpeg bool, is_y4m bool) int {
+    if plan.inputs.len == 0 {
+        >> errors.new("xum --ffmpeg: missing input")
+    }
+    if has_pixel_filters_p2(plan) {
+        $pf_w := pf + ""
+        << write_rgba_frames_to_pipe_out(plan, is_raw, &pf_w, want_jpeg, is_y4m) >>>
+    }
+    << pipe_decode_video_frames(plan, is_raw, pf + "", want_jpeg, is_y4m) >>>
+}
+
 pub fn execute_rawvideo_out(plan $&FfPlan) int {
     $pf := strings.to_lower(&plan.out_pix_fmt)
     if pf.len == 0 { pf = "rgb24" }
     if !is_supported_raw_pix_fmt(&pf) {
-        >> errors.new("xum --ffmpeg [rawvideo]: unsupported -pix_fmt '" + pf + "' (supported: rgb24, bgr24, rgba, bgra, yuv420p, nv12, gray)")
+        >> errors.new("xum --ffmpeg [rawvideo]: unsupported -pix_fmt '" + pf + "' (supported: rgb24, bgr24, rgba, bgra, yuv420p, yuv422p, yuv444p, nv12, gray)")
     }
-    nf := pipe_decode_video_frames(plan, true, pf + "", false, false) >>>
+    nf := run_pipe_out_p2(plan, true, pf + "", false, false) >>>
     compat_log(plan, "xum --ffmpeg [rawvideo]: " + strconv.itoa(nf) + " frames (" + pf + ") -> " + plan.output_path)
     << 0
 }
 
 pub fn execute_y4m_out(plan $&FfPlan) int {
-    nf := pipe_decode_video_frames(plan, true, "yuv420p", false, true) >>>
+    nf := run_pipe_out_p2(plan, true, "yuv420p", false, true) >>>
     compat_log(plan, "xum --ffmpeg [y4m]: " + strconv.itoa(nf) + " frames -> " + plan.output_path)
     << 0
 }
@@ -1602,7 +1756,7 @@ pub fn execute_y4m_out(plan $&FfPlan) int {
 pub fn execute_image2pipe_out(plan $&FfPlan) int {
     vc := strings.to_lower(&plan.vcodec_raw)
     want_jpeg := (vc == "mjpeg" || vc == "jpeg" || vc == "jpg")
-    nf := pipe_decode_video_frames(plan, false, "", want_jpeg, false) >>>
+    nf := run_pipe_out_p2(plan, false, "", want_jpeg, false) >>>
     $lbl := "png"
     if want_jpeg { lbl = "mjpeg" }
     compat_log(plan, "xum --ffmpeg [image2pipe]: " + strconv.itoa(nf) + " " + lbl + " frames -> " + plan.output_path)

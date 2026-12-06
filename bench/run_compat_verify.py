@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import wave
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -2736,7 +2737,286 @@ def main():
         assert "tag:title=VcopyAac" in p_75_cmp.stdout, p_75_cmp.stdout
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/75 groups")
+        # 76. Phase AD: MKV multi-cluster round-trip, TS split/trim, HEVC AVI, -f tee guards & aliases, --no-clobber -y
+        out_76_mkv1 = os.path.join(tmp, "w76_src.mkv")
+        out_76_mkv2 = os.path.join(tmp, "w76_rt.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-metadata", "title=MkvCluster", out_76_mkv1], label="w76-mkv-src")
+        p_76_dur_src = float(ffprobe_dims_and_streams(clip_a)["format"]["duration"])
+        p_76_probe, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_format", "-of", "json", out_76_mkv1], label="w76-mkv-probe")
+        j_76_m = json.loads(p_76_probe.stdout)
+        assert abs(float(j_76_m["format"]["duration"]) - p_76_dur_src) < 0.25 and j_76_m["format"]["tags"].get("title") == "MkvCluster", j_76_m
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", out_76_mkv1, "-c", "copy", out_76_mkv2], label="w76-mkv-rt")
+        ffmpeg_decode_check(out_76_mkv2)
+        assert abs(float(ffprobe_dims_and_streams(out_76_mkv2)["format"]["duration"]) - p_76_dur_src) < 0.25
+
+        in_76_ts = os.path.join(tmp, "w76_in.ts")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", clip_a, "-c", "copy", in_76_ts], check=True)
+        out_76_tr = os.path.join(tmp, "w76_ts_trim.mp4")
+        subprocess.run([XUM, "trim", in_76_ts, "--start", "0.2", "--end", "1.2", "-o", out_76_tr], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ffmpeg_decode_check(out_76_tr)
+
+        in_76_h265_avi = os.path.join(tmp, "w76_hevc.avi")
+        out_76_h265_mp4 = os.path.join(tmp, "w76_hevc_rt.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c:v", "libx265", "-bf", "0", "-t", "0.8", in_76_h265_avi], label="w76-hevc-avi-mk")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", in_76_h265_avi, "-c", "copy", out_76_h265_mp4], label="w76-hevc-avi-rt")
+        ffmpeg_decode_check(out_76_h265_mp4)
+
+        g_tee = subprocess.run([XUM, "--ffmpeg", "--sandbox-dir", tmp, "--no-network", "--no-clobber", "--explain", "-i", clip_a, "-c", "copy", "-f", "tee", "[f=mp4]/tmp/xum_escape_76.mp4"], capture_output=True, text=True)
+        assert g_tee.returncode == 2, g_tee.stderr
+        g_nc = subprocess.run([XUM, "--ffmpeg", "--no-clobber", "-y", "--explain", "-i", clip_a, clip_a], capture_output=True, text=True)
+        assert g_nc.returncode == 2, g_nc.stderr
+
+        out_76_tmkv = os.path.join(tmp, "w76_tee.mkv")
+        out_76_tmov = os.path.join(tmp, "w76_tee.mov")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-metadata", "title=TeeTag", "-f", "tee", f"[f=matroska]{out_76_tmkv}|{out_76_tmov}"], label="w76-tee-meta")
+        ffmpeg_decode_check(out_76_tmkv)
+        ffmpeg_decode_check(out_76_tmov)
+        j_76_tm = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=major_brand,title", "-of", "json", out_76_tmov], capture_output=True, text=True, check=True).stdout)
+        assert j_76_tm["format"]["tags"].get("major_brand", "").strip() == "qt" and j_76_tm["format"]["tags"].get("title") == "TeeTag", j_76_tm
+        passed += 1
+
+        # 77. Phase AE: dyn_expr webm/y4m/alpha/tblend/transpose/audio, -f null -, multi-out ts, rawvideo yuv444p, avif odd dims, mp3 extract
+        out_77_webm = os.path.join(tmp, "w77_dyn.webm")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.6", "-vf", "drawbox=x=8:y=8:w=30:h=30:color=red", out_77_webm], label="w77-dyn-webm")
+        ffmpeg_decode_check(out_77_webm)
+        j_77_w = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:stream=codec_name", "-of", "json", out_77_webm], capture_output=True, text=True, check=True).stdout)
+        assert "webm" in j_77_w["format"]["format_name"] and any(s.get("codec_name") == "vp9" for s in j_77_w["streams"]), j_77_w
+
+        out_77_y4m = os.path.join(tmp, "w77_dyn.y4m")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vframes", "2", "-vf", "drawbox=x=4:y=4:w=20:h=20:color=blue", "-f", "yuv4mpegpipe", out_77_y4m], label="w77-dyn-y4m")
+        with open(out_77_y4m, "rb") as fy:
+            assert fy.read(9) == b"YUV4MPEG2"
+
+        r_null = subprocess.run([XUM, "--ffmpeg", "-i", clip_a, "-c", "copy", "-f", "null", "-"], cwd=tmp, capture_output=True, text=True)
+        assert r_null.returncode == 0 and not os.path.exists(os.path.join(tmp, "-")), r_null.stderr
+
+        out_77_m1 = os.path.join(tmp, "w77_o1.mp4")
+        out_77_m2 = os.path.join(tmp, "w77_o2.ts")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.6", out_77_m1, "-t", "0.6", out_77_m2], label="w77-multi-ts")
+        ffmpeg_decode_check(out_77_m1)
+        ffmpeg_decode_check(out_77_m2)
+        with open(out_77_m2, "rb") as fts:
+            assert fts.read(1) == b"\x47"
+
+        out_77_raw = os.path.join(tmp, "w77_444.raw")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-vframes", "1", "-s", "64x64", "-f", "rawvideo", "-pix_fmt", "yuv444p", out_77_raw], label="w77-raw-444")
+        assert os.path.getsize(out_77_raw) == 64 * 64 * 3
+
+        odd_png = os.path.join(tmp, "w77_odd.png")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=101x100:d=0.1", "-vframes", "1", odd_png], check=True)
+        out_77_avif = os.path.join(tmp, "w77_odd.avif")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", odd_png, out_77_avif], label="w77-odd-avif")
+        ffmpeg_decode_check(out_77_avif)
+
+        out_77_rot = os.path.join(tmp, "w77_rot.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.5", "-vf", "transpose=1,drawbox=x=4:y=4:w=16:h=16:color=red", out_77_rot], label="w77-dyn-transpose")
+        ffmpeg_decode_check(out_77_rot)
+        v_77_rot = [s for s in ffprobe_dims_and_streams(out_77_rot)["streams"] if s["codec_type"] == "video"][0]
+        assert int(v_77_rot["width"]) == 360 and int(v_77_rot["height"]) == 640, v_77_rot
+
+        in_77_vonly = os.path.join(tmp, "w77_vonly.mp4")
+        in_77_wav = os.path.join(tmp, "w77_aud.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", clip_a, "-t", "1.0", "-an", "-c:v", "copy", in_77_vonly], check=True)
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5", in_77_wav], check=True)
+        out_77_vaw = os.path.join(tmp, "w77_vaw.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", in_77_vonly, "-ss", "0.2", "-t", "0.6", "-i", in_77_wav, "-vf", "scale=320:180,tblend=all_mode=difference", out_77_vaw], label="w77-dyn-aud2-tblend")
+        ffmpeg_decode_check(out_77_vaw)
+        j_77_vaw = ffprobe_dims_and_streams(out_77_vaw)
+        assert any(s["codec_type"] == "audio" for s in j_77_vaw["streams"]), j_77_vaw
+
+        in_77_mp3_mkv = os.path.join(tmp, "w77_mp3.mkv")
+        out_77_mp3 = os.path.join(tmp, "w77_out.mp3")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", clip_a, "-t", "0.8", "-c:v", "copy", "-c:a", "libmp3lame", in_77_mp3_mkv], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", in_77_mp3_mkv, "-vn", "-c:a", "copy", out_77_mp3], label="w77-mp3-copy")
+        ffmpeg_decode_check(out_77_mp3)
+        j_77_m3 = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name", "-of", "json", out_77_mp3], capture_output=True, text=True, check=True).stdout)
+        assert j_77_m3["format"]["format_name"] == "mp3", j_77_m3
+        passed += 1
+
+        # 78. Phase AF: -c copy override, stream specifiers, rational fps/bps, per-input -map, centered crop/drawtext, channelmap, volume/fade/afade/select/aresample/silencedetect
+        out_78_cc = os.path.join(tmp, "w78_cc.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.5", "-c", "copy", "-c:v", "libx264", out_78_cc], label="w78-cc-override")
+        ffmpeg_decode_check(out_78_cc)
+        j_78_cc = ffprobe_dims_and_streams(out_78_cc)
+        assert any(s.get("codec_name") == "h264" for s in j_78_cc["streams"]) and any(s.get("codec_type") == "audio" for s in j_78_cc["streams"]), j_78_cc
+
+        out_78_c0 = os.path.join(tmp, "w78_c0.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.5", "-c:0", "libx264", "-c:1", "aac", "-profile:a", "aac_low", out_78_c0], label="w78-c0-c1")
+        ffmpeg_decode_check(out_78_c0)
+
+        out_78_rb = os.path.join(tmp, "w78_rb.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.5", "-r", "30000/1001", "-b:v", "2000000", "-b:a", "128000", out_78_rb], label="w78-rat-bps")
+        ffmpeg_decode_check(out_78_rb)
+        j_78_rb = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,r_frame_rate,avg_frame_rate,bit_rate", "-of", "json", out_78_rb], capture_output=True, text=True, check=True).stdout)
+        v_78_rb = [s for s in j_78_rb["streams"] if s["codec_type"] == "video"][0]
+        rn, rd = v_78_rb["r_frame_rate"].split("/")
+        assert abs(float(rn) / float(rd) - 30000.0 / 1001.0) < 0.25, v_78_rb
+
+        in_78_alt = os.path.join(tmp, "w78_alt.m4a")
+        out_78_map = os.path.join(tmp, "w78_map.mp4")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=880:duration=0.6", "-c:a", "aac", in_78_alt], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-i", in_78_alt, "-map", "0", "-map", "-0:a", "-map", "1:a", "-c", "copy", out_78_map], label="w78-neg-map")
+        ffmpeg_decode_check(out_78_map)
+        j_78_mp = ffprobe_dims_and_streams(out_78_map)
+        assert len([s for s in j_78_mp["streams"] if s["codec_type"] == "video"]) == 1 and len([s for s in j_78_mp["streams"] if s["codec_type"] == "audio"]) == 1, j_78_mp
+
+        bg_78_png = os.path.join(tmp, "w78_bg.png")
+        out_78_ctr = os.path.join(tmp, "w78_ctr.png")
+        out_78_rgb = os.path.join(tmp, "w78_ctr.rgb")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=640x360:d=0.1", "-vframes", "1", bg_78_png], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", bg_78_png, "-vf", "crop=320:180:(w-ow)/2:(h-oh)/2,drawbox=x=(w-80)/2:y=(h-40)/2:w=80:h=40:color=yellow:t=fill", out_78_ctr], label="w78-ctr-expr")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", out_78_ctr, "-f", "rawvideo", "-pix_fmt", "rgb24", out_78_rgb], check=True)
+        with open(out_78_rgb, "rb") as frgb:
+            rgb_data = frgb.read()
+        assert len(rgb_data) == 320 * 180 * 3
+        ctr_off = (90 * 320 + 160) * 3
+        corner_r, corner_g, corner_b = rgb_data[0], rgb_data[1], rgb_data[2]
+        ctr_r, ctr_g, ctr_b = rgb_data[ctr_off], rgb_data[ctr_off + 1], rgb_data[ctr_off + 2]
+        assert ctr_r > 200 and ctr_g > 200 and ctr_b < 80, (ctr_r, ctr_g, ctr_b)
+        assert corner_b > corner_r + 60, (corner_r, corner_g, corner_b)
+
+        lr_src = os.path.join(tmp, "w78_lr_src.wav")
+        lr_swp = os.path.join(tmp, "w78_lr_swp.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=500:duration=0.3", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono:d=0.3", "-filter_complex", "[0:a][1:a]amerge=inputs=2[a]", "-map", "[a]", lr_src], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", lr_src, "-af", "channelmap=FL-FR|FR-FL:channel_layout=stereo", lr_swp], label="w78-channelmap")
+        with wave.open(lr_swp, "rb") as wch:
+            assert wch.getnchannels() == 2
+            ch_raw = wch.readframes(wch.getnframes())
+        ch_samples = struct.unpack("<" + "h" * (len(ch_raw) // 2), ch_raw)
+        l_energy = sum(abs(ch_samples[i]) for i in range(0, len(ch_samples), 2))
+        r_energy = sum(abs(ch_samples[i]) for i in range(1, len(ch_samples), 2))
+        assert r_energy > l_energy * 10 and r_energy > 1000000, (l_energy, r_energy)
+
+        dry_w = os.path.join(tmp, "w78_dry.wav")
+        vol_w = os.path.join(tmp, "w78_half.wav")
+        res_w = os.path.join(tmp, "w78_48k.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", "-ar", "44100", dry_w], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", dry_w, "-af", "volume=1/2,afade=t=in:d=100ms,aresample=48000:async=1", res_w], label="w78-vol-afade-res")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", dry_w, "-af", "volume=1/2", vol_w], label="w78-vol-half")
+        with wave.open(dry_w, "rb") as wd, wave.open(vol_w, "rb") as wv, wave.open(res_w, "rb") as wr:
+            assert wr.getframerate() == 48000
+            ds = struct.unpack("<" + "h" * (wd.getnframes() * wd.getnchannels()), wd.readframes(wd.getnframes()))
+            vs = struct.unpack("<" + "h" * (wv.getnframes() * wv.getnchannels()), wv.readframes(wv.getnframes()))
+            d_rms = (sum(x * x for x in ds) / max(1, len(ds))) ** 0.5
+            v_rms = (sum(x * x for x in vs) / max(1, len(vs))) ** 0.5
+            assert abs((v_rms / d_rms) - 0.5) < 0.08, (v_rms, d_rms)
+
+        out_78_fade = os.path.join(tmp, "w78_fade_sel.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.8", "-vf", "select='e=gt(n,1)',fade=t=in:d=300ms", out_78_fade], label="w78-select-fade")
+        ffmpeg_decode_check(out_78_fade)
+        r_78_sil, _ = run_cmd([XUM, "--ffmpeg", "-i", dry_w, "-af", "silencedetect=n=0.001:d=100ms", "-f", "null", "-"], label="w78-silencedetect")
+        assert r_78_sil.returncode == 0
+        passed += 1
+
+        # 79. Phase AG: aphaser/flanger clean zero-delay, biquad arg order, asoftclip quintic, lowshelf t=h/t=s, selectivecolor default & hue weights
+        out_79_biq = os.path.join(tmp, "w79_biq.wav")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", dry_w, "-af", "biquad=1:0:0:0.5:0:0", out_79_biq], label="w79-biquad")
+        with wave.open(dry_w, "rb") as wd, wave.open(out_79_biq, "rb") as wb:
+            ds = struct.unpack("<" + "h" * (wd.getnframes() * wd.getnchannels()), wd.readframes(wd.getnframes()))
+            bs = struct.unpack("<" + "h" * (wb.getnframes() * wb.getnchannels()), wb.readframes(wb.getnframes()))
+            d_rms = (sum(x * x for x in ds) / max(1, len(ds))) ** 0.5
+            b_rms = (sum(x * x for x in bs) / max(1, len(bs))) ** 0.5
+            assert abs((b_rms / d_rms) - 0.5) < 0.05, (b_rms, d_rms)
+
+        out_79_fl = os.path.join(tmp, "w79_fl.wav")
+        out_79_asc = os.path.join(tmp, "w79_asc.wav")
+        out_79_eq = os.path.join(tmp, "w79_eq.wav")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", dry_w, "-af", "aphaser=0.5:0.7:3:0.4:0.5:t,flanger=delay=0:depth=2", out_79_fl], label="w79-aphaser-flanger")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", dry_w, "-af", "asoftclip=type=quintic:threshold=0.5", out_79_asc], label="w79-asoftclip-quintic")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", dry_w, "-af", "lowshelf=f=200:g=6:t=h:w=100,bass=f=200:g=3:t=s:w=0.2", out_79_eq], label="w79-shelf-modes")
+        for wpath in [out_79_fl, out_79_asc, out_79_eq]:
+            ffmpeg_decode_check(wpath)
+
+        grn_png = os.path.join(tmp, "w79_green.png")
+        grn_sc = os.path.join(tmp, "w79_sc.png")
+        grn_rgb = os.path.join(tmp, "w79_sc.rgb")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=#00ff00:s=64x64:d=0.1", "-vframes", "1", grn_png], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", grn_png, "-vf", "selectivecolor=greens='0 0 -1 0'", grn_sc], label="w79-selectivecolor")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", grn_sc, "-f", "rawvideo", "-pix_fmt", "rgb24", grn_rgb], check=True)
+        with open(grn_rgb, "rb") as fg:
+            gdata = fg.read()
+        sc_r, sc_g, sc_b = gdata[(32 * 64 + 32) * 3], gdata[(32 * 64 + 32) * 3 + 1], gdata[(32 * 64 + 32) * 3 + 2]
+        assert sc_r < 25 and sc_g > 230 and sc_b > 230, (sc_r, sc_g, sc_b)
+        passed += 1
+
+        # 80. Phase AH: ffprobe parity, ffmetadata multiline & CLI tags, hash_muxer ordinal/-vframes, introspect muxer/demuxer/codecs, explain workflow subcmd
+        p_80_emp, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_entries", "stream=", "-of", "json", clip_a], label="w80-ffp-empty")
+        assert json.loads(p_80_emp.stdout) == {}, p_80_emp.stdout
+
+        p_80_sf, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_format", "-show_entries", "stream=width", "-of", "json", clip_a], label="w80-ffp-showfmt-streamw")
+        j_80_sf = json.loads(p_80_sf.stdout)
+        assert "format" in j_80_sf and "filename" in j_80_sf["format"] and len(j_80_sf["streams"]) >= 1 and set(j_80_sf["streams"][0].keys()) == {"width"}, j_80_sf
+
+        p_80_prg, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_programs", "-of", "json", clip_a], label="w80-ffp-mp4-programs")
+        j_80_prg = json.loads(p_80_prg.stdout)
+        assert j_80_prg == {"programs": []}, j_80_prg
+
+        ch_mkv = os.path.join(tmp, "w80_chap.mkv")
+        ch_meta_in = os.path.join(tmp, "w80_ch_in.ffmeta")
+        with open(ch_meta_in, "w") as fcm:
+            fcm.write(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=Part|One\n")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-i", ch_meta_in, "-map_chapters", "1", "-c", "copy", "-t", "0.8", ch_mkv], label="w80-mk-chap-mkv")
+        for ch_fmt, ch_needle in [
+            ("default", "TAG:title=Part|One"),
+            ("ini", "[chapters.chapter.0.tags]\ntitle=Part|One"),
+            ("flat", 'chapters.chapter.0.tags.title="Part|One"'),
+            ("compact", "tag:title=Part\\|One"),
+            ("xml", '<tag key="title" value="Part|One"/>'),
+        ]:
+            p_80_ch, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_chapters", "-of", ch_fmt, ch_mkv], label=f"w80-chap-{ch_fmt}")
+            assert ch_needle in p_80_ch.stdout, (ch_fmt, p_80_ch.stdout)
+        p_80_ch_no_tag, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_entries", "chapter=id", "-of", "xml", ch_mkv], label="w80-chap-xml-notag")
+        assert "<tag" not in p_80_ch_no_tag.stdout and "<chapter id=\"0\"/>" in p_80_ch_no_tag.stdout, p_80_ch_no_tag.stdout
+
+        p_80_ini_a, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-select_streams", "a:0", "-show_streams", "-of", "flat", clip_a], label="w80-flat-a0")
+        assert "streams.stream.0." in p_80_ini_a.stdout and "streams.stream.1." not in p_80_ini_a.stdout, p_80_ini_a.stdout
+
+        p_80_pix_xml, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_pixel_formats", "-of", "xml"], label="w80-pixfmt-xml")
+        assert "<?xml version=\"1.0\"" in p_80_pix_xml.stdout and "<pixel_formats>" in p_80_pix_xml.stdout and "name=\"yuv420p\"" in p_80_pix_xml.stdout, p_80_pix_xml.stdout
+
+        p_80_sex, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_packets", "-sexagesimal", "-read_intervals", "%+#2", "-of", "json", clip_a], label="w80-sexagesimal")
+        j_80_sex = json.loads(p_80_sex.stdout)
+        assert len(j_80_sex["packets"]) == 2 and j_80_sex["packets"][0]["dts_time"].startswith("0:00:00."), j_80_sex
+
+        p_80_pfx, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_entries", "format=size,bit_rate", "-prefix", "-of", "default=nw=1", clip_a], label="w80-prefix")
+        assert "byte" not in p_80_pfx.stdout and "bit/s" not in p_80_pfx.stdout and " K" in p_80_pfx.stdout, p_80_pfx.stdout
+        p_80_bin, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-show_entries", "format=size,bit_rate", "-unit", "-prefix", "-byte_binary_prefix", "-of", "default=nw=1", clip_a], label="w80-bin-prefix")
+        assert "Kibyte" in p_80_bin.stdout and "bit/s" in p_80_bin.stdout, p_80_bin.stdout
+
+        p_80_cnt, _ = run_cmd([XUM, "--ffprobe", "-v", "error", "-count_packets", "-read_intervals", "%+#3", "-select_streams", "v:0", "-show_entries", "stream=nb_read_packets", "-of", "json", clip_a], label="w80-cnt-ri")
+        assert json.loads(p_80_cnt.stdout)["streams"][0]["nb_read_packets"] == "3", p_80_cnt.stdout
+
+        out_80_ffm = os.path.join(tmp, "w80_out.ffmeta")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-map_metadata", "-1", "-metadata", "title=Override80", "-metadata", "comment=L1\nL2", "-f", "ffmetadata", out_80_ffm], label="w80-ffmeta-out")
+        with open(out_80_ffm, "r") as ffm:
+            ffm_txt = ffm.read()
+        assert "title=Override80\n" in ffm_txt and "comment=L1\\\nL2\n" in ffm_txt and "major_brand=" not in ffm_txt, ffm_txt
+        out_80_rt_mp4 = os.path.join(tmp, "w80_ml_rt.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-f", "ffmetadata", "-i", out_80_ffm, "-map_metadata", "1", "-c", "copy", out_80_rt_mp4], label="w80-ffmeta-rt")
+        j_80_rt = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format_tags=title,comment", "-of", "json", out_80_rt_mp4], capture_output=True, text=True, check=True).stdout)
+        assert j_80_rt["format"]["tags"].get("comment") == "L1\nL2" and j_80_rt["format"]["tags"].get("title") == "Override80", j_80_rt
+
+        p_80_ha0, _ = run_cmd([XUM, "--ffmpeg", "-i", m48_3in, "-map", "0:a:0", "-f", "streamhash", "-"], label="w80-hash-a0")
+        p_80_ha1, _ = run_cmd([XUM, "--ffmpeg", "-i", m48_3in, "-map", "0:a:1", "-f", "streamhash", "-"], label="w80-hash-a1")
+        assert p_80_ha0.stdout.strip().startswith("0,a,SHA256=") and p_80_ha1.stdout.strip().startswith("0,a,SHA256=") and p_80_ha0.stdout.strip() != p_80_ha1.stdout.strip(), (p_80_ha0.stdout, p_80_ha1.stdout)
+        p_80_fmd5, _ = run_cmd([XUM, "--ffmpeg", "-i", clip_a, "-map", "0:v?", "-vframes", "2", "-f", "framemd5", "-"], label="w80-framemd5-vf2")
+        fmd5_rows = [ln for ln in p_80_fmd5.stdout.splitlines() if ln.strip() and not ln.startswith("#")]
+        assert len(fmd5_rows) == 2, fmd5_rows
+
+        run_cmd([XUM, "--ffmpeg", "-h", "muxer=mxf"], expect_rc=1, label="w80-h-muxer-mxf-fail")
+        run_cmd([XUM, "--ffmpeg", "-h", "demuxer=mxf"], expect_rc=0, label="w80-h-demuxer-mxf-ok")
+        run_cmd([XUM, "--ffmpeg", "-h", "demuxer=null"], expect_rc=1, label="w80-h-demuxer-null-fail")
+        run_cmd([XUM, "--ffmpeg", "-h", "muxer=tee"], expect_rc=0, label="w80-h-muxer-tee-ok")
+        p_80_fmts, _ = run_cmd([XUM, "--ffmpeg", "-formats"], label="w80-formats")
+        assert " tee " in p_80_fmts.stdout, p_80_fmts.stdout
+        p_80_decs, _ = run_cmd([XUM, "--ffmpeg", "-decoders"], label="w80-decoders")
+        assert "dnxhd" in p_80_decs.stdout and "qtrle" in p_80_decs.stdout and "eac3" in p_80_decs.stdout, p_80_decs.stdout
+        p_80_wf, _ = run_cmd([XUM, "ffmpeg", "-i", clip_a, os.path.join(tmp, "w80_wf.mp4"), "--emit-workflow"], label="w80-subcmd-wf")
+        j_80_wf = json.loads(p_80_wf.stdout)
+        assert j_80_wf["steps"][0]["args"][0] == "-i", j_80_wf
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/80 groups")
 
 
 if __name__ == "__main__":

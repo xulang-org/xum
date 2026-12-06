@@ -255,6 +255,14 @@ fn infer_output_format(opts &RemuxOptions, in_fmt &string) string {
     << "mp4"
 }
 
+fn mul_div_or_det(a int, b int, c int, fallback int) int {
+    v := rational.mul_div(a, b, c) >>> (err) {
+        _ := err.msg()
+        << fallback
+    }
+    << v
+}
+
 // Trim a stream to [start_ms, end_ms), snapping video start back to the nearest
 // preceding keyframe so output playback always begins cleanly on an IDR frame.
 fn append_sliced_stream(src &media.StreamInfo, end_ms int, actual_start_ms int, keep_ts bool, out_streams $&[]media.StreamInfo) int {
@@ -274,7 +282,15 @@ fn append_sliced_stream(src &media.StreamInfo, end_ms int, actual_start_ms int, 
                     if ms < actual_start_ms { -> }
                 }
             }
-            if !keep_ts { base_dts = ent.dts }
+            if !keep_ts {
+                if actual_start_ms > 0 && src.timebase.num > 0 && src.timebase.den > 0 {
+                    $calc_base := mul_div_or_det(actual_start_ms, src.timebase.den, src.timebase.num * 1000, ent.dts)
+                    if calc_base > ent.dts { calc_base = ent.dts }
+                    base_dts = calc_base
+                } else {
+                    base_dts = ent.dts
+                }
+            }
             has_base = true
         }
         if end_ms > 0 && rational.to_ms(ent.dts, src.timebase) >= end_ms { <- }
@@ -313,6 +329,26 @@ fn find_keyframe_start_ms(streams &[]media.StreamInfo, want_ms int) int {
         }
     }
     << want_ms
+}
+
+pub fn remux_ts_to_temp_mp4(src_path string, info &media.ContainerInfo, tmp_base string) string {
+    if info.format_name != "mpegts" && info.format_name != "m2ts" { << "" }
+    tmp_mp4 := tmp_base + ".xum_tsmp4_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
+    _ := remux_file(&RemuxOptions{
+        input_path: src_path + "",
+        output_path: tmp_mp4 + "",
+        output_format: "mp4",
+        no_video: false,
+        no_audio: false,
+        no_sub: true,
+        track_id: 0,
+        start_ms: 0,
+        duration_ms: 0
+    }) >>> (err) {
+        remove_file_quiet(tmp_mp4 + "")
+        >> errors.new(err.msg())
+    }
+    << tmp_mp4
 }
 
 pub fn remux_file(opts &RemuxOptions) RemuxReport {
@@ -584,6 +620,10 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
         remux_advise_seq_quiet(m)
         tmp_es_path = opts.output_path + ".xum_tses_" + strconv.itoa(os.getpid()) + ".tmp"
         info = mpegts.extract_to_elementary(m, opts.input_path + "", tmp_es_path + "") >>>
+    } else if kind == FMT_OGG && ogg.has_continued_packets(m) {
+        remux_advise_seq_quiet(m)
+        tmp_es_path = opts.output_path + ".xum_ogges_" + strconv.itoa(os.getpid()) + ".tmp"
+        info = ogg.extract_to_elementary(m, opts.input_path + "", tmp_es_path + "") >>>
     } else {
         info = probe_mapping(m, opts.input_path + "") >>>
         remux_advise_seq_quiet(m)
@@ -690,11 +730,15 @@ pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, ou
 
     $final_streams := []media.StreamInfo{}
     $total_samples := 0
+    $trim_origin_ms := 0
+    $trim_end_ms := 0
     if start_ms > 0 || duration_ms > 0 {
         snap_start := find_keyframe_start_ms(selected, start_ms)
         keep_ts := meta_ops.copyts && !meta_ops.start_at_zero
+        if !keep_ts { trim_origin_ms = snap_start }
         $end_ms := 0
-        if duration_ms > 0 { end_ms = snap_start + duration_ms }
+        if duration_ms > 0 { end_ms = start_ms + duration_ms }
+        trim_end_ms = end_ms
         for i in 0:selected.len {
             total_samples += append_sliced_stream(&selected[i], end_ms, snap_start, keep_ts, $&final_streams)
         }
@@ -869,7 +913,12 @@ pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, ou
     $out_chapters := []media.ChapterEntry{}
     if !meta_ops.strip_chapters {
         for ci in 0:in_chapters.len {
-            out_chapters.push(media.ChapterEntry{start_ms: in_chapters[ci].start_ms, title: in_chapters[ci].title + ""})
+            cs := in_chapters[ci].start_ms
+            if trim_end_ms > 0 && cs >= trim_end_ms { -> }
+            if (start_ms > 0 || duration_ms > 0) && trim_origin_ms > 0 && cs < trim_origin_ms { -> }
+            $adj := cs - trim_origin_ms
+            if adj < 0 { adj = 0 }
+            out_chapters.push(media.ChapterEntry{start_ms: adj, title: in_chapters[ci].title + ""})
         }
     }
     $out_tags := []media.TagEntry{}
