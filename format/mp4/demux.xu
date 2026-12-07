@@ -206,6 +206,54 @@ fn copy_extradata(s $&media.StreamInfo, src &[]u8, box_name string) {
     s.extradata_box = box_name + ""
 }
 
+fn rd_f64_be_mp4(m &mmap.Mapping, off int) f64 {
+    << m.f64_be(off) >>> (err) {
+        _ := err.msg()
+        << 0.0
+    }
+}
+
+fn parse_audio_stsd_children(m &mmap.Mapping, start int, end int, s $&media.StreamInfo, depth int) {
+    $sub := start
+    while sub + 8 <= end {
+        sh := read_box_header(m, sub, end) >>> (err) {
+            _ := err.msg()
+            <-
+        }
+        if sh.kind == "esds" {
+            ei := parse_esds_info(m, sh.data_start, sh.end)
+            if ei.oti == 0x6B || ei.oti == 0x69 {
+                s.codec = media.CODEC_MP3
+            } else if ei.asc.len > 0 {
+                copy_extradata(s, &ei.asc, "esds")
+                bitstream.parse_aac_config(&ei.asc, s)
+            }
+        } else if sh.kind == "dOps" {
+            raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) {
+                _ := err.msg()
+                <-
+            }
+            copy_extradata(s, &raw, "dOps")
+            bitstream.parse_opus_config(&raw, s)
+        } else if sh.kind == "dfLa" || sh.kind == "alac" || sh.kind == "dac3" || sh.kind == "dec3" {
+            raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) {
+                _ := err.msg()
+                <-
+            }
+            copy_extradata(s, &raw, sh.kind + "")
+        } else if sh.kind == "srat" && sh.data_start + 8 <= sh.end {
+            sr := m.u32_be(sh.data_start + 4) >>> (err) {
+                _ := err.msg()
+                <-
+            }
+            if sr > 0 { s.sample_rate = sr }
+        } else if sh.kind == "wave" && depth < 4 {
+            parse_audio_stsd_children(m, sh.data_start, sh.end, s, depth + 1)
+        }
+        sub = sh.end
+    }
+}
+
 fn parse_stsd(m &mmap.Mapping, start int, end int, s $&media.StreamInfo) int {
     if start + 8 > end { << 0 }
     entry_count := m.u32_be(start + 4) >>>
@@ -253,7 +301,7 @@ fn parse_stsd(m &mmap.Mapping, start int, end int, s $&media.StreamInfo) int {
                 if ei.asc.len > 0 && s.extradata.len == 0 {
                     copy_extradata(s, &ei.asc, "esds")
                 }
-            } else if sh.kind == "colr" && sh.data_start + 11 <= sh.end {
+            } else if sh.kind == "colr" && sh.data_start + 10 <= sh.end {
                 ctype := m.string_at(sh.data_start, 4) >>> (err) { <- }
                 if ctype == "nclx" || ctype == "nclc" {
                     pri := m.u16_be(sh.data_start + 4) >>> (err) { <- }
@@ -299,28 +347,22 @@ fn parse_stsd(m &mmap.Mapping, start int, end int, s $&media.StreamInfo) int {
         if (sr_fixed >> 16) > 0 { s.sample_rate = sr_fixed >> 16 }
 
         $sub := eh.data_start + 28
-        if version == 1 && sub + 16 <= eh.end { sub += 16 }
-        else if version == 2 && sub + 36 <= eh.end { sub += 36 }
-        while sub + 8 <= eh.end {
-            sh := read_box_header(m, sub, eh.end) >>> (err) { <- }
-            if sh.kind == "esds" {
-                ei := parse_esds_info(m, sh.data_start, sh.end)
-                if ei.oti == 0x6B || ei.oti == 0x69 {
-                    s.codec = media.CODEC_MP3
-                } else if ei.asc.len > 0 {
-                    copy_extradata(s, &ei.asc, "esds")
-                    bitstream.parse_aac_config(&ei.asc, s)
-                }
-            } else if sh.kind == "dOps" {
-                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
-                copy_extradata(s, &raw, "dOps")
-                bitstream.parse_opus_config(&raw, s)
-            } else if sh.kind == "dfLa" || sh.kind == "alac" || sh.kind == "dac3" || sh.kind == "dec3" {
-                raw := m.read_bytes(sh.data_start, sh.end - sh.data_start) >>> (err) { <- }
-                copy_extradata(s, &raw, sh.kind + "")
+        if version == 1 && sub + 16 <= eh.end {
+            sub += 16
+        } else if version == 2 && eh.data_start + 64 <= eh.end {
+            struct_sz := m.u32_be(eh.data_start + 28) >>>
+            sr_f := rd_f64_be_mp4(m, eh.data_start + 32)
+            v2_ch := m.u32_be(eh.data_start + 40) >>>
+            v2_bps := m.u32_be(eh.data_start + 48) >>>
+            if sr_f > 0.0 { s.sample_rate = int(sr_f + 0.5) }
+            if v2_ch > 0 { s.channels = v2_ch }
+            if v2_bps > 0 { s.bits_per_sample = v2_bps }
+            sub = eh.data_start + 64
+            if struct_sz >= 72 && eh.start + struct_sz <= eh.end {
+                sub = eh.start + struct_sz
             }
-            sub = sh.end
         }
+        parse_audio_stsd_children(m, sub, eh.end, s, 0)
     }
     << 0
 }
@@ -429,6 +471,7 @@ fn build_track_samples(tb $&TrackBuild, file_size int) {
     num_chunks := tb.chunk_offsets.len
     $stsc_idx := 0
     $sidx := 0
+    $truncated := false
     for c in 0:num_chunks {
         chunk_num := c + 1
         while stsc_idx + 1 < tb.stsc.len && tb.stsc[stsc_idx + 1].first_chunk <= chunk_num {
@@ -439,11 +482,16 @@ fn build_track_samples(tb $&TrackBuild, file_size int) {
         for k in 0:spc {
             if sidx >= n { <- }
             $sz := tb.stsz_default
-            if sz == 0 && sidx < tb.stsz_sizes.len {
+            if sz == 0 {
+                if sidx >= tb.stsz_sizes.len {
+                    truncated = true
+                    <-
+                }
                 sz = tb.stsz_sizes[sidx]
             }
             if cur_off < 0 || sz < 0 || cur_off + sz > file_size {
                 // Clamp/stop cleanly on truncated media payload
+                truncated = true
                 <-
             }
             sample_offsets.push(cur_off)
@@ -451,7 +499,7 @@ fn build_track_samples(tb $&TrackBuild, file_size int) {
             cur_off += sz
             sidx += 1
         }
-        if sidx >= n { <- }
+        if truncated || sidx >= n { <- }
     }
 
     actual_n := sample_offsets.len
@@ -579,6 +627,7 @@ fn parse_trak(m &mmap.Mapping, start int, end int, depth int, movie_ts int, info
             tb.stream.edts_raw = []u8{}
             tb.stream.edts_raw.reserve(raw.len)
             for i in 0:raw.len { tb.stream.edts_raw.push(raw[i]) }
+            tb.stream.src_movie_timescale = movie_ts
             $ep := bh.data_start
             while ep + 8 <= bh.end {
                 eb := read_box_header(m, ep, bh.end) >>> (err) { <- }
@@ -681,11 +730,14 @@ fn find_track_idx(tracks &[]TrackBuild, id int) int {
 // Parse fragmented MP4 `moof` box to index samples in CMAF / DASH / fMP4 files.
 fn parse_moof(m &mmap.Mapping, moof &BoxHeader, tracks $&[]TrackBuild, file_size int) int {
     $pos := moof.data_start
+    $prev_traf_end := moof.start
     while pos + 8 <= moof.end {
         bh := read_box_header(m, pos, moof.end) >>>
         if bh.kind == "traf" {
             $track_id := -1
-            $base_data_off := moof.start
+            $base_data_off := prev_traf_end
+            $cur_off := prev_traf_end
+            $first_trun := true
             $def_dur := 0
             $def_size := 0
             $def_flags := 0
@@ -708,7 +760,14 @@ fn parse_moof(m &mmap.Mapping, moof &BoxHeader, tracks $&[]TrackBuild, file_size
                     $off := tb.data_start + 8
                     if (flags & 0x000001) != 0 && off + 8 <= tb.end {
                         base_data_off = m.u64_be(off) >>>
+                        cur_off = base_data_off
                         off += 8
+                    } else if (flags & 0x020000) != 0 {
+                        base_data_off = moof.start
+                        cur_off = base_data_off
+                    } else {
+                        base_data_off = prev_traf_end
+                        cur_off = base_data_off
                     }
                     if (flags & 0x000002) != 0 && off + 4 <= tb.end { off += 4 } // sample_desc_index
                     if (flags & 0x000008) != 0 && off + 4 <= tb.end {
@@ -736,13 +795,18 @@ fn parse_moof(m &mmap.Mapping, moof &BoxHeader, tracks $&[]TrackBuild, file_size
                     ver := int(m.byte_at(tb.data_start) >>>)
                     flags := m.u24_be(tb.data_start + 1) >>>
                     scount := m.u32_be(tb.data_start + 4) >>>
+                    if scount < 0 || scount > MAX_SAMPLES_PER_TRACK || tracks[tidx].stream.samples.len + scount > MAX_SAMPLES_PER_TRACK {
+                        >> errors.new("mp4: excessive trun sample count")
+                    }
                     $off := tb.data_start + 8
-                    $cur_off := base_data_off
                     if (flags & 0x000001) != 0 && off + 4 <= tb.end {
                         data_off := m.i32_be(off) >>>
                         cur_off = base_data_off + data_off
                         off += 4
+                    } else if first_trun {
+                        cur_off = base_data_off
                     }
+                    first_trun = false
                     $first_flags := def_flags
                     $has_first_flags := false
                     if (flags & 0x000004) != 0 && off + 4 <= tb.end {
@@ -803,6 +867,7 @@ fn parse_moof(m &mmap.Mapping, moof &BoxHeader, tracks $&[]TrackBuild, file_size
                 }
                 tp = tb.end
             }
+            prev_traf_end = cur_off
         }
         pos = bh.end
     }
@@ -873,6 +938,38 @@ fn parse_ilst(m &mmap.Mapping, start int, end int, info $&media.ContainerInfo) {
     }
 }
 
+fn parse_meta_box(m &mmap.Mapping, bh &BoxHeader, info $&media.ContainerInfo) {
+    // ISO-BMFF `meta` is a FullBox (+4B version/flags); QuickTime `meta` may omit them.
+    $mp := bh.data_start
+    if mp + 12 <= bh.end {
+        first_u32 := m.u32_be(mp) >>> (e) {
+            _ := e.msg()
+            <<
+        }
+        next_sz := m.u32_be(mp + 4) >>> (e) {
+            _ := e.msg()
+            <<
+        }
+        probe4 := m.string_at(mp + 8, 4) >>> (e) {
+            _ := e.msg()
+            <<
+        }
+        if (first_u32 == 0 && next_sz >= 8) || probe4 == "hdlr" || probe4 == "ilst" || probe4 == "keys" {
+            mp += 4
+        }
+    }
+    while mp + 8 <= bh.end {
+        mb := read_box_header(m, mp, bh.end) >>> (err) {
+            _ := err.msg()
+            <-
+        }
+        if mb.kind == "ilst" {
+            parse_ilst(m, mb.data_start, mb.end, info)
+        }
+        mp = mb.end
+    }
+}
+
 fn parse_udta(m &mmap.Mapping, start int, end int, info $&media.ContainerInfo) {
     $pos := start
     while pos + 8 <= end {
@@ -903,21 +1000,7 @@ fn parse_udta(m &mmap.Mapping, start int, end int, info $&media.ContainerInfo) {
                 info.chapters.push(media.ChapterEntry{start_ms: start_100ns / 10000, title: title})
             }
         } else if bh.kind == "meta" && bh.data_start + 8 <= bh.end {
-            // ISO-BMFF `meta` is a FullBox (+4B version/flags); QuickTime `meta` may omit them.
-            $mp := bh.data_start
-            if mp + 12 <= bh.end {
-                probe4 := m.string_at(mp + 8, 4) >>> (e) { << }
-                if probe4 == "hdlr" || probe4 == "ilst" || probe4 == "keys" {
-                    mp += 4
-                }
-            }
-            while mp + 8 <= bh.end {
-                mb := read_box_header(m, mp, bh.end) >>> (err) { <- }
-                if mb.kind == "ilst" {
-                    parse_ilst(m, mb.data_start, mb.end, info)
-                }
-                mp = mb.end
-            }
+            parse_meta_box(m, &bh, info)
         }
         pos = bh.end
     }
@@ -977,6 +1060,9 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                 } else if mb.kind == "udta" {
                     info.box_tree.push("  udta @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
                     parse_udta(m, mb.data_start, mb.end, $&info)
+                } else if mb.kind == "meta" {
+                    info.box_tree.push("  meta @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")
+                    parse_meta_box(m, &mb, $&info)
                 } else if mb.kind == "mvex" {
                     info.is_fragmented = true
                     info.box_tree.push("  mvex @" + strconv.itoa(mb.start) + " (" + strconv.itoa(mb.size) + "B)")

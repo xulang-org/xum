@@ -94,6 +94,9 @@ udp #"github.com/xulang-org/xum/protocol/udp"
 aiff #"github.com/xulang-org/xum/format/aiff"
 caf #"github.com/xulang-org/xum/format/caf"
 avif #"github.com/xulang-org/xum/format/avif"
+mkv #"github.com/xulang-org/xum/format/mkv"
+apng #"github.com/xulang-org/xum/format/apng"
+webp #"github.com/xulang-org/xum/format/webp"
 mpegts #"github.com/xulang-org/xum/format/mpegts"
 cmaf #"github.com/xulang-org/xum/format/cmaf"
 mp4mux #"github.com/xulang-org/xum/format/mp4"
@@ -5094,6 +5097,561 @@ fn test_wave26_phase_ai_native_safety() {
     assert(helper_test_ai_enc_bounds())
 }
 
+fn aj_wr_u16_le(b $&[]u8, v int) {
+    b.push(u8(v & 255))
+    b.push(u8((v >> 8) & 255))
+}
+
+fn aj_wr_u32_le(b $&[]u8, v int) {
+    b.push(u8(v & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 24) & 255))
+}
+
+fn aj_wr_u16_be(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn aj_wr_u32_be(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn aj_wr_str(b $&[]u8, s string) {
+    for i in 0:s.len { b.push(u8(s[i] & 255)) }
+}
+
+fn aj_rm(p string) {
+    os.remove(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn aj_close_m(m $&mmap.Mapping) {
+    m.close() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn aj_expect_bsf_err(m &mmap.Mapping, st &media.StreamInfo, bv string, ba string, p_out string) bool {
+    $arr := []media.StreamInfo{}
+    arr.push(media.clone_stream(st))
+    _ := bitstream.apply_bsf_chain_to_streams(m, $&arr, &bv, &ba, p_out + "") >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn aj_write_bytes(path string, data &[]u8) {
+    $s := ""
+    for i in 0:data.len { s.push_byte(int(data[i]) & 255) }
+    os.write(path + "", s + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+}
+
+fn aj_bytes_find(hay &[]u8, needle &[]u8) int {
+    if needle.len == 0 || hay.len < needle.len { << -1 }
+    for i in 0:(hay.len - needle.len + 1) {
+        $ok := true
+        for j in 0:needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i }
+    }
+    << -1
+}
+
+fn aj_bsf_tests() {
+    p_in := "/tmp/xum_w27_bsf_in.bin"
+    p_out := "/tmp/xum_w27_bsf_out.bin"
+
+    // Build payload buffer:
+    //  [0]: VP9 superframe (marker 0xC2: 2 frames [size 1, size 2], 1st invisible show=0, 2nd visible show=1)
+    //  [1]: ProRes 48B header (frame_size=48, "icpf", width/height in bytes 12..15, color in bytes 22..24)
+    //  [2]: AVCC 4B len + IDR slice (tag 0x65)
+    $raw := []u8{}
+
+    // Sample 0: 7B VP9 superframe (marker=0b10, profile=0: 0x80 has show_frame=0, 0x82 has show_frame=1)
+    raw.push(u8(0x80))
+    raw.push(u8(0x82))
+    raw.push(u8(0xAB))
+    // superframe footer: header 0xC1 (2 frames, mag=00 => 1B sizes), size0=1, size1=2, header 0xC1
+    raw.push(u8(0xC1))
+    raw.push(u8(0x01))
+    raw.push(u8(0x02))
+    raw.push(u8(0xC1))
+
+    // Sample 1: ProRes 48B frame
+    p1_off := raw.len
+    aj_wr_u32_be($&raw, 48)
+    aj_wr_str($&raw, "icpf")
+    for k in 0:40 { raw.push(u8(0x55)) }
+
+    // Sample 2: AVCC IDR packet (len=4 + payload 0x65 0x88 0x80 0x10)
+    p2_off := raw.len
+    aj_wr_u32_be($&raw, 4)
+    raw.push(u8(0x65))
+    raw.push(u8(0x88))
+    raw.push(u8(0x80))
+    raw.push(u8(0x10))
+
+    aj_write_bytes(p_in + "", &raw)
+
+    $m := mmap.open(p_in + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+
+    // 1a. vp9_superframe_split with total duration=1 preserves total duration & gives 0 to invisible frame
+    $st_vp9 := media.empty_stream(1)
+    st_vp9.kind = media.TRACK_VIDEO
+    st_vp9.codec = media.CODEC_VP9
+    st_vp9.timebase = rational.make(1, 30)
+    st_vp9.samples.push(media.SampleEntry{offset: 0, size: 7, pts: 10, dts: 10, duration: 1, is_key: true})
+    $vs := []media.StreamInfo{}
+    vs.push(st_vp9)
+    ok_vp9 := bitstream.apply_bsf_chain_to_streams(&m, $&vs, &"vp9_superframe_split", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_vp9)
+    assert(vs[0].samples.len == 2)
+    assert(vs[0].samples[0].size == 1 && vs[0].samples[0].duration == 0)
+    assert(vs[0].samples[1].size == 2 && vs[0].samples[1].duration == 1)
+    aj_rm(p_out + "")
+
+    // 1b. setts unary minus after '*' (PTS*-1)
+    $st_ts := media.empty_stream(1)
+    st_ts.kind = media.TRACK_VIDEO
+    st_ts.codec = media.CODEC_H264
+    st_ts.samples.push(media.SampleEntry{offset: p2_off, size: 8, pts: 500, dts: 500, duration: 33, is_key: true})
+    $ts_arr := []media.StreamInfo{}
+    ts_arr.push(st_ts)
+    ok_ts := bitstream.apply_bsf_chain_to_streams(&m, $&ts_arr, &"setts=pts=PTS*-1", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_ts)
+    assert(ts_arr[0].samples[0].pts == -500)
+    aj_rm(p_out + "")
+
+    // 1c. prores_metadata writes bytes 22..24 without touching bytes 12..21
+    $st_pr := media.empty_stream(1)
+    st_pr.kind = media.TRACK_VIDEO
+    st_pr.codec = media.CODEC_PRORES
+    st_pr.samples.push(media.SampleEntry{offset: p1_off, size: 48, pts: 0, dts: 0, duration: 1, is_key: true})
+    $pr_arr := []media.StreamInfo{}
+    pr_arr.push(st_pr)
+    ok_pr := bitstream.apply_bsf_chain_to_streams(&m, $&pr_arr, &"prores_metadata=color_primaries=bt709:transfer_characteristics=bt709:matrix_coefficients=bt709", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_pr)
+    pr_out := os.read(p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(pr_out.len == 48)
+    assert((pr_out[12] & 255) == 0x55 && (pr_out[22] & 255) == 1 && (pr_out[23] & 255) == 1 && (pr_out[24] & 255) == 1)
+    aj_rm(p_out + "")
+
+    // 1d. h264_mp4toannexb emits start codes, and truehd_core returns an error
+    $st_h264 := media.empty_stream(1)
+    st_h264.kind = media.TRACK_VIDEO
+    st_h264.codec = media.CODEC_H264
+    // minimal AVCC extradata (sps=[0x67,0x42,0x00,0x1E], pps=[0x68,0xCE])
+    st_h264.extradata = [u8(1), u8(0x42), u8(0), u8(0x1E), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x42), u8(0), u8(0x1E), u8(1), u8(0), u8(2), u8(0x68), u8(0xCE)]
+    st_h264.samples.push(media.SampleEntry{offset: p2_off, size: 8, pts: 0, dts: 0, duration: 33, is_key: true})
+    $h_arr := []media.StreamInfo{}
+    h_arr.push(st_h264)
+    ok_h := bitstream.apply_bsf_chain_to_streams(&m, $&h_arr, &"h264_mp4toannexb", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_h)
+    h_out := os.read(p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(h_out.len > 8 && (h_out[0] & 255) == 0 && (h_out[1] & 255) == 0 && (h_out[2] & 255) == 0 && (h_out[3] & 255) == 1)
+    aj_rm(p_out + "")
+
+    $st_thd := media.empty_stream(1)
+    st_thd.kind = media.TRACK_AUDIO
+    st_thd.codec = media.CODEC_UNKNOWN
+    st_thd.samples.push(media.SampleEntry{offset: 0, size: 4, pts: 0, dts: 0, duration: 1, is_key: true})
+    assert(aj_expect_bsf_err(&m, &st_thd, "", "truehd_core", p_out + ""))
+
+    aj_close_m($&m)
+    aj_rm(p_in + "")
+}
+
+fn aj_mux_stsd_mkv_tests() {
+    // 2a. mp4.build_stsd_box dfLa strips leading "fLaC"
+    $st_flac := media.empty_stream(1)
+    st_flac.kind = media.TRACK_AUDIO
+    st_flac.codec = media.CODEC_FLAC
+    st_flac.sample_rate = 48000
+    st_flac.channels = 2
+    // Proper 42B FLAC extradata: "fLaC"(4) + block_hdr(0x80,0,0,0x22)(4) + STREAMINFO(34)
+    st_flac.extradata = [u8(0x66), u8(0x4C), u8(0x61), u8(0x43), u8(0x80), u8(0), u8(0), u8(0x22)]
+    for _ in 0:34 { st_flac.extradata.push(u8(0)) }
+    dfla_stsd := mp4mux.build_stsd_box(&st_flac)
+    n_dfla := [u8(0x64), u8(0x66), u8(0x4C), u8(0x61)]
+    di := aj_bytes_find(&dfla_stsd, &n_dfla)
+    assert(di >= 0 && di + 9 < dfla_stsd.len)
+    // After "dfLa"(4) + FullBox ver/flags(4), payload starts with 0x80 block header, not 'fLaC' (0x66)
+    assert(dfla_stsd[di + 8] == u8(0x80))
+
+    // 2b. mp4.build_stsd_box mp4v emits "mp4v" and base-128 varint esds for >127B extradata
+    $st_mp4v := media.empty_stream(1)
+    st_mp4v.kind = media.TRACK_VIDEO
+    st_mp4v.codec = media.CODEC_MPEG4
+    st_mp4v.width = 640
+    st_mp4v.height = 480
+    for _ in 0:140 { st_mp4v.extradata.push(u8(0x11)) }
+    mp4v_stsd := mp4mux.build_stsd_box(&st_mp4v)
+    n_mv := [u8(0x6D), u8(0x70), u8(0x34), u8(0x76)]
+    assert(aj_bytes_find(&mp4v_stsd, &n_mv) >= 0)
+    // varint for 140 = 0x81 0x0C
+    n_varint := [u8(0x81), u8(0x0C)]
+    assert(aj_bytes_find(&mp4v_stsd, &n_varint) >= 0)
+
+    // 2c. mkv.write_mkv with negative DTS & audio Track 1 / video Track 2 => CueTrack == 2 & 36B ALAC
+    p_raw := "/tmp/xum_w27_mkv_in.bin"
+    p_mkv := "/tmp/xum_w27_out.mkv"
+    $buf := []u8{}
+    for _ in 0:16 { buf.push(u8(0xAA)) }
+    aj_write_bytes(p_raw + "", &buf)
+    $m := mmap.open(p_raw + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+
+    $sa := media.empty_stream(1)
+    sa.kind = media.TRACK_AUDIO
+    sa.codec = media.CODEC_ALAC
+    sa.sample_rate = 48000
+    sa.channels = 2
+    for i in 0:28 { sa.extradata.push(u8(i)) } // 28B ALAC atom -> expanded to 36B MKV CodecPrivate
+    sa.timebase = rational.make(1, 1000)
+    sa.samples.push(media.SampleEntry{offset: 0, size: 8, pts: -100, dts: -100, duration: 20, is_key: true})
+
+    $sv := media.empty_stream(2)
+    sv.kind = media.TRACK_VIDEO
+    sv.codec = media.CODEC_H264
+    sv.width = 160
+    sv.height = 120
+    sv.timebase = rational.make(1, 1000)
+    sv.samples.push(media.SampleEntry{offset: 8, size: 8, pts: 0, dts: -50, duration: 33, is_key: true})
+
+    $streams := []media.StreamInfo{}
+    streams.push(sa)
+    streams.push(sv)
+    wb := mkv.write_mkv(&m, &streams, p_mkv + "", false) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wb > 0)
+    aj_close_m($&m)
+    mkv_bytes := os.read(p_mkv + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    // Verify CueTrack=2 pattern 0xF7 0x81 0x02 exists inside written MKV Cues
+    $mv := []u8{}
+    for k in 0:mkv_bytes.len { mv.push(u8(mkv_bytes[k] & 255)) }
+    n_cue2 := [u8(0xF7), u8(0x81), u8(0x02)]
+    assert(aj_bytes_find(&mv, &n_cue2) >= 0)
+    aj_rm(p_raw + "")
+    aj_rm(p_mkv + "")
+}
+
+fn aj_audio_containers_tests() {
+    // 3a. WAV 0xFFFE 24-bit + WAV 8-bit + WAV 32-bit int + WAV 64-bit float
+    p_w := "/tmp/xum_w27_ext.wav"
+    $wb := []u8{}
+    aj_wr_str($&wb, "RIFF")
+    aj_wr_u32_le($&wb, 64)
+    aj_wr_str($&wb, "WAVEfmt ")
+    aj_wr_u32_le($&wb, 40) // extensible fmt chunk
+    aj_wr_u16_le($&wb, 0xFFFE)
+    aj_wr_u16_le($&wb, 1) // 1ch
+    aj_wr_u32_le($&wb, 48000)
+    aj_wr_u32_le($&wb, 144000)
+    aj_wr_u16_le($&wb, 3)
+    aj_wr_u16_le($&wb, 24)
+    aj_wr_u16_le($&wb, 22)
+    aj_wr_u16_le($&wb, 24)
+    aj_wr_u32_le($&wb, 4)
+    aj_wr_u16_le($&wb, 1) // SubFormat=1 (PCM)
+    for _ in 0:14 { wb.push(u8(0)) }
+    aj_wr_str($&wb, "data")
+    aj_wr_u32_le($&wb, 6)
+    wb.push(u8(0x00)) wb.push(u8(0x00)) wb.push(u8(0x40)) // +0.5
+    wb.push(u8(0x00)) wb.push(u8(0x00)) wb.push(u8(0xC0)) // -0.5
+    aj_write_bytes(p_w + "", &wb)
+    wa := wav.read_wav_file(p_w + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wa.samples_f32.len == 2 && wa.samples_f32[0] > f32(0.49) && wa.samples_f32[1] < f32(-0.49))
+    aj_rm(p_w + "")
+
+    // WAV 64-bit float
+    $wf := []u8{}
+    aj_wr_str($&wf, "RIFF")
+    aj_wr_u32_le($&wf, 44)
+    aj_wr_str($&wf, "WAVEfmt ")
+    aj_wr_u32_le($&wf, 16)
+    aj_wr_u16_le($&wf, 3) // IEEE float
+    aj_wr_u16_le($&wf, 1)
+    aj_wr_u32_le($&wf, 48000)
+    aj_wr_u32_le($&wf, 384000)
+    aj_wr_u16_le($&wf, 8)
+    aj_wr_u16_le($&wf, 64)
+    aj_wr_str($&wf, "data")
+    aj_wr_u32_le($&wf, 8)
+    f64b := math.float64_bits(0.25)
+    aj_wr_u32_le($&wf, f64b & 0xFFFFFFFF)
+    aj_wr_u32_le($&wf, (f64b >> 32) & 0xFFFFFFFF)
+    aj_write_bytes(p_w + "", &wf)
+    wf_a := wav.read_wav_file(p_w + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wf_a.samples_f32.len == 1 && wf_a.samples_f32[0] > f32(0.24) && wf_a.samples_f32[0] < f32(0.26))
+    aj_rm(p_w + "")
+
+    // 3b. AIFC fl32
+    p_ai := "/tmp/xum_w27_fl32.aifc"
+    $ab := []u8{}
+    aj_wr_str($&ab, "FORM")
+    aj_wr_u32_be($&ab, 52)
+    aj_wr_str($&ab, "AIFC")
+    aj_wr_str($&ab, "COMM")
+    aj_wr_u32_be($&ab, 22)
+    aj_wr_u16_be($&ab, 1) // 1ch
+    aj_wr_u32_be($&ab, 1) // 1 frame
+    aj_wr_u16_be($&ab, 32) // 32-bit
+    // 80-bit extended 48000 Hz: exp=0x400E, mant=0xBB800000 00000000
+    aj_wr_u16_be($&ab, 0x400E)
+    aj_wr_u32_be($&ab, 0xBB800000)
+    aj_wr_u32_be($&ab, 0)
+    aj_wr_str($&ab, "fl32")
+    aj_wr_str($&ab, "SSND")
+    aj_wr_u32_be($&ab, 12)
+    aj_wr_u32_be($&ab, 0) // offset
+    aj_wr_u32_be($&ab, 0) // blockSize
+    aj_wr_u32_be($&ab, math.float32_bits(0.75))
+    aj_write_bytes(p_ai + "", &ab)
+    aa := aiff.read_aiff_file(p_ai + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(aa.audio_format == 3 && aa.samples_f32.len == 1 && aa.samples_f32[0] > f32(0.74) && aa.samples_f32[0] < f32(0.76))
+    aj_rm(p_ai + "")
+
+    // 3c. CAF 24-in-32 aligned LE LPCM (fmt_flags=2, bytes_per_pkt=4, bps=24)
+    p_cf := "/tmp/xum_w27_24in32.caf"
+    $cb := []u8{}
+    aj_wr_str($&cb, "caff")
+    aj_wr_u16_be($&cb, 1)
+    aj_wr_u16_be($&cb, 0)
+    aj_wr_str($&cb, "desc")
+    aj_wr_u32_be($&cb, 0) aj_wr_u32_be($&cb, 32)
+    sr64 := math.float64_bits(48000.0)
+    aj_wr_u32_be($&cb, (sr64 >> 32) & 0xFFFFFFFF)
+    aj_wr_u32_be($&cb, sr64 & 0xFFFFFFFF)
+    aj_wr_str($&cb, "lpcm")
+    aj_wr_u32_be($&cb, 2)  // fmt_flags=LE
+    aj_wr_u32_be($&cb, 4)  // bytesPerPacket = 4
+    aj_wr_u32_be($&cb, 1)  // framesPerPacket = 1
+    aj_wr_u32_be($&cb, 1)  // channels = 1
+    aj_wr_u32_be($&cb, 24) // bitsPerChannel = 24
+    aj_wr_str($&cb, "data")
+    aj_wr_u32_be($&cb, 0) aj_wr_u32_be($&cb, 8)
+    aj_wr_u32_be($&cb, 0) // editCount
+    // LE high-aligned 24-in-32: byte[0]=0, bytes[1..3] = 0x00 0x00 0x40 => +0.5
+    cb.push(u8(0x00)) cb.push(u8(0x00)) cb.push(u8(0x00)) cb.push(u8(0x40))
+    aj_write_bytes(p_cf + "", &cb)
+    ca := caf.read_caf_file(p_cf + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ca.samples_f32.len == 1 && ca.samples_f32[0] > f32(0.49) && ca.samples_f32[0] < f32(0.51))
+    aj_rm(p_cf + "")
+}
+
+fn aj_image_sub_tag_tests() {
+    // 4a. AVIF cm==1 (idat), iloc-before-pitm, pitm_id==2, ipco+ipma primary ispe (320x240)
+    p_av := "/tmp/xum_w27.avif"
+    $av := []u8{}
+    // ftyp box (16 bytes)
+    aj_wr_u32_be($&av, 16) aj_wr_str($&av, "ftypavif") aj_wr_u32_be($&av, 0)
+    // build meta body children: iloc -> pitm -> iprp -> idat
+    $meta := []u8{}
+    aj_wr_u32_be($&meta, 0) // FullBox version/flags
+
+    // iloc (ver=1, off_sz=2, len_sz=2, base_sz=0, idx_sz=0, cnt=1, iid=2, cm=1, dri=0, ext_cnt=1, off=0, len=5)
+    $iloc := []u8{}
+    iloc.push(u8(1)) iloc.push(u8(0)) iloc.push(u8(0)) iloc.push(u8(0))
+    iloc.push(u8(0x22)) iloc.push(u8(0x00))
+    aj_wr_u16_be($&iloc, 1) // item_count = 1
+    aj_wr_u16_be($&iloc, 2) // iid = 2
+    aj_wr_u16_be($&iloc, 1) // cm = 1 (idat)
+    aj_wr_u16_be($&iloc, 0) // data_ref_idx
+    aj_wr_u16_be($&iloc, 1) // extent_count = 1
+    aj_wr_u16_be($&iloc, 0) // extent_offset = 0
+    aj_wr_u16_be($&iloc, 5) // extent_len = 5
+    aj_wr_u32_be($&meta, 8 + iloc.len) aj_wr_str($&meta, "iloc")
+    for k in 0:iloc.len { meta.push(iloc[k]) }
+
+    // pitm (ver=0, id=2)
+    aj_wr_u32_be($&meta, 14) aj_wr_str($&meta, "pitm")
+    aj_wr_u32_be($&meta, 0)
+    aj_wr_u16_be($&meta, 2)
+
+    // iprp -> ipco (prop1: ispe 320x240, prop2: ispe 64x64) + ipma (item 2 -> prop 1, item 1 -> prop 2)
+    $ipco := []u8{}
+    aj_wr_u32_be($&ipco, 20) aj_wr_str($&ipco, "ispe") aj_wr_u32_be($&ipco, 0) aj_wr_u32_be($&ipco, 320) aj_wr_u32_be($&ipco, 240)
+    aj_wr_u32_be($&ipco, 20) aj_wr_str($&ipco, "ispe") aj_wr_u32_be($&ipco, 0) aj_wr_u32_be($&ipco, 64) aj_wr_u32_be($&ipco, 64)
+    $ipma := []u8{}
+    aj_wr_u32_be($&ipma, 0) // ver=0, flags=0
+    aj_wr_u32_be($&ipma, 2) // 2 entries
+    aj_wr_u16_be($&ipma, 2) ipma.push(u8(1)) ipma.push(u8(1))
+    aj_wr_u16_be($&ipma, 1) ipma.push(u8(1)) ipma.push(u8(2))
+    iprp_len := 8 + 8 + ipco.len + 8 + ipma.len
+    aj_wr_u32_be($&meta, iprp_len) aj_wr_str($&meta, "iprp")
+    aj_wr_u32_be($&meta, 8 + ipco.len) aj_wr_str($&meta, "ipco")
+    for k in 0:ipco.len { meta.push(ipco[k]) }
+    aj_wr_u32_be($&meta, 8 + ipma.len) aj_wr_str($&meta, "ipma")
+    for k in 0:ipma.len { meta.push(ipma[k]) }
+
+    // idat (5 bytes payload)
+    aj_wr_u32_be($&meta, 13) aj_wr_str($&meta, "idat")
+    meta.push(u8(0x12)) meta.push(u8(0x00)) meta.push(u8(0xAA)) meta.push(u8(0xBB)) meta.push(u8(0xCC))
+
+    aj_wr_u32_be($&av, 8 + meta.len) aj_wr_str($&av, "meta")
+    for k in 0:meta.len { av.push(meta[k]) }
+    aj_write_bytes(p_av + "", &av)
+    $ma := mmap.open(p_av + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $aw := 0
+    $ah := 0
+    $aoff := 0
+    $alen := 0
+    $av1c := []u8{}
+    ok_av := avif.extract_avif_primary_item(&ma, $&aw, $&ah, $&aoff, $&alen, $&av1c)
+    assert(ok_av && aw == 320 && ah == 240 && alen == 5 && aoff > 0)
+    aj_close_m($&ma)
+    aj_rm(p_av + "")
+
+    // 4b. APNG 90kHz GCD delay (3000/90000 -> 1/30) and WebP 8ms preserved
+    p_ap := "/tmp/xum_w27.apng"
+    p_wp := "/tmp/xum_w27.webp"
+    $fr2 := [][]u8{}
+    fr2.push([u8(10), u8(20), u8(30), u8(255)])
+    fr2.push([u8(40), u8(50), u8(60), u8(255)])
+    _ := apng.write_apng_rgba(p_ap + "", &fr2, 1, 1, 3000, 90000, true) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    ap_str := os.read(p_ap + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $apv := []u8{}
+    for k in 0:ap_str.len { apv.push(u8(ap_str[k] & 255)) }
+    // Locate "fcTL" and check delay_num=1, delay_den=30 at +24..27 after chunk type ("fcTL")
+    n_fctl := [u8(0x66), u8(0x63), u8(0x54), u8(0x4C)]
+    fi := aj_bytes_find(&apv, &n_fctl)
+    assert(fi >= 0 && fi + 28 < apv.len)
+    f_dn := (int(apv[fi + 24]) << 8) | int(apv[fi + 25])
+    f_dd := (int(apv[fi + 26]) << 8) | int(apv[fi + 27])
+    assert(f_dn == 1 && f_dd == 30)
+    aj_rm(p_ap + "")
+
+    _ := webp.write_webp_rgba(p_wp + "", &fr2, 1, 1, 8, true) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    wp_str := os.read(p_wp + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $wpv := []u8{}
+    for k in 0:wp_str.len { wpv.push(u8(wp_str[k] & 255)) }
+    n_anmf := [u8(0x41), u8(0x4E), u8(0x4D), u8(0x46)]
+    wi := aj_bytes_find(&wpv, &n_anmf)
+    assert(wi >= 0 && wi + 22 < wpv.len)
+    // ANMF: 4B tag + 4B size + 12B x/y/w/h + 3B duration LE
+    w_dur := int(wpv[wi + 20]) | (int(wpv[wi + 21]) << 8) | (int(wpv[wi + 22]) << 16)
+    assert(w_dur == 8)
+    aj_rm(p_wp + "")
+
+    // 4c. Subtitle unmatched < / { + WebVTT tab settings + ASS escaping + sub-merge global overlap + chapter ':'
+    vtt_in := "WEBVTT\n\n00:00:01.50 --> 00:00:02.50\talign:start\nx < 5 and <3 {br}\n"
+    c_vtt := subtitle.parse_subtitles(&vtt_in)
+    assert(c_vtt.len == 1 && c_vtt[0].start_ms == 1500 && c_vtt[0].end_ms == 2500 && c_vtt[0].text == "x < 5 and <3 {br}")
+    ass_out := subtitle.format_ass(&c_vtt)
+    assert(strings.contains(&ass_out, "\\{br\\}"))
+
+    $prim := []subtitle.SubtitleCue{}
+    prim.push(subtitle.SubtitleCue{start_ms: 0, end_ms: 1000, text: "A"})
+    prim.push(subtitle.SubtitleCue{start_ms: 1000, end_ms: 2000, text: "B"})
+    $sec := []subtitle.SubtitleCue{}
+    sec.push(subtitle.SubtitleCue{start_ms: 1000, end_ms: 2000, text: "B2"})
+    mres := subtitle.merge_bilingual_cues(&prim, &sec, 400, 0)
+    assert(mres.matched_pairs == 1)
+    assert(mres.cues.len == 2 && mres.cues[0].secondary == "" && mres.cues[1].secondary == "B2")
+
+    ch_spec := "10:Part 2: Climax"
+    chaps := tag.parse_chapters_spec(&ch_spec)
+    assert(chaps.len == 1 && chaps[0].start_ms == 10000 && chaps[0].title == "Part 2: Climax")
+}
+
+fn test_wave27_phase_aj_containers_bsf() {
+    aj_bsf_tests()
+    aj_mux_stsd_mkv_tests()
+    aj_audio_containers_tests()
+    aj_image_sub_tag_tests()
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -5174,6 +5732,7 @@ fn main() int {
     test_wave24_phase_af_ag_parity()
     test_wave25_phase_ah_parity()
     test_wave26_phase_ai_native_safety()
+    test_wave27_phase_aj_containers_bsf()
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

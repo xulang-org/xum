@@ -3066,7 +3066,41 @@ def main():
         assert j_81_aud["streams"][0]["channels"] == 2, j_81_aud
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/81 groups")
+        # 82. Phase AJ: tag chapter ':' preservation, extract .opus/.ass, TS fix/loop, remux setts & bsf, sub/sub-merge
+        w82_chap_mp4 = os.path.join(tmp, "w82_chap.mp4")
+        run_cmd([XUM, "tag", clip_a, "--chapters", "0.2:Part 2: Climax", "-o", w82_chap_mp4], label="w82-tag-chap-colon")
+        j_82_chap = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_chapters", "-of", "json", w82_chap_mp4], capture_output=True, text=True, check=True).stdout)
+        assert len(j_82_chap["chapters"]) >= 1 and j_82_chap["chapters"][0]["tags"]["title"] == "Part 2: Climax", j_82_chap
+
+        w82_opus = os.path.join(tmp, "w82_ext.opus")
+        run_cmd([XUM, "extract", clip_a, "-o", w82_opus], label="w82-extract-opus")
+        j_82_op = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=format_name:stream=codec_name", "-of", "json", w82_opus], capture_output=True, text=True, check=True).stdout)
+        assert "ogg" in j_82_op["format"]["format_name"] and j_82_op["streams"][0]["codec_name"] == "opus", j_82_op
+
+        w82_ts = os.path.join(tmp, "w82_in.ts")
+        w82_fix_mp4 = os.path.join(tmp, "w82_fix.mp4")
+        w82_loop_mkv = os.path.join(tmp, "w82_loop.mkv")
+        run_cmd([XUM, "remux", clip_a, w82_ts], label="w82-make-ts")
+        run_cmd([XUM, "fix", w82_ts, "-o", w82_fix_mp4], label="w82-fix-ts")
+        ffmpeg_decode_check(w82_fix_mp4)
+        run_cmd([XUM, "loop", w82_ts, "--count", "2", "-o", w82_loop_mkv], label="w82-loop-ts-mkv")
+        ffmpeg_decode_check(w82_loop_mkv)
+
+        w82_setts = os.path.join(tmp, "w82_setts.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-c", "copy", "-bsf:v", "setts=pts=PTS+1000", w82_setts], label="w82-remux-setts")
+        ffmpeg_decode_check(w82_setts)
+
+        w82_srt = os.path.join(tmp, "w82_in.srt")
+        w82_ass = os.path.join(tmp, "w82_out.ass")
+        with open(w82_srt, "w") as f:
+            f.write("1\n00:00:00,000 --> 00:00:01,000\nx < 5 {tag}\n")
+        run_cmd([XUM, "sub", w82_srt, "-o", w82_ass], label="w82-sub-ass")
+        with open(w82_ass, "r") as f:
+            ass_s = f.read()
+        assert "x < 5 \\{tag\\}" in ass_s, ass_s
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/82 groups")
 
 
 if __name__ == "__main__":

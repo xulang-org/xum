@@ -10,6 +10,7 @@ media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
 mp4 #"github.com/xulang-org/xum/format/mp4"
 mkv #"github.com/xulang-org/xum/format/mkv"
+ogg #"github.com/xulang-org/xum/format/ogg"
 wav #"github.com/xulang-org/xum/format/wav"
 subtitle #"github.com/xulang-org/xum/format/subtitle"
 loudness #"github.com/xulang-org/xum/dsp/loudness"
@@ -123,6 +124,24 @@ fn parse_sec_ms_t(s &string) int {
 }
 
 // Parse chapter list spec: "0:Intro,3.0:Action,6.5:Outro" or "00:00:Intro,01:15:Main"
+fn is_sec_frac_ch(s &string) bool {
+    if s.len == 0 { << false }
+    $digits := 0
+    $dots := 0
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c >= 48 && c <= 57 {
+            digits += 1
+        } else if c == 46 {
+            dots += 1
+            if dots > 1 { << false }
+        } else {
+            << false
+        }
+    }
+    << digits > 0
+}
+
 pub fn parse_chapters_spec(raw &string) []media.ChapterEntry {
     $out := []media.ChapterEntry{}
     parts := strings.split(raw, ",")
@@ -130,22 +149,36 @@ pub fn parse_chapters_spec(raw &string) []media.ChapterEntry {
         p_raw := parts[i] + ""
         p := strings.trim_space(&p_raw)
         if p.len == 0 { -> }
-        // Split on last ':' that separates time from title, OR first ':' if only 1 colon
-        // Support "3.5:Title" and "01:30:Title" and "00:01:30:Title"
+        // Support "3.5:Title", "01:30:Title", "00:01:30:Title", preserving ':' inside title
         segs := strings.split(&p, ":")
         if segs.len < 2 { -> }
-        title_raw := segs[segs.len - 1] + ""
+        $max_t := 3
+        if segs.len - 1 < max_t { max_t = segs.len - 1 }
+        $t_cnt := 0
+        for k in 0:max_t {
+            tk := segs[k] + ""
+            st := strings.trim_space(&tk)
+            if !is_sec_frac_ch(&st) { <- }
+            t_cnt += 1
+            if strings.contains(&st, ".") { <- }
+        }
+        if t_cnt == 0 { -> }
+        $title_raw := ""
+        for k in t_cnt:segs.len {
+            if k > t_cnt { title_raw = title_raw + ":" }
+            title_raw = title_raw + segs[k]
+        }
         $title := strings.trim_space(&title_raw)
         $ms := 0
-        if segs.len == 2 {
+        if t_cnt == 1 {
             t0 := segs[0] + ""
             ms = parse_sec_ms_t(&t0)
         } else {
             // Multiple time components before title (MM:SS or HH:MM:SS)
-            for k in 0:(segs.len - 1) {
+            for k in 0:t_cnt {
                 tk := segs[k] + ""
                 v := parse_sec_ms_t(&tk)
-                if k + 1 < segs.len - 1 { ms = (ms + v) * 60 } else { ms += v }
+                if k + 1 < t_cnt { ms = (ms + v) * 60 } else { ms += v }
             }
         }
         if title.len == 0 { title = "Chapter " + strconv.itoa(out.len + 1) }
@@ -165,14 +198,45 @@ fn upsert_tag(tags $&[]media.TagEntry, key string, value string) {
 }
 
 fn build_tx3g_stream(cues &[]subtitle.SubtitleCue, lang string, track_id int, sdat_path string) media.StreamInfo {
+    $sorted := []subtitle.SubtitleCue{}
+    sorted.reserve(cues.len)
+    for i in 0:cues.len {
+        sorted.push(subtitle.SubtitleCue{
+            start_ms: cues[i].start_ms,
+            end_ms: cues[i].end_ms,
+            text: cues[i].text + ""
+        })
+    }
+    for i in 1:sorted.len {
+        key := subtitle.SubtitleCue{
+            start_ms: sorted[i].start_ms,
+            end_ms: sorted[i].end_ms,
+            text: sorted[i].text + ""
+        }
+        $j := i - 1
+        while j >= 0 && (sorted[j].start_ms > key.start_ms || (sorted[j].start_ms == key.start_ms && sorted[j].end_ms > key.end_ms)) {
+            sorted[j + 1] = subtitle.SubtitleCue{
+                start_ms: sorted[j].start_ms,
+                end_ms: sorted[j].end_ms,
+                text: sorted[j].text + ""
+            }
+            j -= 1
+        }
+        sorted[j + 1] = key
+    }
+
     $buf := []u8{}
     $samples := []media.SampleEntry{}
     $cur_ms := 0
 
-    for i in 0:cues.len {
-        c := &cues[i]
+    for i in 0:sorted.len {
+        c := &sorted[i]
         $st := c.start_ms
         $et := c.end_ms
+        if samples.len > 0 && st < cur_ms && st > samples[samples.len - 1].pts {
+            samples[samples.len - 1].duration = st - samples[samples.len - 1].pts
+            cur_ms = st
+        }
         if st < cur_ms { st = cur_ms }
         if et <= st { et = st + 100 }
         // Emit empty 2-byte clear sample for any gap before this cue
@@ -265,6 +329,8 @@ fn build_mkv_sub_stream(cues &[]subtitle.SubtitleCue, sub_codec string, lang str
             for k in 0:c.text.len {
                 ch := c.text[k] & 255
                 if ch == 10 { ass_txt = ass_txt + "\\N" }
+                else if ch == 123 { ass_txt = ass_txt + "\\{" }
+                else if ch == 125 { ass_txt = ass_txt + "\\}" }
                 else if ch != 13 { ass_txt.push_byte(ch) }
             }
             payload = strconv.itoa(i) + ",0,Default,,0,0,0,," + ass_txt
@@ -318,10 +384,12 @@ pub fn run_tag(opts &TagOptions) TagReport {
     }
 
     $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+    prep := detect.prepare_muxable_source(&m, opts.input_path + "", opts.output_path + "") >>> (err) {
         close_m($&m)
         >> errors.new(err.msg())
     }
+    info := &prep.info
+    tmp_es_path := prep.tmp_es_path + ""
 
     // 1. Merge metadata tags
     $final_tags := []media.TagEntry{}
@@ -341,6 +409,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
     if opts.cover_path.len > 0 {
         raw := os.read(opts.cover_path + "") >>> (err) {
             close_m($&m)
+            rm_q(tmp_es_path + "")
             >> errors.new("xum tag: cannot read --cover: " + err.msg())
         }
         cover_bytes.reserve(raw.len)
@@ -355,6 +424,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
     } else if info.cover_offset > 0 && info.cover_size > 0 {
         existing := m.read_bytes(info.cover_offset, info.cover_size) >>> (err) {
             close_m($&m)
+            rm_q(tmp_es_path + "")
             >> errors.new(err.msg())
         }
         cover_bytes = existing
@@ -367,6 +437,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
     if opts.auto_chapters {
         sc := metrics.detect_scenes(opts.input_path + "", opts.scene_threshold, opts.scene_min_sec, 0, "") >>> (err) {
             close_m($&m)
+            rm_q(tmp_es_path + "")
             >> errors.new("xum tag --auto-chapters: " + err.msg())
         }
         for i in 0:sc.scenes.len {
@@ -393,17 +464,29 @@ pub fn run_tag(opts &TagOptions) TagReport {
         }
     }
 
-    // 4. Collect streams (avoid cloning thousands of SampleEntry structs when no soft-sub track is added)
-    $has_muxable := false
+    if tmp_es_path.len > 0 {
+        close_m($&m)
+        m = mmap.open(tmp_es_path + "") >>> (err) {
+            rm_q(tmp_es_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+
+    // 4. Filter streams to non-empty media tracks (never pass TRACK_DATA/0-sample tracks to muxer)
+    $sdat_path := ""
+    $sub_cues := 0
+    $out_streams := []media.StreamInfo{}
+    $stream_srcs := []int{}
     for i in 0:info.streams.len {
         s := &info.streams[i]
         if s.samples.len > 0 && (s.kind == media.TRACK_VIDEO || s.kind == media.TRACK_AUDIO || s.kind == media.TRACK_SUBTITLE) {
-            has_muxable = true
-            <-
+            out_streams.push(media.clone_stream(s))
+            stream_srcs.push(0)
         }
     }
-    if !has_muxable {
+    if out_streams.len == 0 {
         close_m($&m)
+        rm_q(tmp_es_path + "")
         >> errors.new("xum tag: input has no muxable streams")
     }
 
@@ -412,20 +495,10 @@ pub fn run_tag(opts &TagOptions) TagReport {
     is_mkv_out := low_out_fmt == "mkv" || low_out_fmt == "matroska" || strings.has_suffix(&low_out_path, ".mkv")
     is_mov_out := low_out_fmt == "mov" || strings.has_suffix(&low_out_path, ".mov")
 
-    $sdat_path := ""
-    $sub_cues := 0
-    $out_streams := []media.StreamInfo{}
-    $stream_srcs := []int{}
     if opts.sub_path.len > 0 {
-        for i in 0:info.streams.len {
-            s := &info.streams[i]
-            if s.samples.len > 0 && (s.kind == media.TRACK_VIDEO || s.kind == media.TRACK_AUDIO || s.kind == media.TRACK_SUBTITLE) {
-                out_streams.push(media.clone_stream(s))
-                stream_srcs.push(0)
-            }
-        }
         cues := subtitle.load_subtitle_file(opts.sub_path + "") >>> (err) {
             close_m($&m)
+            rm_q(tmp_es_path + "")
             >> errors.new("xum tag --sub: " + err.msg())
         }
         sub_cues = cues.len
@@ -434,11 +507,13 @@ pub fn run_tag(opts &TagOptions) TagReport {
         if is_mkv_out {
             sub_stream = build_mkv_sub_stream(&cues, opts.sub_codec + "", opts.sub_lang + "", out_streams.len + 1, sdat_path + "") >>> (err) {
                 close_m($&m)
+                rm_q(tmp_es_path + "")
                 >> errors.new(err.msg())
             }
         } else {
             sub_stream = build_tx3g_stream(&cues, opts.sub_lang + "", out_streams.len + 1, sdat_path + "") >>> (err) {
                 close_m($&m)
+                rm_q(tmp_es_path + "")
                 >> errors.new(err.msg())
             }
         }
@@ -467,6 +542,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
         $smap := mmap.open(sdat_path + "") >>> (err) {
             rm_q(sdat_path + "")
             close_m($&m)
+            rm_q(tmp_es_path + "")
             >> errors.new(err.msg())
         }
         if is_mkv_out {
@@ -474,6 +550,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
                 close_m($&smap)
                 rm_q(sdat_path + "")
                 close_m($&m)
+                rm_q(tmp_es_path + "")
                 >> errors.new(err.msg())
             }
         } else if is_mov_out {
@@ -481,6 +558,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
                 close_m($&smap)
                 rm_q(sdat_path + "")
                 close_m($&m)
+                rm_q(tmp_es_path + "")
                 >> errors.new(err.msg())
             }
         } else {
@@ -488,6 +566,7 @@ pub fn run_tag(opts &TagOptions) TagReport {
                 close_m($&smap)
                 rm_q(sdat_path + "")
                 close_m($&m)
+                rm_q(tmp_es_path + "")
                 >> errors.new(err.msg())
             }
         }
@@ -495,27 +574,27 @@ pub fn run_tag(opts &TagOptions) TagReport {
         rm_q(sdat_path + "")
     } else {
         if is_mkv_out {
-            out_bytes = mkv.write_mkv_with_meta(&m, &info.streams, write_path + "", false, &extra.chapters, &extra.tags) >>> (err) {
+            out_bytes = mkv.write_mkv_with_meta(&m, &out_streams, write_path + "", false, &extra.chapters, &extra.tags) >>> (err) {
                 close_m($&m)
+                rm_q(tmp_es_path + "")
+                >> errors.new(err.msg())
+            }
+        } else if is_mov_out {
+            out_bytes = mp4.write_faststart_tagged_with_brand(&m, &m, false, &out_streams, &stream_srcs, &extra, "qt  ", write_path + "") >>> (err) {
+                close_m($&m)
+                rm_q(tmp_es_path + "")
                 >> errors.new(err.msg())
             }
         } else {
-            $direct_srcs := []int{}
-            for _ in 0:info.streams.len { direct_srcs.push(0) }
-            if is_mov_out {
-                out_bytes = mp4.write_faststart_tagged_with_brand(&m, &m, false, &info.streams, &direct_srcs, &extra, "qt  ", write_path + "") >>> (err) {
-                    close_m($&m)
-                    >> errors.new(err.msg())
-                }
-            } else {
-                out_bytes = mp4.write_faststart_tagged(&m, &m, false, &info.streams, &direct_srcs, &extra, write_path + "") >>> (err) {
-                    close_m($&m)
-                    >> errors.new(err.msg())
-                }
+            out_bytes = mp4.write_faststart_tagged(&m, &m, false, &out_streams, &stream_srcs, &extra, write_path + "") >>> (err) {
+                close_m($&m)
+                rm_q(tmp_es_path + "")
+                >> errors.new(err.msg())
             }
         }
     }
     close_m($&m)
+    rm_q(tmp_es_path + "")
 
     if in_place {
         os.rename(write_path + "", opts.output_path + "") >>>
@@ -572,6 +651,7 @@ fn aac_sr_index(sr int) int {
     if sr == 12000 { << 9 }
     if sr == 11025 { << 10 }
     if sr == 8000 { << 11 }
+    if sr == 7350 { << 12 }
     << 3
 }
 
@@ -586,7 +666,7 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
     if mode.len == 0 {
         if strings.has_suffix(&low_out, ".png") || strings.has_suffix(&low_out, ".jpg") || strings.has_suffix(&low_out, ".jpeg") {
             mode = "cover"
-        } else if strings.has_suffix(&low_out, ".srt") || strings.has_suffix(&low_out, ".vtt") {
+        } else if strings.has_suffix(&low_out, ".srt") || strings.has_suffix(&low_out, ".vtt") || strings.has_suffix(&low_out, ".ass") || strings.has_suffix(&low_out, ".ssa") {
             mode = "sub"
         } else {
             mode = "audio"
@@ -629,12 +709,21 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
         }
     }
 
-    // 2. Zero-Copy Soft Subtitle (`tx3g`) -> SRT / WebVTT extraction
+    // 2. Zero-Copy Soft Subtitle (`tx3g`/MKV) -> SRT / WebVTT / ASS extraction
     if mode == "sub" || mode == "subtitle" {
         $m := mmap.open(opts.input_path + "") >>>
-        info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        prep := detect.prepare_muxable_source(&m, opts.input_path + "", opts.output_path + "") >>> (err) {
             close_m($&m)
             >> errors.new(err.msg())
+        }
+        info := &prep.info
+        tmp_es_path := prep.tmp_es_path + ""
+        if tmp_es_path.len > 0 {
+            close_m($&m)
+            m = mmap.open(tmp_es_path + "") >>> (err) {
+                rm_q(tmp_es_path + "")
+                >> errors.new(err.msg())
+            }
         }
         $sidx := -1
         $first_sidx := -1
@@ -652,12 +741,15 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
         if sidx < 0 { sidx = first_sidx }
         if sidx < 0 {
             close_m($&m)
+            rm_q(tmp_es_path + "")
             >> errors.new("xum extract: input contains no subtitle stream")
         }
         ss := &info.streams[sidx]
         is_vtt := strings.has_suffix(&low_out, ".vtt")
+        is_ass := strings.has_suffix(&low_out, ".ass") || strings.has_suffix(&low_out, ".ssa")
         $out := ""
         if is_vtt { out = "WEBVTT\n\n" }
+        $extracted_cues := []subtitle.SubtitleCue{}
         $cue_num := 0
         for i in 0:ss.samples.len {
             ent := ss.samples[i]
@@ -688,7 +780,23 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
                     $ti := 0
                     while ti < tail.len {
                         c := tail[ti] & 255
-                        if c == 123 { // '{' skip ASS override tags {...}
+                        if c == 92 && ti + 1 < tail.len {
+                            nc := tail[ti + 1] & 255
+                            if nc == 78 || nc == 110 {
+                                clean = clean + "\n"
+                                ti += 2
+                                ->
+                            } else if nc == 104 {
+                                clean = clean + " "
+                                ti += 2
+                                ->
+                            } else if nc == 123 || nc == 125 {
+                                clean.push_byte(nc)
+                                ti += 2
+                                ->
+                            }
+                        }
+                        if c == 123 { // '{' skip ASS override tags {...} when closed
                             $close_b := -1
                             for bi in (ti + 1):tail.len {
                                 if (tail[bi] & 255) == 125 {
@@ -701,13 +809,8 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
                                 ->
                             }
                         }
-                        if c == 92 && ti + 1 < tail.len && ((tail[ti + 1] & 255) == 78 || (tail[ti + 1] & 255) == 110) {
-                            clean = clean + "\n"
-                            ti += 2
-                        } else {
-                            clean.push_byte(c)
-                            ti += 1
-                        }
+                        clean.push_byte(c)
+                        ti += 1
                     }
                     txt = clean
                 } else {
@@ -716,18 +819,38 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
             }
             if txt.len == 0 { -> }
             st_ms := rational.to_ms(ent.pts, ss.timebase)
-            dur_ms := rational.to_ms(ent.duration, ss.timebase)
+            $dur_ms := rational.to_ms(ent.duration, ss.timebase)
+            if dur_ms <= 0 {
+                $def_d := 2000
+                if i + 1 < ss.samples.len {
+                    next_ms := rational.to_ms(ss.samples[i + 1].pts, ss.timebase)
+                    if next_ms > st_ms && next_ms - st_ms < def_d {
+                        def_d = next_ms - st_ms
+                    }
+                }
+                if def_d < 100 { def_d = 100 }
+                dur_ms = def_d
+            }
             et_ms := st_ms + dur_ms
             cue_num += 1
-            if !is_vtt {
-                out = out + strconv.itoa(cue_num) + "\n"
+            if is_ass {
+                extracted_cues.push(subtitle.SubtitleCue{start_ms: st_ms, end_ms: et_ms, text: txt})
+            } else {
+                if !is_vtt {
+                    out = out + strconv.itoa(cue_num) + "\n"
+                }
+                out = out + format_sub_ts(st_ms, is_vtt) + " --> " + format_sub_ts(et_ms, is_vtt) + "\n" + txt + "\n\n"
             }
-            out = out + format_sub_ts(st_ms, is_vtt) + " --> " + format_sub_ts(et_ms, is_vtt) + "\n" + txt + "\n\n"
         }
         close_m($&m)
+        rm_q(tmp_es_path + "")
+        if is_ass {
+            out = subtitle.format_ass(&extracted_cues)
+        }
         os.write(opts.output_path + "", out + "") >>>
         $fmt_s := "srt"
         if is_vtt { fmt_s = "webvtt" }
+        else if is_ass { fmt_s = "ass" }
         << ExtractReport{
             input_path: opts.input_path + "",
             output_path: opts.output_path + "",
@@ -809,13 +932,86 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
         }
     }
 
+    if strings.has_suffix(&low_out, ".opus") && aenc.stream.codec == media.CODEC_OPUS {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            rm_q(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        $streams := []media.StreamInfo{}
+        streams.push(media.clone_stream(&aenc.stream))
+        wb := ogg.write_ogg(&amap, &streams, opts.output_path + "") >>> (err) {
+            close_m($&amap)
+            rm_q(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m($&amap)
+        rm_q(adat_path + "")
+        << ExtractReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            what: "audio",
+            detail: "ogg-opus",
+            items_count: aenc.stream.samples.len,
+            output_bytes: wb,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    if (strings.has_suffix(&low_out, ".ac3") || strings.has_suffix(&low_out, ".ec3") || strings.has_suffix(&low_out, ".eac3")) &&
+       (aenc.stream.codec == media.CODEC_AC3 || aenc.stream.codec == media.CODEC_EAC3) {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            rm_q(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        $fout := os.create(opts.output_path + "") >>> (err) {
+            close_m($&amap)
+            rm_q(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        $tot_bytes := 0
+        for i in 0:aenc.stream.samples.len {
+            ent := aenc.stream.samples[i]
+            if ent.size <= 0 { -> }
+            amap.write_to_file(&fout, ent.offset, ent.size) >>> (err) {
+                close_f($&fout)
+                close_m($&amap)
+                rm_q(adat_path + "")
+                >> errors.new(err.msg())
+            }
+            tot_bytes += ent.size
+        }
+        fout.close() >>> (err) {
+            close_m($&amap)
+            rm_q(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m($&amap)
+        rm_q(adat_path + "")
+        << ExtractReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            what: "audio",
+            detail: aenc.codec_name + "",
+            items_count: aenc.stream.samples.len,
+            output_bytes: tot_bytes,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
     // Raw ADTS `.aac` export
     if strings.has_suffix(&low_out, ".aac") && aenc.codec_name == "aac" {
         $amap := mmap.open(adat_path + "") >>> (err) {
             rm_q(adat_path + "")
             >> errors.new(err.msg())
         }
-        sr_idx := aac_sr_index(sr)
+        $eff_sr := aenc.stream.sample_rate
+        if eff_sr <= 0 { eff_sr = sr }
+        $eff_ch := aenc.stream.channels
+        if eff_ch <= 0 { eff_ch = ch }
+        $ch_cfg := eff_ch
+        if ch_cfg == 8 { ch_cfg = 7 }
+        else if ch_cfg > 7 || ch_cfg < 1 { ch_cfg = 2 }
+        sr_idx := aac_sr_index(eff_sr)
         $adts := []u8{}
         adts.reserve(aenc.output_bytes + aenc.stream.samples.len * 7)
         for i in 0:aenc.stream.samples.len {
@@ -823,8 +1019,8 @@ pub fn run_extract(opts &ExtractOptions) ExtractReport {
             flen := ent.size + 7
             adts.push(u8(0xFF))
             adts.push(u8(0xF1))
-            adts.push(u8((1 << 6) | ((sr_idx & 15) << 2) | ((ch >> 2) & 1)))
-            adts.push(u8(((ch & 3) << 6) | ((flen >> 11) & 3)))
+            adts.push(u8((1 << 6) | ((sr_idx & 15) << 2) | ((ch_cfg >> 2) & 1)))
+            adts.push(u8(((ch_cfg & 3) << 6) | ((flen >> 11) & 3)))
             adts.push(u8((flen >> 3) & 255))
             adts.push(u8(((flen & 7) << 5) | 0x1F))
             adts.push(u8(0xFC))

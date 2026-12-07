@@ -682,6 +682,51 @@ fn find_annexb_sc(buf &[]u8, from int) int {
     << -1
 }
 
+fn flv_parse_hevc_sps_chroma_bd(rbsp &[]u8, out_chroma $&int, out_bd_luma $&int, out_bd_chroma $&int) int {
+    $br := bitstream.reader(rbsp)
+    _ := br.read_bits(4) >>>
+    max_sub := br.read_bits(3) >>>
+    _ := br.read_bit() >>>
+    br.skip_bits(96) >>>
+    $sub_prof := []int{}
+    $sub_lvl := []int{}
+    for _ in 0:max_sub {
+        sub_prof.push(br.read_bit() >>>)
+        sub_lvl.push(br.read_bit() >>>)
+    }
+    if max_sub > 0 { br.skip_bits((8 - max_sub) * 2) >>> }
+    for i in 0:max_sub {
+        if sub_prof[i] == 1 { br.skip_bits(88) >>> }
+        if sub_lvl[i] == 1 { br.skip_bits(8) >>> }
+    }
+    _ := br.read_ue() >>>
+    chroma_idc := br.read_ue() >>>
+    if chroma_idc == 3 { _ := br.read_bit() >>> }
+    _ := br.read_ue() >>>
+    _ := br.read_ue() >>>
+    conf_win := br.read_bit() >>>
+    if conf_win == 1 {
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+    }
+    bd_luma_m8 := br.read_ue() >>>
+    bd_chroma_m8 := br.read_ue() >>>
+    *out_chroma = chroma_idc & 3
+    *out_bd_luma = bd_luma_m8 & 7
+    *out_bd_chroma = bd_chroma_m8 & 7
+    << 0
+}
+
+fn flv_try_parse_hevc_sps_chroma_bd(rbsp &[]u8, chroma $&int, bd_l $&int, bd_c $&int) int {
+    rc := flv_parse_hevc_sps_chroma_bd(rbsp, chroma, bd_l, bd_c) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << rc
+}
+
 fn ensure_avcc_extradata(s &media.StreamInfo) []u8 {
     ed := &s.extradata
     if ed.len == 0 { << []u8{} }
@@ -750,11 +795,15 @@ fn ensure_avcc_extradata(s &media.StreamInfo) []u8 {
         } else {
             for i in 0:12 { b.push(u8(0)) }
         }
+        $chroma := 1
+        $bd_l := 0
+        $bd_c := 0
+        _ := flv_try_parse_hevc_sps_chroma_bd(&rbsp, $&chroma, $&bd_l, $&bd_c)
         push_u16_be($&b, 0xF000)
         b.push(u8(0xFC))
-        b.push(u8(0xFD))
-        b.push(u8(0xF8))
-        b.push(u8(0xF8))
+        b.push(u8(0xFC | chroma))
+        b.push(u8(0xF8 | bd_l))
+        b.push(u8(0xF8 | bd_c))
         push_u16_be($&b, 0)
         b.push(u8(0x0F))
         $narr := 2
@@ -885,7 +934,7 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
         amf_write_prop_num($&meta_body, "width", f64(vs.width))
         amf_write_prop_num($&meta_body, "height", f64(vs.height))
         $vcid := 7.0
-        if vs.codec == media.CODEC_HEVC { vcid = 12.0 }
+        if vs.codec == media.CODEC_HEVC { vcid = f64(0x68766331) }
         amf_write_prop_num($&meta_body, "videocodecid", vcid)
         if vs.fps.is_valid() && vs.fps.to_f64() > 0.0 {
             amf_write_prop_num($&meta_body, "framerate", vs.fps.to_f64())
@@ -919,7 +968,7 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
         >> errors.new(err.msg())
     }
 
-    // 3. Video Sequence Header Tag (AVC or HEVC) at timestamp 0
+    // 3. Video Sequence Header Tag (AVC or Enhanced-RTMP hvc1 HEVC) at timestamp 0
     if has_v {
         vs := &streams[v_idx]
         ved := ensure_avcc_extradata(vs)
@@ -928,12 +977,13 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
         vdsz := 5 + ved.len
         push_flv_tag_header($&vseq, TAG_VIDEO, vdsz, 0)
         if vs.codec == media.CODEC_HEVC {
-            vseq.push(u8(0x1C))
+            vseq.push(u8(0x90)) // IsExHeader=1, Keyframe=1, PacketTypeSequenceStart=0
+            vseq.push(u8(104)) vseq.push(u8(118)) vseq.push(u8(99)) vseq.push(u8(49)) // "hvc1"
         } else {
             vseq.push(u8(0x17))
+            vseq.push(u8(0x00))
+            vseq.push(u8(0)) vseq.push(u8(0)) vseq.push(u8(0))
         }
-        vseq.push(u8(0x00))
-        vseq.push(u8(0)) vseq.push(u8(0)) vseq.push(u8(0))
         for i in 0:ved.len { vseq.push(ved[i]) }
         push_u32_be($&vseq, 11 + vdsz)
         total_written += flv_write_slice($&fw, &vseq) >>> (err) {
@@ -995,16 +1045,38 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
         a_tb_den = streams[a_idx].timebase.den
     }
 
+    $min_dts := 0
+    if has_v {
+        for k in 0:streams[v_idx].samples.len {
+            d := streams[v_idx].samples[k].dts
+            $dm := 0
+            if v_tb_den > 0 { dm = (d * 1000) / v_tb_den }
+            else { dm = rational.to_ms(d, streams[v_idx].timebase) }
+            if dm < min_dts { min_dts = dm }
+        }
+    }
+    if has_a {
+        for k in 0:streams[a_idx].samples.len {
+            d := streams[a_idx].samples[k].dts
+            $dm := 0
+            if a_tb_den > 0 { dm = (d * 1000) / a_tb_den }
+            else { dm = rational.to_ms(d, streams[a_idx].timebase) }
+            if dm < min_dts { min_dts = dm }
+        }
+    }
+    $ts_shift := 0
+    if min_dts < 0 { ts_shift = 0 - min_dts }
+
     $v_dts := 0
     $a_dts := 0
     if vn > 0 {
-        if v_tb_den > 0 { v_dts = (streams[v_idx].samples[0].dts * 1000) / v_tb_den }
-        else { v_dts = rational.to_ms(streams[v_idx].samples[0].dts, streams[v_idx].timebase) }
+        if v_tb_den > 0 { v_dts = (streams[v_idx].samples[0].dts * 1000) / v_tb_den + ts_shift }
+        else { v_dts = rational.to_ms(streams[v_idx].samples[0].dts, streams[v_idx].timebase) + ts_shift }
         if v_dts < 0 { v_dts = 0 }
     }
     if an > 0 {
-        if a_tb_den > 0 { a_dts = (streams[a_idx].samples[0].dts * 1000) / a_tb_den }
-        else { a_dts = rational.to_ms(streams[a_idx].samples[0].dts, streams[a_idx].timebase) }
+        if a_tb_den > 0 { a_dts = (streams[a_idx].samples[0].dts * 1000) / a_tb_den + ts_shift }
+        else { a_dts = rational.to_ms(streams[a_idx].samples[0].dts, streams[a_idx].timebase) + ts_shift }
         if a_dts < 0 { a_dts = 0 }
     }
 
@@ -1028,42 +1100,53 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 cur_dts := v_dts
                 vi += 1
                 if vi < vn {
-                    if v_tb_den > 0 { v_dts = (vs.samples[vi].dts * 1000) / v_tb_den }
-                    else { v_dts = rational.to_ms(vs.samples[vi].dts, vs.timebase) }
-                    if v_dts < 0 { v_dts = 0 }
+                    if v_tb_den > 0 { v_dts = (vs.samples[vi].dts * 1000) / v_tb_den + ts_shift }
+                    else { v_dts = rational.to_ms(vs.samples[vi].dts, vs.timebase) + ts_shift }
+                    if v_dts < cur_dts { v_dts = cur_dts }
                 }
                 $src_ptr := v_base
                 $src_lim := v_len
                 if v_sid == 1 { src_ptr = a_base src_lim = a_len }
-                if ent.size <= 0 || 5 + ent.size > 0xFFFFFF || ent.offset < 0 || ent.offset + ent.size > src_lim { -> }
+                is_hevc := (vs.codec == media.CODEC_HEVC)
+                $vhdr_len := 5
+                if is_hevc { vhdr_len = 8 }
+                if ent.size <= 0 || vhdr_len + ent.size > 0xFFFFFF || ent.offset < 0 || ent.offset + ent.size > src_lim { -> }
 
                 $pts_ms := 0
-                if v_tb_den > 0 { pts_ms = (ent.pts * 1000) / v_tb_den }
-                else { pts_ms = rational.to_ms(ent.pts, vs.timebase) }
-                if pts_ms < 0 { pts_ms = 0 }
+                if v_tb_den > 0 { pts_ms = (ent.pts * 1000) / v_tb_den + ts_shift }
+                else { pts_ms = rational.to_ms(ent.pts, vs.timebase) + ts_shift }
                 $cts_ms := pts_ms - cur_dts
                 if cts_ms < -8388608 { cts_ms = -8388608 }
                 if cts_ms > 8388607 { cts_ms = 8388607 }
 
                 $ft := 2
                 if ent.is_key { ft = 1 }
-                $cid := 7
-                if vs.codec == media.CODEC_HEVC { cid = 12 }
-
-                dsz := 5 + ent.size
+                dsz := vhdr_len + ent.size
                 prev_sz := 11 + dsz
-                tot_tag := 16 + ent.size + 4
+                hlen := 11 + vhdr_len
+                tot_tag := hlen + ent.size + 4
+                c24 := cts_ms & 0xFFFFFF
                 if !ffi.is_null(fw.buf) && fw.len + tot_tag <= fw.cap {
                     dst_p := ffi.offset(fw.buf, fw.len)
                     flv_put_tag_hdr_ptr(dst_p, TAG_VIDEO, dsz, cur_dts)
-                    ffi.write_u8(dst_p, 11, u8((ft << 4) | cid))
-                    ffi.write_u8(dst_p, 12, u8(0x01))
-                    c24 := cts_ms & 0xFFFFFF
-                    ffi.write_u8(dst_p, 13, u8((c24 >> 16) & 0xff))
-                    ffi.write_u8(dst_p, 14, u8((c24 >> 8) & 0xff))
-                    ffi.write_u8(dst_p, 15, u8(c24 & 0xff))
-                    ffi.memcpy(ffi.offset(dst_p, 16), ffi.offset(src_ptr, ent.offset), ent.size)
-                    tr_off := 16 + ent.size
+                    if is_hevc {
+                        ffi.write_u8(dst_p, 11, u8(0x80 | (ft << 4) | 1))
+                        ffi.write_u8(dst_p, 12, u8(104))
+                        ffi.write_u8(dst_p, 13, u8(118))
+                        ffi.write_u8(dst_p, 14, u8(99))
+                        ffi.write_u8(dst_p, 15, u8(49))
+                        ffi.write_u8(dst_p, 16, u8((c24 >> 16) & 0xff))
+                        ffi.write_u8(dst_p, 17, u8((c24 >> 8) & 0xff))
+                        ffi.write_u8(dst_p, 18, u8(c24 & 0xff))
+                    } else {
+                        ffi.write_u8(dst_p, 11, u8((ft << 4) | 7))
+                        ffi.write_u8(dst_p, 12, u8(0x01))
+                        ffi.write_u8(dst_p, 13, u8((c24 >> 16) & 0xff))
+                        ffi.write_u8(dst_p, 14, u8((c24 >> 8) & 0xff))
+                        ffi.write_u8(dst_p, 15, u8(c24 & 0xff))
+                    }
+                    ffi.memcpy(ffi.offset(dst_p, hlen), ffi.offset(src_ptr, ent.offset), ent.size)
+                    tr_off := hlen + ent.size
                     ffi.write_u8(dst_p, tr_off, u8((prev_sz >> 24) & 0xff))
                     ffi.write_u8(dst_p, tr_off + 1, u8((prev_sz >> 16) & 0xff))
                     ffi.write_u8(dst_p, tr_off + 2, u8((prev_sz >> 8) & 0xff))
@@ -1072,13 +1155,23 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                     total_written += tot_tag
                 } else {
                     flv_put_tag_hdr_ptr(hdr_scratch, TAG_VIDEO, dsz, cur_dts)
-                    ffi.write_u8(hdr_scratch, 11, u8((ft << 4) | cid))
-                    ffi.write_u8(hdr_scratch, 12, u8(0x01))
-                    c24 := cts_ms & 0xFFFFFF
-                    ffi.write_u8(hdr_scratch, 13, u8((c24 >> 16) & 0xff))
-                    ffi.write_u8(hdr_scratch, 14, u8((c24 >> 8) & 0xff))
-                    ffi.write_u8(hdr_scratch, 15, u8(c24 & 0xff))
-                    total_written += flv_write_ptr($&fw, hdr_scratch, 16) >>> (err) {
+                    if is_hevc {
+                        ffi.write_u8(hdr_scratch, 11, u8(0x80 | (ft << 4) | 1))
+                        ffi.write_u8(hdr_scratch, 12, u8(104))
+                        ffi.write_u8(hdr_scratch, 13, u8(118))
+                        ffi.write_u8(hdr_scratch, 14, u8(99))
+                        ffi.write_u8(hdr_scratch, 15, u8(49))
+                        ffi.write_u8(hdr_scratch, 16, u8((c24 >> 16) & 0xff))
+                        ffi.write_u8(hdr_scratch, 17, u8((c24 >> 8) & 0xff))
+                        ffi.write_u8(hdr_scratch, 18, u8(c24 & 0xff))
+                    } else {
+                        ffi.write_u8(hdr_scratch, 11, u8((ft << 4) | 7))
+                        ffi.write_u8(hdr_scratch, 12, u8(0x01))
+                        ffi.write_u8(hdr_scratch, 13, u8((c24 >> 16) & 0xff))
+                        ffi.write_u8(hdr_scratch, 14, u8((c24 >> 8) & 0xff))
+                        ffi.write_u8(hdr_scratch, 15, u8(c24 & 0xff))
+                    }
+                    total_written += flv_write_ptr($&fw, hdr_scratch, hlen) >>> (err) {
                         ffi.free(hdr_scratch)
                         close_flv_writer($&fw)
                         close_file_quiet($&fout)
@@ -1107,9 +1200,9 @@ pub fn write_flv_dual(vm &mmap.Mapping, am &mmap.Mapping, streams &[]media.Strea
                 cur_dts := a_dts
                 ai += 1
                 if ai < an {
-                    if a_tb_den > 0 { a_dts = (au.samples[ai].dts * 1000) / a_tb_den }
-                    else { a_dts = rational.to_ms(au.samples[ai].dts, au.timebase) }
-                    if a_dts < 0 { a_dts = 0 }
+                    if a_tb_den > 0 { a_dts = (au.samples[ai].dts * 1000) / a_tb_den + ts_shift }
+                    else { a_dts = rational.to_ms(au.samples[ai].dts, au.timebase) + ts_shift }
+                    if a_dts < cur_dts { a_dts = cur_dts }
                 }
                 $ahdr_len := 2
                 if au.codec == media.CODEC_MP3 { ahdr_len = 1 }

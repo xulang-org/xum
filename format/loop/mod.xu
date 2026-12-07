@@ -4,9 +4,11 @@
 #os
 #os/mmap
 #strconv
+#strings
 media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
 mp4 #"github.com/xulang-org/xum/format/mp4"
+mkv #"github.com/xulang-org/xum/format/mkv"
 
 // 100% Pure-Xu Zero-Copy Lossless Seamless Looper (`xum loop`):
 //   Repeats any MP4/MOV/MKV/TS clip N times (`--count N`) or up to a target duration (`--duration S`)
@@ -45,10 +47,45 @@ pub fn default_loop_options() LoopOptions {
 }
 
 fn close_m_lp(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn remove_tmp_lp(path string) {
+    if path.len == 0 { << }
+    os.remove(path + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
 
-fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, out_id int) media.StreamInfo {
+fn try_read_cover_lp(m &mmap.Mapping, off int, sz int) []u8 {
+    if off < 0 || sz <= 0 || off + sz > m.len() { << []u8{} }
+    raw := m.read_bytes(off, sz) >>> (err) {
+        _ := err.msg()
+        << []u8{}
+    }
+    << raw
+}
+
+fn stream_cycle_sec(s &media.StreamInfo) f64 {
+    n := s.samples.len
+    if n == 0 { << 0.0 }
+    tb := s.timebase.to_f64()
+    if tb <= 0.0 { << 0.0 }
+    base_dts := s.samples[0].dts
+    last := s.samples[n - 1]
+    $ticks := (last.dts + last.duration) - base_dts
+    if ticks <= 0 {
+        $sum_d := 0
+        for i in 0:n { sum_d += s.samples[i].duration }
+        ticks = sum_d
+    }
+    if ticks <= 0 { << 0.0 }
+    << f64(ticks) * tb
+}
+
+fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, master_cycle_sec f64, out_id int) media.StreamInfo {
     $st := media.clone_stream(src)
     st.id = out_id
+    st.edts_raw = []u8{}
+    st.start_offset_ms = 0
     n := src.samples.len
     if n == 0 || loops <= 0 {
         st.samples = []media.SampleEntry{}
@@ -65,6 +102,8 @@ fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, out_id 
     }
     if cycle_dur <= 0 { cycle_dur = n * 1000 }
 
+    use_master := master_cycle_sec > 0.0 && tb > 0.0
+
     $max_ticks := -1
     if target_sec > 0.01 && tb > 0.0 {
         max_ticks = int(target_sec / tb + 0.5)
@@ -75,7 +114,14 @@ fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, out_id 
     $stopped := false
     for lp in 0:loops {
         if stopped { <- }
-        off_t := lp * cycle_dur
+        $off_t := lp * cycle_dur
+        $next_off_t := (lp + 1) * cycle_dur
+        if use_master {
+            off_t = int(f64(lp) * master_cycle_sec / tb + 0.5)
+            next_off_t = int(f64(lp + 1) * master_cycle_sec / tb + 0.5)
+            if next_off_t <= off_t { next_off_t = off_t + 1 }
+        }
+        cycle_start_idx := out_samps.len
         for i in 0:n {
             sm := src.samples[i]
             rel_dts := sm.dts - base_dts
@@ -83,6 +129,9 @@ fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, out_id 
             ndts := off_t + rel_dts
             if max_ticks > 0 && ndts >= max_ticks {
                 stopped = true
+                <-
+            }
+            if src.kind == media.TRACK_AUDIO && ndts >= next_off_t {
                 <-
             }
             out_samps.push(media.SampleEntry{
@@ -93,6 +142,13 @@ fn build_looped_stream(src &media.StreamInfo, loops int, target_sec f64, out_id 
                 duration: sm.duration,
                 is_key: sm.is_key
             })
+        }
+        if !stopped && out_samps.len > cycle_start_idx {
+            last_idx := out_samps.len - 1
+            $gap_dur := next_off_t - out_samps[last_idx].dts
+            if gap_dur > 0 {
+                out_samps[last_idx].duration = gap_dur
+            }
         }
     }
     st.samples = out_samps
@@ -109,13 +165,63 @@ pub fn run_loop(opts &LoopOptions) LoopReport {
     }
 
     $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+    prep := detect.prepare_muxable_source(&m, opts.input_path + "", opts.output_path + "") >>> (err) {
         close_m_lp($&m)
         >> errors.new(err.msg())
     }
-    in_dur := f64(info.duration_ms) / 1000.0
+    info := &prep.info
+    tmp_es_path := prep.tmp_es_path + ""
+
+    cover_bytes := try_read_cover_lp(&m, info.cover_offset, info.cover_size)
+    $cover_type := 0
+    if cover_bytes.len > 0 {
+        cfmt := strings.to_lower(&info.cover_format)
+        if cfmt == "png" || (cover_bytes.len >= 4 && cover_bytes[0] == u8(0x89) && cover_bytes[1] == u8(0x50)) {
+            cover_type = 14
+        } else {
+            cover_type = 13
+        }
+    }
+
+    if tmp_es_path.len > 0 {
+        close_m_lp($&m)
+        m = mmap.open(tmp_es_path + "") >>> (err) {
+            remove_tmp_lp(tmp_es_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+
+    $master_cycle_sec := 0.0
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.samples.len == 0 { -> }
+        if s.kind == media.TRACK_VIDEO {
+            c := stream_cycle_sec(s)
+            if c > 0.0 {
+                master_cycle_sec = c
+                <-
+            }
+        }
+    }
+    if master_cycle_sec <= 0.0 {
+        for i in 0:info.streams.len {
+            s := &info.streams[i]
+            if s.samples.len == 0 { -> }
+            if !opts.no_audio && s.kind == media.TRACK_AUDIO {
+                c := stream_cycle_sec(s)
+                if c > 0.0 {
+                    master_cycle_sec = c
+                    <-
+                }
+            }
+        }
+    }
+
+    $in_dur := f64(info.duration_ms) / 1000.0
+    if master_cycle_sec > in_dur { in_dur = master_cycle_sec }
     if in_dur <= 0.02 {
         close_m_lp($&m)
+        remove_tmp_lp(tmp_es_path + "")
         >> errors.new("xum loop: input duration too short")
     }
 
@@ -138,7 +244,7 @@ pub fn run_loop(opts &LoopOptions) LoopReport {
         if s.samples.len == 0 { -> }
         if opts.no_audio && s.kind == media.TRACK_AUDIO { -> }
         if s.kind != media.TRACK_VIDEO && s.kind != media.TRACK_AUDIO { -> }
-        ls := build_looped_stream(s, loops, opts.target_sec, next_id)
+        ls := build_looped_stream(s, loops, opts.target_sec, master_cycle_sec, next_id)
         if ls.samples.len == 0 { -> }
         if ls.kind == media.TRACK_VIDEO {
             vframes = ls.samples.len
@@ -151,14 +257,60 @@ pub fn run_loop(opts &LoopOptions) LoopReport {
     }
     if out_streams.len == 0 {
         close_m_lp($&m)
+        remove_tmp_lp(tmp_es_path + "")
         >> errors.new("xum loop: no valid video/audio streams found")
     }
 
-    out_bytes := mp4.write_faststart(&m, &out_streams, opts.output_path + "") >>> (err) {
-        close_m_lp($&m)
-        >> errors.new(err.msg())
+    out_lower := strings.to_lower(&opts.output_path)
+    $out_bytes := 0
+    if strings.has_suffix(&out_lower, ".mkv") {
+        out_bytes = mkv.write_mkv_with_meta(&m, &out_streams, opts.output_path + "", false, &info.chapters, &info.tags) >>> (err) {
+            close_m_lp($&m)
+            remove_tmp_lp(tmp_es_path + "")
+            >> errors.new(err.msg())
+        }
+    } else if strings.has_suffix(&out_lower, ".webm") {
+        out_bytes = mkv.write_mkv_with_meta(&m, &out_streams, opts.output_path + "", true, &info.chapters, &info.tags) >>> (err) {
+            close_m_lp($&m)
+            remove_tmp_lp(tmp_es_path + "")
+            >> errors.new(err.msg())
+        }
+    } else {
+        $sidx := []int{}
+        for _ in 0:out_streams.len { sidx.push(0) }
+        $t_cp := []media.TagEntry{}
+        for ti in 0:info.tags.len {
+            t_cp.push(media.TagEntry{key: info.tags[ti].key + "", value: info.tags[ti].value + ""})
+        }
+        $c_cp := []media.ChapterEntry{}
+        for ci in 0:info.chapters.len {
+            c_cp.push(media.ChapterEntry{start_ms: info.chapters[ci].start_ms, title: info.chapters[ci].title + ""})
+        }
+        $cov_cp := []u8{}
+        cov_cp.reserve(cover_bytes.len)
+        for ci in 0:cover_bytes.len { cov_cp.push(cover_bytes[ci]) }
+        extra := mp4.Mp4ExtraMeta{
+            tags: t_cp,
+            chapters: c_cp,
+            cover_bytes: cov_cp,
+            cover_type: cover_type
+        }
+        if strings.has_suffix(&out_lower, ".mov") {
+            out_bytes = mp4.write_faststart_tagged_with_brand(&m, &m, false, &out_streams, &sidx, &extra, "qt  ", opts.output_path + "") >>> (err) {
+                close_m_lp($&m)
+                remove_tmp_lp(tmp_es_path + "")
+                >> errors.new(err.msg())
+            }
+        } else {
+            out_bytes = mp4.write_faststart_tagged(&m, &m, false, &out_streams, &sidx, &extra, opts.output_path + "") >>> (err) {
+                close_m_lp($&m)
+                remove_tmp_lp(tmp_es_path + "")
+                >> errors.new(err.msg())
+            }
+        }
     }
     close_m_lp($&m)
+    remove_tmp_lp(tmp_es_path + "")
 
     << LoopReport{
         input_path: opts.input_path + "",

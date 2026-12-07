@@ -63,6 +63,9 @@ pub fn read_wav_file(path string) WavAudio {
             ch = rd_u16_le(&m, body + 2)
             sr = rd_u32_le(&m, body + 4)
             bps = rd_u16_le(&m, body + 14)
+            if fmt_tag == 0xFFFE && csz >= 40 {
+                fmt_tag = rd_u16_le(&m, body + 24)
+            }
         } else if cid == "data" {
             data_off = body
             data_sz = csz
@@ -77,7 +80,17 @@ pub fn read_wav_file(path string) WavAudio {
     }
 
     $out := []f32{}
-    if fmt_tag == 1 && bps == 16 {
+    if fmt_tag == 1 && bps == 8 {
+        cnt := data_sz
+        out.resize_zero(cnt)
+        inv := f32(1.0 / 128.0)
+        unsafe {
+            base := ffi.offset(m.raw_ptr(), data_off)
+            for i in 0:cnt {
+                out[i] = f32(int(ffi.read_u8(base, i)) - 128) * inv
+            }
+        }
+    } else if fmt_tag == 1 && bps == 16 {
         cnt := data_sz / 2
         out.resize_zero(cnt)
         inv := f32(1.0 / 32768.0)
@@ -100,6 +113,16 @@ pub fn read_wav_file(path string) WavAudio {
                 out[i] = f32(s) * inv
             }
         }
+    } else if fmt_tag == 1 && bps == 32 {
+        cnt := data_sz / 4
+        out.resize_zero(cnt)
+        inv := 1.0 / 2147483648.0
+        unsafe {
+            base := ffi.offset(m.raw_ptr(), data_off)
+            for i in 0:cnt {
+                out[i] = f32(f64(int(ffi.read_i32(base, i * 4))) * inv)
+            }
+        }
     } else if fmt_tag == 3 && bps == 32 {
         cnt := data_sz / 4
         out.resize_zero(cnt)
@@ -107,6 +130,16 @@ pub fn read_wav_file(path string) WavAudio {
             unsafe {
                 ffi.memcpy(ffi.f32_mut_ptr($&out), ffi.offset(m.raw_ptr(), data_off), cnt * 4)
             }
+        }
+    } else if fmt_tag == 3 && bps == 64 {
+        cnt := data_sz / 8
+        out.resize_zero(cnt)
+        for i in 0:cnt {
+            o := data_off + i * 8
+            lo := rd_u32_le(&m, o)
+            hi := rd_u32_le(&m, o + 4)
+            bits := (hi << 32) | (lo & 0xFFFFFFFF)
+            out[i] = f32(math.float64_from_bits(bits))
         }
     } else {
         m.close() >>> (e) { >> errors.new("wav: unsupported format=" + strconv.itoa(fmt_tag) + " bps=" + strconv.itoa(bps)) }
@@ -123,8 +156,11 @@ pub fn read_wav_file(path string) WavAudio {
 pub fn write_wav_pcm16(path string, sr int, channels int, samples &[]f32) int {
     data_bytes := samples.len * 2
     total := 44 + data_bytes
-    $buf := make_string(total)
     riff_sz := total - 8
+    if data_bytes > 0xFFFFFFFF || riff_sz > 0xFFFFFFFF {
+        >> errors.new("wav: PCM16 output exceeds 4 GiB RIFF limit")
+    }
+    $buf := make_string(total)
     byte_rate := sr * channels * 2
     block_align := channels * 2
     // "RIFF" + size
