@@ -67,6 +67,7 @@ pub struct LiveStreamState {
     pub gop_interval_ms int
     pub stalled_alerted bool
     pub last_qc_hash int
+    pub last_qc_kf_dts_ms int
     pub qc_freeze_count int
 }
 
@@ -515,6 +516,7 @@ fn empty_stream_state(key string) LiveStreamState {
         gop_interval_ms: 0,
         stalled_alerted: false,
         last_qc_hash: 0,
+        last_qc_kf_dts_ms: -1,
         qc_freeze_count: 0
     }
 }
@@ -539,10 +541,32 @@ fn push_event_locked(st $&HubState, event string, stream string, detail string) 
 }
 
 fn find_stream_idx(streams &[]LiveStreamState, key &string) int {
+    if key.len == 0 { << -1 }
     for i in 0:streams.len {
         if streams[i].key == *key { << i }
     }
     << -1
+}
+
+fn get_or_alloc_stream(st $&HubState, key &string) int {
+    idx := find_stream_idx(&st.streams, key)
+    if idx >= 0 { << idx }
+    for i in 0:st.streams.len {
+        if st.streams[i].key.len == 0 {
+            st.streams[i] = empty_stream_state(*key + "")
+            << i
+        }
+    }
+    if st.streams.len >= 128 {
+        for i in 0:st.streams.len {
+            if !st.streams[i].active && st.streams[i].subs.len == 0 {
+                st.streams[i] = empty_stream_state(*key + "")
+                << i
+            }
+        }
+    }
+    st.streams.push(empty_stream_state(*key + ""))
+    << st.streams.len - 1
 }
 
 fn wake_notify(nch chan int) {
@@ -600,8 +624,7 @@ pub fn (h &LiveHub) publish_start_session(key string) int {
     $st := <- h.state
     $idx := find_stream_idx(&st.streams, &key)
     if idx < 0 {
-        st.streams.push(empty_stream_state(key + ""))
-        idx = st.streams.len - 1
+        idx = get_or_alloc_stream($&st, &key)
     }
     sid := st.next_sess_id
     st.next_sess_id += 1
@@ -691,7 +714,7 @@ fn stream_state_json(st_s &LiveStreamState, t_now int) string {
     else if stall_ms >= 3000 { health = "stalled" }
     $act_s := "false"
     if st_s.active { act_s = "true" }
-    << "{\"stream\":\"" + st_s.key + "\"" +
+    << "{\"stream\":\"" + json_escape(&st_s.key) + "\"" +
        ",\"active\":" + act_s +
        ",\"health\":\"" + health + "\"" +
        ",\"uptime_ms\":" + strconv.itoa(el_ms) +
@@ -964,14 +987,69 @@ pub fn (h &LiveHub) publish_stop(key string) {
     h.state <- st
 }
 
+pub fn (h &LiveHub) try_subscribe_viewer(key string, buf_cap int) LiveSubHandle {
+    $cap := buf_cap
+    if cap < 2 { cap = 64 }
+    $st := <- h.state
+    $idx := find_stream_idx(&st.streams, &key)
+    if st.max_viewers > 0 && idx >= 0 && st.streams[idx].subs.len >= st.max_viewers {
+        h.state <- st
+        qch_empty := chan LiveSubQueue{cap: 1}
+        nch_empty := chan int{cap: 1}
+        << LiveSubHandle{id: -1, key: key + "", q: qch_empty, notify: nch_empty, active: false}
+    }
+    if idx < 0 {
+        idx = get_or_alloc_stream($&st, &key)
+    }
+    sid := st.next_sub_id
+    st.next_sub_id += 1
+    qch := chan LiveSubQueue{cap: 1}
+    qch <- LiveSubQueue{pkts: []LivePacket{}}
+    nch := chan int{cap: 1}
+    $wait_k := false
+    if st.streams[idx].active {
+        if st.streams[idx].has_vseq {
+            _ := sub_push_nonblock(qch, nch, cap, &st.streams[idx].vseq)
+        }
+        if st.streams[idx].has_aseq {
+            _ := sub_push_nonblock(qch, nch, cap, &st.streams[idx].aseq)
+        }
+        if st.streams[idx].gop_cache.len > 0 {
+            for k in 0:st.streams[idx].gop_cache.len {
+                _ := sub_push_nonblock(qch, nch, cap, &st.streams[idx].gop_cache[k])
+            }
+        } else {
+            wait_k = true
+        }
+    } else {
+        wait_k = true
+    }
+    st.streams[idx].subs.push(LiveSubscriber{
+        id: sid,
+        q: qch,
+        notify: nch,
+        max_cap: cap,
+        waiting_key: wait_k,
+        dropped: 0
+    })
+    act := st.streams[idx].active
+    h.state <- st
+    << LiveSubHandle{
+        id: sid,
+        key: key + "",
+        q: qch,
+        notify: nch,
+        active: act
+    }
+}
+
 pub fn (h &LiveHub) subscribe(key string, buf_cap int) LiveSubHandle {
     $cap := buf_cap
     if cap < 2 { cap = 64 }
     $st := <- h.state
     $idx := find_stream_idx(&st.streams, &key)
     if idx < 0 {
-        st.streams.push(empty_stream_state(key + ""))
-        idx = st.streams.len - 1
+        idx = get_or_alloc_stream($&st, &key)
     }
     sid := st.next_sub_id
     st.next_sub_id += 1
@@ -1023,9 +1101,17 @@ pub fn (h &LiveHub) unsubscribe(key string, sub_id int) {
         for i in 0:st.streams[idx].subs.len {
             if st.streams[idx].subs[i].id != sub_id {
                 kept.push(st.streams[idx].subs[i])
+            } else {
+                $eof := empty_packet()
+                eof.kind = PKT_EOF
+                _ := sub_push_nonblock(st.streams[idx].subs[i].q, st.streams[idx].subs[i].notify,
+                                       st.streams[idx].subs[i].max_cap, &eof)
             }
         }
         st.streams[idx].subs = kept
+        if !st.streams[idx].active && st.streams[idx].subs.len == 0 && st.streams[idx].session_id == 0 {
+            st.streams[idx] = empty_stream_state("")
+        }
     }
     h.state <- st
 }
@@ -1060,6 +1146,7 @@ pub fn (h &LiveHub) stats_json() string {
     $out := "["
     $first := true
     for i in 0:st.streams.len {
+        if st.streams[i].key.len == 0 { -> }
         if !first { out = out + "," }
         first = false
         item := stream_state_json(&st.streams[i], t_now)
@@ -1083,12 +1170,19 @@ pub fn (h &LiveHub) get_auth_token() string {
     << tok
 }
 
+pub fn (h &LiveHub) has_auth_gate() bool {
+    $st := <- h.state
+    has_g := st.auth_token.len > 0 || st.webhook_auth.len > 0
+    h.state <- st
+    << has_g
+}
+
 pub fn (h &LiveHub) check_auth(tok string) bool {
     $st := <- h.state
     expected := st.auth_token + ""
     h.state <- st
     if expected == "" { << true }
-    << tok == expected
+    << ct_eq(&tok, &expected)
 }
 
 pub fn (h &LiveHub) set_webhook_auth(url string) {
@@ -1102,7 +1196,7 @@ pub fn (h &LiveHub) check_auth_action(action string, key string, tok string) boo
     expected := st.auth_token + ""
     wh_url := st.webhook_auth + ""
     h.state <- st
-    if expected.len > 0 && tok != expected { << false }
+    if expected.len > 0 && !ct_eq(&tok, &expected) { << false }
     if wh_url.len > 0 {
         << check_live_auth_webhook(wh_url + "", action + "", key + "", tok + "")
     }
@@ -1264,15 +1358,7 @@ pub fn (h &LiveHub) is_forward_stopped(key string) bool {
 }
 
 fn escape_cue_json(s string) string {
-    $out := ""
-    for i in 0:s.len {
-        c := s[i] & 255
-        if c == 34 || c == 92 { out = out + "\\" + s[i:(i + 1)] }
-        else if c == 10 { out = out + "\\n" }
-        else if c == 13 { out = out + "\\r" }
-        else { out = out + s[i:(i + 1)] }
-    }
-    << out
+    << json_escape(&s)
 }
 
 fn format_cue_dur(dur f64) string {
@@ -1401,8 +1487,7 @@ pub fn (h &LiveHub) notify_llhls(key string, msn int, part_idx int) {
     $st := <- h.state
     $idx := find_stream_idx(&st.streams, &key)
     if idx < 0 {
-        st.streams.push(empty_stream_state(key + ""))
-        idx = st.streams.len - 1
+        idx = get_or_alloc_stream($&st, &key)
     }
     st.streams[idx].hls_msn = msn
     st.streams[idx].hls_part = part_idx
@@ -1512,6 +1597,7 @@ pub fn (h &LiveHub) prometheus_metrics() string {
 
     cur_ms := now_ms()
     for i in 0:st.streams.len {
+        if st.streams[i].key.len == 0 { -> }
         lbl := "{stream=\"" + escape_prom_label(st.streams[i].key + "") + "\"}"
         $act_v := 0
         if st.streams[i].active { act_v = 1 }
@@ -2243,6 +2329,30 @@ pub fn (h &LiveHub) update_qc_hash(key string, frame_hash int) int {
     << fc
 }
 
+pub fn (h &LiveHub) update_qc_hash_kf(key string, frame_hash int, kf_dts_ms int) int {
+    $st := <- h.state
+    idx := find_stream_idx(&st.streams, &key)
+    if idx < 0 {
+        h.state <- st
+        << 0
+    }
+    t_now := now_ms()
+    stalled := st.streams[idx].active && st.streams[idx].last_pkt_ms > 0 && (t_now - st.streams[idx].last_pkt_ms) >= 3000
+    is_new_kf := st.streams[idx].last_qc_kf_dts_ms != kf_dts_ms
+    if is_new_kf || stalled {
+        if st.streams[idx].last_qc_hash != 0 && st.streams[idx].last_qc_hash == frame_hash {
+            st.streams[idx].qc_freeze_count += 1
+        } else {
+            st.streams[idx].qc_freeze_count = 0
+            st.streams[idx].last_qc_hash = frame_hash
+        }
+        st.streams[idx].last_qc_kf_dts_ms = kf_dts_ms
+    }
+    fc := st.streams[idx].qc_freeze_count
+    h.state <- st
+    << fc
+}
+
 fn hub_atoi_or(s &string, def int) int {
     << strconv.atoi(s) >>> (e) {
         _ := e.msg()
@@ -2500,9 +2610,9 @@ pub fn (h &LiveHub) playouts_json() string {
         if p.active { acts = "true" }
         $lps := "false"
         if p.loop { lps = "true" }
-        out = out + "{\"key\":\"" + p.key + "\",\"active\":" + acts +
+        out = out + "{\"key\":\"" + json_escape(&p.key) + "\",\"active\":" + acts +
               ",\"current_idx\":" + strconv.itoa(p.current_idx) +
-              ",\"current_file\":\"" + p.current_file + "\"" +
+              ",\"current_file\":\"" + json_escape(&p.current_file) + "\"" +
               ",\"total_items\":" + strconv.itoa(p.total_items) +
               ",\"loop\":" + lps +
               ",\"items_played\":" + strconv.itoa(p.items_played) + "}"
@@ -2802,7 +2912,7 @@ pub fn (h &LiveHub) stream_report_base_json(key string) string {
     if st_s.active { act_s = "true" }
     $sig_s := "false"
     if st.sign_secret.len > 0 { sig_s = "true" }
-    res := "{\"ok\":true,\"stream\":\"" + st_s.key + "\"" +
+    res := "{\"ok\":true,\"stream\":\"" + json_escape(&st_s.key) + "\"" +
            ",\"active\":" + act_s +
            ",\"health\":\"" + health + "\"" +
            ",\"uptime_ms\":" + strconv.itoa(el_ms) +
@@ -2914,8 +3024,8 @@ pub fn (h &LiveHub) records_json() string {
         if i > 0 { out = out + "," }
         $acts := "false"
         if r.active { acts = "true" }
-        out = out + "{\"key\":\"" + r.key + "\",\"active\":" + acts +
-              ",\"path\":\"" + r.path + "\",\"segment_sec\":" + strconv.itoa(r.segment_sec) +
+        out = out + "{\"key\":\"" + json_escape(&r.key) + "\",\"active\":" + acts +
+              ",\"path\":\"" + json_escape(&r.path) + "\",\"segment_sec\":" + strconv.itoa(r.segment_sec) +
               ",\"video_frames\":" + strconv.itoa(r.video_frames) +
               ",\"audio_frames\":" + strconv.itoa(r.audio_frames) +
               ",\"started_ms\":" + strconv.itoa(r.started_ms) + "}"
@@ -3054,11 +3164,11 @@ pub fn (h &LiveHub) ad_breaks_json() string {
         a := &st.ad_states[i]
         if i > 0 { out = out + "," }
         out = out + "{\"id\":" + strconv.itoa(a.id) +
-              ",\"channel\":\"" + a.channel + "\"" +
-              ",\"ad_stream\":\"" + a.ad_stream + "\"" +
-              ",\"ad_file\":\"" + a.ad_file + "\"" +
-              ",\"return_source\":\"" + a.return_source + "\"" +
-              ",\"state\":\"" + a.state + "\"" +
+              ",\"channel\":\"" + json_escape(&a.channel) + "\"" +
+              ",\"ad_stream\":\"" + json_escape(&a.ad_stream) + "\"" +
+              ",\"ad_file\":\"" + json_escape(&a.ad_file) + "\"" +
+              ",\"return_source\":\"" + json_escape(&a.return_source) + "\"" +
+              ",\"state\":\"" + json_escape(&a.state) + "\"" +
               ",\"started_ms\":" + strconv.itoa(a.started_ms) +
               ",\"finished_ms\":" + strconv.itoa(a.finished_ms) + "}"
     }
@@ -3447,10 +3557,10 @@ pub fn (h &LiveHub) scenes_json() string {
         $acts := "["
         for j in 0:sc.actions.len {
             if j > 0 { acts = acts + "," }
-            acts = acts + "\"" + sc.actions[j] + "\""
+            acts = acts + "\"" + json_escape(&sc.actions[j]) + "\""
         }
         acts = acts + "]"
-        out = out + "{\"name\":\"" + sc.name + "\",\"actions\":" + acts +
+        out = out + "{\"name\":\"" + json_escape(&sc.name) + "\",\"actions\":" + acts +
               ",\"runs\":" + strconv.itoa(sc.runs) + "}"
     }
     out = out + "]"
@@ -3559,12 +3669,12 @@ pub fn (h &LiveHub) watchdogs_json() string {
         if i > 0 { out = out + "," }
         $acts := "false"
         if w.active { acts = "true" }
-        out = out + "{\"channel\":\"" + w.channel + "\",\"primary\":\"" + w.primary +
-              "\",\"fallback\":\"" + w.fallback + "\",\"active\":" + acts +
-              ",\"state\":\"" + w.state + "\",\"fail_streak\":" + strconv.itoa(w.fail_streak) +
+        out = out + "{\"channel\":\"" + json_escape(&w.channel) + "\",\"primary\":\"" + json_escape(&w.primary) +
+              "\",\"fallback\":\"" + json_escape(&w.fallback) + "\",\"active\":" + acts +
+              ",\"state\":\"" + json_escape(&w.state) + "\",\"fail_streak\":" + strconv.itoa(w.fail_streak) +
               ",\"ok_streak\":" + strconv.itoa(w.ok_streak) +
               ",\"failovers\":" + strconv.itoa(w.failovers) +
-              ",\"last_reason\":\"" + w.last_reason + "\"}"
+              ",\"last_reason\":\"" + json_escape(&w.last_reason) + "\"}"
     }
     out = out + "]"
     h.state <- st
@@ -3727,8 +3837,8 @@ pub fn (h &LiveHub) schedules_json() string {
         $acts := "false"
         if s.active { acts = "true" }
         out = out + "{\"id\":" + strconv.itoa(s.id) +
-              ",\"name\":\"" + s.name + "\"" +
-              ",\"action\":\"" + s.action + "\"" +
+              ",\"name\":\"" + json_escape(&s.name) + "\"" +
+              ",\"action\":\"" + json_escape(&s.action) + "\"" +
               ",\"run_at_ms\":" + strconv.itoa(s.run_at_ms) +
               ",\"interval_ms\":" + strconv.itoa(s.interval_ms) +
               ",\"remaining\":" + strconv.itoa(s.remaining) +
@@ -3813,12 +3923,12 @@ pub fn (h &LiveHub) epg_json(channel string) string {
         if channel.len > 0 && p.channel != channel { -> }
         if cnt > 0 { out = out + "," }
         cnt += 1
-        out = out + "{\"channel\":\"" + p.channel + "\"" +
-              ",\"title\":\"" + p.title + "\"" +
-              ",\"category\":\"" + p.category + "\"" +
-              ",\"description\":\"" + p.description + "\"" +
-              ",\"start\":\"" + p.start_iso + "\"" +
-              ",\"end\":\"" + p.end_iso + "\"}"
+        out = out + "{\"channel\":\"" + json_escape(&p.channel) + "\"" +
+              ",\"title\":\"" + json_escape(&p.title) + "\"" +
+              ",\"category\":\"" + json_escape(&p.category) + "\"" +
+              ",\"description\":\"" + json_escape(&p.description) + "\"" +
+              ",\"start\":\"" + json_escape(&p.start_iso) + "\"" +
+              ",\"end\":\"" + json_escape(&p.end_iso) + "\"}"
     }
     out = out + "]"
     h.state <- st
@@ -3897,12 +4007,20 @@ pub fn (h &LiveHub) check_access_policy(client_ip string, referer string) bool {
         << false
     }
     if st.allowed_referers.len > 0 {
-        rlow := strings.to_lower(&referer)
+        ref_auth := extract_url_host(&referer)
+        ref_host := strip_host_port(&ref_auth)
         $matched := false
-        for i in 0:st.allowed_referers.len {
-            if strings.contains(&rlow, st.allowed_referers[i] + "") {
-                matched = true
-                <-
+        if ref_host.len > 0 {
+            for i in 0:st.allowed_referers.len {
+                $pat := strings.to_lower(&strings.trim_space(&st.allowed_referers[i]))
+                if strings.has_prefix(&pat, "*.") && pat.len > 2 {
+                    pat = pat[2:pat.len] + ""
+                }
+                if pat.len == 0 { -> }
+                if ref_host == pat || ref_auth == pat || strings.has_suffix(&ref_host, "." + pat) {
+                    matched = true
+                    <-
+                }
             }
         }
         if !matched {
@@ -3920,13 +4038,13 @@ pub fn (h &LiveHub) policy_json() string {
     $refs := "["
     for i in 0:st.allowed_referers.len {
         if i > 0 { refs = refs + "," }
-        refs = refs + "\"" + st.allowed_referers[i] + "\""
+        refs = refs + "\"" + json_escape(&st.allowed_referers[i]) + "\""
     }
     refs = refs + "]"
     $ips := "["
     for i in 0:st.denied_ips.len {
         if i > 0 { ips = ips + "," }
-        ips = ips + "\"" + st.denied_ips[i] + "\""
+        ips = ips + "\"" + json_escape(&st.denied_ips[i]) + "\""
     }
     ips = ips + "]"
     blk := st.policy_blocked_total

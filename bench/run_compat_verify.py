@@ -5,6 +5,7 @@ and `#flag`-based CLI subcommands (Groups 1..42).
 """
 
 import base64
+import http.client
 import http.server
 import json
 import os
@@ -3145,7 +3146,116 @@ def main():
         assert j_83_lay["streams"][0]["width"] == 96 and j_83_lay["streams"][0]["height"] == 96, j_83_lay
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/83 groups")
+        # Group 84: Phase AL Protocols & Live Streaming Hardening
+        # 84a: LL-HLS version 9 + PART-TARGET clamping
+        w84_hls_dir = os.path.join(tmp, "w84_llhls")
+        w84_m3u8 = os.path.join(w84_hls_dir, "index.m3u8")
+        run_cmd([XUM, "live", "--in", "lavfi:testsrc2", "--size", "320x180", "--fps", "15", "--duration", "1.0", "--audio", "--ll-hls", "--out", w84_m3u8], label="w84-llhls")
+        assert os.path.exists(w84_m3u8), w84_m3u8
+        with open(w84_m3u8, "r", encoding="utf-8") as lf:
+            w84_txt = lf.read()
+        assert "#EXT-X-VERSION:9" in w84_txt, w84_txt
+        pt_val = None
+        part_durs = []
+        for ln in w84_txt.splitlines():
+            if ln.startswith("#EXT-X-PART-INF:"):
+                for kv in ln.split(":")[1].split(","):
+                    if kv.startswith("PART-TARGET="):
+                        pt_val = float(kv.split("=", 1)[1])
+            elif ln.startswith("#EXT-X-PART:"):
+                for kv in ln.split(":")[1].split(","):
+                    if kv.startswith("DURATION="):
+                        part_durs.append(float(kv.split("=", 1)[1]))
+        assert pt_val is not None and len(part_durs) > 0, (pt_val, part_durs)
+        assert all(d <= pt_val + 0.001 for d in part_durs), (pt_val, part_durs)
+
+        # 84b: Live HTTP-FLV server auth gating, traversal confinement & player XSS escaping
+        w84_root = os.path.join(tmp, "w84_root")
+        os.makedirs(w84_root, exist_ok=True)
+        outside_secret = os.path.join(tmp, "secret_outside.txt")
+        with open(outside_secret, "w", encoding="utf-8") as sf:
+            sf.write("OUTSIDE_SECRET_TOKEN_W84")
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        w84_port = sock.getsockname()[1]
+        sock.close()
+        srv_proc = subprocess.Popen(
+            [
+                XUM, "serve",
+                "--http-flv", f"127.0.0.1:{w84_port}",
+                "--out-dir", w84_root,
+                "--auth-token", "sec84",
+                "--sign-secret", "sign84",
+            ],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            ready = False
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if srv_proc.poll() is not None:
+                    out_s, err_s = srv_proc.communicate(timeout=1)
+                    raise AssertionError(f"w84 serve exited early: {out_s} {err_s}")
+                try:
+                    c = http.client.HTTPConnection("127.0.0.1", w84_port, timeout=0.5)
+                    c.request("GET", "/healthz")
+                    r = c.getresponse()
+                    r.read()
+                    c.close()
+                    if r.status == 200:
+                        ready = True
+                        break
+                except Exception:
+                    time.sleep(0.05)
+            assert ready, "w84 HTTP-FLV server failed to become ready within 5s"
+
+            def http_get(path_qs):
+                c = http.client.HTTPConnection("127.0.0.1", w84_port, timeout=2.0)
+                c.request("GET", path_qs)
+                r = c.getresponse()
+                body = r.read().decode("utf-8", errors="replace")
+                c.close()
+                return r.status, body
+
+            st_m, _ = http_get("/metrics")
+            assert st_m == 403, f"expected 403 on /metrics without token, got {st_m}"
+
+            st_stats_noauth, _ = http_get("/api/live/stats")
+            assert st_stats_noauth == 403, f"expected 403 on /api/live/stats without token, got {st_stats_noauth}"
+
+            st_stats_ok, body_stats_ok = http_get("/api/live/stats?token=sec84")
+            assert st_stats_ok == 200, (st_stats_ok, body_stats_ok)
+            j_stats = json.loads(body_stats_ok)
+            assert isinstance(j_stats, (dict, list)), j_stats
+
+            st_sign_noauth, _ = http_get("/api/live/sign?key=test")
+            assert st_sign_noauth == 403, f"expected 403 on /api/live/sign without token, got {st_sign_noauth}"
+
+            st_sign_ok, body_sign_ok = http_get("/api/live/sign?key=test&token=sec84")
+            assert st_sign_ok == 200, (st_sign_ok, body_sign_ok)
+            j_sign = json.loads(body_sign_ok)
+            assert "sig" in j_sign, j_sign
+
+            st_trav, body_trav = http_get("/hls/%2e%2e/secret_outside.txt")
+            assert st_trav in (400, 403, 404), (st_trav, body_trav)
+            assert "OUTSIDE_SECRET_TOKEN_W84" not in body_trav, body_trav
+
+            st_player, body_player = http_get("/player/%3Cscript%3Ealert(1)%3C/script%3E")
+            assert st_player == 200, st_player
+            assert "<script>alert(1)</script>" not in body_player, body_player
+        finally:
+            srv_proc.terminate()
+            try:
+                srv_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv_proc.kill()
+                srv_proc.wait(timeout=2)
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/84 groups")
 
 
 if __name__ == "__main__":

@@ -5791,6 +5791,194 @@ fn test_wave28_phase_ak_gpu_dsp_graph() {
     assert(ak_check_bad_layout(&l_bad))
 }
 
+fn al_check_httpflv_crlf_rejected() bool {
+    _ := httpflv.open_httpflv_pull("http://127.0.0.1:9999/live\r\nX-Inject: 1", 200) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn al_check_rtsp_crlf_rejected() bool {
+    _ := rtsp.open_rtsp_pull("rtsp://127.0.0.1:8554/live\r\nCSeq: 99", 200) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn al_check_streamcheck_crlf_rejected() bool {
+    $sc_opts := streamcheck.default_stream_check_options()
+    sc_opts.target = "http://127.0.0.1:9999/live.m3u8\r\nX-Inject: 1"
+    sc_opts.timeout_ms = 200
+    _ := streamcheck.run_stream_check(&sc_opts) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn test_wave29_phase_al_protocols_security() {
+    // 1. live helpers: ct_eq, CRLF/NUL detection, JSON escaping, key sanitization, path confinement, host extraction
+    a1 := "secret-token-123"
+    a2 := "secret-token-123"
+    a3 := "secret-token-124"
+    a4 := "short"
+    assert(live.ct_eq(&a1, &a2))
+    assert(!live.ct_eq(&a1, &a3))
+    assert(!live.ct_eq(&a1, &a4))
+
+    clean_s := "https://example.com/live/stream"
+    crlf_s := "https://example.com/live\r\nInject: 1"
+    b0 := [u8(0)]
+    nul_s := "https://example.com/live" + live.live_bytes_to_str(&b0) + "rest"
+    assert(!live.has_crlf_or_nul(&clean_s))
+    assert(live.has_crlf_or_nul(&crlf_s))
+    assert(live.has_crlf_or_nul(&nul_s))
+
+    raw_j := "a\"b\\c\nd"
+    esc_j := live.json_escape(&raw_j)
+    assert(strings.contains(&esc_j, "\\\"") && strings.contains(&esc_j, "\\\\") && strings.contains(&esc_j, "\\n"))
+
+    k_bad1 := "../etc/passwd"
+    b1 := [u8(1)]
+    k_bad2 := "ch" + live.live_bytes_to_str(&b1) + "/../../x"
+    k_empty := ""
+    k_s1 := live.sanitize_stream_key(&k_bad1)
+    k_s2 := live.sanitize_stream_key(&k_bad2)
+    k_s3 := live.sanitize_stream_key(&k_empty)
+    assert(!strings.contains(&k_s1, "..") && !strings.contains(&k_s1, "/"))
+    assert(!strings.contains(&k_s2, "..") && !strings.contains(&k_s2, "/"))
+    assert(k_s3 == "stream")
+
+    base_d := "/tmp/xum_al_root"
+    rel_ok := "hls/cam1/seg_0001.m4s"
+    rel_esc1 := "../etc/passwd"
+    rel_esc2 := "hls/../../etc/passwd"
+    rel_esc3 := "hls\\seg"
+    rel_esc4 := "C:seg"
+    assert(live.resolve_confined_path(&base_d, &rel_ok) == "/tmp/xum_al_root/hls/cam1/seg_0001.m4s")
+    assert(live.resolve_confined_path(&base_d, &rel_esc1) == "")
+    assert(live.resolve_confined_path(&base_d, &rel_esc2) == "")
+    assert(live.resolve_confined_path(&base_d, &rel_esc3) == "")
+    assert(live.resolve_confined_path(&base_d, &rel_esc4) == "")
+
+    u_ref := "https://User@Sub.Example.COM:8443/player?k=1"
+    auth := live.extract_url_host(&u_ref)
+    assert(auth == "sub.example.com:8443")
+    assert(live.strip_host_port(&auth) == "sub.example.com")
+
+    // 2. LiveHub security & lifecycle checks
+    hub := live.new_hub()
+    assert(!hub.has_auth_gate())
+    hub.set_auth_token("tok_al")
+    assert(hub.has_auth_gate())
+
+    hub.add_allowed_referer("example.com")
+    assert(hub.check_access_policy("", "https://example.com/watch"))
+    assert(hub.check_access_policy("", "https://cdn.example.com/watch"))
+    assert(!hub.check_access_policy("", "https://evil-example.com/watch"))
+    assert(!hub.check_access_policy("", "https://example.com.evil.org/watch"))
+    hub.clear_allowed_referers()
+
+    hub.publish_start("al_vkey")
+    hub.set_max_viewers(1)
+    v1 := hub.try_subscribe_viewer("al_vkey", 8)
+    v2 := hub.try_subscribe_viewer("al_vkey", 8)
+    assert(v1.active && v1.id > 0 && !v2.active && v2.id < 0)
+    hub.unsubscribe("al_vkey", v1.id)
+    eof_p := v1.recv()
+    assert(eof_p.kind == live.PKT_EOF)
+    v3 := hub.try_subscribe_viewer("al_vkey", 8)
+    assert(v3.active && v3.id > 0)
+    hub.unsubscribe("al_vkey", v3.id)
+    hub.publish_stop("al_vkey")
+
+    // Stream slot recycling beyond 128 streams
+    for si in 0:136 {
+        sk := "al_rec_" + strconv.itoa(si)
+        hub.publish_start(sk + "")
+        hub.publish_stop(sk + "")
+    }
+    st_json := hub.stats_json()
+    assert(!strings.contains(&st_json, "\"key\":\"\""))
+
+    // Keyframe-DTS gated freeze QC counter
+    hub.publish_start("al_qc")
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 0) == 0)
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 0) == 0)
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 1000) == 1)
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 2000) == 2)
+    hub.publish_stop("al_qc")
+
+    // 3. LL-HLS playlist v9 & PART-TARGET clamping + XML-escaped live DASH MPD
+    ll_path := "/tmp/xum_al_llhls.m3u8"
+    parts := [
+        hls.HlsPartEntry{uri: "part_0_0.m4s", duration: 0.420, independent: true},
+        hls.HlsPartEntry{uri: "part_0_1.m4s", duration: 0.200, independent: false}
+    ]
+    seg_uris := ["seg_0.m4s"]
+    seg_durs := [1.0]
+    empty_tags := []string{}
+    _ := hls.write_llhls_media_playlist_v2(ll_path + "", "init.mp4", 0, &seg_uris, &seg_durs, &parts, 0.250, "", true, "", "", &empty_tags) >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    ll_txt := os.read(ll_path + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&ll_txt, "#EXT-X-VERSION:9"))
+    assert(strings.contains(&ll_txt, "PART-TARGET=0.420"))
+
+    mpd_path := "/tmp/xum_al_live.mpd"
+    seg_nums := [1]
+    _ := hls.write_live_dash_mpd_v2(mpd_path + "", "init\"bad&<1>.mp4", 0, &seg_nums, &seg_durs, 640, 360, "avc1\"<bad>", true, true, "2026-01-01T00:00:00Z", 500) >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    mpd_txt := os.read(mpd_path + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&mpd_txt, "init&quot;bad&amp;&lt;1&gt;.mp4"))
+    assert(strings.contains(&mpd_txt, "<S t=\"500\" d=\"1000\"/>"))
+
+    // 4. SRT salted PBKDF2 + seq-CTR encryption isolation
+    srt_pass := "al-passphrase-2026"
+    srt_salt := "0123456789abcdef"
+    plain_srt := [u8(0x47), u8(0x40), u8(0x11), u8(0x10), u8(0xAA), u8(0xBB), u8(0xCC), u8(0xDD)]
+    c_seq1 := srt.srt_encrypt_bytes_salted(&srt_pass, &srt_salt, 16, 100, &plain_srt)
+    c_seq2 := srt.srt_encrypt_bytes_salted(&srt_pass, &srt_salt, 16, 101, &plain_srt)
+    assert(c_seq1.len == plain_srt.len && c_seq2.len == plain_srt.len)
+    $seq_differs := false
+    for bi in 0:plain_srt.len {
+        if c_seq1[bi] != c_seq2[bi] { seq_differs = true }
+    }
+    assert(seq_differs)
+    d_seq1 := srt.srt_decrypt_bytes_salted(&srt_pass, &srt_salt, 16, 100, &c_seq1)
+    assert(d_seq1.len == plain_srt.len)
+    for bi in 0:plain_srt.len {
+        assert(d_seq1[bi] == plain_srt[bi])
+    }
+    wrong_pass := "wrong-passphrase"
+    d_wrong := srt.srt_decrypt_bytes_salted(&wrong_pass, &srt_salt, 16, 100, &c_seq1)
+    $wrong_differs := false
+    for bi in 0:plain_srt.len {
+        if d_wrong[bi] != plain_srt[bi] { wrong_differs = true }
+    }
+    assert(wrong_differs)
+
+    // 5. Protocol CRLF injection guards
+    assert(al_check_httpflv_crlf_rejected())
+    assert(al_check_rtsp_crlf_rejected())
+    assert(al_check_streamcheck_crlf_rejected())
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -5873,6 +6061,7 @@ fn main() int {
     test_wave26_phase_ai_native_safety()
     test_wave27_phase_aj_containers_bsf()
     test_wave28_phase_ak_gpu_dsp_graph()
+    test_wave29_phase_al_protocols_security()
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

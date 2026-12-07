@@ -517,9 +517,8 @@ struct ComposeSubFrame {
     valid bool
 }
 
-fn compose_sub_reader_worker(hub live.LiveHub, sub_src string, output string,
+fn compose_sub_reader_worker(hub live.LiveHub, sub live.LiveSubHandle, sub_src string, output string,
                              sub_w int, sub_h int, slot chan ComposeSubFrame) {
-    sub := hub.subscribe(sub_src + "", 128)
     sub_id := sub.id
     $dec := hw.open_portable_video_decoder(1, 320, 180, &[]u8{}, sub_w, sub_h) >>> (e) {
         _ := e.msg()
@@ -689,20 +688,28 @@ fn gateway_compose_worker(hub live.LiveHub, req live.DynamicComposeReq, env Gate
 
     sub_slot := chan ComposeSubFrame{cap: 1}
     sub_slot <- ComposeSubFrame{rgb: []u8{}, valid: false}
+    $has_comp_sub := false
+    $comp_sub_id := 0
     if req.sub_src.len > 0 {
-        xu compose_sub_reader_worker(hub, req.sub_src + "", req.output + "", sub_w, sub_h, sub_slot)
+        comp_sub := hub.subscribe(req.sub_src + "", 128)
+        comp_sub_id = comp_sub.id
+        has_comp_sub = true
+        xu compose_sub_reader_worker(hub, comp_sub, req.sub_src + "", req.output + "", sub_w, sub_h, sub_slot)
     }
 
     $enc := hw.portable_live_enc_create(1, w, h, 15, 1, kbps, kbps, kbps * 2, 15, true) >>> (e) {
         _ := e.msg()
+        _ := hub.stop_compose(req.output + "")
+        if has_comp_sub { hub.unsubscribe(req.sub_src + "", comp_sub_id) }
         <<
     }
     sess_id := hub.publish_start_session(req.output + "")
     sub := hub.subscribe(req.main_src + "", 256)
     sub_id := sub.id
-    $hls_w := live.new_rolling_hls(env.out_dir + "/" + req.output + "_hls", env.hls_win, !env.dvr, false)
+    safe_out := live.sanitize_stream_key(&req.output)
+    $hls_w := live.new_rolling_hls(env.out_dir + "/" + safe_out + "_hls", env.hls_win, !env.dvr, false)
     if env.write_hls {
-        hdir := env.out_dir + "/" + req.output + "_hls"
+        hdir := env.out_dir + "/" + safe_out + "_hls"
         pull_mkdir_quiet(hdir + "")
         hls_w = pull_make_hls_writer(hdir + "", env.hls_win, env.llhls, env.part_ms, env.dvr, env.dash, env.hls_enc, env.hls_key + "")
     }
@@ -713,6 +720,8 @@ fn gateway_compose_worker(hub live.LiveHub, req live.DynamicComposeReq, env Gate
     $dec := hw.open_portable_video_decoder(1, 320, 180, &[]u8{}, main_w, main_h) >>> (e) {
         _ := e.msg()
         enc.close()
+        _ := hub.stop_compose(req.output + "")
+        if has_comp_sub { hub.unsubscribe(req.sub_src + "", comp_sub_id) }
         hub.unsubscribe(req.main_src + "", sub_id)
         hub.publish_stop(req.output + "")
         <<
@@ -824,6 +833,8 @@ fn gateway_compose_worker(hub live.LiveHub, req live.DynamicComposeReq, env Gate
     }
     dec.close()
     enc.close()
+    _ := hub.stop_compose(req.output + "")
+    if has_comp_sub { hub.unsubscribe(req.sub_src + "", comp_sub_id) }
     if env.write_hls { _ := hls_w.finish() }
     hub.unsubscribe(req.main_src + "", sub_id)
     hub.publish_stop(req.output + "")
@@ -1085,7 +1096,11 @@ fn gateway_playout_worker(hub live.LiveHub, req live.DynamicPlayoutReq, env Gate
             idx += 1
             ->
         }
-        if !open_ok { -> }
+        if !open_ok {
+            if consec_err >= playlist.len { <- }
+            time.sleep(100 * 1000000)
+            ->
+        }
         info := mp4.parse(&m, fpath + "") >>> (e) {
             _ := e.msg()
             so_close_mmap_quiet($&m)
@@ -1111,6 +1126,7 @@ fn gateway_playout_worker(hub live.LiveHub, req live.DynamicPlayoutReq, env Gate
             consec_err += 1
             idx += 1
             if consec_err >= playlist.len { <- }
+            time.sleep(100 * 1000000)
             ->
         }
         consec_err = 0
@@ -1165,6 +1181,23 @@ fn gateway_playout_worker(hub live.LiveHub, req live.DynamicPlayoutReq, env Gate
         if vd <= 0 { vd = 90000 }
         $ad := a_den
         if ad <= 0 { ad = 48000 }
+        $v_base_dts := -1
+        if v_idx >= 0 && v_len > 0 {
+            v_base_dts = (info.streams[v_idx].samples[0].dts * v_num * 1000) / vd
+        }
+        $a_base_dts := -1
+        if a_idx >= 0 && a_len > 0 {
+            a_base_dts = (info.streams[a_idx].samples[0].dts * a_num * 1000) / ad
+        }
+        $item_base_dts := 0
+        if v_base_dts >= 0 && a_base_dts >= 0 {
+            item_base_dts = v_base_dts
+            if a_base_dts < item_base_dts { item_base_dts = a_base_dts }
+        } else if v_base_dts >= 0 {
+            item_base_dts = v_base_dts
+        } else if a_base_dts >= 0 {
+            item_base_dts = a_base_dts
+        }
         item_start_wall := live.now_ms()
         $item_max_local_ms := 0
         $pkt_cnt := 0
@@ -1191,8 +1224,8 @@ fn gateway_playout_worker(hub live.LiveHub, req live.DynamicPlayoutReq, env Gate
             if vi < v_len && ai < a_len {
                 vsmp := info.streams[v_idx].samples[vi]
                 asmp := info.streams[a_idx].samples[ai]
-                vms := (vsmp.dts * v_num * 1000) / vd
-                ams := (asmp.dts * a_num * 1000) / ad
+                vms := (vsmp.dts * v_num * 1000) / vd - item_base_dts
+                ams := (asmp.dts * a_num * 1000) / ad - item_base_dts
                 if vms <= ams { take_v = true }
             } else if vi < v_len {
                 take_v = true
@@ -1201,10 +1234,9 @@ fn gateway_playout_worker(hub live.LiveHub, req live.DynamicPlayoutReq, env Gate
             if take_v {
                 smp := info.streams[v_idx].samples[vi]
                 vi += 1
-                $local_dts := (smp.dts * v_num * 1000) / vd
+                $local_dts := (smp.dts * v_num * 1000) / vd - item_base_dts
                 if local_dts < 0 { local_dts = 0 }
-                local_pts := (smp.pts * v_num * 1000) / vd
-                $cts := local_pts - local_dts
+                $cts := ((smp.pts - smp.dts) * v_num * 1000) / vd
                 if cts < 0 { cts = 0 }
                 if local_dts > item_max_local_ms { item_max_local_ms = local_dts }
 
@@ -1244,7 +1276,7 @@ fn gateway_playout_worker(hub live.LiveHub, req live.DynamicPlayoutReq, env Gate
             } else {
                 smp := info.streams[a_idx].samples[ai]
                 ai += 1
-                $local_dts := (smp.dts * a_num * 1000) / ad
+                $local_dts := (smp.dts * a_num * 1000) / ad - item_base_dts
                 if local_dts < 0 { local_dts = 0 }
                 if local_dts > item_max_local_ms { item_max_local_ms = local_dts }
 
@@ -1610,13 +1642,22 @@ fn gateway_audio_fx_worker(hub live.LiveHub, req live.DynamicAudioFxReq, env Gat
 }
 
 fn gateway_record_worker(hub live.LiveHub, req live.DynamicRecordReq, env GatewayPullEnv) {
-    $out_p := req.path + ""
-    if out_p.len == 0 {
-        $base_d := env.out_dir + ""
-        if base_d.len == 0 { base_d = "." }
-        pull_mkdir_quiet(base_d + "")
-        out_p = base_d + "/" + req.key + "_rec_" + strconv.itoa(live.now_ms()) + ".mp4"
+    $base_d := env.out_dir + ""
+    if base_d.len == 0 { base_d = "." }
+    pull_mkdir_quiet(base_d + "")
+    safe_key := live.sanitize_stream_key(&req.key)
+    $out_p := ""
+    if req.path.len == 0 {
+        out_p = base_d + "/" + safe_key + "_rec_" + strconv.itoa(live.now_ms()) + ".mp4"
     } else {
+        conf_p := live.resolve_confined_path(&base_d, &req.path)
+        if conf_p.len == 0 {
+            eprintln("xum serve --record-api: rejected unsafe record path '" + req.path + "'")
+            hub.update_record_progress(req.key + "", "", 0, 0, false)
+            _ := hub.stop_record(req.key + "")
+            <<
+        }
+        out_p = conf_p + ""
         $last_sep := -1
         for si in 0:out_p.len {
             if out_p[si] == 47 { last_sep = si }
@@ -1704,8 +1745,7 @@ struct DubPipeMsg {
     pkt live.LivePacket
 }
 
-fn dub_feeder_worker(hub live.LiveHub, src string, out_key string, role int, ch chan DubPipeMsg) {
-    sub := hub.subscribe(src + "", 256)
+fn dub_feeder_worker(hub live.LiveHub, sub live.LiveSubHandle, src string, out_key string, role int, ch chan DubPipeMsg, done_ch chan int) {
     sub_id := sub.id
     while true {
         if hub.is_dub_stopped(out_key + "") || hub.is_forward_stopped("__shutdown_dub__") { <- }
@@ -1725,13 +1765,15 @@ fn dub_feeder_worker(hub live.LiveHub, src string, out_key string, role int, ch 
         ch <- DubPipeMsg{role: -1, pkt: live.empty_packet()}
     }
     hub.unsubscribe(src + "", sub_id)
+    done_ch <- 1
 }
 
 fn gateway_dub_worker(hub live.LiveHub, req live.DynamicDubReq, env GatewayPullEnv) {
     sess_id := hub.publish_start_session(req.output + "")
-    $hls_w := live.new_rolling_hls(env.out_dir + "/" + req.output + "_hls", env.hls_win, !env.dvr, false)
+    safe_out := live.sanitize_stream_key(&req.output)
+    $hls_w := live.new_rolling_hls(env.out_dir + "/" + safe_out + "_hls", env.hls_win, !env.dvr, false)
     if env.write_hls {
-        hdir := env.out_dir + "/" + req.output + "_hls"
+        hdir := env.out_dir + "/" + safe_out + "_hls"
         pull_mkdir_quiet(hdir + "")
         hls_w = pull_make_hls_writer(hdir + "", env.hls_win, env.llhls, env.part_ms, env.dvr, env.dash, env.hls_enc, env.hls_key + "")
     }
@@ -1740,12 +1782,28 @@ fn gateway_dub_worker(hub live.LiveHub, req live.DynamicDubReq, env GatewayPullE
     }
 
     msg_ch := chan DubPipeMsg{cap: 256}
-    xu dub_feeder_worker(hub, req.video_src + "", req.output + "", 0, msg_ch)
+    f_done_ch := chan int{cap: 4}
+    $n_feeders := 1
+    v_sub := hub.subscribe(req.video_src + "", 256)
+    v_sub_id := v_sub.id
+    xu dub_feeder_worker(hub, v_sub, req.video_src + "", req.output + "", 0, msg_ch, f_done_ch)
+    $has_a_sub := false
+    $a_sub_id := 0
     if req.audio_a.len > 0 {
-        xu dub_feeder_worker(hub, req.audio_a + "", req.output + "", 1, msg_ch)
+        a_sub := hub.subscribe(req.audio_a + "", 256)
+        a_sub_id = a_sub.id
+        has_a_sub = true
+        n_feeders += 1
+        xu dub_feeder_worker(hub, a_sub, req.audio_a + "", req.output + "", 1, msg_ch, f_done_ch)
     }
+    $has_b_sub := false
+    $b_sub_id := 0
     if req.audio_b.len > 0 {
-        xu dub_feeder_worker(hub, req.audio_b + "", req.output + "", 2, msg_ch)
+        b_sub := hub.subscribe(req.audio_b + "", 256)
+        b_sub_id = b_sub.id
+        has_b_sub = true
+        n_feeders += 1
+        xu dub_feeder_worker(hub, b_sub, req.audio_b + "", req.output + "", 2, msg_ch, f_done_ch)
     }
 
     $has_a := false
@@ -1821,6 +1879,26 @@ fn gateway_dub_worker(hub live.LiveHub, req live.DynamicDubReq, env GatewayPullE
     }
 
     _ := hub.stop_dub(req.output + "")
+    hub.unsubscribe(req.video_src + "", v_sub_id)
+    if has_a_sub { hub.unsubscribe(req.audio_a + "", a_sub_id) }
+    if has_b_sub { hub.unsubscribe(req.audio_b + "", b_sub_id) }
+    $done_cnt := 0
+    while done_cnt < n_feeders {
+        select {
+            _ := <- f_done_ch {
+                done_cnt += 1
+            }
+            else {
+                select {
+                    _ := <- msg_ch {
+                    }
+                    else {
+                        time.sleep(5 * 1000000)
+                    }
+                }
+            }
+        }
+    }
     if env.write_hls { _ := hls_w.finish() }
     hub.publish_stop(req.output + "")
 }
@@ -2092,7 +2170,7 @@ fn gateway_vfx_worker(hub live.LiveHub, req live.DynamicVfxReq, env GatewayPullE
 }
 
 fn wd_check_video_fault(hub &live.LiveHub, key string, check_black bool, check_freeze bool,
-                        prev_hash $&int, freeze_cnt $&int) string {
+                        prev_hash $&int, freeze_cnt $&int, prev_kf_dts $&int) string {
     if !check_black && !check_freeze { << "" }
     kf := hub.get_stream_latest_keyframe(key + "")
     if kf.len < 2 { << "" }
@@ -2145,11 +2223,15 @@ fn wd_check_video_fault(hub &live.LiveHub, key string, check_black bool, check_f
         sum_dev += d
     }
     luma_dev := sum_dev / n_px
-    if *prev_hash != 0 && *prev_hash == fhash {
-        *freeze_cnt += 1
-    } else {
-        *freeze_cnt = 0
-        *prev_hash = fhash
+    is_new_kf := (*prev_kf_dts < 0 || idr.dts_ms != *prev_kf_dts)
+    if is_new_kf {
+        *prev_kf_dts = idr.dts_ms
+        if *prev_hash != 0 && *prev_hash == fhash {
+            *freeze_cnt += 1
+        } else {
+            *freeze_cnt = 0
+            *prev_hash = fhash
+        }
     }
     if check_black && luma_mean < 16 && luma_dev < 8 { << "black_frame" }
     if check_freeze && *freeze_cnt >= 2 { << "freeze_frame" }
@@ -2205,6 +2287,7 @@ fn gateway_watchdog_worker(hub live.LiveHub, req live.DynamicWatchdogReq, env Ga
     $in_failover := false
     $prev_hash := 0
     $freeze_cnt := 0
+    $prev_kf_dts := -1
     if env.verbose {
         println("xum serve --watchdog: '" + req.channel + "' pri=" + req.primary + " fb=" + req.fallback)
     }
@@ -2214,8 +2297,11 @@ fn gateway_watchdog_worker(hub live.LiveHub, req live.DynamicWatchdogReq, env Ga
         $fault := ""
         if !hub.has_active_stream(req.primary + "") {
             fault = "offline"
+            prev_hash = 0
+            freeze_cnt = 0
+            prev_kf_dts = -1
         } else {
-            vf := wd_check_video_fault(&hub, req.primary + "", req.check_black, req.check_freeze, $&prev_hash, $&freeze_cnt)
+            vf := wd_check_video_fault(&hub, req.primary + "", req.check_black, req.check_freeze, $&prev_hash, $&freeze_cnt, $&prev_kf_dts)
             if vf.len > 0 {
                 fault = vf + ""
             } else if req.check_silence && wd_check_audio_silent(&hub, req.primary + "") {

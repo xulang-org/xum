@@ -2,6 +2,8 @@
 
 #crypto/aes
 #crypto/cipher
+#crypto/rand
+#crypto/subtle
 #ffi
 #os
 #os/signal
@@ -192,13 +194,137 @@ pub fn stats_summary(s &LiveStats, cur_ms int) string {
        " reconnects=" + strconv.itoa(s.reconnects)
 }
 
+pub fn has_crlf_or_nul(s &string) bool {
+    for i in 0:s.len {
+        c := int(s[i]) & 255
+        if c == 0 || c == 10 || c == 13 { << true }
+    }
+    << false
+}
+
+pub fn ct_eq(a &string, b &string) bool {
+    << subtle.constant_time_compare(a, b) == 1
+}
+
+fn live_hex_digit(v int) string {
+    if v >= 0 && v < 10 { << strconv.itoa(v) }
+    if v == 10 { << "a" }
+    if v == 11 { << "b" }
+    if v == 12 { << "c" }
+    if v == 13 { << "d" }
+    if v == 14 { << "e" }
+    if v == 15 { << "f" }
+    << "0"
+}
+
+pub fn json_escape(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := int(s[i]) & 255
+        if c == 34 { out = out + "\\\"" }
+        else if c == 92 { out = out + "\\\\" }
+        else if c == 8 { out = out + "\\b" }
+        else if c == 9 { out = out + "\\t" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 12 { out = out + "\\f" }
+        else if c == 13 { out = out + "\\r" }
+        else if c < 32 {
+            out = out + "\\u00" + live_hex_digit((c >> 4) & 15) + live_hex_digit(c & 15)
+        } else {
+            out = out + (*s)[i:(i + 1)]
+        }
+    }
+    << out
+}
+
+pub fn sanitize_stream_key(raw &string) string {
+    $out := ""
+    for i in 0:raw.len {
+        c := int(raw[i]) & 255
+        is_alpha := (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+        is_num := c >= 48 && c <= 57
+        is_safe := is_alpha || is_num || c == 95 || c == 45 || c == 46
+        if is_safe {
+            if c == 46 && (out.len == 0 || (out.len > 0 && int(out[out.len - 1]) == 46)) {
+                out = out + "_"
+            } else {
+                out = out + (*raw)[i:(i + 1)]
+            }
+        } else {
+            out = out + "_"
+        }
+        if out.len >= 96 { <- }
+    }
+    if out.len == 0 || out == "." || out == ".." { << "stream" }
+    << out
+}
+
+pub fn resolve_confined_path(base_dir &string, rel_path &string) string {
+    if base_dir.len == 0 || rel_path.len == 0 { << "" }
+    if has_crlf_or_nul(rel_path) { << "" }
+    for i in 0:rel_path.len {
+        c := int(rel_path[i]) & 255
+        if c == 92 || c == 58 || c < 32 { << "" }
+    }
+    $clean := ""
+    parts := strings.split(rel_path, "/")
+    for i in 0:parts.len {
+        seg := parts[i] + ""
+        if seg == "" || seg == "." { -> }
+        if seg == ".." { << "" }
+        if clean.len > 0 { clean = clean + "/" }
+        clean = clean + seg
+    }
+    if clean.len == 0 { << "" }
+    $base := base_dir + ""
+    while base.len > 1 && int(base[base.len - 1]) == 47 {
+        base = base[0:(base.len - 1)] + ""
+    }
+    if base == "/" { << "/" + clean }
+    << base + "/" + clean
+}
+
+pub fn extract_url_host(url_s &string) string {
+    $s := strings.to_lower(&strings.trim_space(url_s))
+    if s.len == 0 { << "" }
+    sc := strings.index_of(&s, "://")
+    if sc >= 0 { s = s[(sc + 3):s.len] + "" }
+    $cut := s.len
+    for i in 0:s.len {
+        c := int(s[i]) & 255
+        if c == 47 || c == 63 || c == 35 {
+            cut = i
+            <-
+        }
+    }
+    $auth := s[0:cut] + ""
+    $at_pos := -1
+    for i in 0:auth.len {
+        if int(auth[i]) == 64 { at_pos = i }
+    }
+    if at_pos >= 0 { auth = auth[(at_pos + 1):auth.len] + "" }
+    << auth
+}
+
+pub fn strip_host_port(auth &string) string {
+    if auth.len == 0 { << "" }
+    if int(auth[0]) == 91 {
+        rb := strings.index_of(auth, "]")
+        if rb > 0 { << (*auth)[1:rb] + "" }
+        << *auth
+    }
+    col := strings.index_of(auth, ":")
+    if col > 0 { << (*auth)[0:col] + "" }
+    << *auth
+}
+
 pub fn stats_json(s &LiveStats, key string, cur_ms int, viewers int) string {
     $el_ms := cur_ms - s.started_ms
     if el_ms <= 0 { el_ms = 1 }
     fps_x10 := (s.video_pkts * 10000) / el_ms
     total_bytes := s.video_bytes + s.audio_bytes
     kbps := (total_bytes * 8) / el_ms
-    << "{\"stream\":\"" + key + "\"" +
+    << "{\"stream\":\"" + json_escape(&key) + "\"" +
        ",\"viewers\":" + strconv.itoa(viewers) +
        ",\"video_pkts\":" + strconv.itoa(s.video_pkts) +
        ",\"audio_pkts\":" + strconv.itoa(s.audio_pkts) +
@@ -702,16 +828,19 @@ pub fn parse_hex_key16(hex_s &string) []u8 {
         }
     }
     if out.len == 16 { << out }
-    $seed := now_ms()
+    rb := rand.read(16) >>> (e) {
+        _ := e.msg()
+        << []u8{}
+    }
     $gen := []u8{}
     for k in 0:16 {
-        v := ((seed >> ((k % 4) * 8)) + k * 73 + 0x5A) & 255
-        gen.push(u8(v))
+        if k < rb.len { gen.push(u8(int(rb[k]) & 255)) }
+        else { gen.push(u8(0)) }
     }
     << gen
 }
 
-fn live_bytes_to_str(b &[]u8) string {
+pub fn live_bytes_to_str(b &[]u8) string {
     if b.len == 0 { << "" }
     $s := make_string(b.len)
     for i in 0:b.len { s[i] = int(b[i]) }
@@ -726,7 +855,7 @@ fn live_str_to_bytes(s &string) []u8 {
 }
 
 pub fn encrypt_hls_segment_aes128(plain &[]u8, key16 &[]u8, media_seq int) []u8 {
-    if key16.len != 16 { << clone_bytes(plain) }
+    if key16.len != 16 { << []u8{} }
     $iv := make_string(16)
     $v := media_seq
     if v < 0 { v = 0 }
@@ -737,12 +866,12 @@ pub fn encrypt_hls_segment_aes128(plain &[]u8, key16 &[]u8, media_seq int) []u8 
     key_str := live_bytes_to_str(key16)
     c := aes.new_cipher(&key_str) >>> (e) {
         _ := e.msg()
-        << clone_bytes(plain)
+        << []u8{}
     }
     plain_str := live_bytes_to_str(plain)
     enc := cipher.encrypt_cbc_pkcs7(&c, &iv, &plain_str) >>> (e) {
         _ := e.msg()
-        << clone_bytes(plain)
+        << []u8{}
     }
     << live_str_to_bytes(&enc)
 }
@@ -814,6 +943,8 @@ pub struct LiveRollingHls {
     pub part_segs []int
     pub parts_written int
     pub daterange_tags []string
+    pub stream_start_iso string
+    pub timeline_base_ms int
 }
 
 pub fn new_rolling_hls(out_dir string, window_size int, delete_segments bool, omit_endlist bool) LiveRollingHls {
@@ -867,7 +998,9 @@ pub fn new_rolling_hls(out_dir string, window_size int, delete_segments bool, om
         parts: []hls.HlsPartEntry{},
         part_segs: []int{},
         parts_written: 0,
-        daterange_tags: []string{}
+        daterange_tags: []string{},
+        stream_start_iso: format_utc_iso_ms(now_ms()),
+        timeline_base_ms: 0
     }
 }
 
@@ -935,11 +1068,12 @@ fn (h $&LiveRollingHls) write_current_playlist(final_flush bool) {
         pt_sec := f64(h.part_target_ms) / 1000.0
         write_llhls_pl_quiet_ex(pl_path, h.media_seq, &h.seg_uris, &h.seg_durs, &h.parts, pt_sec, preload, omit, pl_type, kuri, &h.daterange_tags)
     }
-    if h.dash_enabled && h.seg_nums.len > 0 {
+    if h.dash_enabled && !h.hls_encrypt && h.seg_nums.len > 0 {
         $vstr := "avc1.64001f"
         if h.vcodec == CODEC_HEVC { vstr = "hvc1.1.6.L93.B0" }
-        _ := hls.write_live_dash_mpd(h.out_dir + "/live.mpd", "init.mp4", h.media_seq,
-                                      &h.seg_nums, &h.seg_durs, h.width, h.height, vstr, h.has_audio, omit) >>> (e) {
+        _ := hls.write_live_dash_mpd_v2(h.out_dir + "/live.mpd", "init.mp4", h.media_seq,
+                                         &h.seg_nums, &h.seg_durs, h.width, h.height, vstr, h.has_audio, omit,
+                                         h.stream_start_iso + "", h.timeline_base_ms) >>> (e) {
             _ := e.msg()
             <<
         }
@@ -1013,6 +1147,14 @@ fn (h $&LiveRollingHls) flush_part(end_dts_ms int, write_pl bool) int {
             << -1
         }
         enc_part := encrypt_hls_segment_aes128(&raw_part, &h.hls_key, h.seq_num - 1)
+        if enc_part.len == 0 {
+            h.part_payloads = [][]u8{}
+            h.part_samples = []media.SampleEntry{}
+            h.part_a_payloads = [][]u8{}
+            h.part_a_samples = []media.SampleEntry{}
+            h.part_has_key = false
+            << -1
+        }
         _ := write_live_atomic_bytes(&enc_part, part_path)
     } else {
         _ := cmaf.write_cmaf_segment_av_mem(&h.part_payloads, &h.part_samples, h.part_start_dts_ms,
@@ -1120,6 +1262,13 @@ fn (h $&LiveRollingHls) flush_gop(end_dts_ms int, final_flush bool) int {
             << -1
         }
         enc_seg := encrypt_hls_segment_aes128(&raw_seg, &h.hls_key, cur_seg_num - 1)
+        if enc_seg.len == 0 {
+            h.gop_payloads = [][]u8{}
+            h.gop_samples = []media.SampleEntry{}
+            h.gop_a_payloads = [][]u8{}
+            h.gop_a_samples = []media.SampleEntry{}
+            << -1
+        }
         _ := write_live_atomic_bytes(&enc_seg, seg_path)
     } else {
         _ := cmaf.write_cmaf_segment_av_mem(&h.gop_payloads, &h.gop_samples, h.gop_start_dts_ms,
@@ -1147,6 +1296,9 @@ fn (h $&LiveRollingHls) flush_gop(end_dts_ms int, final_flush bool) int {
         $new_durs := []f64{}
         for i in 0:h.seg_uris.len {
             if i < drop_n {
+                $d_drop := int(h.seg_durs[i] * 1000.0 + 0.5)
+                if d_drop <= 0 { d_drop = 1000 }
+                h.timeline_base_ms += d_drop
                 if h.delete_segments {
                     rm_quiet_file(h.out_dir + "/" + h.seg_uris[i])
                 }
