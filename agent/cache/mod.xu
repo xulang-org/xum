@@ -1,6 +1,7 @@
 @"github.com/xulang-org/xum/agent/cache"
 
 #crypto/sha256
+#errors
 #os
 #os/mmap
 #strconv
@@ -109,21 +110,48 @@ fn mkdir_quiet_c(dir string) {
     }
 }
 
+fn rm_quiet_c(path string) {
+    _ := os.remove(path + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn rename_quiet_c(old_p string, new_p string) int {
+    << os.rename(old_p + "", new_p + "") >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn write_atomic_c(path string, data string) int {
+    tmp := path + ".tmp." + strconv.itoa(os.getpid())
+    os.write(tmp + "", data + "") >>> (err) {
+        rm_quiet_c(tmp + "")
+        >> err
+    }
+    if rename_quiet_c(tmp + "", path + "") < 0 {
+        rm_quiet_c(tmp + "")
+        os.write(path + "", data + "") >>>
+    }
+    << 0
+}
+
 fn write_quiet_c(path string, data string) {
-    _ := os.write(path + "", data + "") >>> (err) {
+    _ := write_atomic_c(path + "", data + "") >>> (err) {
         _ := err.msg()
         <<
     }
 }
 
 fn quick_sample_sig(p &string) string {
-    st := os.stat(p + "") >>> (err) {
+    st := os.stat_ex(p + "") >>> (err) {
         _ := err.msg()
         << ""
     }
     if st.is_dir || st.size < 0 { << "" }
     $dig := sha256.new()
-    hdr := strconv.itoa(st.size) + "|"
+    hdr := strconv.itoa(st.size) + "|" + strconv.itoa(st.mod_time_ns) + "|"
     _ := dig.write(&hdr)
     if !platform.is_windows() {
         $m := mmap.open(p + "") >>> (err) {
@@ -152,20 +180,57 @@ fn quick_sample_sig(p &string) string {
             }
         }
         close_map_cache($&m)
-        << strconv.itoa(st.size) + ":" + dig.sum()
+        << strconv.itoa(st.size) + ":" + strconv.itoa(st.mod_time_ns) + ":" + dig.sum()
     }
     $f := os.open(p + "") >>> (err) {
         _ := err.msg()
         << ""
     }
-    c0 := f.read(4096) >>> (err) {
-        _ := err.msg()
-        close_file_quiet($&f)
-        << ""
+    sz := st.size
+    if sz > 0 {
+        c0 := f.read(4096) >>> (err) {
+            _ := err.msg()
+            close_file_quiet($&f)
+            << ""
+        }
+        if c0.len > 0 { _ := dig.write(&c0) }
+        if sz > 8192 {
+            mid := (sz / 2) - 2048
+            _ := f.seek(mid, 0) >>> (err) {
+                _ := err.msg()
+                close_file_quiet($&f)
+                << ""
+            }
+            cm := f.read(4096) >>> (err) {
+                _ := err.msg()
+                close_file_quiet($&f)
+                << ""
+            }
+            if cm.len > 0 { _ := dig.write(&cm) }
+        }
+        if sz > 4096 {
+            t_off := sz - 4096
+            _ := f.seek(t_off, 0) >>> (err) {
+                _ := err.msg()
+                close_file_quiet($&f)
+                << ""
+            }
+            ct := f.read(4096) >>> (err) {
+                _ := err.msg()
+                close_file_quiet($&f)
+                << ""
+            }
+            if ct.len > 0 { _ := dig.write(&ct) }
+        }
     }
     close_file_quiet($&f)
-    _ := dig.write(&c0)
-    << strconv.itoa(st.size) + ":" + dig.sum()
+    << strconv.itoa(st.size) + ":" + strconv.itoa(st.mod_time_ns) + ":" + dig.sum()
+}
+
+pub fn file_sig(path &string) string {
+    t := strings.trim_space(path)
+    if t.len == 0 { << "" }
+    << quick_sample_sig(&t)
 }
 
 fn try_read_fp_sidecar(sidecar &string, qsig &string) string {
@@ -182,19 +247,19 @@ fn try_read_fp_sidecar(sidecar &string, qsig &string) string {
 
 fn cached_media_fingerprint(dir &string, media_path &string) string {
     p := strings.trim_space(media_path)
-    if p.len == 0 { << "empty" }
+    if p.len == 0 { << "" }
     qsig := quick_sample_sig(&p)
+    if qsig.len == 0 { << "" }
     sidecar := platform.join_path(dir + "", ".fp_" + sha256.sum256(p + "") + ".meta")
-    if qsig.len > 0 {
-        hit_fp := try_read_fp_sidecar(&sidecar, &qsig)
-        if hit_fp.len > 0 { << hit_fp }
-    }
+    hit_fp := try_read_fp_sidecar(&sidecar, &qsig)
+    if hit_fp.len > 0 { << hit_fp }
     fp := media_fingerprint(&p)
-    if qsig.len > 0 && fp.len > 0 {
+    if fp.len > 0 && !strings.has_prefix(&fp, "missing:") && !strings.has_prefix(&fp, "unreadable:") && !strings.has_prefix(&fp, "ioerr:") {
         mkdir_quiet_c(dir + "")
         write_quiet_c(sidecar + "", qsig + "\n" + fp)
+        << fp
     }
-    << fp
+    << ""
 }
 
 pub fn cache_key(media_path string, kind string, params_sig string) string {
@@ -205,6 +270,7 @@ pub fn cache_key(media_path string, kind string, params_sig string) string {
 
 fn cache_key_in_dir(dir &string, media_path string, kind string, params_sig string) string {
     fp := cached_media_fingerprint(dir, &media_path)
+    if fp.len == 0 { << "" }
     raw := fp + "|" + kind + "|" + params_sig
     << sha256.sum256(raw)
 }
@@ -212,6 +278,9 @@ fn cache_key_in_dir(dir &string, media_path string, kind string, params_sig stri
 pub fn cache_get(cache_dir string, media_path string, kind string, params_sig string) CacheLookup {
     dir := resolve_cache_dir(cache_dir + "")
     key := cache_key_in_dir(&dir, media_path + "", kind + "", params_sig + "")
+    if key.len == 0 {
+        << CacheLookup{hit: false, key: "", payload: "", cache_path: ""}
+    }
     cpath := platform.join_path(dir + "", key + ".json")
     raw := os.read(cpath + "") >>> (err) {
         _ := err.msg()
@@ -234,8 +303,11 @@ pub fn cache_put(cache_dir string, media_path string, kind string, params_sig st
     dir := resolve_cache_dir(cache_dir + "")
     _ := os.mkdir_all(dir + "") >>>
     key := cache_key_in_dir(&dir, media_path + "", kind + "", params_sig + "")
+    if key.len == 0 {
+        >> errors.new("agent/cache: cannot fingerprint missing or unreadable media: " + media_path)
+    }
     cpath := platform.join_path(dir + "", key + ".json")
-    _ := os.write(cpath + "", payload + "") >>>
+    _ := write_atomic_c(cpath + "", *payload + "") >>>
     << cpath
 }
 

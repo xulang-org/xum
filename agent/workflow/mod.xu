@@ -38,6 +38,8 @@ pub struct WorkflowOptions {
     pub workdir string
     pub keep_intermediates bool
     pub progress_ndjson bool
+    pub var_keys []string
+    pub var_vals []string
     pub guard contract.GuardPolicy
 }
 
@@ -50,6 +52,8 @@ pub fn default_workflow_options() WorkflowOptions {
         workdir: "",
         keep_intermediates: false,
         progress_ndjson: false,
+        var_keys: []string{},
+        var_vals: []string{},
         guard: contract.default_guard_policy()
     }
 }
@@ -82,7 +86,15 @@ fn is_var_ident_byte(c int) bool {
     << (b >= 97 && b <= 122) ||
        (b >= 65 && b <= 90) ||
        (b >= 48 && b <= 57) ||
-       b == 95 || b == 46 || b == 45
+       b == 95
+}
+
+fn is_step_id_byte(c int) bool {
+    b := c & 255
+    << (b >= 97 && b <= 122) ||
+       (b >= 65 && b <= 90) ||
+       (b >= 48 && b <= 57) ||
+       b == 95 || b == 45
 }
 
 fn lookup_kv(keys &[]string, vals &[]string, k &string) int {
@@ -137,33 +149,36 @@ pub fn substitute_vars(raw &string, vars_k &[]string, vars_v &[]string, step_ids
                         ->
                     }
                 }
-            } else if is_var_ident_byte(next_c) {
-                $end_i := i + 1
-                while end_i < n && is_var_ident_byte(raw[end_i]) {
-                    end_i += 1
-                }
-                tok := raw[i + 1:end_i] + ""
-                $resolved := ""
-                $found := false
-                if strings.has_prefix(&tok, "vars.") {
-                    vk := tok[5:tok.len] + ""
-                    idx := lookup_kv(vars_k, vars_v, &vk)
-                    if idx >= 0 {
-                        resolved = vars_v[idx] + ""
-                        found = true
+            } else if is_step_id_byte(next_c) {
+                pos := i + 1
+                if pos + 5 < n && raw[pos:(pos + 5)] == "vars." {
+                    $kend := pos + 5
+                    while kend < n && is_var_ident_byte(raw[kend]) {
+                        kend += 1
                     }
-                } else if strings.has_suffix(&tok, ".output") && tok.len > 7 {
-                    sid := tok[0:tok.len - 7] + ""
-                    idx := lookup_kv(step_ids, step_outs, &sid)
-                    if idx >= 0 {
-                        resolved = step_outs[idx] + ""
-                        found = true
+                    if kend > pos + 5 {
+                        vk := raw[(pos + 5):kend] + ""
+                        idx := lookup_kv(vars_k, vars_v, &vk)
+                        if idx >= 0 {
+                            out = out + vars_v[idx]
+                            i = kend
+                            ->
+                        }
                     }
-                }
-                if found {
-                    out = out + resolved
-                    i = end_i
-                    ->
+                } else {
+                    $sid_end := pos
+                    while sid_end < n && is_step_id_byte(raw[sid_end]) {
+                        sid_end += 1
+                    }
+                    if sid_end > pos && sid_end + 7 <= n && raw[sid_end:(sid_end + 7)] == ".output" {
+                        sid := raw[pos:sid_end] + ""
+                        idx := lookup_kv(step_ids, step_outs, &sid)
+                        if idx >= 0 {
+                            out = out + step_outs[idx]
+                            i = sid_end + 7
+                            ->
+                        }
+                    }
                 }
             }
         }
@@ -323,6 +338,57 @@ fn s_sub_str(doc &json.Doc, snode int, pnode int, key string, def string,
     raw := s_str(doc, snode, pnode, key + "", def + "")
     if raw.len == 0 { << "" }
     << substitute_vars(&raw, vk, vv, sids, souts)
+}
+
+fn s_sub_bool(doc &json.Doc, snode int, pnode int, key string, def bool,
+              vk &[]string, vv &[]string, sids &[]string, souts &[]string) bool {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_bool(n) {
+        << doc.as_bool(n) >>> (err) {
+            _ := err.msg()
+            << def
+        }
+    }
+    if doc.is_string(n) {
+        raw := j_raw_str(doc, n, "")
+        sub := strings.to_lower(&strings.trim_space(&substitute_vars(&raw, vk, vv, sids, souts)))
+        if sub == "true" || sub == "1" { << true }
+        if sub == "false" || sub == "0" { << false }
+        << def
+    }
+    << s_bool(doc, snode, pnode, key + "", def)
+}
+
+fn s_sub_int(doc &json.Doc, snode int, pnode int, key string, def int,
+             vk &[]string, vv &[]string, sids &[]string, souts &[]string) int {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_string(n) {
+        raw := j_raw_str(doc, n, "")
+        sub := strings.trim_space(&substitute_vars(&raw, vk, vv, sids, souts))
+        if sub.len > 0 {
+            << strconv.atoi(sub) >>> (err) {
+                _ := err.msg()
+                << def
+            }
+        }
+        << def
+    }
+    << s_int(doc, snode, pnode, key + "", def)
+}
+
+fn s_sub_f64(doc &json.Doc, snode int, pnode int, key string, def f64,
+             vk &[]string, vv &[]string, sids &[]string, souts &[]string) f64 {
+    n := step_node_for(doc, snode, pnode, key + "")
+    if n < 0 { << def }
+    if doc.is_string(n) {
+        raw := j_raw_str(doc, n, "")
+        sub := strings.trim_space(&substitute_vars(&raw, vk, vv, sids, souts))
+        if sub.len > 0 { << cfmt.parse_f64(&sub) }
+        << def
+    }
+    << s_f64(doc, snode, pnode, key + "", def)
 }
 
 fn s_str_list(doc &json.Doc, snode int, pnode int, key string,
@@ -788,32 +854,17 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         if ff_args.len <= 2 {
             >> errors.new("E_INVALID_ARGS: ffmpeg step '" + *sid + "' requires 'args' or 'cmd'")
         }
-        $plan := compat.parse_ffmpeg_args(&ff_args)
+        $plan := compat.parse_ffmpeg_args_with_guard(&ff_args, pol)
         if plan.parse_error.len > 0 {
             >> errors.new("E_INVALID_ARGS: " + plan.parse_error)
         }
+        if pol.sandbox_dir.len > 0 { plan.sandbox_dir = pol.sandbox_dir + "" }
+        if pol.no_clobber { plan.no_clobber = true }
+        if pol.no_network { plan.no_network = true }
         if plan.output_path.len > 0 && out_path.len == 0 {
             out_path = plan.output_path + ""
         }
-        $in_chk := []string{}
-        for k in 0:plan.inputs.len {
-            inp := &plan.inputs[k]
-            if !plan.is_capture && inp.fmt != "lavfi" {
-                in_chk.push(inp.path + "")
-            }
-        }
-        $out_chk := []string{}
-        if plan.outputs.len > 0 {
-            for k in 0:plan.outputs.len {
-                op := &plan.outputs[k]
-                if !op.is_null_out && op.output_path.len > 0 {
-                    out_chk.push(op.output_path + "")
-                }
-            }
-        } else if !plan.is_null_out && plan.output_path.len > 0 {
-            out_chk.push(plan.output_path + "")
-        }
-        _ := check_step_io_guards(pol, &in_chk, &out_chk) >>>
+        _ := compat.check_compat_guards_err(&plan) >>>
         if dry_run {
             dj := compat.format_explain_json(&plan)
             << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
@@ -880,18 +931,18 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         copts.mode = s_sub_str(doc, snode, pnode, "mode", copts.mode, vk, vv, sids, souts)
         copts.vcodec = s_sub_str(doc, snode, pnode, "vcodec", copts.vcodec, vk, vv, sids, souts)
         copts.acodec = s_sub_str(doc, snode, pnode, "acodec", copts.acodec, vk, vv, sids, souts)
-        copts.trans_sec = s_f64(doc, snode, pnode, "trans_sec", copts.trans_sec)
-        copts.bitrate_kbps = s_int(doc, snode, pnode, "bitrate_kbps", copts.bitrate_kbps)
-        copts.quality = s_f64(doc, snode, pnode, "quality", copts.quality)
-        copts.pip_scale = s_f64(doc, snode, pnode, "pip_scale", copts.pip_scale)
-        copts.pip_margin = s_int(doc, snode, pnode, "pip_margin", copts.pip_margin)
+        copts.trans_sec = s_sub_f64(doc, snode, pnode, "trans_sec", copts.trans_sec, vk, vv, sids, souts)
+        copts.bitrate_kbps = s_sub_int(doc, snode, pnode, "bitrate_kbps", copts.bitrate_kbps, vk, vv, sids, souts)
+        copts.quality = s_sub_f64(doc, snode, pnode, "quality", copts.quality, vk, vv, sids, souts)
+        copts.pip_scale = s_sub_f64(doc, snode, pnode, "pip_scale", copts.pip_scale, vk, vv, sids, souts)
+        copts.pip_margin = s_sub_int(doc, snode, pnode, "pip_margin", copts.pip_margin, vk, vv, sids, souts)
         copts.pip_pos = s_sub_str(doc, snode, pnode, "pip_pos", copts.pip_pos, vk, vv, sids, souts)
-        copts.pip_radius = s_f64(doc, snode, pnode, "pip_radius", copts.pip_radius)
-        copts.pip_opacity = s_f64(doc, snode, pnode, "pip_opacity", copts.pip_opacity)
+        copts.pip_radius = s_sub_f64(doc, snode, pnode, "pip_radius", copts.pip_radius, vk, vv, sids, souts)
+        copts.pip_opacity = s_sub_f64(doc, snode, pnode, "pip_opacity", copts.pip_opacity, vk, vv, sids, souts)
         copts.key_color = s_sub_str(doc, snode, pnode, "key_color", copts.key_color, vk, vv, sids, souts)
-        copts.key_similarity = s_f64(doc, snode, pnode, "key_similarity", copts.key_similarity)
-        copts.key_smoothness = s_f64(doc, snode, pnode, "key_smoothness", copts.key_smoothness)
-        copts.key_spill = s_f64(doc, snode, pnode, "key_spill", copts.key_spill)
+        copts.key_similarity = s_sub_f64(doc, snode, pnode, "key_similarity", copts.key_similarity, vk, vv, sids, souts)
+        copts.key_smoothness = s_sub_f64(doc, snode, pnode, "key_smoothness", copts.key_smoothness, vk, vv, sids, souts)
+        copts.key_spill = s_sub_f64(doc, snode, pnode, "key_spill", copts.key_spill, vk, vv, sids, souts)
         if dry_run {
             dj := "{\"mode\":" + cfmt.json_escape(&copts.mode) + ",\"output_path\":" + cfmt.json_escape(&out_path) + "}"
             << StepExecOutcome{output_path: out_path, data_json: dj, duration_sec: 0.0, output_bytes: 0}
@@ -914,8 +965,8 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         if after_p.len == 0 {
             >> errors.new("E_INVALID_ARGS: verify_edit step '" + *sid + "' requires 'after' or 'input'")
         }
-        auto_fix := s_bool(doc, snode, pnode, "auto_fix", false)
-        max_rounds := s_int(doc, snode, pnode, "max_rounds", 2)
+        auto_fix := s_sub_bool(doc, snode, pnode, "auto_fix", false, vk, vv, sids, souts)
+        max_rounds := s_sub_int(doc, snode, pnode, "max_rounds", 2, vk, vv, sids, souts)
         if auto_fix && out_path.len == 0 {
             out_path = platform.join_path(workdir + "", *sid + "_repaired.mp4")
             auto_temps.push(out_path + "")
@@ -930,14 +981,14 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         vopts.after_path = after_p + ""
         vopts.before_path = before_p + ""
         vopts.expect_aspect = s_sub_str(doc, snode, pnode, "expect_aspect", "", vk, vv, sids, souts)
-        vopts.expect_min_dur = s_f64(doc, snode, pnode, "expect_min_dur", 0.0)
-        vopts.expect_max_dur = s_f64(doc, snode, pnode, "expect_max_dur", 0.0)
-        vopts.expect_lufs = s_f64(doc, snode, pnode, "expect_lufs", 0.0)
-        vopts.lufs_tol = s_f64(doc, snode, pnode, "lufs_tol", 2.5)
-        vopts.expect_hdr10 = s_bool(doc, snode, pnode, "expect_hdr10", false)
-        vopts.expect_no_black = s_bool(doc, snode, pnode, "expect_no_black", false)
-        vopts.expect_no_freeze = s_bool(doc, snode, pnode, "expect_no_freeze", false)
-        vopts.expect_no_silence = s_bool(doc, snode, pnode, "expect_no_silence", false)
+        vopts.expect_min_dur = s_sub_f64(doc, snode, pnode, "expect_min_dur", 0.0, vk, vv, sids, souts)
+        vopts.expect_max_dur = s_sub_f64(doc, snode, pnode, "expect_max_dur", 0.0, vk, vv, sids, souts)
+        vopts.expect_lufs = s_sub_f64(doc, snode, pnode, "expect_lufs", 0.0, vk, vv, sids, souts)
+        vopts.lufs_tol = s_sub_f64(doc, snode, pnode, "lufs_tol", 2.5, vk, vv, sids, souts)
+        vopts.expect_hdr10 = s_sub_bool(doc, snode, pnode, "expect_hdr10", false, vk, vv, sids, souts)
+        vopts.expect_no_black = s_sub_bool(doc, snode, pnode, "expect_no_black", false, vk, vv, sids, souts)
+        vopts.expect_no_freeze = s_sub_bool(doc, snode, pnode, "expect_no_freeze", false, vk, vv, sids, souts)
+        vopts.expect_no_silence = s_sub_bool(doc, snode, pnode, "expect_no_silence", false, vk, vv, sids, souts)
         vopts.expect_ocr = s_sub_str(doc, snode, pnode, "expect_ocr", "", vk, vv, sids, souts)
 
         if dry_run {
@@ -1011,15 +1062,15 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         }
         if sheet_p.len == 0 && out_path.len > 0 { sheet_p = out_path + "" }
         wopts.sheet_path = sheet_p + ""
-        wopts.start_sec = s_f64(doc, snode, pnode, "start_sec", 0.0)
-        wopts.end_sec = s_f64(doc, snode, pnode, "end_sec", 0.0)
-        wopts.cols = s_int(doc, snode, pnode, "cols", 4)
-        wopts.rows = s_int(doc, snode, pnode, "rows", 3)
-        wopts.tile_w = s_int(doc, snode, pnode, "tile_w", 320)
+        wopts.start_sec = s_sub_f64(doc, snode, pnode, "start_sec", 0.0, vk, vv, sids, souts)
+        wopts.end_sec = s_sub_f64(doc, snode, pnode, "end_sec", 0.0, vk, vv, sids, souts)
+        wopts.cols = s_sub_int(doc, snode, pnode, "cols", 4, vk, vv, sids, souts)
+        wopts.rows = s_sub_int(doc, snode, pnode, "rows", 3, vk, vv, sids, souts)
+        wopts.tile_w = s_sub_int(doc, snode, pnode, "tile_w", 320, vk, vv, sids, souts)
         $sub_p := s_sub_str(doc, snode, pnode, "sub_path", "", vk, vv, sids, souts)
         if sub_p.len == 0 { sub_p = s_sub_str(doc, snode, pnode, "sub", "", vk, vv, sids, souts) }
         wopts.sub_path = sub_p + ""
-        wopts.include_base64 = s_bool(doc, snode, pnode, "include_base64", false)
+        wopts.include_base64 = s_sub_bool(doc, snode, pnode, "include_base64", false, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         if sub_p.len > 0 { in_chk.push(sub_p + "") }
@@ -1045,11 +1096,11 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         $ref_p := s_sub_str(doc, snode, pnode, "ref_image_path", "", vk, vv, sids, souts)
         if ref_p.len == 0 { ref_p = s_sub_str(doc, snode, pnode, "ref_image", "", vk, vv, sids, souts) }
         fopts.ref_image_path = ref_p + ""
-        fopts.threshold = s_f64(doc, snode, pnode, "threshold", 0.75)
+        fopts.threshold = s_sub_f64(doc, snode, pnode, "threshold", 0.75, vk, vv, sids, souts)
         $edl_p := s_sub_str(doc, snode, pnode, "export_edl", "", vk, vv, sids, souts)
         if edl_p.len == 0 && out_path.len > 0 { edl_p = out_path + "" }
         fopts.export_edl = edl_p + ""
-        fopts.max_hits = s_int(doc, snode, pnode, "max_hits", 50)
+        fopts.max_hits = s_sub_int(doc, snode, pnode, "max_hits", 50, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         if sub_p.len > 0 { in_chk.push(sub_p + "") }
@@ -1072,9 +1123,9 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         $cs_p := s_sub_str(doc, snode, pnode, "contact_sheet", "", vk, vv, sids, souts)
         if cs_p.len == 0 && out_path.len > 0 { cs_p = out_path + "" }
         dopts.contact_sheet = cs_p + ""
-        dopts.ocr_fps = s_f64(doc, snode, pnode, "ocr_fps", dopts.ocr_fps)
-        dopts.max_ocr = s_int(doc, snode, pnode, "max_ocr", dopts.max_ocr)
-        dopts.min_sound_conf = s_f64(doc, snode, pnode, "min_sound_conf", dopts.min_sound_conf)
+        dopts.ocr_fps = s_sub_f64(doc, snode, pnode, "ocr_fps", dopts.ocr_fps, vk, vv, sids, souts)
+        dopts.max_ocr = s_sub_int(doc, snode, pnode, "max_ocr", dopts.max_ocr, vk, vv, sids, souts)
+        dopts.min_sound_conf = s_sub_f64(doc, snode, pnode, "min_sound_conf", dopts.min_sound_conf, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         $out_chk := []string{}
@@ -1112,31 +1163,31 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         spec.acodec = ac + ""
         if ac == "none" { spec.copy_audio = false }
         if step_node_for(doc, snode, pnode, "copy_audio") >= 0 {
-            spec.copy_audio = s_bool(doc, snode, pnode, "copy_audio", spec.copy_audio)
+            spec.copy_audio = s_sub_bool(doc, snode, pnode, "copy_audio", spec.copy_audio, vk, vv, sids, souts)
         }
         br_s := s_sub_str(doc, snode, pnode, "bitrate", "", vk, vv, sids, souts)
         if br_s.len > 0 { spec.bitrate_kbps = dsl.parse_bitrate_kbps(&br_s) }
-        spec.bitrate_kbps = s_int(doc, snode, pnode, "bitrate_kbps", spec.bitrate_kbps)
+        spec.bitrate_kbps = s_sub_int(doc, snode, pnode, "bitrate_kbps", spec.bitrate_kbps, vk, vv, sids, souts)
         abr_s := s_sub_str(doc, snode, pnode, "abitrate", "", vk, vv, sids, souts)
         if abr_s.len > 0 { spec.abitrate_kbps = dsl.parse_bitrate_kbps(&abr_s) }
-        spec.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", spec.abitrate_kbps)
-        spec.quality = s_f64(doc, snode, pnode, "quality", spec.quality)
-        spec.crf = s_int(doc, snode, pnode, "crf", spec.crf)
-        spec.av1_preset = s_int(doc, snode, pnode, "preset", spec.av1_preset)
-        spec.av1_preset = s_int(doc, snode, pnode, "av1_preset", spec.av1_preset)
-        spec.bit_depth = s_int(doc, snode, pnode, "bit_depth", spec.bit_depth)
-        spec.gop_size = s_int(doc, snode, pnode, "gop", spec.gop_size)
-        spec.gop_size = s_int(doc, snode, pnode, "gop_size", spec.gop_size)
-        spec.allow_bframes = s_bool(doc, snode, pnode, "allow_bframes", spec.allow_bframes)
+        spec.abitrate_kbps = s_sub_int(doc, snode, pnode, "abitrate_kbps", spec.abitrate_kbps, vk, vv, sids, souts)
+        spec.quality = s_sub_f64(doc, snode, pnode, "quality", spec.quality, vk, vv, sids, souts)
+        spec.crf = s_sub_int(doc, snode, pnode, "crf", spec.crf, vk, vv, sids, souts)
+        spec.av1_preset = s_sub_int(doc, snode, pnode, "preset", spec.av1_preset, vk, vv, sids, souts)
+        spec.av1_preset = s_sub_int(doc, snode, pnode, "av1_preset", spec.av1_preset, vk, vv, sids, souts)
+        spec.bit_depth = s_sub_int(doc, snode, pnode, "bit_depth", spec.bit_depth, vk, vv, sids, souts)
+        spec.gop_size = s_sub_int(doc, snode, pnode, "gop", spec.gop_size, vk, vv, sids, souts)
+        spec.gop_size = s_sub_int(doc, snode, pnode, "gop_size", spec.gop_size, vk, vv, sids, souts)
+        spec.allow_bframes = s_sub_bool(doc, snode, pnode, "allow_bframes", spec.allow_bframes, vk, vv, sids, souts)
 
         rsz := s_sub_str(doc, snode, pnode, "resize", "", vk, vv, sids, souts)
         if rsz.len > 0 {
             _ := dsl.parse_resize_into(&rsz, $&spec) >>>
         }
-        spec.dst_width = s_int(doc, snode, pnode, "width", spec.dst_width)
-        spec.dst_width = s_int(doc, snode, pnode, "dst_width", spec.dst_width)
-        spec.dst_height = s_int(doc, snode, pnode, "height", spec.dst_height)
-        spec.dst_height = s_int(doc, snode, pnode, "dst_height", spec.dst_height)
+        spec.dst_width = s_sub_int(doc, snode, pnode, "width", spec.dst_width, vk, vv, sids, souts)
+        spec.dst_width = s_sub_int(doc, snode, pnode, "dst_width", spec.dst_width, vk, vv, sids, souts)
+        spec.dst_height = s_sub_int(doc, snode, pnode, "height", spec.dst_height, vk, vv, sids, souts)
+        spec.dst_height = s_sub_int(doc, snode, pnode, "dst_height", spec.dst_height, vk, vv, sids, souts)
 
         crp := s_sub_str(doc, snode, pnode, "crop", "", vk, vv, sids, souts)
         if crp.len > 0 {
@@ -1153,24 +1204,24 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         else if tm_s == "reinhard" { spec.tonemap_method = ir.TONEMAP_REINHARD }
         else if tm_s == "bt2390" { spec.tonemap_method = ir.TONEMAP_BT2390 }
 
-        spec.loudnorm_lufs = s_f64(doc, snode, pnode, "loudnorm", spec.loudnorm_lufs)
-        spec.loudnorm_lufs = s_f64(doc, snode, pnode, "loudnorm_lufs", spec.loudnorm_lufs)
-        spec.exposure = s_f64(doc, snode, pnode, "exposure", spec.exposure)
-        spec.contrast = s_f64(doc, snode, pnode, "contrast", spec.contrast)
-        spec.saturation = s_f64(doc, snode, pnode, "saturation", spec.saturation)
-        spec.gamma = s_f64(doc, snode, pnode, "gamma", spec.gamma)
-        spec.sharpen = s_f64(doc, snode, pnode, "sharpen", spec.sharpen)
-        spec.blur = s_f64(doc, snode, pnode, "blur", spec.blur)
-        spec.denoise = s_f64(doc, snode, pnode, "denoise", spec.denoise)
-        spec.grain = s_f64(doc, snode, pnode, "grain", spec.grain)
-        spec.wb_temp = s_f64(doc, snode, pnode, "wb_temp", spec.wb_temp)
-        spec.wb_tint = s_f64(doc, snode, pnode, "wb_tint", spec.wb_tint)
-        spec.vignette = s_f64(doc, snode, pnode, "vignette", spec.vignette)
-        spec.rotate_deg = s_int(doc, snode, pnode, "rotate", spec.rotate_deg)
-        spec.rotate_deg = s_int(doc, snode, pnode, "rotate_deg", spec.rotate_deg)
-        spec.flip_h = s_bool(doc, snode, pnode, "flip_h", spec.flip_h)
-        spec.flip_v = s_bool(doc, snode, pnode, "flip_v", spec.flip_v)
-        spec.burn_timecode = s_bool(doc, snode, pnode, "burn_timecode", spec.burn_timecode)
+        spec.loudnorm_lufs = s_sub_f64(doc, snode, pnode, "loudnorm", spec.loudnorm_lufs, vk, vv, sids, souts)
+        spec.loudnorm_lufs = s_sub_f64(doc, snode, pnode, "loudnorm_lufs", spec.loudnorm_lufs, vk, vv, sids, souts)
+        spec.exposure = s_sub_f64(doc, snode, pnode, "exposure", spec.exposure, vk, vv, sids, souts)
+        spec.contrast = s_sub_f64(doc, snode, pnode, "contrast", spec.contrast, vk, vv, sids, souts)
+        spec.saturation = s_sub_f64(doc, snode, pnode, "saturation", spec.saturation, vk, vv, sids, souts)
+        spec.gamma = s_sub_f64(doc, snode, pnode, "gamma", spec.gamma, vk, vv, sids, souts)
+        spec.sharpen = s_sub_f64(doc, snode, pnode, "sharpen", spec.sharpen, vk, vv, sids, souts)
+        spec.blur = s_sub_f64(doc, snode, pnode, "blur", spec.blur, vk, vv, sids, souts)
+        spec.denoise = s_sub_f64(doc, snode, pnode, "denoise", spec.denoise, vk, vv, sids, souts)
+        spec.grain = s_sub_f64(doc, snode, pnode, "grain", spec.grain, vk, vv, sids, souts)
+        spec.wb_temp = s_sub_f64(doc, snode, pnode, "wb_temp", spec.wb_temp, vk, vv, sids, souts)
+        spec.wb_tint = s_sub_f64(doc, snode, pnode, "wb_tint", spec.wb_tint, vk, vv, sids, souts)
+        spec.vignette = s_sub_f64(doc, snode, pnode, "vignette", spec.vignette, vk, vv, sids, souts)
+        spec.rotate_deg = s_sub_int(doc, snode, pnode, "rotate", spec.rotate_deg, vk, vv, sids, souts)
+        spec.rotate_deg = s_sub_int(doc, snode, pnode, "rotate_deg", spec.rotate_deg, vk, vv, sids, souts)
+        spec.flip_h = s_sub_bool(doc, snode, pnode, "flip_h", spec.flip_h, vk, vv, sids, souts)
+        spec.flip_v = s_sub_bool(doc, snode, pnode, "flip_v", spec.flip_v, vk, vv, sids, souts)
+        spec.burn_timecode = s_sub_bool(doc, snode, pnode, "burn_timecode", spec.burn_timecode, vk, vv, sids, souts)
         spec.lut_path = s_sub_str(doc, snode, pnode, "lut", spec.lut_path, vk, vv, sids, souts)
         spec.lut_path = s_sub_str(doc, snode, pnode, "lut_path", spec.lut_path, vk, vv, sids, souts)
         spec.subtitle_path = s_sub_str(doc, snode, pnode, "subtitle", spec.subtitle_path, vk, vv, sids, souts)
@@ -1182,15 +1233,15 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         spec.fx_spec = s_sub_str(doc, snode, pnode, "fx_spec", spec.fx_spec, vk, vv, sids, souts)
         spec.redact_spec = s_sub_str(doc, snode, pnode, "redact", spec.redact_spec, vk, vv, sids, souts)
         spec.redact_spec = s_sub_str(doc, snode, pnode, "redact_spec", spec.redact_spec, vk, vv, sids, souts)
-        spec.jobs = s_int(doc, snode, pnode, "jobs", spec.jobs)
+        spec.jobs = s_sub_int(doc, snode, pnode, "jobs", spec.jobs, vk, vv, sids, souts)
         if spec.jobs > 0 { spec.jobs_explicit = true }
 
-        st_s := s_f64(doc, snode, pnode, "start_sec", 0.0)
+        st_s := s_sub_f64(doc, snode, pnode, "start_sec", 0.0, vk, vv, sids, souts)
         if st_s > 0.0 { spec.trim_start_ms = int(st_s * 1000.0) }
-        dur_s := s_f64(doc, snode, pnode, "duration_sec", 0.0)
+        dur_s := s_sub_f64(doc, snode, pnode, "duration_sec", 0.0, vk, vv, sids, souts)
         if dur_s > 0.0 { spec.trim_duration_ms = int(dur_s * 1000.0) }
-        spec.trim_start_ms = s_int(doc, snode, pnode, "trim_start_ms", spec.trim_start_ms)
-        spec.trim_duration_ms = s_int(doc, snode, pnode, "trim_duration_ms", spec.trim_duration_ms)
+        spec.trim_start_ms = s_sub_int(doc, snode, pnode, "trim_start_ms", spec.trim_start_ms, vk, vv, sids, souts)
+        spec.trim_duration_ms = s_sub_int(doc, snode, pnode, "trim_duration_ms", spec.trim_duration_ms, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         if spec.lut_path.len > 0 { in_chk.push(spec.lut_path + "") }
@@ -1216,15 +1267,15 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         $topts := trim.default_trim_options()
         topts.input_path = in_path + ""
         topts.output_path = out_path + ""
-        topts.start_sec = s_f64(doc, snode, pnode, "start_sec", s_f64(doc, snode, pnode, "start", 0.0))
-        topts.end_sec = s_f64(doc, snode, pnode, "end_sec", s_f64(doc, snode, pnode, "end", 0.0))
-        topts.remove_silence = s_bool(doc, snode, pnode, "remove_silence", false)
-        topts.threshold_db = s_f64(doc, snode, pnode, "threshold_db", topts.threshold_db)
-        topts.min_silence_sec = s_f64(doc, snode, pnode, "min_silence_sec", s_f64(doc, snode, pnode, "min_sec", topts.min_silence_sec))
-        topts.pad_sec = s_f64(doc, snode, pnode, "pad_sec", topts.pad_sec)
-        topts.accurate = s_bool(doc, snode, pnode, "accurate", false)
+        topts.start_sec = s_sub_f64(doc, snode, pnode, "start_sec", s_sub_f64(doc, snode, pnode, "start", 0.0, vk, vv, sids, souts), vk, vv, sids, souts)
+        topts.end_sec = s_sub_f64(doc, snode, pnode, "end_sec", s_sub_f64(doc, snode, pnode, "end", 0.0, vk, vv, sids, souts), vk, vv, sids, souts)
+        topts.remove_silence = s_sub_bool(doc, snode, pnode, "remove_silence", false, vk, vv, sids, souts)
+        topts.threshold_db = s_sub_f64(doc, snode, pnode, "threshold_db", topts.threshold_db, vk, vv, sids, souts)
+        topts.min_silence_sec = s_sub_f64(doc, snode, pnode, "min_silence_sec", s_sub_f64(doc, snode, pnode, "min_sec", topts.min_silence_sec, vk, vv, sids, souts), vk, vv, sids, souts)
+        topts.pad_sec = s_sub_f64(doc, snode, pnode, "pad_sec", topts.pad_sec, vk, vv, sids, souts)
+        topts.accurate = s_sub_bool(doc, snode, pnode, "accurate", false, vk, vv, sids, souts)
         topts.acodec = s_sub_str(doc, snode, pnode, "acodec", topts.acodec, vk, vv, sids, souts)
-        topts.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", topts.abitrate_kbps)
+        topts.abitrate_kbps = s_sub_int(doc, snode, pnode, "abitrate_kbps", topts.abitrate_kbps, vk, vv, sids, souts)
         topts.vcodec = s_sub_str(doc, snode, pnode, "vcodec", topts.vcodec, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
@@ -1247,20 +1298,20 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
     }
 
     if *sop == "remux" {
-        $start_ms := s_int(doc, snode, pnode, "start_ms", 0)
-        start_s := s_f64(doc, snode, pnode, "start_sec", 0.0)
+        $start_ms := s_sub_int(doc, snode, pnode, "start_ms", 0, vk, vv, sids, souts)
+        start_s := s_sub_f64(doc, snode, pnode, "start_sec", 0.0, vk, vv, sids, souts)
         if start_ms <= 0 && start_s > 0.0 { start_ms = int(start_s * 1000.0) }
-        $dur_ms := s_int(doc, snode, pnode, "duration_ms", 0)
-        dur_s := s_f64(doc, snode, pnode, "duration_sec", 0.0)
+        $dur_ms := s_sub_int(doc, snode, pnode, "duration_ms", 0, vk, vv, sids, souts)
+        dur_s := s_sub_f64(doc, snode, pnode, "duration_sec", 0.0, vk, vv, sids, souts)
         if dur_ms <= 0 && dur_s > 0.0 { dur_ms = int(dur_s * 1000.0) }
         ropts := detect.RemuxOptions{
             input_path: in_path + "",
             output_path: out_path + "",
             output_format: fmt_hint + "",
-            no_video: s_bool(doc, snode, pnode, "no_video", false),
-            no_audio: s_bool(doc, snode, pnode, "no_audio", false),
-            no_sub: s_bool(doc, snode, pnode, "no_sub", false),
-            track_id: s_int(doc, snode, pnode, "track_id", 0),
+            no_video: s_sub_bool(doc, snode, pnode, "no_video", false, vk, vv, sids, souts),
+            no_audio: s_sub_bool(doc, snode, pnode, "no_audio", false, vk, vv, sids, souts),
+            no_sub: s_sub_bool(doc, snode, pnode, "no_sub", false, vk, vv, sids, souts),
+            track_id: s_sub_int(doc, snode, pnode, "track_id", 0, vk, vv, sids, souts),
             start_ms: start_ms,
             duration_ms: dur_ms
         }
@@ -1286,12 +1337,12 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         dopts.input_path = in_path + ""
         dopts.output_path = out_path + ""
         if tgt_hint.len > 0 { dopts.target = tgt_hint + "" }
-        dopts.max_bytes = s_int(doc, snode, pnode, "max_bytes", 0)
+        dopts.max_bytes = s_sub_int(doc, snode, pnode, "max_bytes", 0, vk, vv, sids, souts)
         if dopts.max_bytes <= 0 {
             ms_str := s_sub_str(doc, snode, pnode, "max_size", "", vk, vv, sids, souts)
             if ms_str.len > 0 { dopts.max_bytes = deliver.parse_size_bytes(&ms_str) }
         }
-        dopts.max_duration_sec = s_f64(doc, snode, pnode, "max_duration_sec", s_f64(doc, snode, pnode, "max_duration", 0.0))
+        dopts.max_duration_sec = s_sub_f64(doc, snode, pnode, "max_duration_sec", s_sub_f64(doc, snode, pnode, "max_duration", 0.0, vk, vv, sids, souts), vk, vv, sids, souts)
         dopts.vcodec = s_sub_str(doc, snode, pnode, "vcodec", "", vk, vv, sids, souts)
         dopts.dry_run = dry_run
 
@@ -1307,12 +1358,12 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
     }
 
     if *sop == "thumb" {
-        cols := s_int(doc, snode, pnode, "cols", 4)
-        rows := s_int(doc, snode, pnode, "rows", 3)
-        tile_w := s_int(doc, snode, pnode, "tile_w", 320)
-        start_sec := s_f64(doc, snode, pnode, "start_sec", 0.0)
-        end_sec := s_f64(doc, snode, pnode, "end_sec", 0.0)
-        ts_mode := s_bool(doc, snode, pnode, "timestamped", false)
+        cols := s_sub_int(doc, snode, pnode, "cols", 4, vk, vv, sids, souts)
+        rows := s_sub_int(doc, snode, pnode, "rows", 3, vk, vv, sids, souts)
+        tile_w := s_sub_int(doc, snode, pnode, "tile_w", 320, vk, vv, sids, souts)
+        start_sec := s_sub_f64(doc, snode, pnode, "start_sec", 0.0, vk, vv, sids, souts)
+        end_sec := s_sub_f64(doc, snode, pnode, "end_sec", 0.0, vk, vv, sids, souts)
+        ts_mode := s_sub_bool(doc, snode, pnode, "timestamped", false, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         $out_chk := [out_path + ""]
@@ -1346,10 +1397,10 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         mopts.output_path = out_path + ""
         mopts.preset = s_sub_str(doc, snode, pnode, "preset", mopts.preset, vk, vv, sids, souts)
         mopts.eq_spec = s_sub_str(doc, snode, pnode, "eq_spec", s_sub_str(doc, snode, pnode, "eq", "", vk, vv, sids, souts), vk, vv, sids, souts)
-        mopts.target_lufs = s_f64(doc, snode, pnode, "target_lufs", s_f64(doc, snode, pnode, "lufs", mopts.target_lufs))
-        mopts.ceiling_dbtp = s_f64(doc, snode, pnode, "ceiling_dbtp", s_f64(doc, snode, pnode, "ceiling", mopts.ceiling_dbtp))
+        mopts.target_lufs = s_sub_f64(doc, snode, pnode, "target_lufs", s_sub_f64(doc, snode, pnode, "lufs", mopts.target_lufs, vk, vv, sids, souts), vk, vv, sids, souts)
+        mopts.ceiling_dbtp = s_sub_f64(doc, snode, pnode, "ceiling_dbtp", s_sub_f64(doc, snode, pnode, "ceiling", mopts.ceiling_dbtp, vk, vv, sids, souts), vk, vv, sids, souts)
         mopts.acodec = s_sub_str(doc, snode, pnode, "acodec", mopts.acodec, vk, vv, sids, souts)
-        mopts.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", s_int(doc, snode, pnode, "abitrate", mopts.abitrate_kbps))
+        mopts.abitrate_kbps = s_sub_int(doc, snode, pnode, "abitrate_kbps", s_sub_int(doc, snode, pnode, "abitrate", mopts.abitrate_kbps, vk, vv, sids, souts), vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         $out_chk := [out_path + ""]
@@ -1373,16 +1424,16 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         eopts.input_path = in_path + ""
         eopts.output_path = out_path + ""
         eopts.preset = s_sub_str(doc, snode, pnode, "preset", eopts.preset, vk, vv, sids, souts)
-        eopts.denoise = s_f64(doc, snode, pnode, "denoise", eopts.denoise)
-        eopts.hpf_hz = s_f64(doc, snode, pnode, "hpf_hz", eopts.hpf_hz)
-        eopts.presence_db = s_f64(doc, snode, pnode, "presence_db", eopts.presence_db)
-        eopts.air_db = s_f64(doc, snode, pnode, "air_db", eopts.air_db)
-        eopts.gate_db = s_f64(doc, snode, pnode, "gate_db", eopts.gate_db)
-        eopts.comp_thresh_db = s_f64(doc, snode, pnode, "comp_thresh_db", eopts.comp_thresh_db)
-        eopts.comp_ratio = s_f64(doc, snode, pnode, "comp_ratio", eopts.comp_ratio)
-        eopts.loudnorm_lufs = s_f64(doc, snode, pnode, "loudnorm_lufs", s_f64(doc, snode, pnode, "loudnorm", eopts.loudnorm_lufs))
+        eopts.denoise = s_sub_f64(doc, snode, pnode, "denoise", eopts.denoise, vk, vv, sids, souts)
+        eopts.hpf_hz = s_sub_f64(doc, snode, pnode, "hpf_hz", eopts.hpf_hz, vk, vv, sids, souts)
+        eopts.presence_db = s_sub_f64(doc, snode, pnode, "presence_db", eopts.presence_db, vk, vv, sids, souts)
+        eopts.air_db = s_sub_f64(doc, snode, pnode, "air_db", eopts.air_db, vk, vv, sids, souts)
+        eopts.gate_db = s_sub_f64(doc, snode, pnode, "gate_db", eopts.gate_db, vk, vv, sids, souts)
+        eopts.comp_thresh_db = s_sub_f64(doc, snode, pnode, "comp_thresh_db", eopts.comp_thresh_db, vk, vv, sids, souts)
+        eopts.comp_ratio = s_sub_f64(doc, snode, pnode, "comp_ratio", eopts.comp_ratio, vk, vv, sids, souts)
+        eopts.loudnorm_lufs = s_sub_f64(doc, snode, pnode, "loudnorm_lufs", s_sub_f64(doc, snode, pnode, "loudnorm", eopts.loudnorm_lufs, vk, vv, sids, souts), vk, vv, sids, souts)
         eopts.acodec = s_sub_str(doc, snode, pnode, "acodec", eopts.acodec, vk, vv, sids, souts)
-        eopts.abitrate_kbps = s_int(doc, snode, pnode, "abitrate_kbps", s_int(doc, snode, pnode, "abitrate", eopts.abitrate_kbps))
+        eopts.abitrate_kbps = s_sub_int(doc, snode, pnode, "abitrate_kbps", s_sub_int(doc, snode, pnode, "abitrate", eopts.abitrate_kbps, vk, vv, sids, souts), vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         $out_chk := [out_path + ""]
@@ -1404,8 +1455,8 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         $fopts := fix.default_fix_options()
         fopts.input_path = in_path + ""
         fopts.output_path = out_path + ""
-        fopts.tag_bt709 = s_bool(doc, snode, pnode, "tag_bt709", fopts.tag_bt709)
-        fopts.strip_sub = s_bool(doc, snode, pnode, "strip_sub", fopts.strip_sub)
+        fopts.tag_bt709 = s_sub_bool(doc, snode, pnode, "tag_bt709", fopts.tag_bt709, vk, vv, sids, souts)
+        fopts.strip_sub = s_sub_bool(doc, snode, pnode, "strip_sub", fopts.strip_sub, vk, vv, sids, souts)
 
         $in_chk := [in_path + ""]
         $out_chk := [out_path + ""]
@@ -1428,11 +1479,11 @@ fn execute_or_plan_step(doc &json.Doc, snode int, pnode int, sid &string, sop &s
         $topts := tag.default_tag_options()
         topts.input_path = in_path + ""
         topts.output_path = out_path + ""
-        topts.clear_tags = s_bool(doc, snode, pnode, "clear_tags", false)
+        topts.clear_tags = s_sub_bool(doc, snode, pnode, "clear_tags", false, vk, vv, sids, souts)
         topts.cover_path = s_sub_str(doc, snode, pnode, "cover_path", s_sub_str(doc, snode, pnode, "cover", "", vk, vv, sids, souts), vk, vv, sids, souts)
-        topts.auto_chapters = s_bool(doc, snode, pnode, "auto_chapters", false)
-        topts.scene_threshold = s_f64(doc, snode, pnode, "scene_threshold", topts.scene_threshold)
-        topts.scene_min_sec = s_f64(doc, snode, pnode, "scene_min_sec", topts.scene_min_sec)
+        topts.auto_chapters = s_sub_bool(doc, snode, pnode, "auto_chapters", false, vk, vv, sids, souts)
+        topts.scene_threshold = s_sub_f64(doc, snode, pnode, "scene_threshold", topts.scene_threshold, vk, vv, sids, souts)
+        topts.scene_min_sec = s_sub_f64(doc, snode, pnode, "scene_min_sec", topts.scene_min_sec, vk, vv, sids, souts)
         topts.sub_path = s_sub_str(doc, snode, pnode, "sub_path", s_sub_str(doc, snode, pnode, "sub", "", vk, vv, sids, souts), vk, vv, sids, souts)
         topts.sub_lang = s_sub_str(doc, snode, pnode, "sub_lang", topts.sub_lang, vk, vv, sids, souts)
 
@@ -1502,9 +1553,124 @@ fn read_workflow_spec(opts &WorkflowOptions) string {
         << buf
     }
     if opts.spec_path.len > 0 {
+        _ := contract.check_input_path(&opts.guard, &opts.spec_path) >>>
         << os.read(opts.spec_path + "") >>>
     }
     >> errors.new("E_INVALID_ARGS: run_workflow requires spec_json or spec_path")
+}
+
+fn probe_duration_wf(p &string) f64 {
+    info := detect.probe_file(*p + "") >>> (err) {
+        _ := err.msg()
+        << 0.0
+    }
+    << f64(info.duration_ms) / 1000.0
+}
+
+fn cleanup_wf_temps(opts &WorkflowOptions, auto_temps &[]string, final_out &string,
+                    auto_created_workdir bool, workdir &string) {
+    if !opts.dry_run && !opts.keep_intermediates && opts.checkpoint_path.len == 0 {
+        for ti in 0:auto_temps.len {
+            tp := auto_temps[ti] + ""
+            if tp != *final_out {
+                rm_quiet_wf(tp)
+            }
+        }
+        if auto_created_workdir && workdir.len > 0 {
+            rm_quiet_wf(*workdir + "")
+        }
+    }
+}
+
+fn build_wf_exec_order(doc &json.Doc, sn int, n_steps int) []int {
+    $sids := []string{}
+    $deps := [][]string{}
+    for si in 0:n_steps {
+        snode := doc.at(sn, si)
+        if !doc.is_dict(snode) {
+            >> errors.new("E_INVALID_ARGS: step entry must be a JSON object")
+        }
+        $pnode := doc.get(snode, "params")
+        if pnode >= 0 && !doc.is_dict(pnode) { pnode = -1 }
+        $sid := s_str(doc, snode, pnode, "id", "")
+        if sid.len == 0 { sid = "step_" + strconv.itoa(si + 1) }
+        sids.push(sid + "")
+        $dl := []string{}
+        dn := step_node_for(doc, snode, pnode, "depends_on")
+        if dn >= 0 {
+            if doc.is_list(dn) {
+                cnt := doc.count(dn)
+                for di in 0:cnt {
+                    dv := j_raw_str(doc, doc.at(dn, di), "")
+                    if dv.len > 0 { dl.push(dv + "") }
+                }
+            } else if doc.is_string(dn) {
+                dv := j_raw_str(doc, dn, "")
+                if dv.len > 0 { dl.push(dv + "") }
+            }
+        }
+        deps.push(dl)
+    }
+
+    $in_deg := []int{}
+    $children := [][]int{}
+    $emitted := []bool{}
+    for i in 0:n_steps {
+        in_deg.push(0)
+        children.push([]int{})
+        emitted.push(false)
+    }
+
+    for i in 0:n_steps {
+        dl := &deps[i]
+        for di in 0:dl.len {
+            target_id := &dl[di]
+            $found := -1
+            for j in 0:n_steps {
+                if sids[j] == *target_id {
+                    found = j
+                    <-
+                }
+            }
+            if found < 0 {
+                >> errors.new("E_INVALID_ARGS: step '" + sids[i] + "' depends_on unknown step '" + *target_id + "'")
+            }
+            if found == i {
+                >> errors.new("E_INVALID_ARGS: step '" + sids[i] + "' cannot depend on itself")
+            }
+            $dup := false
+            cl := &children[found]
+            for ci in 0:cl.len {
+                if cl[ci] == i { dup = true <- }
+            }
+            if !dup {
+                children[found].push(i)
+                in_deg[i] += 1
+            }
+        }
+    }
+
+    $order := []int{}
+    while order.len < n_steps {
+        $pick := -1
+        for k in 0:n_steps {
+            if !emitted[k] && in_deg[k] == 0 {
+                pick = k
+                <-
+            }
+        }
+        if pick < 0 {
+            >> errors.new("E_INVALID_ARGS: workflow contains cyclic depends_on dependency")
+        }
+        emitted[pick] = true
+        order.push(pick)
+        cl := &children[pick]
+        for ci in 0:cl.len {
+            c := cl[ci]
+            in_deg[c] -= 1
+        }
+    }
+    << order
 }
 
 pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
@@ -1524,19 +1690,26 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
 
     pol := merge_guard_policy(&doc, root, &opts.guard)
 
+    if opts.spec_path.len > 0 && opts.spec_path != "-" {
+        _ := contract.check_input_path(&pol, &opts.spec_path) >>>
+    }
+
+    auto_created_workdir := (opts.workdir.len == 0 && !opts.dry_run)
     $workdir := opts.workdir + ""
     if workdir.len == 0 {
         if pol.sandbox_dir.len > 0 {
-            workdir = platform.join_path(pol.sandbox_dir + "", ".xum_wf_" + strconv.itoa(os.getpid()))
+            workdir = platform.join_path(pol.sandbox_dir + "", ".xum_wf_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(now_ns() & 2147483647))
         } else {
             workdir = platform.join_path(platform.temp_dir(), "xum_wf_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(now_ns() & 2147483647))
         }
+    } else if pol.sandbox_dir.len > 0 {
+        _ := contract.check_input_path(&pol, &workdir) >>>
     }
     if !opts.dry_run {
         os.mkdir_all(workdir + "") >>>
     }
 
-    // Extract vars map
+    // Extract vars map + merge runtime overrides
     $vars_k := []string{}
     $vars_v := []string{}
     vn := doc.get(root, "vars")
@@ -1549,15 +1722,43 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
             vars_v.push(v)
         }
     }
+    ov_n := opts.var_keys.len
+    for oi in 0:ov_n {
+        if oi >= opts.var_vals.len { <- }
+        ok_s := opts.var_keys[oi] + ""
+        ov_s := opts.var_vals[oi] + ""
+        kidx := lookup_kv(&vars_k, &vars_v, &ok_s)
+        if kidx >= 0 {
+            vars_v[kidx] = ov_s + ""
+        } else {
+            vars_k.push(ok_s + "")
+            vars_v.push(ov_s + "")
+        }
+    }
 
     sn := doc.get(root, "steps")
     if sn < 0 || !doc.is_list(sn) {
+        cleanup_wf_temps(opts, &[]string{}, &"", auto_created_workdir, &workdir)
         >> errors.new("E_INVALID_ARGS: workflow JSON requires a 'steps' array")
     }
     n_steps := doc.count(sn)
+    exec_order := build_wf_exec_order(&doc, sn, n_steps) >>> (err) {
+        cleanup_wf_temps(opts, &[]string{}, &"", auto_created_workdir, &workdir)
+        >> err
+    }
 
     $cps := []CheckpointEntry{}
     if opts.checkpoint_path.len > 0 {
+        _ := contract.check_input_path(&pol, &opts.checkpoint_path) >>> (err) {
+            cleanup_wf_temps(opts, &[]string{}, &"", auto_created_workdir, &workdir)
+            >> err
+        }
+        if !opts.dry_run {
+            _ := contract.check_output_path(&pol, &opts.checkpoint_path) >>> (err) {
+                cleanup_wf_temps(opts, &[]string{}, &"", auto_created_workdir, &workdir)
+                >> err
+            }
+        }
         cps = load_checkpoint(&opts.checkpoint_path)
     }
 
@@ -1573,22 +1774,16 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
     $all_ok := true
     $final_out := ""
 
-    for si in 0:n_steps {
-        snode := doc.at(sn, si)
-        if !doc.is_dict(snode) {
-            all_ok = false
-            results.push(StepResult{
-                id: "step_" + strconv.itoa(si + 1),
-                op: "",
-                status: "failed",
-                output_path: "",
-                data_json: "{}",
-                error_msg: "E_INVALID_ARGS: step entry must be a JSON object",
-                elapsed_ms: 0.0
-            })
-            <-
+    for ei in 0:exec_order.len {
+        if !opts.dry_run && pol.timeout_sec > 0 {
+            el_s := f64(now_ns() - t0) / 1000000000.0
+            if el_s > f64(pol.timeout_sec) {
+                cleanup_wf_temps(opts, &auto_temps, &final_out, auto_created_workdir, &workdir)
+                >> errors.new("E_TIMEOUT: workflow exceeded timeout_sec " + strconv.itoa(pol.timeout_sec) + "s")
+            }
         }
-
+        si := exec_order[ei]
+        snode := doc.at(sn, si)
         $pnode := doc.get(snode, "params")
         if pnode >= 0 && !doc.is_dict(pnode) { pnode = -1 }
 
@@ -1596,16 +1791,17 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
         if sid.len == 0 { sid = "step_" + strconv.itoa(si + 1) }
         sop := strings.to_lower(&s_str(&doc, snode, pnode, "op", ""))
         if sop.len == 0 {
+            cleanup_wf_temps(opts, &auto_temps, &final_out, auto_created_workdir, &workdir)
             >> errors.new("E_INVALID_ARGS: step '" + sid + "' is missing 'op'")
         }
-        cont_err := s_bool(&doc, snode, pnode, "continue_on_error", false)
+        cont_err := s_sub_bool(&doc, snode, pnode, "continue_on_error", false, &vars_k, &vars_v, &step_ids, &step_outs)
         raw_out := s_sub_str(&doc, snode, pnode, "output", "", &vars_k, &vars_v, &step_ids, &step_outs)
 
         $pct_start := 0.0
         $pct_end := 100.0
         if n_steps > 0 {
-            pct_start = f64(si * 100) / f64(n_steps)
-            pct_end = f64((si + 1) * 100) / f64(n_steps)
+            pct_start = f64(ei * 100) / f64(n_steps)
+            pct_end = f64((ei + 1) * 100) / f64(n_steps)
         }
         prog.emit("step_start", pct_start, sid + ":" + sop)
 
@@ -1657,6 +1853,9 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
             }
             // Enforce budget guardrails after execution
             if !opts.dry_run && (pol.max_duration_sec > 0.0 || pol.max_output_bytes > 0) {
+                if pol.max_duration_sec > 0.0 && outcome.duration_sec <= 0.0 && outcome.output_path.len > 0 {
+                    outcome.duration_sec = probe_duration_wf(&outcome.output_path)
+                }
                 $chk_bytes := outcome.output_bytes
                 if chk_bytes <= 0 && outcome.output_path.len > 0 {
                     chk_bytes = file_size_wf(&outcome.output_path)
@@ -1665,6 +1864,13 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
                 if berr.len > 0 {
                     step_failed = true
                     step_err = berr + ""
+                }
+            }
+            if !opts.dry_run && pol.timeout_sec > 0 {
+                el_after := f64(now_ns() - t0) / 1000000000.0
+                if el_after > f64(pol.timeout_sec) {
+                    cleanup_wf_temps(opts, &auto_temps, &final_out, auto_created_workdir, &workdir)
+                    >> errors.new("E_TIMEOUT: workflow exceeded timeout_sec " + strconv.itoa(pol.timeout_sec) + "s")
                 }
             }
         }
@@ -1726,14 +1932,7 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
         }
     }
 
-    if !opts.dry_run && !opts.keep_intermediates && opts.checkpoint_path.len == 0 {
-        for ti in 0:auto_temps.len {
-            tp := auto_temps[ti] + ""
-            if tp != final_out {
-                rm_quiet_wf(tp)
-            }
-        }
-    }
+    cleanup_wf_temps(opts, &auto_temps, &final_out, auto_created_workdir, &workdir)
 
     $wf_status := "ok"
     if !all_ok { wf_status = "failed" }

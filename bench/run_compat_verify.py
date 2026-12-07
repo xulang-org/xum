@@ -3255,7 +3255,57 @@ def main():
                 srv_proc.wait(timeout=2)
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/84 groups")
+        # Group 85: Phase AM Concat -safe 1, Pre-parse/Sidecar/Filter/Tee Guards & Heterogeneous Fanout Fallback
+        sb85 = os.path.join(tmp, "sb85")
+        os.makedirs(sb85, exist_ok=True)
+        sb85_in = os.path.join(sb85, "in.mp4")
+        shutil.copyfile(clip_a, sb85_in)
+        sb85_out = os.path.join(sb85, "out.mp4")
+
+        # 85a: -f concat enforces -safe 1 by default (rejects abs path), allows -safe 0 outside sandbox, blocks -safe 0 outside path inside sandbox
+        cat_abs_list = os.path.join(sb85, "abs_concat.txt")
+        with open(cat_abs_list, "w", encoding="utf-8") as cf:
+            cf.write(f"file '{clip_a}'\nfile '{clip_b}'\n")
+        cat_out_fail = os.path.join(sb85, "cat_fail.mp4")
+        p_c1 = subprocess.run([XUM, "--ffmpeg", "-y", "-f", "concat", "-i", cat_abs_list, cat_out_fail], cwd=ROOT, capture_output=True, text=True)
+        assert p_c1.returncode != 0 and not os.path.exists(cat_out_fail), (p_c1.stdout, p_c1.stderr)
+
+        cat_out_ok = os.path.join(tmp, "cat_ok_85.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "-safe", "0", "-f", "concat", "-i", cat_abs_list, cat_out_ok], expect_rc=0, label="85a-concat-safe-0")
+        ffmpeg_decode_check(cat_out_ok)
+
+        p_c_sb = subprocess.run([XUM, "--ffmpeg", "--sandbox-dir", sb85, "-y", "-safe", "0", "-f", "concat", "-i", cat_abs_list, sb85_out], cwd=ROOT, capture_output=True, text=True)
+        assert p_c_sb.returncode != 0 and not os.path.exists(sb85_out), (p_c_sb.stdout, p_c_sb.stderr)
+
+        # 85b: Pre-parse (-/vf), filter (drawtext=textfile=), sidecars (-progress, -vstats_file), and -f tee sandbox enforcement
+        out85_vf = os.path.join(tmp, "outside_vf_85.txt")
+        with open(out85_vf, "w", encoding="utf-8") as f:
+            f.write("hflip")
+        out85_dt = os.path.join(tmp, "outside_dt_85.txt")
+        with open(out85_dt, "w", encoding="utf-8") as f:
+            f.write("SECRET_TEXT")
+        out85_prog = os.path.join(tmp, "outside_prog_85.txt")
+        out85_vst = os.path.join(tmp, "outside_vst_85.txt")
+        out85_tee = os.path.join(tmp, "outside_tee_85.mp4")
+
+        for tag, extra_args in [
+            ("optfile", ["-/vf", out85_vf, "-i", sb85_in, sb85_out]),
+            ("drawtext", ["-i", sb85_in, "-vf", f"drawtext=textfile={out85_dt}", sb85_out]),
+            ("progress", ["-i", sb85_in, "-progress", out85_prog, sb85_out]),
+            ("vstats", ["-i", sb85_in, "-vstats_file", out85_vst, sb85_out]),
+            ("tee", ["-i", sb85_in, "-f", "tee", f"[f=mp4]{out85_tee}"]),
+        ]:
+            p_g = subprocess.run([XUM, "--ffmpeg", "--sandbox-dir", sb85, "-y"] + extra_args, cwd=ROOT, capture_output=True, text=True)
+            assert p_g.returncode != 0, (tag, p_g.stdout, p_g.stderr)
+        assert not os.path.exists(out85_prog) and not os.path.exists(out85_vst) and not os.path.exists(out85_tee)
+
+        # 85c: Heterogeneous multi-output fanout fallback produces valid output
+        out85_hetero = os.path.join(tmp, "out85_hetero.mp4")
+        run_cmd([XUM, "--ffmpeg", "-y", "-i", clip_a, "-c:v", "libx264", out85_hetero, "-f", "null", "-"], expect_rc=0, label="85c-hetero-fanout")
+        ffmpeg_decode_check(out85_hetero)
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/85 groups")
 
 
 if __name__ == "__main__":

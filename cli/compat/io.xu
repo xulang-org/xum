@@ -16,6 +16,7 @@ rtsp #"github.com/xulang-org/xum/protocol/rtsp"
 rtp #"github.com/xulang-org/xum/protocol/rtp"
 srt #"github.com/xulang-org/xum/protocol/srt"
 udp #"github.com/xulang-org/xum/protocol/udp"
+contract #"github.com/xulang-org/xum/agent/contract"
 
 pub struct IoStage {
     pub temp_dir string
@@ -353,7 +354,8 @@ fn download_http_input(url_str string, temp_dir string, idx int) string {
     is_dash := (url_ext == ".mpd") || strings.contains(&trim_b, "<MPD")
     if is_dash {
         client.close_idle()
-        << stage_dash_mpd_input(url_str + "", true, resp.body + "", temp_dir + "", idx) >>>
+        def_pol := contract.default_guard_policy()
+        << stage_dash_mpd_input(url_str + "", true, resp.body + "", temp_dir + "", idx, &def_pol) >>>
     }
     is_hls := (url_ext == ".m3u8") || strings.has_prefix(&trim_b, "#EXTM3U")
 
@@ -515,7 +517,10 @@ fn parse_byterange_attr(ln &string, out_len $&int, out_off $&int) bool {
     << bl > 0
 }
 
-fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off $&int, fout $&os.File, client $&http.Client) int {
+fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off $&int, fout $&os.File, client $&http.Client, pol &contract.GuardPolicy) int {
+    if pol.sandbox_dir.len > 0 || pol.no_network {
+        _ := contract.check_input_path(pol, uri) >>>
+    }
     u_low := strings.to_lower(uri)
     if strings.has_prefix(&u_low, "http://") || strings.has_prefix(&u_low, "https://") {
         r := client.get(*uri + "") >>>
@@ -556,7 +561,10 @@ fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off 
     << blen
 }
 
-fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
+fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int, pol &contract.GuardPolicy) string {
+    if pol.sandbox_dir.len > 0 || pol.no_network {
+        _ := contract.check_input_path(pol, &m3u8_path) >>>
+    }
     $pl_path := m3u8_path + ""
     $pl_body := os.read(pl_path + "") >>>
     lines0 := strings.split(&pl_body, "\n")
@@ -582,6 +590,9 @@ fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
     }
     if best_uri.len > 0 {
         resolved := resolve_local_hls_uri(&pl_path, &best_uri)
+        if pol.sandbox_dir.len > 0 || pol.no_network {
+            _ := contract.check_input_path(pol, &resolved) >>>
+        }
         if is_http_url(&resolved) {
             << download_http_input(resolved + "", temp_dir + "", idx) >>>
         }
@@ -628,14 +639,14 @@ fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
     client.timeout_ns = 60000000000
     $next_off := 0
     if init_uri.len > 0 {
-        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, $&client) >>> (err) {
+        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, $&client, pol) >>> (err) {
             close_fout_q($&fout)
             client.close_idle()
             >> err
         }
     }
     for si in 0:segs.len {
-        _ := append_local_or_http_seg(&segs[si], seg_rlen[si], seg_roff[si], $&next_off, $&fout, $&client) >>> (err) {
+        _ := append_local_or_http_seg(&segs[si], seg_rlen[si], seg_roff[si], $&next_off, $&fout, $&client, pol) >>> (err) {
             close_fout_q($&fout)
             client.close_idle()
             >> err
@@ -817,7 +828,7 @@ fn resolve_dash_uri(mpd_source &string, is_http bool, base_pfx &string, rel &str
 }
 
 fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_dur_ms int,
-                         base_mpd &string, out_mp4 string, client $&http.Client) bool {
+                         base_mpd &string, out_mp4 string, client $&http.Client, pol &contract.GuardPolicy) bool {
     ad_gt := find_ci_sub(ad_xml, &">", 0)
     $ad_open := ad_xml + ""
     if ad_gt > 0 { ad_open = ad_xml[0:ad_gt + 1] + "" }
@@ -903,11 +914,13 @@ fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_d
                         if r_str.len > 0 { r_val = atoi_or_io(r_str, 0) }
                         if r_val < 0 { r_val = 0 }
                         for _ in 0:(r_val + 1) {
+                            if segs.len >= 10000 { <- }
                             m_exp := expand_dash_tmpl(&media_t, &rep_id, cur_n, cur_t)
                             segs.push(resolve_dash_uri(mpd_source, is_http, &base_p, &m_exp))
                             cur_t += d_val
                             cur_n += 1
                         }
+                        if segs.len >= 10000 { <- }
                         spos = gt_s + 1
                     }
                 } else if dur_s.len > 0 && mpd_dur_ms > 0 {
@@ -953,13 +966,13 @@ fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_d
     $fout := os.create(out_mp4 + "") >>>
     $next_off := 0
     if init_uri.len > 0 {
-        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, client) >>> (err) {
+        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, client, pol) >>> (err) {
             close_fout_q($&fout)
             >> err
         }
     }
     for si in 0:segs.len {
-        _ := append_local_or_http_seg(&segs[si], 0, -1, $&next_off, $&fout, client) >>> (err) {
+        _ := append_local_or_http_seg(&segs[si], 0, -1, $&next_off, $&fout, client, pol) >>> (err) {
             close_fout_q($&fout)
             >> err
         }
@@ -968,7 +981,7 @@ fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_d
     << true
 }
 
-fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_dir string, idx int) string {
+fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_dir string, idx int, pol &contract.GuardPolicy) string {
     $mpd_dur_ms := 0
     mpd_pos := find_ci_sub(&mpd_xml, &"<mpd", 0)
     if mpd_pos >= 0 {
@@ -1007,12 +1020,12 @@ fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_di
             if ai == 0 { is_vid = true } else if !has_a { is_aud = true }
         }
         if is_vid && !has_v {
-            has_v = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, v_path + "", $&client) >>> (err) {
+            has_v = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, v_path + "", $&client, pol) >>> (err) {
                 client.close_idle()
                 >> err
             }
         } else if is_aud && !has_a {
-            has_a = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, a_path + "", $&client) >>> (err) {
+            has_a = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, a_path + "", $&client, pol) >>> (err) {
                 client.close_idle()
                 >> err
             }
@@ -1113,7 +1126,8 @@ pub fn stage_probe_manifest(path string, out_tdir $&string) string {
         << staged
     }
     if strings.has_suffix(&low_p, ".m3u8") {
-        << stage_local_hls_input(path + "", tdir + "", 0) >>> (err) {
+        def_pol := contract.default_guard_policy()
+        << stage_local_hls_input(path + "", tdir + "", 0, &def_pol) >>> (err) {
             rm_dir_q(tdir + "")
             *out_tdir = ""
             >> err
@@ -1124,7 +1138,8 @@ pub fn stage_probe_manifest(path string, out_tdir $&string) string {
         *out_tdir = ""
         >> err
     }
-    << stage_dash_mpd_input(path + "", false, body + "", tdir + "", 0) >>> (err) {
+    def_pol := contract.default_guard_policy()
+    << stage_dash_mpd_input(path + "", false, body + "", tdir + "", 0, &def_pol) >>> (err) {
         rm_dir_q(tdir + "")
         *out_tdir = ""
         >> err
@@ -1204,6 +1219,10 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
     }
 
     tdir := os.mkdir_temp(platform.temp_dir(), "xum_ff_io_") >>>
+    $st_pol := contract.default_guard_policy()
+    st_pol.sandbox_dir = plan.sandbox_dir + ""
+    st_pol.no_clobber = plan.no_clobber
+    st_pol.no_network = plan.no_network
     for i in 0:plan.inputs.len {
         p := plan.inputs[i].path + ""
         if is_pipe_input(&p) {
@@ -1284,6 +1303,10 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
             }
             plan.inputs[i].path = staged + ""
         } else if is_rtp_url(&p) || is_sdp_input(&p, &plan.inputs[i].fmt) {
+            if st_pol.no_network {
+                rm_dir_q(tdir + "")
+                >> errors.new("E_NETWORK_DISABLED: SDP/RTP input blocked by --no-network policy: " + p)
+            }
             $pull_sec := 5.0
             if plan.spec.trim_duration_ms > 0 {
                 pull_sec = f64(plan.spec.trim_duration_ms) / 1000.0
@@ -1310,7 +1333,7 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
             }
             plan.inputs[i].path = staged + ""
         } else if is_local_hls_input(&p, &plan.inputs[i].fmt) {
-            staged := stage_local_hls_input(p + "", tdir + "", i) >>> (err) {
+            staged := stage_local_hls_input(p + "", tdir + "", i, &st_pol) >>> (err) {
                 rm_dir_q(tdir + "")
                 >> err
             }
@@ -1320,7 +1343,7 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
                 rm_dir_q(tdir + "")
                 >> err
             }
-            staged := stage_dash_mpd_input(p + "", false, mpd_body + "", tdir + "", i) >>> (err) {
+            staged := stage_dash_mpd_input(p + "", false, mpd_body + "", tdir + "", i, &st_pol) >>> (err) {
                 rm_dir_q(tdir + "")
                 >> err
             }

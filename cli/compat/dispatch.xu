@@ -18,6 +18,7 @@ ogg #"github.com/xulang-org/xum/format/ogg"
 subtitle #"github.com/xulang-org/xum/format/subtitle"
 wav #"github.com/xulang-org/xum/format/wav"
 aiff #"github.com/xulang-org/xum/format/aiff"
+contract #"github.com/xulang-org/xum/agent/contract"
 caf #"github.com/xulang-org/xum/format/caf"
 concat #"github.com/xulang-org/xum/format/concat"
 trim #"github.com/xulang-org/xum/format/trim"
@@ -686,7 +687,24 @@ struct ConcatListEntry {
     has_out bool
 }
 
-fn parse_concat_list_entries(list_path &string) []ConcatListEntry {
+fn is_safe_concat_entry_path(raw_p &string) bool {
+    if raw_p.len == 0 { << false }
+    if strings.contains(raw_p, "://") { << false }
+    for i in 0:raw_p.len {
+        c := int(raw_p[i]) & 255
+        if c < 32 { << false }
+    }
+    p := strings.replace_all(raw_p, "\\", "/")
+    if (p[0] & 255) == 47 || (p[0] & 255) == 45 { << false }
+    if p.len >= 2 && (p[1] & 255) == 58 { << false }
+    parts := strings.split(&p, "/")
+    for i in 0:parts.len {
+        if parts[i] == ".." { << false }
+    }
+    << true
+}
+
+fn parse_concat_list_entries(list_path &string, safe_concat int, pol &contract.GuardPolicy) []ConcatListEntry {
     txt := os.read(list_path + "") >>> (err) { >> err }
     dir := platform.dir_of(list_path)
     lines := strings.split(&txt, "\n")
@@ -700,8 +718,14 @@ fn parse_concat_list_entries(list_path &string) []ConcatListEntry {
             if p.len >= 2 && (((p[0] & 255) == 39 && (p[p.len - 1] & 255) == 39) || ((p[0] & 255) == 34 && (p[p.len - 1] & 255) == 34)) {
                 p = p[1:p.len - 1] + ""
             }
+            if safe_concat != 0 && !is_safe_concat_entry_path(&p) {
+                >> errors.new("E_PATH_SANDBOX: unsafe concat list entry '" + p + "' (use -safe 0 for trusted external lists)")
+            }
             if !strings.has_prefix(&p, "/") && dir.len > 0 && dir != "." {
                 p = platform.join_path(dir + "", p + "")
+            }
+            if pol.sandbox_dir.len > 0 || pol.no_network {
+                _ := contract.check_input_path(pol, &p) >>>
             }
             out.push(ConcatListEntry{path: p, inpoint_ms: 0, outpoint_ms: 0, has_in: false, has_out: false})
         } else if out.len > 0 && strings.has_prefix(&low, "inpoint ") {
@@ -744,7 +768,11 @@ fn materialize_concat_paths(plan &FfPlan, in0 &string, out_ref &string, out_tmps
             })
         }
     } else {
-        entries = parse_concat_list_entries(in0) >>>
+        $cpol := contract.default_guard_policy()
+        cpol.sandbox_dir = plan.sandbox_dir + ""
+        cpol.no_clobber = plan.no_clobber
+        cpol.no_network = plan.no_network
+        entries = parse_concat_list_entries(in0, plan.safe_concat, &cpol) >>>
     }
     $paths := []string{}
     for i in 0:entries.len {
@@ -779,7 +807,8 @@ fn materialize_concat_paths(plan &FfPlan, in0 &string, out_ref &string, out_tmps
 }
 
 fn parse_concat_list_file(list_path &string) []string {
-    entries := parse_concat_list_entries(list_path) >>>
+    def_pol := contract.default_guard_policy()
+    entries := parse_concat_list_entries(list_path, 1, &def_pol) >>>
     if entries.len < 2 {
         >> errors.new("xum --ffmpeg concat: list file '" + *list_path + "' has fewer than 2 'file' entries")
     }
@@ -3234,10 +3263,11 @@ fn remux_with_map_rules(plan &FfPlan, out string) int {
             $st_out := media.clone_stream_meta(src_st)
             st_out.edts_raw = []u8{}
             st_out.samples.reserve(src_st.samples.len)
+            m_in_len := m_in.len()
             for si in 0:src_st.samples.len {
                 ent := src_st.samples[si]
                 sz := ent.size
-                if sz > 0 {
+                if sz > 0 && ent.offset >= 0 && ent.offset <= m_in_len && sz <= m_in_len - ent.offset {
                     if sz >= pack_buf.len {
                         _ := flush_mpack_buf(fd, &pack_buf, $&buf_len) >>> (err) {
                             close_m_q($&m_in)
@@ -3949,11 +3979,12 @@ fn execute_showinfo(plan &FfPlan, in0 string) int {
             $si := 0
             $flushed := false
             $got_pts := 0
+            mlen := m.len()
             while idx < limit {
                 while pdec.ready() == 0 && si < vs.samples.len {
                     ent := vs.samples[si]
                     si += 1
-                    if ent.size > 0 {
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset <= mlen && ent.size <= mlen - ent.offset {
                         _ := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
                     }
                 }
@@ -3982,11 +4013,12 @@ fn execute_showinfo(plan &FfPlan, in0 string) int {
             base_ptr := m.raw_ptr()
             $si := 0
             $flushed := false
+            mlen := m.len()
             while idx < limit {
                 if si < vs.samples.len {
                     ent := vs.samples[si]
                     si += 1
-                    if ent.size > 0 {
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset <= mlen && ent.size <= mlen - ent.offset {
                         _ := adec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
                     }
                 } else if !flushed {
@@ -7142,6 +7174,14 @@ pub fn execute_compat(plan $&FfPlan) int {
     << rc
 }
 
+fn try_prepare_fanout_spec(sp $&FfPlan) bool {
+    _ := prepare_run_spec(sp) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
 fn execute_compat_inner(plan $&FfPlan) int {
     if plan.outputs.len <= 1 {
         if plan.outputs.len == 1 {
@@ -7154,13 +7194,11 @@ fn execute_compat_inner(plan $&FfPlan) int {
     $can_fanout := (hw.apple_available() || hw.portable_video_available()) && plan.inputs.len >= 1 && plan.outputs.len <= 8
     $fanout_specs := []ir.TranscodeSpec{}
     if can_fanout {
+        $in0_its := 1.0
+        if plan.inputs.len > 0 && plan.inputs[0].itsscale > 0.0001 { in0_its = plan.inputs[0].itsscale }
         for i in 0:plan.outputs.len {
             o := &plan.outputs[i]
             low_o := strings.to_lower(&o.output_path)
-            $sp_plan := clone_base_plan_for_output(plan, o)
-            _ := prepare_run_spec($&sp_plan) >>>
-            $in0_its := 1.0
-            if plan.inputs.len > 0 && plan.inputs[0].itsscale > 0.0001 { in0_its = plan.inputs[0].itsscale }
             if o.mode != "run" || o.has_overlay_img || o.drawtext_str.len > 0 ||
                o.spec.lut_path.len > 0 || o.spec.subtitle_path.len > 0 || o.spec.vcodec == "av1" ||
                o.spec.vcodec == "vp9" || o.spec.vcodec == "vp8" || o.spec.vcodec == "mpeg2" || o.spec.vcodec == "prores" ||
@@ -7182,7 +7220,7 @@ fn execute_compat_inner(plan $&FfPlan) int {
                o.color_matrix > 0 || o.color_full_range >= 0 ||
                o.is_rawvideo_out || o.is_image2pipe_out || o.is_raw_es ||
                o.ac == 1 || o.is_sub_convert || needs_general_fc_dag(&o.fc_raw, &o.maps) ||
-               o.has_dyn_expr || needs_multi_stage(&sp_plan) || has_stage_c(&sp_plan) || has_audio_dsp_stage(&sp_plan) ||
+               o.has_dyn_expr ||
                o.ar > 0 || o.ac > 0 || o.fps_target > 0 || o.out_fps > 0.1 ||
                o.maps.len > 0 || o.map_rules.len > 0 ||
                o.stream_tags.len > 0 || o.tags.len > 0 || o.strip_metadata || o.strip_chapters ||
@@ -7191,6 +7229,11 @@ fn execute_compat_inner(plan $&FfPlan) int {
                o.disp_video >= 0 || o.disp_audio >= 0 || o.disp_sub >= 0 || o.video_tag.len > 0 || o.audio_tag.len > 0 ||
                o.is_y4m_out || o.is_hash_out || o.is_hls || o.is_dash || o.is_gif || o.is_webp || o.is_apng ||
                o.is_avif || o.is_tee || o.is_split || o.is_ffmetadata_out || o.is_null_out {
+                can_fanout = false
+                <-
+            }
+            $sp_plan := clone_base_plan_for_output(plan, o)
+            if !try_prepare_fanout_spec($&sp_plan) || needs_multi_stage(&sp_plan) || has_stage_c(&sp_plan) || has_audio_dsp_stage(&sp_plan) {
                 can_fanout = false
                 <-
             }

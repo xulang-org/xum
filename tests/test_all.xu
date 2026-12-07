@@ -85,6 +85,7 @@ contract #"github.com/xulang-org/xum/agent/contract"
 catalog #"github.com/xulang-org/xum/agent/catalog"
 cache #"github.com/xulang-org/xum/agent/cache"
 deliver #"github.com/xulang-org/xum/agent/deliver"
+jobs #"github.com/xulang-org/xum/agent/jobs"
 workflow #"github.com/xulang-org/xum/agent/workflow"
 watch #"github.com/xulang-org/xum/agent/watch"
 rtsp #"github.com/xulang-org/xum/protocol/rtsp"
@@ -4779,7 +4780,7 @@ fn test_v040_mcp_catalog_parity() {
     // 1. Strict tools/list counts across agent / core / full profiles
     assert(helper_mcp_list_count("agent") == 19)
     assert(helper_mcp_list_count("core") == 36)
-    assert(helper_mcp_list_count("full") == 158)
+    assert(helper_mcp_list_count("full") == 173)
 
     // 2. All 31 catalog tools + xum_pull + xum_push + xum_ffprobe dispatch with zero -32601 unknown-tool errors
     defs_j := catalog.export_tool_defs_json("mcp") >>> (err) {
@@ -5979,6 +5980,235 @@ fn test_wave29_phase_al_protocols_security() {
     assert(al_check_streamcheck_crlf_rejected())
 }
 
+fn am_rm_q(p string) {
+    _ := os.remove(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn am_rmdir_q(p string) {
+    _ := os.remove_all(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn am_check_in_rejected(pol &contract.GuardPolicy, p &string) bool {
+    _ := contract.check_input_path(pol, p) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_check_out_rejected(pol &contract.GuardPolicy, p &string) bool {
+    _ := contract.check_output_path(pol, p) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_check_guard_rejected(pol &contract.GuardPolicy, args &[]string) bool {
+    $plan := compat.parse_ffmpeg_args_with_guard(args, pol)
+    if plan.parse_error.len > 0 { << true }
+    if pol.sandbox_dir.len > 0 { plan.sandbox_dir = pol.sandbox_dir + "" }
+    if pol.no_clobber { plan.no_clobber = true }
+    if pol.no_network { plan.no_network = true }
+    _ := compat.check_compat_guards_err(&plan) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_job_get_rejected(jdir string, jid string) bool {
+    _ := jobs.get_job(jdir + "", jid + "") >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_job_logs_rejected(jdir string, jid string) bool {
+    _ := jobs.read_job_logs(jdir + "", jid + "", 1024) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_job_cancel_rejected(jdir string, jid string) bool {
+    _ := jobs.cancel_job(jdir + "", jid + "") >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_wf_rejected(opts &workflow.WorkflowOptions) bool {
+    _ := workflow.run_workflow(opts) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn test_wave30_phase_am_cli_agent_mcp_security() {
+    pid_s := strconv.itoa(os.getpid())
+    sb := "/tmp/xum_w30_sb_" + pid_s
+    out_file := "/tmp/xum_w30_out_" + pid_s + ".txt"
+    missing_t := "/tmp/xum_w30_missing_" + pid_s + ".txt"
+    sb_in := sb + "/in.txt"
+    sb_out := sb + "/out.txt"
+    sb_link := sb + "/link.txt"
+    sb_dang := sb + "/dangling.txt"
+    _ := os.mkdir_all(sb + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    _ := os.write(out_file + "", "secret") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    _ := os.write(sb_in + "", "inside") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    _ := os.symlink(out_file + "", sb_link + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    _ := os.symlink(missing_t + "", sb_dang + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+
+    // 1. Symlink sandbox escape & dangling symlink clobber & NUL guard
+    $pol := contract.default_guard_policy()
+    pol.sandbox_dir = sb + ""
+    assert(!am_check_in_rejected(&pol, &sb_in))
+    assert(am_check_in_rejected(&pol, &sb_link))
+    assert(am_check_out_rejected(&pol, &sb_link))
+    $pol_nc := contract.default_guard_policy()
+    pol_nc.sandbox_dir = sb + ""
+    pol_nc.no_clobber = true
+    assert(am_check_out_rejected(&pol_nc, &sb_dang))
+    b0 := [u8(0)]
+    nul_path := sb + "/bad" + live.live_bytes_to_str(&b0) + "name.txt"
+    assert(am_check_in_rejected(&pol, &nul_path))
+
+    // 2. cache.file_sig content + mtime sensitivity
+    sig1 := cache.file_sig(&sb_in)
+    assert(sig1.len > 0)
+    assert(cache.file_sig(&missing_t) != sig1)
+    _ := os.write(sb_in + "", "inside_modified_longer") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    sig2 := cache.file_sig(&sb_in)
+    assert(sig2 != sig1)
+
+    am_rm_q(sb_link + "")
+    am_rm_q(sb_dang + "")
+    am_rm_q(sb_in + "")
+    am_rm_q(out_file + "")
+    am_rmdir_q(sb + "")
+
+    // 3. Compat pre-parse & sidecar/filter/tee/capture guards
+    a_opt := ["xum", "--ffmpeg", "-/vf", "/etc/hosts", "-i", sb_in + "", sb_out + ""]
+    a_fcs := ["xum", "--ffmpeg", "-filter_complex_script", "/etc/hosts", "-i", sb_in + "", sb_out + ""]
+    a_dtx := ["xum", "--ffmpeg", "-vf", "drawtext=textfile=/etc/hosts:text=x", "-i", sb_in + "", sb_out + ""]
+    a_prg := ["xum", "--ffmpeg", "-i", sb_in + "", "-progress", "/tmp/w30_outside_p.txt", sb_out + ""]
+    a_vst := ["xum", "--ffmpeg", "-i", sb_in + "", "-vstats_file", "/tmp/w30_outside_v.txt", sb_out + ""]
+    a_sdp := ["xum", "--ffmpeg", "-i", sb_in + "", "-sdp_file", "/tmp/w30_outside_s.sdp", sb_out + ""]
+    a_pas := ["xum", "--ffmpeg", "-i", sb_in + "", "-pass", "1", "-passlogfile", "/tmp/w30_outside_pl", "-f", "null", "-"]
+    a_lut := ["xum", "--ffmpeg", "-i", sb_in + "", "-vf", "lut3d=/tmp/w30_outside.cube", sb_out + ""]
+    a_sub := ["xum", "--ffmpeg", "-i", sb_in + "", "-vf", "subtitles=/tmp/w30_outside.srt", sb_out + ""]
+    a_tee := ["xum", "--ffmpeg", "-i", sb_in + "", "-f", "tee", "[f=mp4]/tmp/w30_outside_tee.mp4"]
+    a_cap := ["xum", "--ffmpeg", "-f", "avfoundation", "-i", "0", "-i", "/tmp/w30_outside_in.mp4", sb_out + ""]
+    assert(am_check_guard_rejected(&pol, &a_opt))
+    assert(am_check_guard_rejected(&pol, &a_fcs))
+    assert(am_check_guard_rejected(&pol, &a_dtx))
+    assert(am_check_guard_rejected(&pol, &a_prg))
+    assert(am_check_guard_rejected(&pol, &a_vst))
+    assert(am_check_guard_rejected(&pol, &a_sdp))
+    assert(am_check_guard_rejected(&pol, &a_pas))
+    assert(am_check_guard_rejected(&pol, &a_lut))
+    assert(am_check_guard_rejected(&pol, &a_sub))
+    assert(am_check_guard_rejected(&pol, &a_tee))
+    assert(am_check_guard_rejected(&pol, &a_cap))
+
+    // 4. Jobs job_id traversal guards
+    assert(am_job_get_rejected("/tmp", "../evil"))
+    assert(am_job_logs_rejected("/tmp", "a/b"))
+    assert(am_job_cancel_rejected("/tmp", "../bad"))
+
+    // 5. Workflow substitution boundary, runtime vars, depends_on DAG sort & cycle rejection
+    raw_sub := "\$vars.base.mp4:\$s1.output.mp4"
+    vk0 := ["base"]
+    vv0 := ["clip"]
+    si0 := ["s1"]
+    so0 := ["/tmp/a"]
+    sub_out := workflow.substitute_vars(&raw_sub, &vk0, &vv0, &si0, &so0)
+    assert(sub_out == "clip.mp4:/tmp/a.mp4")
+
+    $wf_dag := workflow.default_workflow_options()
+    wf_dag.dry_run = true
+    wf_dag.var_keys = ["tag"]
+    wf_dag.var_vals = ["ok42"]
+    wf_dag.spec_json = "{\"name\":\"dag_test\",\"vars\":{\"tag\":\"old\"},\"steps\":[" +
+        "{\"id\":\"s2\",\"op\":\"probe\",\"depends_on\":[\"s1\"],\"input\":\"\$s1.output\"}," +
+        "{\"id\":\"s1\",\"op\":\"ffmpeg\",\"args\":[\"-f\",\"lavfi\",\"-i\",\"testsrc=d=0.1\",\"/tmp/w30_\$vars.tag.mp4\"]}" +
+        "]}"
+    wf_rep := workflow.run_workflow(&wf_dag) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wf_rep.steps.len == 2)
+    assert(wf_rep.steps[0].id == "s1")
+    assert(wf_rep.steps[1].id == "s2")
+    assert(wf_rep.steps[0].output_path == "/tmp/w30_ok42.mp4")
+
+    $wf_cyc := workflow.default_workflow_options()
+    wf_cyc.dry_run = true
+    wf_cyc.spec_json = "{\"steps\":[{\"id\":\"a\",\"op\":\"probe\",\"depends_on\":[\"b\"],\"input\":\"x\"},{\"id\":\"b\",\"op\":\"probe\",\"depends_on\":[\"a\"],\"input\":\"x\"}]}"
+    assert(am_wf_rejected(&wf_cyc))
+
+    // 6. MCP JSON-RPC 2.0 protocol, control char escaping & 173 full schema parity
+    ver := cfmt.XUM_VERSION + ""
+    prof := "full"
+    q_arr := "[]"
+    r_arr := mcp.mcp_dispatch_request(&ver, &prof, &q_arr)
+    assert(strings.contains(&r_arr, "-32600"))
+    q_nom := "{\"jsonrpc\":\"2.0\",\"id\":7}"
+    r_nom := mcp.mcp_dispatch_request(&ver, &prof, &q_nom)
+    assert(strings.contains(&r_nom, "-32600"))
+    q_not := "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+    r_not := mcp.mcp_dispatch_request(&ver, &prof, &q_not)
+    assert(r_not.len == 0)
+
+    b1 := [u8(8), u8(12), u8(1)]
+    ctrl_s := live.live_bytes_to_str(&b1)
+    esc_s := cfmt.json_escape(&ctrl_s)
+    assert(strings.contains(&esc_s, "\\b") && strings.contains(&esc_s, "\\f") && strings.contains(&esc_s, "\\u0001"))
+
+    tl_req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    tl_resp := mcp.mcp_dispatch_request(&ver, &prof, &tl_req)
+    assert(strings.contains(&tl_resp, "\"xum_ffmpeg\"") &&
+           strings.contains(&tl_resp, "\"xum_workflow\"") &&
+           strings.contains(&tl_resp, "\"xum_live\"") &&
+           strings.contains(&tl_resp, "\"xum_serve\""))
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -6062,6 +6292,7 @@ fn main() int {
     test_wave27_phase_aj_containers_bsf()
     test_wave28_phase_ak_gpu_dsp_graph()
     test_wave29_phase_al_protocols_security()
-    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
+    test_wave30_phase_am_cli_agent_mcp_security()
+    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..30 + MCP/Catalog parity suite passed!")
     << 0
 }

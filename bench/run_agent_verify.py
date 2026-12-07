@@ -449,7 +449,195 @@ def main():
             http_proc2.wait(timeout=5)
         passed += 1
 
-    print(f"agent verify suite passed: {passed}/14 groups")
+        # Group 15: Phase AM Security & Spec Conformance
+        import http.client
+        import shutil
+
+        sb15 = os.path.join(tmp, "sb15")
+        os.makedirs(sb15, exist_ok=True)
+        sb15_clip = os.path.join(sb15, "in.mp4")
+        shutil.copyfile(clip_a, sb15_clip)
+        esc_link = os.path.join(sb15, "escape_link.mp4")
+        os.symlink(clip_a, esc_link)
+        sb15_out = os.path.join(sb15, "out.mp4")
+
+        # 15a: Symlink sandbox escape blocked in watch & --ffmpeg
+        p_sym_w = run_cmd([XUM, "watch", "--sandbox-dir", sb15, esc_link, "--json"], expect_rc=None, label="15a-sym-watch")
+        assert p_sym_w.returncode != 0, (p_sym_w.stdout, p_sym_w.stderr)
+        p_sym_f = run_cmd([XUM, "--ffmpeg", "--sandbox-dir", sb15, "-i", esc_link, sb15_out], expect_rc=None, label="15a-sym-ffmpeg")
+        assert p_sym_f.returncode != 0 and not os.path.exists(sb15_out), (p_sym_f.stdout, p_sym_f.stderr)
+
+        # 15b: job_id path traversal blocked in xum job logs / cancel
+        jdir15 = os.path.join(tmp, "jobs15")
+        os.makedirs(jdir15, exist_ok=True)
+        p_jl = run_cmd([XUM, "job", "logs", "--jobs-dir", jdir15, "../../../../etc/passwd", "--json"], expect_rc=None, label="15b-job-logs-trav")
+        assert p_jl.returncode != 0, (p_jl.stdout, p_jl.stderr)
+        p_jc = run_cmd([XUM, "job", "cancel", "--jobs-dir", jdir15, "../../bad", "--json"], expect_rc=None, label="15b-job-cancel-trav")
+        assert p_jc.returncode != 0, (p_jc.stdout, p_jc.stderr)
+
+        # 15c: cmd_watch invalid numeric --json envelope & --sub sandbox check
+        p_bad_cols = run_cmd([XUM, "watch", "--json", "--cols", "abc", clip_a], expect_rc=None, label="15c-watch-bad-cols")
+        assert p_bad_cols.returncode == 2, (p_bad_cols.returncode, p_bad_cols.stdout, p_bad_cols.stderr)
+        bad_cols_j = json.loads((p_bad_cols.stdout or p_bad_cols.stderr).strip())
+        assert bad_cols_j.get("ok") is False, bad_cols_j
+        p_bad_sub = run_cmd([XUM, "watch", "--sandbox-dir", sb15, "--sub", sub_srt, sb15_clip, "--json"], expect_rc=None, label="15c-watch-sub-sb")
+        assert p_bad_sub.returncode != 0, (p_bad_sub.stdout, p_bad_sub.stderr)
+
+        # 15d: Workflow depends_on DAG sort, $vars.base.mp4, cycle rejection & max_duration_sec budget
+        wf15_dag_path = os.path.join(tmp, "wf15_dag.json")
+        with open(wf15_dag_path, "w", encoding="utf-8") as wf_f:
+            json.dump({
+                "name": "wf15-dag",
+                "vars": {"dir": sb15, "base": "out_dag"},
+                "steps": [
+                    {"id": "s2", "op": "probe", "depends_on": ["s1"], "input": "$s1.output"},
+                    {"id": "s1", "op": "ffmpeg", "args": ["-i", sb15_clip, "$vars.dir/$vars.base.mp4"]},
+                ],
+            }, wf_f)
+        dag_rep = json.loads(run_cmd([XUM, "workflow", wf15_dag_path, "--dry-run", "--json"], label="15d-wf-dag").stdout)
+        assert dag_rep.get("ok") is True and [s["id"] for s in dag_rep["steps"]] == ["s1", "s2"], dag_rep
+        assert dag_rep["steps"][0]["output_path"] == os.path.join(sb15, "out_dag.mp4"), dag_rep
+
+        wf15_cyc_path = os.path.join(tmp, "wf15_cyc.json")
+        with open(wf15_cyc_path, "w", encoding="utf-8") as wf_f:
+            json.dump({
+                "steps": [
+                    {"id": "a", "op": "probe", "depends_on": ["b"], "input": clip_a},
+                    {"id": "b", "op": "probe", "depends_on": ["a"], "input": clip_a},
+                ],
+            }, wf_f)
+        p_cyc = run_cmd([XUM, "workflow", wf15_cyc_path, "--dry-run", "--json"], expect_rc=None, label="15d-wf-cyc")
+        assert p_cyc.returncode != 0, (p_cyc.stdout, p_cyc.stderr)
+
+        wf15_dur_path = os.path.join(tmp, "wf15_dur.json")
+        with open(wf15_dur_path, "w", encoding="utf-8") as wf_f:
+            json.dump({
+                "guard": {"max_duration_sec": 0.1},
+                "steps": [
+                    {"id": "tx", "op": "ffmpeg", "args": ["-i", sb15_clip, "-c", "copy", os.path.join(sb15, "budget_out.mp4")]},
+                ],
+            }, wf_f)
+        p_dur = run_cmd([XUM, "workflow", wf15_dur_path, "--json"], expect_rc=None, label="15d-wf-budget")
+        assert p_dur.returncode != 0 and "E_BUDGET_EXCEEDED" in (p_dur.stdout + p_dur.stderr), (p_dur.stdout, p_dur.stderr)
+
+        # 15e: HTTP MCP Origin/CORS, DELETE /mcp, smuggling/framing rejection, notifications, xum_ffmpeg guard, xum_workflow vars, xum_digest return_image
+        port3 = free_port()
+        http_proc3 = subprocess.Popen(
+            [XUM, "serve", "--mcp-http", f"127.0.0.1:{port3}", "--profile", "agent"],
+            cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            ready3 = False
+            for _ in range(40):
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port3}/health", timeout=0.5) as r:
+                        if r.status == 200:
+                            ready3 = True
+                            break
+                except Exception:
+                    time.sleep(0.1)
+            assert ready3, "15e HTTP MCP server did not start"
+
+            # Non-loopback Origin rejected 403
+            hc_evil = http.client.HTTPConnection("127.0.0.1", port3, timeout=3)
+            hc_evil.request("POST", "/mcp", body=b"{}", headers={"Content-Type": "application/json", "Origin": "https://evil.example"})
+            r_evil = hc_evil.getresponse()
+            r_evil.read()
+            assert r_evil.status == 403 and r_evil.getheader("Access-Control-Allow-Origin") is None, (r_evil.status, r_evil.getheaders())
+            hc_evil.close()
+
+            # No Origin -> 200 without ACAO: *
+            hc_no = http.client.HTTPConnection("127.0.0.1", port3, timeout=3)
+            hc_no.request("GET", "/health")
+            r_no = hc_no.getresponse()
+            r_no.read()
+            assert r_no.status == 200 and r_no.getheader("Access-Control-Allow-Origin") is None, (r_no.status, r_no.getheaders())
+            hc_no.close()
+
+            # Valid loopback Origin -> reflected + Vary: Origin
+            hc_ok = http.client.HTTPConnection("127.0.0.1", port3, timeout=3)
+            hc_ok.request("GET", "/health", headers={"Origin": "http://localhost:3000"})
+            r_ok = hc_ok.getresponse()
+            r_ok.read()
+            assert r_ok.status == 200 and r_ok.getheader("Access-Control-Allow-Origin") == "http://localhost:3000", r_ok.getheaders()
+            assert "Origin" in (r_ok.getheader("Vary") or ""), r_ok.getheaders()
+            hc_ok.close()
+
+            # DELETE /mcp -> 204
+            hc_del = http.client.HTTPConnection("127.0.0.1", port3, timeout=3)
+            hc_del.request("DELETE", "/mcp")
+            r_del = hc_del.getresponse()
+            r_del.read()
+            assert r_del.status == 204, r_del.status
+            hc_del.close()
+
+            # Transfer-Encoding: chunked and malformed Content-Length rejected 400
+            for raw_bad in [
+                b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                b"POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: abc\r\n\r\n{}",
+            ]:
+                sb_sock = socket.create_connection(("127.0.0.1", port3), timeout=3)
+                sb_sock.sendall(raw_bad)
+                sb_resp = sb_sock.recv(4096)
+                sb_sock.close()
+                assert b"400 Bad Request" in sb_resp, sb_resp
+
+            # Notification without id -> 202 empty body; invalid JSON-RPC [] -> -32600
+            hc_api = http.client.HTTPConnection("127.0.0.1", port3, timeout=10)
+            hc_api.request("POST", "/mcp", body=json.dumps({"jsonrpc": "2.0", "method": "ping"}).encode("utf-8"), headers={"Content-Type": "application/json"})
+            r_not = hc_api.getresponse()
+            not_body = r_not.read()
+            assert r_not.status == 202 and not_body == b"", (r_not.status, not_body)
+
+            hc_api.request("POST", "/mcp", body=b"[]", headers={"Content-Type": "application/json"})
+            r_arr = hc_api.getresponse()
+            arr_j = json.loads(r_arr.read().decode("utf-8"))
+            assert arr_j["error"]["code"] == -32600, arr_j
+
+            # xum_ffmpeg sandbox guard enforced
+            ff_req = json.dumps({
+                "jsonrpc": "2.0", "id": 151, "method": "tools/call",
+                "params": {"name": "xum_ffmpeg", "arguments": {"args": ["-i", clip_a, os.path.join(sb15, "should_fail.mp4")], "sandbox_dir": sb15, "dry_run": True}},
+            }).encode("utf-8")
+            hc_api.request("POST", "/mcp", body=ff_req, headers={"Content-Type": "application/json"})
+            r_ff = hc_api.getresponse()
+            ff_j = json.loads(r_ff.read().decode("utf-8"))
+            assert "error" in ff_j, ff_j
+
+            # xum_workflow runtime vars override
+            wf_mcp_req = json.dumps({
+                "jsonrpc": "2.0", "id": 152, "method": "tools/call",
+                "params": {
+                    "name": "xum_workflow",
+                    "arguments": {
+                        "spec_json": {"vars": {"tag": "orig"}, "steps": [{"id": "s1", "op": "ffmpeg", "args": ["-i", sb15_clip, os.path.join(sb15, "v_$vars.tag.mp4")]}]},
+                        "vars": {"tag": "v99"},
+                        "dry_run": True,
+                    },
+                },
+            }).encode("utf-8")
+            hc_api.request("POST", "/mcp", body=wf_mcp_req, headers={"Content-Type": "application/json"})
+            r_wm = hc_api.getresponse()
+            wm_j = json.loads(json.loads(r_wm.read().decode("utf-8"))["result"]["content"][0]["text"])
+            assert "v_v99.mp4" in wm_j["steps"][0]["output_path"], wm_j
+
+            # xum_digest return_image without contact_sheet returns text + PNG ImageContent
+            dig_req = json.dumps({
+                "jsonrpc": "2.0", "id": 153, "method": "tools/call",
+                "params": {"name": "xum_digest", "arguments": {"input": clip_a, "return_image": True}},
+            }).encode("utf-8")
+            hc_api.request("POST", "/mcp", body=dig_req, headers={"Content-Type": "application/json"})
+            r_dig = hc_api.getresponse()
+            dig_cont = json.loads(r_dig.read().decode("utf-8"))["result"]["content"]
+            assert len(dig_cont) == 2 and dig_cont[1]["type"] == "image", dig_cont
+            assert base64.b64decode(dig_cont[1]["data"])[:8] == b"\x89PNG\r\n\x1a\n"
+            hc_api.close()
+        finally:
+            http_proc3.terminate()
+            http_proc3.wait(timeout=5)
+        passed += 1
+
+    print(f"agent verify suite passed: {passed}/15 groups")
 
 
 if __name__ == "__main__":

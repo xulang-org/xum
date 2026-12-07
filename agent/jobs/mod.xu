@@ -246,11 +246,23 @@ fn extract_result_path(sub_args &[]string, output &string) string {
     << ""
 }
 
+fn validate_job_id(job_id &string) int {
+    if job_id.len == 0 || job_id.len > 128 {
+        >> errors.new("E_INVALID_ARGS: invalid job id")
+    }
+    for i in 0:job_id.len {
+        c := int(job_id[i]) & 255
+        ok := (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 45
+        if !ok {
+            >> errors.new("E_INVALID_ARGS: invalid job id '" + *job_id + "'")
+        }
+    }
+    << 0
+}
+
 pub fn get_job(jobs_dir string, job_id string) JobRecord {
     eff_dir := resolve_jobs_dir(jobs_dir + "")
-    if job_id.len == 0 {
-        >> errors.new("agent/jobs: job id is required")
-    }
+    _ := validate_job_id(&job_id) >>>
     jp := job_json_path(eff_dir + "", job_id + "")
     raw := os.read(jp + "") >>>
     << parse_job_json(&raw) >>>
@@ -344,7 +356,7 @@ pub fn submit_job(jobs_dir string, xum_exe string, sub_args &[]string) JobRecord
     $spawned_detached := false
     if !platform.is_windows() {
         dlr := string_from_byte(36)
-        sh_script := "\"" + dlr + "@\" </dev/null >/dev/null 2>&1 & echo " + dlr + "!"
+        sh_script := "set -m; \"" + dlr + "@\" </dev/null >/dev/null 2>&1 & echo " + dlr + "!"
         $sh_cmd := exec.command("/bin/sh", "-c", sh_script + "", "xum_bg",
                                 xum_exe + "", "job", "_exec", id + "", "--jobs-dir", eff_dir + "", "--")
         for i in 0:sub_args.len {
@@ -368,16 +380,10 @@ pub fn submit_job(jobs_dir string, xum_exe string, sub_args &[]string) JobRecord
         cmd.start() >>>
     }
 
-    // Re-read in case fast worker already progressed past "queued"
+    // Worker owns queued -> running -> terminal state transitions; return current snapshot.
     cur := try_get_job(eff_dir + "", id + "")
     if cur.id.len == 0 {
-        << rec
-    }
-    if cur.status == "queued" {
-        rec.status = "running"
-        rec.pid = child_pid
-        rec.started_ms = now_ns() / 1000000
-        _ := write_job_record(eff_dir + "", &rec) >>>
+        if child_pid > 0 { rec.pid = child_pid }
         << rec
     }
     << cur
@@ -400,6 +406,10 @@ fn run_combined_capture(cmd &exec.Cmd) CmdCapture {
 }
 
 pub fn exec_job_worker(jobs_dir string, job_id string, xum_exe string, sub_args &[]string) int {
+    _ := validate_job_id(&job_id) >>> (err) {
+        _ := err.msg()
+        << 1
+    }
     eff_dir := resolve_jobs_dir(jobs_dir + "")
     _ := os.mkdir_all(eff_dir + "") >>> (err) {
         _ := err.msg()
@@ -558,12 +568,8 @@ pub fn list_jobs(jobs_dir string) []JobRecord {
 
 pub fn read_job_logs(jobs_dir string, job_id string, max_bytes int) string {
     eff_dir := resolve_jobs_dir(jobs_dir + "")
-    if job_id.len == 0 {
-        >> errors.new("agent/jobs: job id is required")
-    }
-    $lp := job_log_path(eff_dir + "", job_id + "")
-    rec := try_get_job(eff_dir + "", job_id + "")
-    if rec.log_path.len > 0 { lp = rec.log_path + "" }
+    _ := validate_job_id(&job_id) >>>
+    lp := job_log_path(eff_dir + "", job_id + "")
     raw := try_read_file_j(lp + "")
     if max_bytes > 0 && raw.len > max_bytes {
         << raw[(raw.len - max_bytes):raw.len] + ""
@@ -576,6 +582,7 @@ fn is_terminal_status(status &string) bool {
 }
 
 pub fn wait_job(jobs_dir string, job_id string, timeout_sec int) JobRecord {
+    _ := validate_job_id(&job_id) >>>
     eff_dir := resolve_jobs_dir(jobs_dir + "")
     t0 := now_ns()
     $limit_ns := 0
@@ -596,6 +603,7 @@ pub fn wait_job(jobs_dir string, job_id string, timeout_sec int) JobRecord {
 }
 
 pub fn cancel_job(jobs_dir string, job_id string) JobRecord {
+    _ := validate_job_id(&job_id) >>>
     eff_dir := resolve_jobs_dir(jobs_dir + "")
     $rec := get_job(eff_dir + "", job_id + "") >>>
     if !is_terminal_status(&rec.status) {
@@ -604,14 +612,16 @@ pub fn cancel_job(jobs_dir string, job_id string) JobRecord {
             rec.finished_ms = now_ns() / 1000000
         }
         _ := write_job_record(eff_dir + "", &rec) >>>
-    }
-    if rec.pid > 0 {
-        if platform.is_windows() {
-            kcmd := exec.command("taskkill", "/PID", strconv.itoa(rec.pid), "/F")
-            _ := run_quiet_j(&kcmd)
-        } else {
-            kcmd := exec.command("kill", "-TERM", strconv.itoa(rec.pid))
-            _ := run_quiet_j(&kcmd)
+        if rec.pid > 0 {
+            if platform.is_windows() {
+                kcmd := exec.command("taskkill", "/PID", strconv.itoa(rec.pid), "/T", "/F")
+                _ := run_quiet_j(&kcmd)
+            } else {
+                kpg := exec.command("kill", "-TERM", "-" + strconv.itoa(rec.pid))
+                _ := run_quiet_j(&kpg)
+                kcmd := exec.command("kill", "-TERM", strconv.itoa(rec.pid))
+                _ := run_quiet_j(&kcmd)
+            }
         }
     }
     << rec

@@ -329,6 +329,73 @@ pub fn normalize_rel_or_abs(raw &string) string {
     << prefix + strings.join(stack, "/")
 }
 
+fn has_nul_byte(s &string) bool {
+    for i in 0:s.len {
+        if (s[i] & 255) == 0 { << true }
+    }
+    << false
+}
+
+fn try_readlink_c(p string) string {
+    << os.readlink(p + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn canonicalize_path(raw &string) string {
+    if has_nul_byte(raw) { << "" }
+    norm := normalize_rel_or_abs(raw)
+    if norm.len == 0 { << "" }
+    if platform.is_windows() { << norm }
+    if (norm[0] & 255) != 47 { << norm }
+
+    $pending := strings.split(&norm[1:norm.len], "/")
+    $cur := "/"
+    $idx := 0
+    $hops := 0
+    while idx < pending.len {
+        seg := pending[idx] + ""
+        idx += 1
+        if seg.len == 0 || seg == "." { -> }
+        if seg == ".." {
+            if cur.len > 1 {
+                $sl := -1
+                for k in 0:cur.len {
+                    if (cur[k] & 255) == 47 { sl = k }
+                }
+                if sl <= 0 { cur = "/" } else { cur = cur[0:sl] + "" }
+            }
+            ->
+        }
+        $cand := ""
+        if cur == "/" { cand = "/" + seg } else { cand = cur + "/" + seg }
+        tgt := try_readlink_c(cand + "")
+        if tgt.len > 0 {
+            hops += 1
+            if hops > 40 { << "" }
+            tgt_norm := strings.replace_all(&tgt, "\\", "/")
+            $next_pending := []string{}
+            if (tgt_norm[0] & 255) == 47 {
+                cur = "/"
+                tp := strings.split(&tgt_norm[1:tgt_norm.len], "/")
+                for ti in 0:tp.len { next_pending.push(tp[ti] + "") }
+            } else {
+                tp := strings.split(&tgt_norm, "/")
+                for ti in 0:tp.len { next_pending.push(tp[ti] + "") }
+            }
+            for ri in idx:pending.len {
+                next_pending.push(pending[ri] + "")
+            }
+            pending = next_pending
+            idx = 0
+            ->
+        }
+        cur = cand + ""
+    }
+    << cur
+}
+
 fn is_within_sandbox(norm_path &string, norm_sandbox &string) bool {
     $np := norm_path + ""
     $ns := norm_sandbox + ""
@@ -351,6 +418,9 @@ pub fn check_input_path(pol &GuardPolicy, path &string) int {
     if t.len == 0 {
         >> errors.new("E_INVALID_ARGS: input path is empty")
     }
+    if has_nul_byte(&t) {
+        >> errors.new("E_INVALID_ARGS: input path contains NUL byte")
+    }
     if is_network_url(&t) {
         if pol.no_network {
             >> errors.new("E_NETWORK_DISABLED: network input blocked by --no-network policy: " + t)
@@ -358,16 +428,16 @@ pub fn check_input_path(pol &GuardPolicy, path &string) int {
         << 0
     }
     if pol.sandbox_dir.len > 0 {
-        norm_sb := normalize_rel_or_abs(&pol.sandbox_dir)
-        norm_p := normalize_rel_or_abs(&t)
-        if !is_within_sandbox(&norm_p, &norm_sb) {
-            >> errors.new("E_PATH_SANDBOX: input path '" + norm_p + "' escapes sandbox '" + norm_sb + "'")
+        norm_sb := canonicalize_path(&pol.sandbox_dir)
+        norm_p := canonicalize_path(&t)
+        if norm_sb.len == 0 || norm_p.len == 0 || !is_within_sandbox(&norm_p, &norm_sb) {
+            >> errors.new("E_PATH_SANDBOX: input path '" + t + "' escapes sandbox '" + pol.sandbox_dir + "'")
         }
     }
     << 0
 }
 
-fn path_exists(p string) bool {
+fn stat_exists_c(p string) bool {
     _ := os.stat(p + "") >>> (err) {
         _ := err.msg()
         << false
@@ -375,10 +445,25 @@ fn path_exists(p string) bool {
     << true
 }
 
+fn lstat_exists_c(p string) bool {
+    _ := os.lstat(p + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn path_exists(p string) bool {
+    << stat_exists_c(p + "") || lstat_exists_c(p + "")
+}
+
 pub fn check_output_path(pol &GuardPolicy, path &string) int {
     t := strings.trim_space(path)
     if t.len == 0 {
         >> errors.new("E_INVALID_ARGS: output path is empty")
+    }
+    if has_nul_byte(&t) {
+        >> errors.new("E_INVALID_ARGS: output path contains NUL byte")
     }
     if is_network_url(&t) {
         if pol.no_network {
@@ -386,11 +471,11 @@ pub fn check_output_path(pol &GuardPolicy, path &string) int {
         }
         << 0
     }
-    norm_p := normalize_rel_or_abs(&t)
     if pol.sandbox_dir.len > 0 {
-        norm_sb := normalize_rel_or_abs(&pol.sandbox_dir)
-        if !is_within_sandbox(&norm_p, &norm_sb) {
-            >> errors.new("E_PATH_SANDBOX: output path '" + norm_p + "' escapes sandbox '" + norm_sb + "'")
+        norm_sb := canonicalize_path(&pol.sandbox_dir)
+        norm_p := canonicalize_path(&t)
+        if norm_sb.len == 0 || norm_p.len == 0 || !is_within_sandbox(&norm_p, &norm_sb) {
+            >> errors.new("E_PATH_SANDBOX: output path '" + t + "' escapes sandbox '" + pol.sandbox_dir + "'")
         }
     }
     if pol.no_clobber {

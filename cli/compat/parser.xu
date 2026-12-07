@@ -8,6 +8,7 @@ media #"github.com/xulang-org/xum/core/media"
 ir #"github.com/xulang-org/xum/graph/ir"
 dsl #"github.com/xulang-org/xum/graph/dsl"
 cfmt #"github.com/xulang-org/xum/cli/fmt"
+contract #"github.com/xulang-org/xum/agent/contract"
 
 pub struct AudioEqBand {
     pub kind int    // 0=peaking, 1=lowshelf, 2=highshelf, 3=bandpass
@@ -2684,7 +2685,13 @@ fn parse_sws_flags_algo(val &string) int {
     << ir.SCALE_BILINEAR
 }
 
-fn append_filter_script(path &string, flag_name &string, dst $&[]string, err_out $&string) {
+fn append_filter_script(path &string, flag_name &string, pol &contract.GuardPolicy, dst $&[]string, err_out $&string) {
+    if pol.sandbox_dir.len > 0 || pol.no_network {
+        _ := contract.check_input_path(pol, path) >>> (err) {
+            *err_out = err.msg()
+            <<
+        }
+    }
     raw := os.read(path + "") >>> (err) {
         _ := err.msg()
         *err_out = "xum --ffmpeg: cannot read -" + *flag_name + " '" + *path + "'"
@@ -3662,6 +3669,9 @@ fn new_output_template(base &FfPlan) FfPlan {
     wp.no_data = base.no_data
     wp.map_metadata_idx = base.map_metadata_idx
     wp.map_chapters_idx = base.map_chapters_idx
+    wp.sandbox_dir = base.sandbox_dir + ""
+    wp.no_network = base.no_network
+    wp.no_clobber = base.no_clobber
     wp.sdp_file = base.sdp_file + ""
     wp.rtsp_transport = base.rtsp_transport + ""
     wp.vsync_mode = base.vsync_mode + ""
@@ -3689,8 +3699,46 @@ fn new_output_template(base &FfPlan) FfPlan {
     << wp
 }
 
+fn prescan_compat_guard(args &[]string, base_pol &contract.GuardPolicy) contract.GuardPolicy {
+    $pol := contract.default_guard_policy()
+    pol.sandbox_dir = base_pol.sandbox_dir + ""
+    pol.no_clobber = base_pol.no_clobber
+    pol.no_network = base_pol.no_network
+    $i := 0
+    while i < args.len {
+        a := args[i] + ""
+        if (a == "--sandbox-dir" || a == "-sandbox-dir" || a == "--sandbox" || a == "-sandbox") && i + 1 < args.len {
+            i += 1
+            pol.sandbox_dir = args[i] + ""
+        } else if strings.has_prefix(&a, "--sandbox-dir=") && a.len > 14 {
+            pol.sandbox_dir = a[14:a.len] + ""
+        } else if strings.has_prefix(&a, "-sandbox-dir=") && a.len > 13 {
+            pol.sandbox_dir = a[13:a.len] + ""
+        } else if strings.has_prefix(&a, "--sandbox=") && a.len > 10 {
+            pol.sandbox_dir = a[10:a.len] + ""
+        } else if strings.has_prefix(&a, "-sandbox=") && a.len > 9 {
+            pol.sandbox_dir = a[9:a.len] + ""
+        } else if a == "--no-network" || a == "-no-network" {
+            pol.no_network = true
+        } else if a == "--no-clobber" || a == "-no-clobber" || a == "-n" {
+            pol.no_clobber = true
+        }
+        i += 1
+    }
+    << pol
+}
+
 pub fn parse_ffmpeg_args(args &[]string) FfPlan {
+    def_pol := contract.default_guard_policy()
+    << parse_ffmpeg_args_with_guard(args, &def_pol)
+}
+
+pub fn parse_ffmpeg_args_with_guard(args &[]string, base_pol &contract.GuardPolicy) FfPlan {
     $plan := default_ff_plan()
+    pre_pol := prescan_compat_guard(args, base_pol)
+    plan.sandbox_dir = pre_pol.sandbox_dir + ""
+    plan.no_network = pre_pol.no_network
+    plan.no_clobber = pre_pol.no_clobber
     $eff_args := []string{}
     $ai := 0
     while ai < args.len {
@@ -3707,6 +3755,12 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
             opt_nm := "-" + (*a)[2:a.len]
             ni := ai + 1
             f_path := &args[ni]
+            if pre_pol.sandbox_dir.len > 0 || pre_pol.no_network {
+                _ := contract.check_input_path(&pre_pol, f_path) >>> (err) {
+                    plan.parse_error = err.msg()
+                    << plan
+                }
+            }
             body := os.read(*f_path + "") >>> (err) {
                 plan.parse_error = "xum --ffmpeg: cannot read " + opt_nm + " '" + *f_path + "': " + err.msg()
                 << plan
@@ -3982,17 +4036,17 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
                 } else if nm == "filter_complex" {
                     fc_list.push(val + "")
                 } else if nm == "filter_complex_script" {
-                    append_filter_script(&val, &nm, $&fc_list, $&plan.parse_error)
+                    append_filter_script(&val, &nm, &pre_pol, $&fc_list, $&plan.parse_error)
                     if plan.parse_error.len > 0 { << plan }
                 } else if nm == "vf" {
                     pre_vf.push(val + "")
                 } else if nm == "filter_script:v" {
-                    append_filter_script(&val, &nm, $&pre_vf, $&plan.parse_error)
+                    append_filter_script(&val, &nm, &pre_pol, $&pre_vf, $&plan.parse_error)
                     if plan.parse_error.len > 0 { << plan }
                 } else if nm == "af" {
                     pre_af.push(val + "")
                 } else if nm == "filter_script:a" {
-                    append_filter_script(&val, &nm, $&pre_af, $&plan.parse_error)
+                    append_filter_script(&val, &nm, &pre_pol, $&pre_af, $&plan.parse_error)
                     if plan.parse_error.len > 0 { << plan }
                 } else if nm == "sn" {
                     plan.no_sub = true
@@ -4464,17 +4518,17 @@ pub fn parse_ffmpeg_args(args &[]string) FfPlan {
         } else if nm == "vf" {
             out_vf.push(val + "")
         } else if nm == "filter_script:v" {
-            append_filter_script(&val, &nm, $&out_vf, $&plan.parse_error)
+            append_filter_script(&val, &nm, &pre_pol, $&out_vf, $&plan.parse_error)
             if plan.parse_error.len > 0 { << plan }
         } else if nm == "af" {
             out_af.push(val + "")
         } else if nm == "filter_script:a" {
-            append_filter_script(&val, &nm, $&out_af, $&plan.parse_error)
+            append_filter_script(&val, &nm, &pre_pol, $&out_af, $&plan.parse_error)
             if plan.parse_error.len > 0 { << plan }
         } else if nm == "filter_complex" {
             fc_list.push(val + "")
         } else if nm == "filter_complex_script" {
-            append_filter_script(&val, &nm, $&fc_list, $&plan.parse_error)
+            append_filter_script(&val, &nm, &pre_pol, $&fc_list, $&plan.parse_error)
             if plan.parse_error.len > 0 { << plan }
         } else if nm == "hash" {
             wp.hash_algo = strings.to_lower(&val)

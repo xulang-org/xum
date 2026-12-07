@@ -367,14 +367,46 @@ pub fn execute_hash_muxer(plan &FfPlan) int {
     }
 
     if fmt == "md5" || fmt == "hash" {
-        // Interleave packets across streams in ascending DTS order (matching FFmpeg muxer order)
         $cursors := []int{}
         for _i in 0:streams.len { cursors.push(0) }
-        $use_port := false
-        $ps := hw.open_portable_sha256()
-        if algo == "sha256" && ps.active { use_port = true }
+        $hex_str := ""
+        if algo == "sha256" {
+            $ps := hw.open_portable_sha256()
+            if ps.active {
+                while true {
+                    $best_s := -1
+                    $best_ms := 0.0
+                    for si in 0:streams.len {
+                        c := cursors[si]
+                        if c >= streams[si].samples.len { -> }
+                        $tn := streams[si].timebase.num
+                        $td := streams[si].timebase.den
+                        if tn <= 0 { tn = 1 }
+                        if td <= 0 { td = 1000 }
+                        t_ms := (f64(streams[si].samples[c].dts) * f64(tn) * 1000.0) / f64(td)
+                        if best_s < 0 || t_ms < best_ms {
+                            best_s = si
+                            best_ms = t_ms
+                        }
+                    }
+                    if best_s < 0 { <- }
+                    c := cursors[best_s]
+                    cursors[best_s] = c + 1
+                    ent := streams[best_s].samples[c]
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                        unsafe {
+                            ps.update_ptr(m.raw_ptr(), ent.offset, ent.size)
+                        }
+                    }
+                }
+                hex_str = ps.finish_hex()
+                sb = label + "=" + hex_str + "\n"
+                close_m_hm($&m)
+                _ := write_hash_output(&plan.output_path, &sb) >>>
+                << 0
+            }
+        }
         $acc := new_hash_acc(&algo)
-
         while true {
             $best_s := -1
             $best_ms := 0.0
@@ -396,21 +428,14 @@ pub fn execute_hash_muxer(plan &FfPlan) int {
             cursors[best_s] = c + 1
             ent := streams[best_s].samples[c]
             if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
-                if use_port {
-                    unsafe {
-                        ps.update_ptr(m.raw_ptr(), ent.offset, ent.size)
-                    }
-                } else {
-                    pkt := m.string_at(ent.offset, ent.size) >>> (err) {
-                        close_m_hm($&m)
-                        >> err
-                    }
-                    acc.update_str(&pkt)
+                pkt := m.string_at(ent.offset, ent.size) >>> (err) {
+                    close_m_hm($&m)
+                    >> err
                 }
+                acc.update_str(&pkt)
             }
         }
-        $hex_str := ""
-        if use_port { hex_str = ps.finish_hex() } else { hex_str = acc.finish_hex() }
+        hex_str = acc.finish_hex()
         sb = label + "=" + hex_str + "\n"
         close_m_hm($&m)
         _ := write_hash_output(&plan.output_path, &sb) >>>
