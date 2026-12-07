@@ -328,18 +328,14 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
                            model_info string, sess_info_in string,
                            blend_f f32, in_scale f32, t0 int) OnnxReport {
     $sess_info := sess_info_in + ""
-    $m := mmap.open(opts.input_path + "") >>> (err) {
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_onnxp") >>> (err) {
         sess.close()
         >> errors.new(err.msg())
     }
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_o($&m)
-        sess.close()
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_o(&info)
+    info := &src.info
+    vidx := find_vid_o(info)
     if vidx < 0 {
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new("xum onnx: input has no video stream")
     }
@@ -347,7 +343,7 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new("xum onnx: invalid video dimensions")
     }
@@ -365,8 +361,11 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     $fps_num := 30
     $fps_den := 1
     if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
-        fps_num = vs.fps.num
-        fps_den = vs.fps.den
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
     }
     $fps_val := f64(fps_num) / f64(fps_den)
     if fps_val <= 0.5 { fps_val = 30.0 }
@@ -375,13 +374,13 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     vdat_path := opts.output_path + ".xum_onnxv_" + strconv.itoa(os.getpid()) + ".tmp"
 
     $pdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new(err.msg())
     }
     $penc := hw.open_portable_video_encoder(plan.dst_codec, w, h, fps_num, fps_den, opts.bitrate_kbps * 1000, gop, vdat_path + "") >>> (err) {
         pdec.close()
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new(err.msg())
     }
@@ -393,12 +392,13 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     $frames := 0
     $mad_sum := 0.0
     $loop_err := ""
+    mlen := src.m.len()
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         for j in 0:vs.samples.len {
             ent := vs.samples[j]
-            if ent.size > 0 {
+            if detect.sample_in_bounds(&ent, mlen) {
                 frc := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                 if frc < 0 {
                     loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
@@ -433,7 +433,7 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     if loop_err.len > 0 {
         penc.close()
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new("xum onnx: " + loop_err)
     }
 
@@ -441,7 +441,7 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     if efl < 0 {
         penc.close()
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new("xum onnx: portable encoder flush failed (rc=" + strconv.itoa(efl) + ")")
     }
 
@@ -452,7 +452,7 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
     scnt := vsamps.len
     if scnt == 0 {
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new("xum onnx: portable encoder emitted 0 video frames")
     }
 
@@ -484,18 +484,18 @@ fn run_onnx_portable_video(sess $&hw.OnnxSession, opts &OnnxOptions, prov string
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+    out_bytes := mp4.write_faststart_dual(&src.m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
         close_map_o($&vmap)
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     close_map_o($&vmap)
     rm_quiet_o(vdat_path + "")
-    close_map_o($&m)
+    src.close()
 
     $enc_frames := frames
     if enc_frames <= 0 { enc_frames = scnt }
@@ -640,18 +640,14 @@ pub fn run_onnx(opts &OnnxOptions) OnnxReport {
         << run_onnx_portable_video($&sess, opts, prov + "", rt_ver + "", model_info + "", sess_info + "", blend_f, in_scale, t0) >>>
     }
 
-    $m := mmap.open(opts.input_path + "") >>> (err) {
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_onnx") >>> (err) {
         sess.close()
         >> errors.new(err.msg())
     }
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_o($&m)
-        sess.close()
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_o(&info)
+    info := &src.info
+    vidx := find_vid_o(info)
     if vidx < 0 {
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new("xum onnx: input has no video stream")
     }
@@ -659,30 +655,42 @@ pub fn run_onnx(opts &OnnxOptions) OnnxReport {
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new("xum onnx: invalid video dimensions")
     }
 
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
+    }
+    fps_val := f64(fps_num) / f64(fps_den)
     fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     plan := resolve_vcodec_o(&opts.vcodec)
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
     vdat_path := opts.output_path + ".xum_onnxv_" + strconv.itoa(os.getpid()) + ".tmp"
 
     $dec := hw.open_apple_decoder_rgb24(vs.codec, w, h, &vs.extradata, vs.has_bframes, w, h) >>> (err) {
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new(err.msg())
     }
     $enc := hw.open_img_encoder(plan.dst_codec, w, h, out_ts, opts.bitrate_kbps * 1000, fps_i * 2, f32(0.72), vdat_path + "") >>> (err) {
         dec.close()
-        close_map_o($&m)
+        src.close()
         sess.close()
         >> errors.new(err.msg())
     }
@@ -698,15 +706,19 @@ pub fn run_onnx(opts &OnnxOptions) OnnxReport {
     $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         for j in 0:vs.samples.len {
             ent := vs.samples[j]
-            if ent.size > 0 {
-                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) {
+            if detect.sample_in_bounds(&ent, mlen) {
+                epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
                     loop_err = err.msg()
                     <-
                 }
             }
+            if loop_err.len > 0 { <- }
             derr := drain_onnx_frames(&dec, &sess, &enc, frame_bytes, w, h,
                                       blend_f, in_scale, $&in_rgb, $&out_rgb, $&rgba,
                                       $&pts, dur_tick, $&frames, $&mad_sum)
@@ -733,14 +745,14 @@ pub fn run_onnx(opts &OnnxOptions) OnnxReport {
     if loop_err.len > 0 {
         enc.close()
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new("xum onnx: " + loop_err)
     }
 
     enc.finish() >>> (err) {
         enc.close()
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -764,7 +776,7 @@ pub fn run_onnx(opts &OnnxOptions) OnnxReport {
 
     if scnt == 0 {
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new("xum onnx: encoder emitted 0 video frames")
     }
 
@@ -797,18 +809,18 @@ pub fn run_onnx(opts &OnnxOptions) OnnxReport {
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+    out_bytes := mp4.write_faststart_dual(&src.m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
         close_map_o($&vmap)
         rm_quiet_o(vdat_path + "")
-        close_map_o($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     close_map_o($&vmap)
     rm_quiet_o(vdat_path + "")
-    close_map_o($&m)
+    src.close()
 
     $enc_frames := frames
     if enc_frames <= 0 { enc_frames = scnt }

@@ -94,6 +94,9 @@ struct PvChunkJob {
     src_extradata_hex string
     encoder_opts string
     pipe_cfg hw.PortablePipeConfig
+    es_path string
+    src_timebase rational.Rational
+    chunk_samples []media.SampleEntry
 }
 
 struct PvChunkResult {
@@ -788,23 +791,12 @@ pub fn run_portable_transcode(spec &ir.TranscodeSpec) PortableVideoReport {
         >> errors.new("xum portable: requires input_path and output_path")
     }
 
-    $in_map := mmap.open(spec.input_path + "") >>>
-    if !platform.is_windows() {
-        in_map.advise_sequential() >>> (err) {
-            _ := err.msg()
-            r := run_portable_transcode_inner(&in_map, spec, t_start) >>> (e2) {
-                close_map_p($&in_map)
-                >> errors.new(e2.msg())
-            }
-            close_map_p($&in_map)
-            << r
-        }
-    }
-    rep := run_portable_transcode_inner(&in_map, spec, t_start) >>> (err) {
-        close_map_p($&in_map)
+    $src := detect.open_muxable_source(spec.input_path + "", spec.output_path + "") >>>
+    rep := run_portable_transcode_inner(&src.m, &src.info, spec, t_start) >>> (err) {
+        src.close()
         >> errors.new(err.msg())
     }
-    close_map_p($&in_map)
+    src.close()
     << rep
 }
 
@@ -1050,9 +1042,8 @@ fn normalize_pvenc_samples_p(enc &hw.PortableVideoEncoder, fallback_dur int) []m
     << out
 }
 
-fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int) PortableVideoReport {
-    info := detect.probe_mapping(in_map, spec.input_path + "") >>>
-    setup := resolve_portable_setup(&info, spec) >>>
+fn run_portable_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir.TranscodeSpec, t_start int) PortableVideoReport {
+    setup := resolve_portable_setup(info, spec) >>>
     vidx := setup.vidx
     vs := &info.streams[vidx]
 
@@ -1110,11 +1101,12 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
         $fnum := setup.fps_num
         if fnum <= 0 { fnum = 30 }
         trim_end_ms := spec.trim_start_ms + spec.trim_duration_ms
+        mlen_c := in_map.len()
         unsafe {
             base_ptr := in_map.raw_ptr()
             for i in feed_start:feed_end {
                 ent := vs.samples[i]
-                if ent.size <= 0 { -> }
+                if !detect.sample_in_bounds(&ent, mlen_c) { -> }
                 _ := pvdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
                 while pvdec.ready() > 0 {
                     if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
@@ -1195,11 +1187,12 @@ fn run_portable_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_
         $pipe := hw.open_portable_pipe_ex(&pipe_cfg, &vs.extradata, vdat_path + "", eff_opts + "") >>>
         $loop_err := ""
 
+        mlen_p := in_map.len()
         unsafe {
             base_ptr := in_map.raw_ptr()
             for i in feed_start:feed_end {
                 ent := vs.samples[i]
-                if ent.size <= 0 { -> }
+                if !detect.sample_in_bounds(&ent, mlen_p) { -> }
                 r_pts := rescale_to_enc_tb(ent.pts, vs.timebase, setup.fps_num, setup.fps_den)
                 r_dts := rescale_to_enc_tb(ent.dts, vs.timebase, setup.fps_num, setup.fps_den)
                 frc := pipe.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, r_pts, r_dts)
@@ -1512,12 +1505,33 @@ fn execute_portable_chunk(job &PvChunkJob) PvChunkResult {
     $m := mmap.open(job.input_path + "") >>> (err) {
         << make_err_chunk_res(job.id, err.msg())
     }
-    info := detect.probe_mapping(&m, job.input_path + "") >>> (err) {
+    $samps := []media.SampleEntry{}
+    $tb := job.src_timebase
+    $start_i := 0
+    $end_i := 0
+    if job.es_path.len > 0 {
         close_map_p($&m)
-        << make_err_chunk_res(job.id, err.msg())
+        m = mmap.open(job.es_path + "") >>> (err) {
+            << make_err_chunk_res(job.id, err.msg())
+        }
+        for k in 0:job.chunk_samples.len {
+            samps.push(job.chunk_samples[k])
+        }
+        end_i = samps.len
+    } else {
+        info := detect.probe_mapping(&m, job.input_path + "") >>> (err) {
+            close_map_p($&m)
+            << make_err_chunk_res(job.id, err.msg())
+        }
+        sidx := job.src_stream_idx
+        vs := &info.streams[sidx]
+        for k in 0:vs.samples.len {
+            samps.push(vs.samples[k])
+        }
+        tb = vs.timebase
+        start_i = job.start_sample
+        end_i = job.end_sample
     }
-    sidx := job.src_stream_idx
-    vs := &info.streams[sidx]
     src_ed := hex_to_bytes_p(&job.src_extradata_hex)
 
     $pipe := hw.open_portable_pipe_ex(&job.pipe_cfg, &src_ed, job.vdat_path + "", job.encoder_opts + "") >>> (err) {
@@ -1526,13 +1540,14 @@ fn execute_portable_chunk(job &PvChunkJob) PvChunkResult {
     }
 
     $feed_err := ""
+    mlen := m.len()
     unsafe {
         base_ptr := m.raw_ptr()
-        for i in job.start_sample:job.end_sample {
-            ent := vs.samples[i]
-            if ent.size <= 0 { -> }
-            r_pts := rescale_to_enc_tb(ent.pts, vs.timebase, int(job.pipe_cfg.fps_num), int(job.pipe_cfg.fps_den))
-            r_dts := rescale_to_enc_tb(ent.dts, vs.timebase, int(job.pipe_cfg.fps_num), int(job.pipe_cfg.fps_den))
+        for i in start_i:end_i {
+            ent := samps[i]
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
+            r_pts := rescale_to_enc_tb(ent.pts, tb, int(job.pipe_cfg.fps_num), int(job.pipe_cfg.fps_den))
+            r_dts := rescale_to_enc_tb(ent.dts, tb, int(job.pipe_cfg.fps_num), int(job.pipe_cfg.fps_den))
             frc := pipe.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, r_pts, r_dts)
             if frc < 0 {
                 feed_err = "portable pipe feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
@@ -1596,17 +1611,14 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
         << PortableParallelReport{base: base, workers: 1, total_chunks: 1, resumed_chunks: 0, encoded_chunks: 1}
     }
 
-    $in_map := mmap.open(spec.input_path + "") >>>
-    info := detect.probe_mapping(&in_map, spec.input_path + "") >>> (err) {
-        close_map_p($&in_map)
-        >> errors.new(err.msg())
-    }
-    setup := resolve_portable_setup(&info, spec) >>> (err) {
-        close_map_p($&in_map)
+    $src := detect.open_muxable_source(spec.input_path + "", spec.output_path + "") >>>
+    info := &src.info
+    setup := resolve_portable_setup(info, spec) >>> (err) {
+        src.close()
         >> errors.new(err.msg())
     }
     if setup.target.codec == media.CODEC_PRORES {
-        close_map_p($&in_map)
+        src.close()
         base := run_portable_transcode(spec) >>>
         << PortableParallelReport{base: base, workers: 1, total_chunks: 1, resumed_chunks: 0, encoded_chunks: 1}
     }
@@ -1622,7 +1634,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
         )
         is_direct_yuv_path := (!setup.grade.active) || (setup.grade.saturation == f32(0.0) && setup.grade.sepia <= f32(0.0001) && setup.grade.blur_radius < f32(0.5))
         if vs.samples.len < 60 || has_hw_target || (is_direct_yuv_path && setup.dw >= 1920 && vs.samples.len <= 180) {
-            close_map_p($&in_map)
+            src.close()
             base := run_portable_transcode(spec) >>>
             << PortableParallelReport{base: base, workers: 1, total_chunks: 1, resumed_chunks: 0, encoded_chunks: 1}
         }
@@ -1642,7 +1654,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
     $active_workers := req_workers
     if active_workers > chunks.len { active_workers = chunks.len }
     if chunks.len < 2 || active_workers < 2 {
-        close_map_p($&in_map)
+        src.close()
         base := run_portable_transcode(spec) >>>
         << PortableParallelReport{base: base, workers: 1, total_chunks: 1, resumed_chunks: 0, encoded_chunks: 1}
     }
@@ -1673,6 +1685,11 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
     for i in 0:chunks.len {
         c := chunks[i]
         _ := <-sem
+        $csamps := []media.SampleEntry{}
+        if src.tmp_es_path.len > 0 {
+            csamps.reserve(c.end_sample - c.start_sample)
+            for si in c.start_sample:c.end_sample { csamps.push(vs.samples[si]) }
+        }
         job := PvChunkJob{
             id: c.id,
             start_sample: c.start_sample,
@@ -1683,7 +1700,10 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
             fps_den: setup.fps_den,
             src_extradata_hex: src_ed_hex + "",
             encoder_opts: chunk_opts + "",
-            pipe_cfg: base_pipe_cfg
+            pipe_cfg: base_pipe_cfg,
+            es_path: src.tmp_es_path + "",
+            src_timebase: vs.timebase,
+            chunk_samples: csamps
         }
         xu pv_chunk_worker_task(job, sem, done_ch)
     }
@@ -1714,7 +1734,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
     }
     if first_err.len > 0 {
         cleanup_chunk_files_p(&vdat_paths)
-        close_map_p($&in_map)
+        src.close()
         >> errors.new("xum portable parallel: " + first_err)
     }
 
@@ -1788,7 +1808,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
 
     if all_samples.len == 0 {
         cleanup_chunk_files_p(&vdat_paths)
-        close_map_p($&in_map)
+        src.close()
         >> errors.new("xum portable parallel: stitched 0 video frames")
     }
 
@@ -1835,7 +1855,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
         }
         aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
             cleanup_chunk_files_p(&vdat_paths)
-            close_map_p($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
         out_streams.push(media.clone_stream(&aenc.stream))
@@ -1866,7 +1886,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
         $adat_map := mmap.open(adat_path + "") >>> (err) {
             cleanup_chunk_files_p(&vdat_paths)
             remove_file_p(adat_path + "")
-            close_map_p($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
         if use_mkv {
@@ -1874,7 +1894,7 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
                 close_map_p($&adat_map)
                 cleanup_chunk_files_p(&vdat_paths)
                 remove_file_p(adat_path + "")
-                close_map_p($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
         } else {
@@ -1882,28 +1902,28 @@ pub fn run_portable_transcode_parallel(spec &ir.TranscodeSpec) PortableParallelR
                 close_map_p($&adat_map)
                 cleanup_chunk_files_p(&vdat_paths)
                 remove_file_p(adat_path + "")
-                close_map_p($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
         }
         close_map_p($&adat_map)
         remove_file_p(adat_path + "")
     } else if use_mkv {
-        out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &in_map, &out_streams, mux_target + "", out_fmt == "webm") >>> (err) {
+        out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &src.m, &out_streams, mux_target + "", out_fmt == "webm") >>> (err) {
             cleanup_chunk_files_p(&vdat_paths)
-            close_map_p($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
     } else {
-        out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &in_map, &out_streams, mux_target + "") >>> (err) {
+        out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &src.m, &out_streams, mux_target + "") >>> (err) {
             cleanup_chunk_files_p(&vdat_paths)
-            close_map_p($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
     }
 
     cleanup_chunk_files_p(&vdat_paths)
-    close_map_p($&in_map)
+    src.close()
     if out_fmt == "ts" {
         ts_rep := detect.remux_file(&detect.RemuxOptions{
             input_path: mux_target + "",

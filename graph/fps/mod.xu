@@ -71,14 +71,18 @@ struct FpsFeedState {
 
 fn feed_and_advance_fps(m &mmap.Mapping, vs &media.StreamInfo, mp &hw.MotionPipe,
                         st $&FpsFeedState, target_ahead int) bool {
+    mlen := m.len()
     unsafe {
         base := m.raw_ptr()
         while st.spos < vs.samples.len && st.spos < target_ahead {
             sp := st.spos
             ent := vs.samples[sp]
             st.spos += 1
-            if ent.size > 0 {
-                _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, st.ts) >>> (err) {
+            if detect.sample_in_bounds(&ent, mlen) {
+                pi := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                di := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                duri := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, pi, di, duri, st.ts) >>> (err) {
                     << false
                 }
             }
@@ -108,11 +112,8 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
     if mode == "optical" || mode == "optical-flow" || mode == "mci" { mode = "flow" }
     if mode != "nearest" && mode != "flow" { mode = "blend" }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_fp($&m)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + "") >>>
+    info := &src.info
     $vidx := -1
     $aidx := -1
     for i in 0:info.streams.len {
@@ -120,21 +121,20 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
         if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
     }
     if vidx < 0 {
-        close_m_fp($&m)
+        src.close()
         >> errors.new("xum fps: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_m_fp($&m)
+        src.close()
         >> errors.new("xum fps: invalid video dimensions")
     }
     src_frames := vs.samples.len
     $src_fps := vs.fps.to_f64()
     if src_fps <= 0.5 { src_fps = 30.0 }
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
 
     dur_sec := f64(src_frames) / src_fps
     $dst_frames := int(dur_sec * f64(dst_fps) + 0.5)
@@ -186,7 +186,7 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
     if use_apple {
         $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
                                    out_ts, opts.bitrate_kbps * 1000, dst_fps * 2, 0.72, vdat_path + "") >>> (err) {
-            close_m_fp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         $fst := FpsFeedState{spos: 0, flushed: false, ts: src_ts}
@@ -195,9 +195,9 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
         $eof := false
         $loop_err := ""
 
-        if feed_and_advance_fps(&m, vs, &mp, $&fst, 10) {
+        if feed_and_advance_fps(&src.m, vs, &mp, $&fst, 10) {
             curr_idx = 0
-            if feed_and_advance_fps(&m, vs, &mp, $&fst, 11) {
+            if feed_and_advance_fps(&src.m, vs, &mp, $&fst, 11) {
                 prev_idx = 0
                 curr_idx = 1
             } else {
@@ -216,7 +216,7 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
                 frac = 0.0
             }
             while prev_idx < k && !eof {
-                if feed_and_advance_fps(&m, vs, &mp, $&fst, curr_idx + 11) {
+                if feed_and_advance_fps(&src.m, vs, &mp, $&fst, curr_idx + 11) {
                     prev_idx = curr_idx
                     curr_idx += 1
                 } else {
@@ -252,13 +252,13 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
         if loop_err.len > 0 {
             mp.close()
             rm_q_fp(vdat_path + "")
-            close_m_fp($&m)
+            src.close()
             >> errors.new("xum fps: " + loop_err)
         }
         mp.finish() >>> (err) {
             mp.close()
             rm_q_fp(vdat_path + "")
-            close_m_fp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         ed = mp.extradata()
@@ -282,14 +282,14 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
         if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
     } else {
         $pvdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
-            close_m_fp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 2500000 }
         $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, dst_fps, 1, br_bps, dst_fps * 2, vdat_path + "") >>> (err) {
             pvdec.close()
-            close_m_fp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         nbytes := w * h * 3
@@ -306,12 +306,13 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
         $curr_idx := -1
         $eof := false
         $loop_err := ""
+        mlen_p := src.m.len()
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             while pvdec.ready() == 0 && fed < src_frames {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                if detect.sample_in_bounds(&ent, mlen_p) { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
             }
             if pvdec.ready() == 0 && !flushed { flushed = true _ := pvdec.flush() }
             if pvdec.pop_rgb24($&curr_rgb, $&pts_tmp) > 0 {
@@ -320,7 +321,7 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
                 while pvdec.ready() == 0 && fed < src_frames {
                     ent := vs.samples[fed]
                     fed += 1
-                    if ent.size > 0 { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                    if detect.sample_in_bounds(&ent, mlen_p) { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
                 }
                 if pvdec.ready() == 0 && !flushed { flushed = true _ := pvdec.flush() }
                 if pvdec.pop_rgb24($&curr_rgb, $&pts_tmp) > 0 {
@@ -345,7 +346,7 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
                     while pvdec.ready() == 0 && fed < src_frames {
                         ent := vs.samples[fed]
                         fed += 1
-                        if ent.size > 0 { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                        if detect.sample_in_bounds(&ent, mlen_p) { _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
                     }
                     if pvdec.ready() == 0 && !flushed { flushed = true _ := pvdec.flush() }
                     ffi.memcpy(ffi.bytes_mut_ptr($&prev_rgb), ffi.bytes_ptr(&curr_rgb), nbytes)
@@ -382,7 +383,7 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
             pvenc.close()
             pvdec.close()
             rm_q_fp(vdat_path + "")
-            close_m_fp($&m)
+            src.close()
             >> errors.new("xum fps: " + loop_err)
         }
         _ := pvenc.flush()
@@ -432,28 +433,28 @@ pub fn run_fps(opts &FpsOptions) FpsReport {
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_q_fp(vdat_path + "")
-        close_m_fp($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     $out_bytes := 0
     if audio_zc {
-        out_bytes = mp4.write_faststart_dual(&vmap, &m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart_dual(&vmap, &src.m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
             close_m_fp($&vmap)
             rm_q_fp(vdat_path + "")
-            close_m_fp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
     } else {
         out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
             close_m_fp($&vmap)
             rm_q_fp(vdat_path + "")
-            close_m_fp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
     }
     close_m_fp($&vmap)
     rm_q_fp(vdat_path + "")
-    close_m_fp($&m)
+    src.close()
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     $efps := 0.0

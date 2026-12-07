@@ -494,7 +494,7 @@ pub fn emit_msl(cfg &FusionConfig) string {
         if rot_rad_active(cfg.rotate_rad) {
             s = s + "    if (rot_oob) { rgb = float3(0.0f); }\n"
         }
-        s = s + emit_msl_fx_spatial_range(&fx_stages, false, 0, conv_idxs[0] + 1, false)
+        s = s + emit_msl_fx_spatial_range_ex(&fx_stages, false, 0, conv_idxs[0] + 1, false, false)
         s = s + "    stageDst.write(half4(half3(clamp(rgb, 0.0f, 1.0f)), half(1.0)), gid);\n"
         s = s + "}\n\n"
 
@@ -515,7 +515,7 @@ pub fn emit_msl(cfg &FusionConfig) string {
             s = s + emit_msl_fx_env(cfg.fx_start, cfg.fx_end, cfg.fx_fade)
             s = s + "    float2 src_uv = norm;\n"
             s = s + "    float3 rgb = float3(stageTex.sample(samp, norm).rgb);\n"
-            s = s + emit_msl_fx_spatial_range(&fx_stages, false, conv_idxs[hop - 1] + 1, conv_idxs[hop] + 1, true)
+            s = s + emit_msl_fx_spatial_range_ex(&fx_stages, false, conv_idxs[hop - 1] + 1, conv_idxs[hop] + 1, true, false)
             s = s + "    stageDst.write(half4(half3(clamp(rgb, 0.0f, 1.0f)), half(1.0)), gid);\n"
             s = s + "}\n\n"
         }
@@ -660,14 +660,21 @@ pub fn emit_msl(cfg &FusionConfig) string {
         if blend > 1.0 { blend = 1.0 }
         if cfg.reframe_mode != 0 { s = s + "    if (in_fg) {\n" }
         s = s + "    {\n"
-        s = s + "        float2 dstep = float2(" + msl_f(step_p) + " * u.crop_w / max(1.0f, float(u.dst_w)), " + msl_f(step_p) + " * u.crop_h / max(1.0f, float(u.dst_h)));\n"
+        $scx := "u.crop_w"
+        $scy := "u.crop_h"
+        if use_pp { scx = "1.0f" scy = "1.0f" }
+        s = s + "        float2 dstep = float2(" + msl_f(step_p) + " * " + scx + " / max(1.0f, float(u.dst_w)), " + msl_f(step_p) + " * " + scy + " / max(1.0f, float(u.dst_h)));\n"
         s = s + "        float3 c0 = rgb;\n"
         s = s + "        float3 dacc = float3(0.0f);\n"
         s = s + "        float dwsum = 0.0f;\n"
         s = s + "        for (int ddy = -2; ddy <= 2; ++ddy) {\n"
         s = s + "            for (int ddx = -2; ddx <= 2; ++ddx) {\n"
         s = s + "                float2 duv = clamp(src_uv + float2(float(ddx) * dstep.x, float(ddy) * dstep.y), 0.0f, 1.0f);\n"
-        s = s + "                float3 cs = sample_src_rgb(srcY, srcUV, samp, duv, u);\n"
+        if use_pp {
+            s = s + "                float3 cs = float3(stageTex.sample(samp, duv).rgb);\n"
+        } else {
+            s = s + "                float3 cs = sample_src_rgb(srcY, srcUV, samp, duv, u);\n"
+        }
         s = s + "                float3 dc = cs - c0;\n"
         s = s + "                float ws = exp(-0.18f * float(ddx * ddx + ddy * ddy));\n"
         s = s + "                float wr = exp(-dot(dc, dc) * " + msl_f(inv_2sr2) + ");\n"
@@ -685,16 +692,29 @@ pub fn emit_msl(cfg &FusionConfig) string {
         // 9-tap 3x3 Gaussian blur fused directly in-register (0 intermediate passes!)
         if cfg.reframe_mode != 0 { s = s + "    if (in_fg && u.blur_radius > 0.01f) {\n" }
         else { s = s + "    if (u.blur_radius > 0.01f) {\n" }
-        s = s + "        float2 bdu = float2((u.crop_w / float(u.dst_w)) * u.blur_radius, 0.0f);\n"
-        s = s + "        float2 bdv = float2(0.0f, (u.crop_h / float(u.dst_h)) * u.blur_radius);\n"
-        s = s + "        float3 c_tl = sample_src_rgb(srcY, srcUV, samp, src_uv - bdu - bdv, u);\n"
-        s = s + "        float3 c_tc = sample_src_rgb(srcY, srcUV, samp, src_uv - bdv, u);\n"
-        s = s + "        float3 c_tr = sample_src_rgb(srcY, srcUV, samp, src_uv + bdu - bdv, u);\n"
-        s = s + "        float3 c_ml = sample_src_rgb(srcY, srcUV, samp, src_uv - bdu, u);\n"
-        s = s + "        float3 c_mr = sample_src_rgb(srcY, srcUV, samp, src_uv + bdu, u);\n"
-        s = s + "        float3 c_bl = sample_src_rgb(srcY, srcUV, samp, src_uv - bdu + bdv, u);\n"
-        s = s + "        float3 c_bc = sample_src_rgb(srcY, srcUV, samp, src_uv + bdv, u);\n"
-        s = s + "        float3 c_br = sample_src_rgb(srcY, srcUV, samp, src_uv + bdu + bdv, u);\n"
+        if use_pp {
+            s = s + "        float2 bdu = float2(u.blur_radius / max(1.0f, float(u.dst_w)), 0.0f);\n"
+            s = s + "        float2 bdv = float2(0.0f, u.blur_radius / max(1.0f, float(u.dst_h)));\n"
+            s = s + "        float3 c_tl = float3(stageTex.sample(samp, clamp(src_uv - bdu - bdv, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_tc = float3(stageTex.sample(samp, clamp(src_uv - bdv, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_tr = float3(stageTex.sample(samp, clamp(src_uv + bdu - bdv, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_ml = float3(stageTex.sample(samp, clamp(src_uv - bdu, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_mr = float3(stageTex.sample(samp, clamp(src_uv + bdu, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_bl = float3(stageTex.sample(samp, clamp(src_uv - bdu + bdv, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_bc = float3(stageTex.sample(samp, clamp(src_uv + bdv, 0.0f, 1.0f)).rgb);\n"
+            s = s + "        float3 c_br = float3(stageTex.sample(samp, clamp(src_uv + bdu + bdv, 0.0f, 1.0f)).rgb);\n"
+        } else {
+            s = s + "        float2 bdu = float2((u.crop_w / float(u.dst_w)) * u.blur_radius, 0.0f);\n"
+            s = s + "        float2 bdv = float2(0.0f, (u.crop_h / float(u.dst_h)) * u.blur_radius);\n"
+            s = s + "        float3 c_tl = sample_src_rgb(srcY, srcUV, samp, src_uv - bdu - bdv, u);\n"
+            s = s + "        float3 c_tc = sample_src_rgb(srcY, srcUV, samp, src_uv - bdv, u);\n"
+            s = s + "        float3 c_tr = sample_src_rgb(srcY, srcUV, samp, src_uv + bdu - bdv, u);\n"
+            s = s + "        float3 c_ml = sample_src_rgb(srcY, srcUV, samp, src_uv - bdu, u);\n"
+            s = s + "        float3 c_mr = sample_src_rgb(srcY, srcUV, samp, src_uv + bdu, u);\n"
+            s = s + "        float3 c_bl = sample_src_rgb(srcY, srcUV, samp, src_uv - bdu + bdv, u);\n"
+            s = s + "        float3 c_bc = sample_src_rgb(srcY, srcUV, samp, src_uv + bdv, u);\n"
+            s = s + "        float3 c_br = sample_src_rgb(srcY, srcUV, samp, src_uv + bdu + bdv, u);\n"
+        }
         s = s + "        rgb = (c_tl + c_tr + c_bl + c_br) * 0.0625f + (c_tc + c_ml + c_mr + c_bc) * 0.125f + rgb * 0.25f;\n"
         s = s + "    }\n"
     }
@@ -702,12 +722,21 @@ pub fn emit_msl(cfg &FusionConfig) string {
     if cfg.do_sharpen {
         // Contrast Adaptive Sharpening (CAS-style 5-tap unsharp fused in-register)
         if cfg.reframe_mode != 0 { s = s + "    if (in_fg) {\n" }
-        s = s + "    float2 du = float2(u.crop_w / float(u.dst_w), 0.0f);\n"
-        s = s + "    float2 dv = float2(0.0f, u.crop_h / float(u.dst_h));\n"
-        s = s + "    float3 n0 = sample_src_rgb(srcY, srcUV, samp, src_uv - du, u);\n"
-        s = s + "    float3 n1 = sample_src_rgb(srcY, srcUV, samp, src_uv + du, u);\n"
-        s = s + "    float3 n2 = sample_src_rgb(srcY, srcUV, samp, src_uv - dv, u);\n"
-        s = s + "    float3 n3 = sample_src_rgb(srcY, srcUV, samp, src_uv + dv, u);\n"
+        if use_pp {
+            s = s + "    float2 du = float2(1.0f / max(1.0f, float(u.dst_w)), 0.0f);\n"
+            s = s + "    float2 dv = float2(0.0f, 1.0f / max(1.0f, float(u.dst_h)));\n"
+            s = s + "    float3 n0 = float3(stageTex.sample(samp, clamp(src_uv - du, 0.0f, 1.0f)).rgb);\n"
+            s = s + "    float3 n1 = float3(stageTex.sample(samp, clamp(src_uv + du, 0.0f, 1.0f)).rgb);\n"
+            s = s + "    float3 n2 = float3(stageTex.sample(samp, clamp(src_uv - dv, 0.0f, 1.0f)).rgb);\n"
+            s = s + "    float3 n3 = float3(stageTex.sample(samp, clamp(src_uv + dv, 0.0f, 1.0f)).rgb);\n"
+        } else {
+            s = s + "    float2 du = float2(u.crop_w / float(u.dst_w), 0.0f);\n"
+            s = s + "    float2 dv = float2(0.0f, u.crop_h / float(u.dst_h));\n"
+            s = s + "    float3 n0 = sample_src_rgb(srcY, srcUV, samp, src_uv - du, u);\n"
+            s = s + "    float3 n1 = sample_src_rgb(srcY, srcUV, samp, src_uv + du, u);\n"
+            s = s + "    float3 n2 = sample_src_rgb(srcY, srcUV, samp, src_uv - dv, u);\n"
+            s = s + "    float3 n3 = sample_src_rgb(srcY, srcUV, samp, src_uv + dv, u);\n"
+        }
         s = s + "    float3 blur = (n0 + n1 + n2 + n3) * 0.25f;\n"
         s = s + "    rgb = clamp(rgb + (rgb - blur) * (u.sharpen * 1.5f), 0.0f, 1.0f);\n"
         if cfg.reframe_mode != 0 { s = s + "    }\n" }
@@ -715,7 +744,12 @@ pub fn emit_msl(cfg &FusionConfig) string {
 
     if fx_stages.len > 0 {
         if use_pp {
-            s = s + emit_msl_fx_spatial_range(&fx_stages, false, final_sp_start, fx_stages.len, true)
+            for fi in 0:final_sp_start {
+                if fx_stages[fi].name == "bloom-hq" {
+                    s = s + emit_msl_fx_spatial_range_ex(&fx_stages, false, fi, fi + 1, true, true)
+                }
+            }
+            s = s + emit_msl_fx_spatial_range_ex(&fx_stages, false, final_sp_start, fx_stages.len, true, true)
         } else {
             s = s + emit_msl_fx_spatial(&fx_stages, cfg.reframe_mode != 0)
         }
@@ -724,6 +758,9 @@ pub fn emit_msl(cfg &FusionConfig) string {
     redact_zones := parse_redact_zones(&cfg.redact_spec)
     if redact_zones.len > 0 {
         // Single-Pass GPU Multi-Zone Privacy Redaction (mosaic & 13-tap blur, 0 extra passes!)
+        $rcx := "u.crop_w"
+        $rcy := "u.crop_h"
+        if use_pp { rcx = "1.0f" rcy = "1.0f" }
         for zi in 0:redact_zones.len {
             z := &redact_zones[zi]
             if z.mode == 1 {
@@ -733,13 +770,17 @@ pub fn emit_msl(cfg &FusionConfig) string {
                 y1s := strconv.itoa(z.y + z.h)
                 bs := msl_f(f64(z.strength))
                 s = s + "    if (px >= " + x0s + "u && px < " + x1s + "u && py >= " + y0s + "u && py < " + y1s + "u) {\n"
-                s = s + "        float2 mstep = float2(" + bs + " * u.crop_w / max(1.0f, float(u.dst_w)), " + bs + " * u.crop_h / max(1.0f, float(u.dst_h)));\n"
+                s = s + "        float2 mstep = float2(" + bs + " * " + rcx + " / max(1.0f, float(u.dst_w)), " + bs + " * " + rcy + " / max(1.0f, float(u.dst_h)));\n"
                 s = s + "        float2 mcell = floor(src_uv / max(mstep, 1e-5f));\n"
                 s = s + "        float2 muv0 = clamp((mcell + float2(0.25f, 0.25f)) * mstep, 0.0f, 1.0f);\n"
                 s = s + "        float2 muv1 = clamp((mcell + float2(0.75f, 0.25f)) * mstep, 0.0f, 1.0f);\n"
                 s = s + "        float2 muv2 = clamp((mcell + float2(0.25f, 0.75f)) * mstep, 0.0f, 1.0f);\n"
                 s = s + "        float2 muv3 = clamp((mcell + float2(0.75f, 0.75f)) * mstep, 0.0f, 1.0f);\n"
-                s = s + "        rgb = (sample_src_rgb(srcY, srcUV, samp, muv0, u) + sample_src_rgb(srcY, srcUV, samp, muv1, u) + sample_src_rgb(srcY, srcUV, samp, muv2, u) + sample_src_rgb(srcY, srcUV, samp, muv3, u)) * 0.25f;\n"
+                if use_pp {
+                    s = s + "        rgb = (float3(stageTex.sample(samp, muv0).rgb) + float3(stageTex.sample(samp, muv1).rgb) + float3(stageTex.sample(samp, muv2).rgb) + float3(stageTex.sample(samp, muv3).rgb)) * 0.25f;\n"
+                } else {
+                    s = s + "        rgb = (sample_src_rgb(srcY, srcUV, samp, muv0, u) + sample_src_rgb(srcY, srcUV, samp, muv1, u) + sample_src_rgb(srcY, srcUV, samp, muv2, u) + sample_src_rgb(srcY, srcUV, samp, muv3, u)) * 0.25f;\n"
+                }
                 s = s + "    }\n"
             } else if z.mode == 2 {
                 x0s := strconv.itoa(z.x)
@@ -750,14 +791,18 @@ pub fn emit_msl(cfg &FusionConfig) string {
                 if sp_c < 1.5 { sp_c = 1.5 }
                 rs := msl_f(sp_c)
                 s = s + "    if (px >= " + x0s + "u && px < " + x1s + "u && py >= " + y0s + "u && py < " + y1s + "u) {\n"
-                s = s + "        float2 bstep = float2(" + rs + " * u.crop_w / max(1.0f, float(u.dst_w)), " + rs + " * u.crop_h / max(1.0f, float(u.dst_h)));\n"
+                s = s + "        float2 bstep = float2(" + rs + " * " + rcx + " / max(1.0f, float(u.dst_w)), " + rs + " * " + rcy + " / max(1.0f, float(u.dst_h)));\n"
                 s = s + "        float3 bacc = float3(0.0f);\n"
                 s = s + "        float bwsum = 0.0f;\n"
                 s = s + "        for (int bdy = -4; bdy <= 4; ++bdy) {\n"
                 s = s + "            for (int bdx = -4; bdx <= 4; ++bdx) {\n"
                 s = s + "                float bw = exp(-0.06f * float(bdx * bdx + bdy * bdy));\n"
                 s = s + "                float2 buv = clamp(src_uv + float2(float(bdx) * bstep.x, float(bdy) * bstep.y), 0.0f, 1.0f);\n"
-                s = s + "                bacc += sample_src_rgb(srcY, srcUV, samp, buv, u) * bw;\n"
+                if use_pp {
+                    s = s + "                bacc += float3(stageTex.sample(samp, buv).rgb) * bw;\n"
+                } else {
+                    s = s + "                bacc += sample_src_rgb(srcY, srcUV, samp, buv, u) * bw;\n"
+                }
                 s = s + "                bwsum += bw;\n"
                 s = s + "            }\n"
                 s = s + "        }\n"
@@ -786,6 +831,17 @@ pub fn emit_msl(cfg &FusionConfig) string {
         } else {
             s = s + "    rgb = rgb * exp2(u.exposure);\n"
             s = s + "    rgb = (rgb - 0.5f) * u.contrast + 0.5f;\n"
+        }
+        if cfg.hue_deg > 0.001 || cfg.hue_deg < -0.001 {
+            rad := cfg.hue_deg * 0.017453292519943295
+            cos_h := msl_f(math.cos(rad))
+            sin_h := msl_f(math.sin(rad))
+            s = s + "    float hy = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));\n"
+            s = s + "    float hcb = (rgb.b - hy) * 0.538909f;\n"
+            s = s + "    float hcr = (rgb.r - hy) * 0.635001f;\n"
+            s = s + "    float hcb2 = hcb * " + cos_h + " - hcr * " + sin_h + ";\n"
+            s = s + "    float hcr2 = hcb * " + sin_h + " + hcr * " + cos_h + ";\n"
+            s = s + "    rgb = clamp(float3(hy + 1.574800f * hcr2, hy - 0.187324f * hcb2 - 0.468124f * hcr2, hy + 1.855600f * hcb2), 0.0f, 1.0f);\n"
         }
         s = s + "    float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));\n"
         s = s + "    rgb = mix(float3(luma), rgb, u.saturation);\n"

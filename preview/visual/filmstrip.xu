@@ -78,11 +78,8 @@ pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
         >> errors.new("xum filmstrip: no hardware or portable video decoder available")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_fs($&m)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_fstrp") >>>
+    info := &src.info
     $vidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
@@ -91,17 +88,17 @@ pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
         }
     }
     if vidx < 0 {
-        close_m_fs($&m)
+        src.close()
         >> errors.new("xum filmstrip: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.width <= 0 || vs.height <= 0 {
-        close_m_fs($&m)
+        src.close()
         >> errors.new("xum filmstrip: invalid video dimensions")
     }
     n_samps := vs.samples.len
-    $ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+    ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $mode := strings.to_lower(&opts.mode)
     if mode != "barcode" { mode = "strip" }
@@ -140,7 +137,7 @@ pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
     }
 
     $dec := hw.open_apple_decoder_rgba(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
-        close_m_fs($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -169,14 +166,22 @@ pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
     $next_t := 0
     $dec_idx := 0
 
+    $loop_err := ""
     unsafe {
         fbuf := ffi.malloc(frame_bytes)
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         for i in 0:n_samps {
             ent := vs.samples[i]
-            if ent.size > 0 {
-                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            if detect.sample_in_bounds(&ent, mlen) {
+                epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
             }
+            if loop_err.len > 0 { <- }
             while dec.ready() {
                 got := dec.pop_y_into(fbuf, frame_bytes)
                 if got != frame_bytes { <- }
@@ -230,7 +235,7 @@ pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
             }
             if next_t >= targets.len { <- }
         }
-        if next_t < targets.len {
+        if next_t < targets.len && loop_err.len == 0 {
             flush_dec_fs($&dec)
             while dec.ready() && next_t < targets.len {
                 got := dec.pop_y_into(fbuf, frame_bytes)
@@ -267,7 +272,11 @@ pub fn run_filmstrip(opts &FilmstripOptions) FilmstripReport {
         ffi.free(fbuf)
     }
     dec.close()
-    close_m_fs($&m)
+    src.close()
+
+    if loop_err.len > 0 {
+        >> errors.new("xum filmstrip: " + loop_err)
+    }
 
     if sampled <= 0 {
         >> errors.new("xum filmstrip: decoded 0 video frames")

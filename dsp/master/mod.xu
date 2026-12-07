@@ -622,7 +622,8 @@ pub fn run_master(opts &MasterOptions) MasterReport {
 
     low_in := strings.to_lower(&opts.input_path)
     low_out := strings.to_lower(&opts.output_path)
-    if strings.has_suffix(&low_out, ".wav") || strings.has_suffix(&low_in, ".wav") {
+    $ac := strings.to_lower(&opts.acodec)
+    if strings.has_suffix(&low_out, ".wav") || ac == "wav" {
         wb := wav.write_wav_pcm16(opts.output_path + "", sr, ch, &mres.pcm) >>>
         << MasterReport{
             input_path: opts.input_path + "",
@@ -643,12 +644,49 @@ pub fn run_master(opts &MasterOptions) MasterReport {
         }
     }
 
-    // Container MP4/MOV/MKV/TS: 100% zero-copy video passthrough + mastered AAC/Opus!
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_ma($&m)
-        >> errors.new(err.msg())
+    adat_path := opts.output_path + ".xum_msta_" + strconv.itoa(os.getpid()) + ".tmp"
+    if ac.len == 0 || ac == "wav" { ac = "aac" }
+    $abr := opts.abitrate_kbps
+    if abr <= 0 { abr = 192 }
+
+    is_raw_in := strings.has_suffix(&low_in, ".wav") || strings.has_suffix(&low_in, ".mp3") || strings.has_suffix(&low_in, ".flac")
+    if is_raw_in {
+        aenc := audio_enc.encode_pcm_audio(&mres.pcm, sr, ch, adat_path + "", ac, abr, 0.0, 1) >>>
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            rm_q_ma(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        $out_streams := []media.StreamInfo{}
+        out_streams.push(media.clone_stream(&aenc.stream))
+        out_b := mp4.write_faststart(&amap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_ma($&amap)
+            rm_q_ma(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_ma($&amap)
+        rm_q_ma(adat_path + "")
+        << MasterReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            preset: preset,
+            eq_bands: nbands,
+            duration_sec: dur_sec,
+            input_lufs: in_lufs,
+            output_lufs: out_lufs,
+            input_true_peak_dbtp: in_tp,
+            output_true_peak_dbtp: out_tp,
+            ceiling_dbtp: ceil_eff,
+            max_gain_reduction_db: gr_db,
+            video_zero_copy: false,
+            audio_codec: aenc.codec_name + "",
+            output_bytes: out_b,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
     }
+
+    // Container MP4/MOV/MKV/TS: 100% zero-copy video passthrough + mastered AAC/Opus!
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + "") >>>
+    info := &src.info
     $out_streams := []media.StreamInfo{}
     $srcs := []int{}
     $has_vid := false
@@ -660,13 +698,8 @@ pub fn run_master(opts &MasterOptions) MasterReport {
         }
     }
 
-    adat_path := opts.output_path + ".xum_msta_" + strconv.itoa(os.getpid()) + ".tmp"
-    $ac := strings.to_lower(&opts.acodec)
-    if ac.len == 0 || ac == "wav" { ac = "aac" }
-    $abr := opts.abitrate_kbps
-    if abr <= 0 { abr = 192 }
     aenc := audio_enc.encode_pcm_audio(&mres.pcm, sr, ch, adat_path + "", ac, abr, 0.0, out_streams.len + 1) >>> (err) {
-        close_m_ma($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     out_streams.push(media.clone_stream(&aenc.stream))
@@ -674,18 +707,18 @@ pub fn run_master(opts &MasterOptions) MasterReport {
 
     $amap := mmap.open(adat_path + "") >>> (err) {
         rm_q_ma(adat_path + "")
-        close_m_ma($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    out_b := mp4.write_faststart_dual(&m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+    out_b := mp4.write_faststart_dual(&src.m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
         close_m_ma($&amap)
         rm_q_ma(adat_path + "")
-        close_m_ma($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     close_m_ma($&amap)
     rm_q_ma(adat_path + "")
-    close_m_ma($&m)
+    src.close()
 
     << MasterReport{
         input_path: opts.input_path + "",

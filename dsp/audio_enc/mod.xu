@@ -47,17 +47,106 @@ fn copy_pcm_f32(pcm_in &[]f32, channels int, sr int, ch_out $&int, upmix_stereo 
     << pcm
 }
 
+fn clamp_unit_f32(v f64) f32 {
+    if v < -1.0 { << f32(-1.0) }
+    if v > 1.0 { << f32(1.0) }
+    << f32(v)
+}
+
+fn downmix_to_stereo_f32(pcm_in &[]f32, channels int) []f32 {
+    if channels <= 2 {
+        $out := []f32{}
+        out.reserve(pcm_in.len)
+        for i in 0:pcm_in.len { out.push(pcm_in[i]) }
+        << out
+    }
+    in_frames := pcm_in.len / channels
+    $out := []f32{}
+    out.reserve(in_frames * 2)
+    if channels == 6 {
+        inv_sqrt2 := 0.7071067811865476
+        for i in 0:in_frames {
+            b := i * 6
+            fl := f64(pcm_in[b + 0])
+            fr := f64(pcm_in[b + 1])
+            fc := f64(pcm_in[b + 2])
+            sl := f64(pcm_in[b + 4])
+            sr := f64(pcm_in[b + 5])
+            l := fl + fc * inv_sqrt2 + sl * inv_sqrt2
+            r := fr + fc * inv_sqrt2 + sr * inv_sqrt2
+            out.push(clamp_unit_f32(l))
+            out.push(clamp_unit_f32(r))
+        }
+        << out
+    }
+    inv_half := 2.0 / f64(channels)
+    for i in 0:in_frames {
+        b := i * channels
+        $lsum := 0.0
+        $rsum := 0.0
+        for c in 0:channels {
+            v := f64(pcm_in[b + c])
+            if (c % 2) == 0 { lsum += v } else { rsum += v }
+        }
+        out.push(clamp_unit_f32(lsum * inv_half))
+        out.push(clamp_unit_f32(rsum * inv_half))
+    }
+    << out
+}
+
+fn resample_pcm_f32(pcm_in &[]f32, ch int, src_sr int, dst_sr int) []f32 {
+    if ch <= 0 || src_sr <= 0 || dst_sr <= 0 || src_sr == dst_sr {
+        $out := []f32{}
+        out.reserve(pcm_in.len)
+        for i in 0:pcm_in.len { out.push(pcm_in[i]) }
+        << out
+    }
+    in_frames := pcm_in.len / ch
+    if in_frames <= 0 { << []f32{} }
+    $out_frames := int((f64(in_frames) * f64(dst_sr)) / f64(src_sr) + 0.5)
+    if out_frames <= 0 { out_frames = 1 }
+    $out := []f32{}
+    out.reserve(out_frames * ch)
+    ratio := f64(src_sr) / f64(dst_sr)
+    for fi in 0:out_frames {
+        src_pos := f64(fi) * ratio
+        i0 := int(src_pos)
+        $i1 := i0 + 1
+        if i0 >= in_frames {
+            for c in 0:ch { out.push(pcm_in[(in_frames - 1) * ch + c]) }
+        } else {
+            if i1 >= in_frames { i1 = in_frames - 1 }
+            frac := src_pos - f64(i0)
+            for c in 0:ch {
+                v0 := f64(pcm_in[i0 * ch + c])
+                v1 := f64(pcm_in[i1 * ch + c])
+                out.push(f32(v0 + (v1 - v0) * frac))
+            }
+        }
+    }
+    << out
+}
+
 pub fn encode_pcm_to_opus(pcm_in &[]f32, sr int, channels int, adat_path string,
                           bitrate_kbps int, target_lufs f64, track_id int) EncodedAudioTrack {
     $ch := channels
     $pcm := copy_pcm_f32(pcm_in, channels, sr, $&ch, false) >>>
     if ch <= 0 { ch = 1 }
+    if ch > 2 {
+        pcm = downmix_to_stereo_f32(&pcm, ch)
+        ch = 2
+    }
+    $eff_sr := sr
+    if eff_sr != 48000 {
+        pcm = resample_pcm_f32(&pcm, ch, eff_sr, 48000)
+        eff_sr = 48000
+    }
     n_frames := pcm.len / ch
 
     $in_lufs := -70.0
     $gain_db := 0.0
     if target_lufs < 0.0 {
-        $meter := loudness.new_r128_meter(sr, ch)
+        $meter := loudness.new_r128_meter(eff_sr, ch)
         meter.feed_f32_slice(&pcm, n_frames)
         rep := meter.finalize(adat_path + "", 0.0)
         in_lufs = rep.integrated_lufs
@@ -67,6 +156,8 @@ pub fn encode_pcm_to_opus(pcm_in &[]f32, sr int, channels int, adat_path string,
     $bps := bitrate_kbps * 1000
     if bps <= 0 { bps = 128000 }
     $enc := audio.open_opus_encoder(48000, ch, bps) >>>
+    ch = enc.channels
+    if ch <= 0 { ch = 1 }
     preskip := enc.preskip
 
     // Encode 20ms Opus frames (960 samples/ch at 48kHz)
@@ -159,21 +250,32 @@ pub fn encode_pcm_to_aac(pcm_in &[]f32, sr int, channels int, adat_path string,
     $gain_db := 0.0
     $pcm_mod := []f32{}
     $use_mod := false
-    if target_lufs < 0.0 {
-        pcm_mod = copy_pcm_f32(pcm_in, channels, sr, $&ch, false) >>>
-        if ch <= 0 { ch = 1 }
+    if ch > 2 {
+        pcm_mod = downmix_to_stereo_f32(pcm_in, ch)
+        ch = 2
         n_frames = pcm_mod.len / ch
+        use_mod = true
+    }
+    if target_lufs < 0.0 {
+        if !use_mod {
+            pcm_mod = copy_pcm_f32(pcm_in, channels, sr, $&ch, false) >>>
+            if ch <= 0 { ch = 1 }
+            n_frames = pcm_mod.len / ch
+            use_mod = true
+        }
         $meter := loudness.new_r128_meter(sr, ch)
         meter.feed_f32_slice(&pcm_mod, n_frames)
         rep := meter.finalize(adat_path + "", 0.0)
         in_lufs = rep.integrated_lufs
         gain_db = loudness.apply_loudnorm_gain($&pcm_mod, in_lufs, target_lufs)
-        use_mod = true
     }
 
     $bps := bitrate_kbps * 1000
     if bps <= 0 { bps = 128000 }
     $enc := audio.open_aac_encoder(sr, ch, bps) >>>
+    ch = enc.channels
+    if ch <= 0 { ch = 1 }
+    n_frames = n_frames
     $asc := []u8{}
     for i in 0:enc.asc.len { asc.push(enc.asc[i]) }
 

@@ -2,8 +2,10 @@
 
 #errors
 #ffi
+#ffi/dl
 #strconv
 #strings
+#time
 platform #"github.com/xulang-org/xum/core/platform"
 loudness #"github.com/xulang-org/xum/dsp/loudness"
 
@@ -46,39 +48,49 @@ fn sym_name(i int) string {
     << ""
 }
 
+fn sym_names() []string {
+    $out := []string{}
+    for k in 0:SYM_LAST + 1 {
+        out.push(sym_name(k))
+    }
+    << out
+}
+
 fn ensure_loaded() bool {
     if !platform.is_macos() { << false }
     unsafe {
-        $st := ffi.process_get(SLOT_XUM_SOUND_AI)
-        if ffi.is_null(st) {
-            st = ffi.calloc(64)
-            if ffi.is_null(st) { << false }
-            ffi.process_set(SLOT_XUM_SOUND_AI, st)
+        st := dl.atomic_get_or_alloc_ptr(ffi.process_ptr(SLOT_XUM_SOUND_AI), 64)
+        if ffi.is_null(st) { << false }
+        loaded_ptr := c_ptr(int(st) + OFF_LOADED)
+        while true {
+            cur := atomic_load(loaded_ptr)
+            if cur == 1 { << true }
+            if cur == -1 { << false }
+            if cur == 2 {
+                time.sleep(1000000)
+                ->
+            }
+            if atomic_cas(loaded_ptr, 0, 2) { <- }
         }
-        cur := ffi.read_i64(st, OFF_LOADED)
-        if cur == 1 { << true }
-        if cur == -1 { << false }
 
         cands := platform.native_lib_candidates("XUM_AUDIO_LIB", "xum_audio_bridge")
-        for i in 0:cands.len {
-            c := cands[i] + ""
-            h := ffi.dlopen_local(&c)
-            if ffi.is_null(h) { -> }
-            $ok := true
-            for k in 0:SYM_LAST + 1 {
-                nm := sym_name(k)
-                f := ffi.dlsym(h, &nm)
-                if ffi.is_null(f) { ok = false <- }
-                ffi.write_ptr(st, OFF_SYMS + k * 8, f)
-            }
-            if ok {
-                ffi.write_i64(st, OFF_LOADED, 1)
-                << true
-            }
-            _ := ffi.dlclose(h)
+        $lib := dl.open_any(&cands, true)
+        if !lib.is_valid() {
+            atomic_store(loaded_ptr, -1)
+            << false
         }
-        ffi.write_i64(st, OFF_LOADED, -1)
-        << false
+        names := sym_names()
+        syms := lib.resolve_all(&names) >>> (err) {
+            _ := err
+            lib.close()
+            atomic_store(loaded_ptr, -1)
+            << false
+        }
+        for k in 0:syms.len {
+            ffi.write_ptr(st, OFF_SYMS + k * 8, syms[k])
+        }
+        atomic_store(loaded_ptr, 1)
+        << true
     }
 }
 

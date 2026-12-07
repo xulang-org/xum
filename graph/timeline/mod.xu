@@ -242,9 +242,10 @@ pub fn transition_mode_id(name &string) int {
     << 0
 }
 
+fn close_src_tl(s $&detect.MuxableSource) { s.close() }
+
 struct ClipStreamPlan {
-    m mmap.Mapping
-    info media.ContainerInfo
+    src detect.MuxableSource
     vidx int
     src_fps f64
     src_ts int
@@ -253,12 +254,9 @@ struct ClipStreamPlan {
     idr int
 }
 
-fn prepare_clip_stream(clip &TimelineClip, dst_fps int) ClipStreamPlan {
-    $m := mmap.open(clip.src + "") >>>
-    info := detect.probe_mapping(&m, clip.src + "") >>> (err) {
-        close_m_tl($&m)
-        >> errors.new("xum timeline (" + clip.src + "): " + err.msg())
-    }
+fn prepare_clip_stream(clip &TimelineClip, dst_fps int, tmp_prefix string) ClipStreamPlan {
+    $src := detect.open_muxable_source(clip.src + "", tmp_prefix + "") >>>
+    info := &src.info
     $vidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
@@ -267,16 +265,20 @@ fn prepare_clip_stream(clip &TimelineClip, dst_fps int) ClipStreamPlan {
         }
     }
     if vidx < 0 {
-        close_m_tl($&m)
+        src.close()
         >> errors.new("xum timeline: clip has no video stream: " + clip.src)
     }
     vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        src.close()
+        >> errors.new("xum timeline: invalid video dimensions: " + clip.src)
+    }
     $src_fps := vs.fps.to_f64()
     if src_fps <= 0.5 { src_fps = 30.0 }
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
     total_src := vs.samples.len
-    src_dur := f64(total_src) / src_fps
+    $src_dur := f64(total_src) / src_fps
+    if vs.duration_ms > 0 { src_dur = f64(vs.duration_ms) / 1000.0 }
 
     $s0 := clip.start_sec
     if s0 < 0.0 { s0 = 0.0 }
@@ -284,12 +286,12 @@ fn prepare_clip_stream(clip &TimelineClip, dst_fps int) ClipStreamPlan {
     if s1 <= s0 || s1 > src_dur { s1 = src_dur }
     dur := s1 - s0
     if dur < 0.04 {
-        close_m_tl($&m)
+        src.close()
         >> errors.new("xum timeline: trimmed clip duration too short: " + clip.src)
     }
     want_f := int(dur * f64(dst_fps) + 0.5)
     if want_f < 1 {
-        close_m_tl($&m)
+        src.close()
         >> errors.new("xum timeline: zero target frames for clip")
     }
     $start_sample := int(s0 * src_fps)
@@ -299,7 +301,7 @@ fn prepare_clip_stream(clip &TimelineClip, dst_fps int) ClipStreamPlan {
     while idr > 0 && !vs.samples[idr].is_key { idr -= 1 }
 
     << ClipStreamPlan{
-        m: m, info: info, vidx: vidx, src_fps: src_fps, src_ts: src_ts,
+        src: src, vidx: vidx, src_fps: src_fps, src_ts: src_ts,
         s0: s0, want_f: want_f, idr: idr
     }
 }
@@ -388,7 +390,7 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
 
         for ci in 0:opts.clips.len {
             clip := &opts.clips[ci]
-            $cp := prepare_clip_stream(clip, fps) >>> (err) {
+            $cp := prepare_clip_stream(clip, fps, opts.output_path + ".xum_tlc" + strconv.itoa(ci)) >>> (err) {
                 nle.close() rm_q_tl(vdat_path + "")
                 >> errors.new(err.msg())
             }
@@ -427,14 +429,15 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
 
             if loop_err.len == 0 {
                 vidx := cp.vidx
-                vs := &cp.info.streams[vidx]
+                vs := &cp.src.info.streams[vidx]
                 total_src := vs.samples.len
+                mlen := cp.src.m.len()
                 loop_err = try_open_nle_src(&nle, vs)
                 body_end := nf - tr_out
                 tail_off := prev_tail_len - tr_in
                 if loop_err.len == 0 {
                     unsafe {
-                        base := cp.m.raw_ptr()
+                        base := cp.src.m.raw_ptr()
                         $cur_src_idx := cp.idr - 1
                         $spos := cp.idr
                         $flushed := false
@@ -447,8 +450,11 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
                                 while spos < total_src && spos < cur_src_idx + 10 {
                                     ent := vs.samples[spos]
                                     spos += 1
-                                    if ent.size > 0 {
-                                        nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, cp.src_ts) >>> (err) {
+                                    if detect.sample_in_bounds(&ent, mlen) {
+                                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                                        nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, cp.src_ts) >>> (err) {
                                             loop_err = err.msg()
                                             <-
                                         }
@@ -488,7 +494,7 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
                     }
                 }
             }
-            close_m_tl($&cp.m)
+            close_src_tl($&cp.src)
             if loop_err.len == 0 {
                 _ := nle.timeline_op(4, 0, 0, 0.0, 0, 0)
                 prev_tail_len = tr_out
@@ -565,7 +571,7 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
 
         for ci in 0:opts.clips.len {
             clip := &opts.clips[ci]
-            $cp := prepare_clip_stream(clip, fps) >>> (err) {
+            $cp := prepare_clip_stream(clip, fps, opts.output_path + ".xum_tlc" + strconv.itoa(ci)) >>> (err) {
                 pvenc.close() rm_q_tl(vdat_path + "")
                 >> errors.new(err.msg())
             }
@@ -602,16 +608,17 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
             $next_tail := [][]u8{}
             if loop_err.len == 0 {
                 vidx := cp.vidx
-                vs := &cp.info.streams[vidx]
+                vs := &cp.src.info.streams[vidx]
                 total_src := vs.samples.len
+                mlen := cp.src.m.len()
                 $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, w, h) >>> (err) {
-                    close_m_tl($&cp.m) pvenc.close() rm_q_tl(vdat_path + "")
+                    close_src_tl($&cp.src) pvenc.close() rm_q_tl(vdat_path + "")
                     >> errors.new(err.msg())
                 }
                 body_end := nf - tr_out
                 tail_off := prev_tail.len - tr_in
                 unsafe {
-                    base := cp.m.raw_ptr()
+                    base := cp.src.m.raw_ptr()
                     $cur_src_idx := cp.idr - 1
                     $spos := cp.idr
                     $flushed := false
@@ -624,10 +631,15 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
                             while pdec.ready() == 0 && spos < total_src {
                                 ent := vs.samples[spos]
                                 spos += 1
-                                if ent.size > 0 {
-                                    _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                                if detect.sample_in_bounds(&ent, mlen) {
+                                    frc := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                                    if frc < 0 {
+                                        loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
+                                        <-
+                                    }
                                 }
                             }
+                            if loop_err.len > 0 { <- }
                             if pdec.ready() == 0 && !flushed {
                                 flushed = true
                                 _ := pdec.flush()
@@ -677,7 +689,7 @@ pub fn run_timeline(opts &TimelineOptions) TimelineReport {
                 }
                 pdec.close()
             }
-            close_m_tl($&cp.m)
+            close_src_tl($&cp.src)
             prev_tail = next_tail
 
             clip_dur := f64(nf) / f64(fps)

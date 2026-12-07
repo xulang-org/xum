@@ -1,6 +1,7 @@
 @"github.com/xulang-org/xum/format/detect"
 
 #errors
+#ffi
 #os
 #os/mmap
 #strconv
@@ -28,6 +29,7 @@ pub const FMT_AVI = 5
 pub const FMT_OGG = 6
 pub const FMT_WAV = 7
 pub const FMT_FLAC = 8
+const SLOT_DETECT_TMP = 14
 pub const FMT_MP3 = 9
 pub const FMT_PNG = 10
 pub const FMT_JPEG = 11
@@ -182,6 +184,117 @@ pub fn probe_file(path string) media.ContainerInfo {
 pub struct PreparedSource {
     pub info media.ContainerInfo
     pub tmp_es_path string
+}
+
+pub struct MuxableSource {
+    pub m mmap.Mapping
+    pub info media.ContainerInfo
+    pub tmp_es_path string
+}
+
+fn make_es_tmp_path(tmp_prefix string, tag string) string {
+    $seq := 0
+    unsafe {
+        seq = atomic_add(ffi.process_ptr(SLOT_DETECT_TMP), 1)
+    }
+    suf := strconv.itoa(os.getpid()) + "_" + strconv.itoa(seq) + "_" + strconv.itoa(now_ns() & 0x7FFFFFFF) + ".tmp"
+    if tmp_prefix.len > 0 {
+        << tmp_prefix + ".xum_" + tag + "_" + suf
+    }
+    << platform.join_path(platform.temp_dir(), "xum_" + tag + "_" + suf)
+}
+
+fn advise_random_quiet(m &mmap.Mapping) {
+    if platform.is_windows() { << }
+    m.advise_random() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+pub fn sample_in_bounds(ent &media.SampleEntry, map_len int) bool {
+    if ent.size <= 0 || ent.offset < 0 || map_len <= 0 { << false }
+    if ent.offset > map_len || ent.size > map_len - ent.offset { << false }
+    << true
+}
+
+pub fn sample_time_sec(ticks int, tb rational.Rational) f64 {
+    if tb.is_valid() && tb.den > 0 && tb.num > 0 {
+        << (f64(ticks) * f64(tb.num)) / f64(tb.den)
+    }
+    << f64(ticks) / 1000.0
+}
+
+pub fn timebase_scale_den(tb rational.Rational, fallback int) int {
+    if tb.is_valid() && tb.den > 0 && tb.num > 0 {
+        << tb.den
+    }
+    << fallback
+}
+
+pub fn scale_ticks_for_den(ticks int, tb rational.Rational) int {
+    if tb.is_valid() && tb.den > 0 && tb.num > 0 {
+        << ticks * tb.num
+    }
+    << ticks
+}
+
+// Open a media file and extract contiguous elementary samples when bytes span packets/pages
+// (MPEG-TS/M2TS, Ogg continued packets, AVI Annex-B). Always call `src.close()` when done.
+pub fn open_muxable_source(src_path string, tmp_prefix string) MuxableSource {
+    $m := mmap.open(src_path + "") >>>
+    advise_random_quiet(&m)
+    kind := sniff(&m)
+    $tmp_es := ""
+    $info := media.empty_container(src_path + "", "", 0)
+    if kind == FMT_MPEGTS || kind == FMT_M2TS {
+        remux_advise_seq_quiet(&m)
+        tmp_es = make_es_tmp_path(tmp_prefix + "", "tses")
+        info = mpegts.extract_to_elementary(&m, src_path + "", tmp_es + "") >>> (err) {
+            close_map_quiet($&m)
+            remove_file_quiet(tmp_es + "")
+            >> errors.new(err.msg())
+        }
+    } else if kind == FMT_OGG && ogg.has_continued_packets(&m) {
+        remux_advise_seq_quiet(&m)
+        tmp_es = make_es_tmp_path(tmp_prefix + "", "ogges")
+        info = ogg.extract_to_elementary(&m, src_path + "", tmp_es + "") >>> (err) {
+            close_map_quiet($&m)
+            remove_file_quiet(tmp_es + "")
+            >> errors.new(err.msg())
+        }
+    } else {
+        info = probe_mapping(&m, src_path + "") >>> (err) {
+            close_map_quiet($&m)
+            >> errors.new(err.msg())
+        }
+        remux_advise_seq_quiet(&m)
+        if kind == FMT_AVI && avi.has_annexb_video(&m, &info) {
+            tmp_es = make_es_tmp_path(tmp_prefix + "", "avies")
+            _ := avi.extract_to_avcc_es(&m, $&info, tmp_es + "") >>> (err) {
+                close_map_quiet($&m)
+                remove_file_quiet(tmp_es + "")
+                >> errors.new(err.msg())
+            }
+        }
+    }
+    if tmp_es.len > 0 {
+        close_map_quiet($&m)
+        m = mmap.open(tmp_es + "") >>> (err) {
+            remove_file_quiet(tmp_es + "")
+            >> errors.new(err.msg())
+        }
+        info.file_size = m.len()
+    }
+    << MuxableSource{m: m, info: info, tmp_es_path: tmp_es}
+}
+
+pub fn (s $&MuxableSource) close() {
+    close_map_quiet($&s.m)
+    if s.tmp_es_path.len > 0 {
+        remove_file_quiet(s.tmp_es_path + "")
+        s.tmp_es_path = ""
+    }
 }
 
 // Probe a container and, when sample bytes are split across packets/pages or use Annex-B in AVI,

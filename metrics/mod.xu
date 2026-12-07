@@ -232,43 +232,40 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
         >> errors.new("xum quality: no hardware or portable video decoder available")
     }
 
-    $ref_map := mmap.open(ref_path + "") >>>
-    $dist_map := mmap.open(dist_path + "") >>> (err) {
-        close_map_quiet($&ref_map)
+    $src_ref := detect.open_muxable_source(ref_path + "", ref_path + ".xum_qref") >>>
+    $src_dist := detect.open_muxable_source(dist_path + "", dist_path + ".xum_qdist") >>> (err) {
+        src_ref.close()
         >> errors.new(err.msg())
     }
 
-    ref_info := detect.probe_mapping(&ref_map, ref_path + "") >>> (err) {
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
-        >> errors.new(err.msg())
-    }
-    dist_info := detect.probe_mapping(&dist_map, dist_path + "") >>> (err) {
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
-        >> errors.new(err.msg())
-    }
+    ref_info := &src_ref.info
+    dist_info := &src_dist.info
 
-    ridx := find_video_idx(&ref_info)
-    didx := find_video_idx(&dist_info)
+    ridx := find_video_idx(ref_info)
+    didx := find_video_idx(dist_info)
     if ridx < 0 {
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("xum quality: reference file has no video stream")
     }
     if didx < 0 {
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("xum quality: distorted file has no video stream")
     }
 
     rv := &ref_info.streams[ridx]
     dv := &dist_info.streams[didx]
+    if rv.width <= 0 || rv.height <= 0 || dv.width <= 0 || dv.height <= 0 {
+        src_dist.close()
+        src_ref.close()
+        >> errors.new("xum quality: invalid video stream dimensions")
+    }
     if rv.width != dv.width || rv.height != dv.height {
         w1 := strconv.itoa(rv.width) + "x" + strconv.itoa(rv.height)
         w2 := strconv.itoa(dv.width) + "x" + strconv.itoa(dv.height)
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("xum quality: resolution mismatch (" + w1 + " vs " + w2 + ")")
     }
 
@@ -277,14 +274,14 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
     y_bytes := w * h
 
     $rdec := hw.open_apple_decoder(rv.codec, w, h, &rv.extradata, rv.has_bframes) >>> (err) {
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("ref decoder: " + err.msg())
     }
     $ddec := hw.open_apple_decoder(dv.codec, w, h, &dv.extradata, dv.has_bframes) >>> (err) {
         rdec.close()
-        close_map_quiet($&dist_map)
-        close_map_quiet($&ref_map)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("dist decoder: " + err.msg())
     }
 
@@ -316,12 +313,12 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
         row_res := ffi.calloc(res_bytes)
         worker_cb := c_callback(psnr_ssim_block_worker)
 
-        rbase := ref_map.raw_ptr()
-        dbase := dist_map.raw_ptr()
-        $rts := rv.timebase.den
-        if rts <= 0 { rts = 90000 }
-        $dts_ts := dv.timebase.den
-        if dts_ts <= 0 { dts_ts = 90000 }
+        rbase := src_ref.m.raw_ptr()
+        dbase := src_dist.m.raw_ptr()
+        rmlen := src_ref.m.len()
+        dmlen := src_dist.m.len()
+        rts := detect.timebase_scale_den(rv.timebase, 90000)
+        dts_ts := detect.timebase_scale_den(dv.timebase, 90000)
 
         $ri := 0
         $di := 0
@@ -335,8 +332,11 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             if ri < rv.samples.len {
                 ent := rv.samples[ri]
                 ri += 1
-                if ent.size > 0 {
-                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) {
+                if detect.sample_in_bounds(&ent, rmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, rv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, rv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, rv.timebase)
+                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, epts, edts, edur, rts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -345,8 +345,11 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             if di < dv.samples.len {
                 ent := dv.samples[di]
                 di += 1
-                if ent.size > 0 {
-                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts_ts) >>> (err) {
+                if detect.sample_in_bounds(&ent, dmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, dv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, dv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, dv.timebase)
+                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, epts, edts, edur, dts_ts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -369,8 +372,11 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             if ri < rv.samples.len {
                 ent := rv.samples[ri]
                 ri += 1
-                if ent.size > 0 {
-                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) {
+                if detect.sample_in_bounds(&ent, rmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, rv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, rv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, rv.timebase)
+                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, epts, edts, edur, rts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -386,8 +392,11 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             if di < dv.samples.len {
                 ent := dv.samples[di]
                 di += 1
-                if ent.size > 0 {
-                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts_ts) >>> (err) {
+                if detect.sample_in_bounds(&ent, dmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, dv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, dv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, dv.timebase)
+                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, epts, edts, edur, dts_ts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -403,8 +412,11 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             while !rdec.ready() && ri < rv.samples.len && loop_err.len == 0 {
                 ent := rv.samples[ri]
                 ri += 1
-                if ent.size > 0 {
-                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) {
+                if detect.sample_in_bounds(&ent, rmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, rv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, rv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, rv.timebase)
+                    rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, epts, edts, edur, rts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -417,8 +429,11 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             while !ddec.ready() && di < dv.samples.len && loop_err.len == 0 {
                 ent := dv.samples[di]
                 di += 1
-                if ent.size > 0 {
-                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts_ts) >>> (err) {
+                if detect.sample_in_bounds(&ent, dmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, dv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, dv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, dv.timebase)
+                    ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, epts, edts, edur, dts_ts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -433,7 +448,10 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
             // Wait on condvar & pop next presentation-order Y plane from each decoder
             rn := rdec.pop_y_into(ref_y, y_bytes)
             dn := ddec.pop_y_into(dist_y, y_bytes)
-            if rn < y_bytes || dn < y_bytes { <- }
+            if rn < y_bytes || dn < y_bytes {
+                if (rn < y_bytes && !r_flushed) || (dn < y_bytes && !d_flushed) { -> }
+                <-
+            }
 
             fm := eval_y_planes_mt(ref_y, dist_y, w, h, &tp, ctx, row_res, worker_cb)
             mse_sum = mse_sum + fm.mse
@@ -466,8 +484,8 @@ pub fn compare_videos_with_stats(ref_path string, dist_path string, threads int,
     tp.close()
     ddec.close()
     rdec.close()
-    close_map_quiet($&dist_map)
-    close_map_quiet($&ref_map)
+    src_dist.close()
+    src_ref.close()
 
     if loop_err.len > 0 { >> errors.new("xum quality: " + loop_err) }
     if frames == 0 { >> errors.new("xum quality: 0 comparable frames decoded") }

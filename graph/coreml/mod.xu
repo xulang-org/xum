@@ -180,21 +180,18 @@ pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
     if blend < 0.0 { blend = 0.0 }
     if blend > 1.0 { blend = 1.0 }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_c($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_c(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_cml") >>>
+    info := &src.info
+    vidx := find_vid_c(info)
     if vidx < 0 {
-        close_map_c($&m)
+        src.close()
         >> errors.new("xum coreml: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_c($&m)
+        src.close()
         >> errors.new("xum coreml: invalid video dimensions")
     }
 
@@ -213,15 +210,27 @@ pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
     if dst_w < 16 { dst_w = 16 }
     if dst_h < 16 { dst_h = 16 }
 
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
+    }
+    fps_val := f64(fps_num) / f64(fps_den)
     fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     plan := resolve_codec_plan_c(vs, &opts.vcodec)
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
     vdat_path := opts.output_path + ".xum_cmlv_" + strconv.itoa(os.getpid()) + ".tmp"
 
     $cp := hw.open_coreml_pipe(opts.model_path + "", units_id,
@@ -230,7 +239,7 @@ pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
                                &vs.extradata, vs.has_bframes,
                                out_ts, opts.bitrate_kbps * 1000, fps_i * 2,
                                0.72, blend, vdat_path + "") >>> (err) {
-        close_map_c($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -238,51 +247,65 @@ pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
     $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := cp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := cp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := cp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+        if loop_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := cp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := cp.flush_dec()
                 }
-            } else if !flushed {
-                flushed = true
-                _ := cp.flush_dec()
-            }
 
-            rc := cp.step(pts, dur_tick)
-            if rc == 1 { <- }
-            if rc < 0 {
-                loop_err = "CoreMLPipe step error " + strconv.itoa(rc)
-                <-
+                rc := cp.step(pts, dur_tick)
+                if rc == 1 { <- }
+                if rc < 0 {
+                    loop_err = "CoreMLPipe step error " + strconv.itoa(rc)
+                    <-
+                }
+                pts += dur_tick
             }
-            pts += dur_tick
         }
     }
 
     if loop_err.len > 0 {
         cp.close()
         rm_quiet_c(vdat_path + "")
-        close_map_c($&m)
+        src.close()
         >> errors.new("xum coreml: " + loop_err)
     }
 
     cp.finish() >>> (err) {
         cp.close()
         rm_quiet_c(vdat_path + "")
-        close_map_c($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -314,7 +337,7 @@ pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
 
     if scnt == 0 {
         rm_quiet_c(vdat_path + "")
-        close_map_c($&m)
+        src.close()
         >> errors.new("xum coreml: encoder emitted 0 video frames")
     }
 
@@ -350,18 +373,18 @@ pub fn run_coreml(opts &CoreMLOptions) CoreMLReport {
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_quiet_c(vdat_path + "")
-        close_map_c($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+    out_bytes := mp4.write_faststart_dual(&src.m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
         close_map_c($&vmap)
         rm_quiet_c(vdat_path + "")
-        close_map_c($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     close_map_c($&vmap)
     rm_quiet_c(vdat_path + "")
-    close_map_c($&m)
+    src.close()
 
     $enc_frames := scnt
     if fc > 0 { enc_frames = fc }

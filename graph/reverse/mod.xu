@@ -76,12 +76,16 @@ fn decode_and_emit_gop_zc(m &mmap.Mapping, vs &media.StreamInfo, nle &hw.NlePipe
     $src_c := vs.codec
     if vs.color.is_hdr() || vs.color.bit_depth >= 10 { src_c = vs.codec | 256 }
     nle.open_src_burst(src_c, w, h, &vs.extradata, vs.has_bframes) >>>
+    mlen := m.len()
     unsafe {
         base := m.raw_ptr()
         for i in s0:s1 {
             ent := vs.samples[i]
-            if ent.size > 0 {
-                _ := nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            if detect.sample_in_bounds(&ent, mlen) {
+                pi := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                di := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                duri := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                _ := nle.feed_src_ptr(ffi.offset(base, ent.offset), ent.size, pi, di, duri, ts) >>> (err) { <- }
             }
         }
     }
@@ -97,21 +101,18 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
         >> errors.new("xum reverse: neither Apple Metal/VideoToolbox nor portable video bridge available")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_r($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_r(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + "") >>>
+    info := &src.info
+    vidx := find_vid_r(info)
     if vidx < 0 {
-        close_m_r($&m)
+        src.close()
         >> errors.new("xum reverse: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_m_r($&m)
+        src.close()
         >> errors.new("xum reverse: invalid video dimensions")
     }
     $has_aud := false
@@ -130,13 +131,22 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
     }
     if gop_s.len > 0 { gop_e.push(vs.samples.len) }
 
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        fps_num = vs.fps.num
+        fps_den = vs.fps.den
+    }
+    $fps_val := f64(fps_num) / f64(fps_den)
+    if fps_val <= 0.5 || fps_val > 240.0 { fps_num = 30 fps_den = 1 fps_val = 30.0 }
     fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
 
     is_hdr := (vs.color.is_hdr() || vs.color.bit_depth >= 10)
     vc_low := strings.to_lower(&opts.vcodec)
@@ -182,14 +192,14 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
 
     if hw.apple_available() {
         $nle := hw.open_nle_pipe(dst_codec_p, w, h, out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-            close_m_r($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         $loop_err := ""
 
         if opts.boomerang {
             for gi in 0:gop_s.len {
-                em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, false, false, pts, dur_tick) >>> (err) {
+                em := decode_and_emit_gop_zc(&src.m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, false, false, pts, dur_tick) >>> (err) {
                     loop_err = err.msg()
                     <-
                 }
@@ -203,7 +213,7 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
             $gi := gop_s.len - 1
             $skip_first_rev := opts.boomerang
             while gi >= 0 {
-                em := decode_and_emit_gop_zc(&m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, true, skip_first_rev, pts, dur_tick) >>> (err) {
+                em := decode_and_emit_gop_zc(&src.m, vs, &nle, gop_s[gi], gop_e[gi], src_ts, w, h, true, skip_first_rev, pts, dur_tick) >>> (err) {
                     loop_err = err.msg()
                     <-
                 }
@@ -215,7 +225,7 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
                 gi -= 1
             }
         }
-        close_m_r($&m)
+        src.close()
 
         if loop_err.len > 0 {
             nle.close()
@@ -250,12 +260,13 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
     } else {
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 2500000 }
-        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
-            close_m_r($&m)
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_num, fps_den, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+            src.close()
             >> errors.new(err.msg())
         }
         frame_bytes := w * h * 3
         $loop_err := ""
+        mlen := src.m.len()
 
         if opts.boomerang {
             for gi in 0:gop_s.len {
@@ -266,10 +277,10 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
                 $gf := [][]u8{}
                 $pts_t := 0
                 unsafe {
-                    base := m.raw_ptr()
+                    base := src.m.raw_ptr()
                     for si in gop_s[gi]:gop_e[gi] {
                         ent := vs.samples[si]
-                        if ent.size > 0 { _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                        if detect.sample_in_bounds(&ent, mlen) { _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
                         while pdec.ready() != 0 {
                             $fb := []u8{}
                             fb.resize_zero(frame_bytes)
@@ -307,10 +318,10 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
                 $gf := [][]u8{}
                 $pts_t := 0
                 unsafe {
-                    base := m.raw_ptr()
+                    base := src.m.raw_ptr()
                     for si in gop_s[gi]:gop_e[gi] {
                         ent := vs.samples[si]
-                        if ent.size > 0 { _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
+                        if detect.sample_in_bounds(&ent, mlen) { _ := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts) }
                         while pdec.ready() != 0 {
                             $fb := []u8{}
                             fb.resize_zero(frame_bytes)
@@ -340,7 +351,7 @@ pub fn run_reverse(opts &ReverseOptions) ReverseReport {
                 gi -= 1
             }
         }
-        close_m_r($&m)
+        src.close()
 
         if loop_err.len > 0 {
             pvenc.close()

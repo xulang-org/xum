@@ -765,21 +765,18 @@ fn ocr_single_frame_tess(rgb &[]u8, w int, h int, fidx int, fps_val f64, cue_spa
 }
 
 fn run_ocr_tesseract_video(opts &OcrOptions, t0 int) OcrReport {
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_v($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_v(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.input_path + ".xum_ocrt_" + strconv.itoa(os.getpid())) >>>
+    info := &src.info
+    vidx := find_vid_v(info)
     if vidx < 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum ocr: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum ocr: invalid video dimensions")
     }
     $fps_val := vs.fps.to_f64()
@@ -789,9 +786,10 @@ fn run_ocr_tesseract_video(opts &OcrOptions, t0 int) OcrReport {
     $step := int(fps_val / sfps + 0.5)
     if step < 1 { step = 1 }
     cue_span := f64(step) / fps_val
+    mlen := src.m.len()
 
     $pdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -807,10 +805,10 @@ fn run_ocr_tesseract_video(opts &OcrOptions, t0 int) OcrReport {
     $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         for i in 0:vs.samples.len {
             ent := vs.samples[i]
-            if ent.size > 0 {
+            if detect.sample_in_bounds(&ent, mlen) {
                 frc := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                 if frc < 0 {
                     loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
@@ -869,7 +867,7 @@ fn run_ocr_tesseract_video(opts &OcrOptions, t0 int) OcrReport {
     }
 
     pdec.close()
-    close_map_v($&m)
+    src.close()
     rm_quiet_v(tmp_png + "")
 
     if loop_err.len > 0 {
@@ -991,27 +989,24 @@ pub fn run_ocr(opts &OcrOptions) OcrReport {
         }
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_v($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_v(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.input_path + ".xum_ocr_" + strconv.itoa(os.getpid())) >>>
+    info := &src.info
+    vidx := find_vid_v(info)
     if vidx < 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum ocr: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum ocr: invalid video dimensions")
     }
     $fps_val := vs.fps.to_f64()
     if fps_val <= 0.5 { fps_val = 30.0 }
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $sfps := opts.sample_fps
     if sfps <= 0.0 { sfps = 1.0 }
@@ -1023,7 +1018,7 @@ pub fn run_ocr(opts &OcrOptions) OcrReport {
     if opts.fast { ocr_flags = ocr_flags | hw.VIS_FLAG_OCR_FAST }
 
     $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     if opts.langs.len > 0 {
@@ -1036,91 +1031,109 @@ pub fn run_ocr(opts &OcrOptions) OcrReport {
     $srt_cues := []SrtCueBuf{}
     $frames_analyzed := 0
     $fidx := 0
+    $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := va.flush()
-            }
-
-            do_sample := (fidx % step) == 0
-            $fl := hw.VIS_FLAG_SKIP
-            if do_sample { fl = ocr_flags }
-            res := va.pop_step(fl)
-            if !res.ok { <- }
-
-            if do_sample {
-                frames_analyzed += 1
-                t_sec := f64(fidx) / fps_val
-                $cur_texts := []string{}
-                $frame_block := ""
-
-                for oi in 0:res.ocr.len {
-                    item := &res.ocr[oi]
-                    txt := strings.trim_space(&item.text)
-                    if txt.len == 0 { -> }
-                    if !list_has_str(&cur_texts, &txt) {
-                        cur_texts.push(txt + "")
-                        if frame_block.len > 0 { frame_block = frame_block + "\n" + txt }
-                        else { frame_block = txt + "" }
-                    }
-                    if !list_has_str(&prev_frame_texts, &txt) {
-                        entries.push(OcrEntry{
-                            time_sec: t_sec,
-                            text: txt + "",
-                            conf: item.conf,
-                            x: item.x,
-                            y: item.y,
-                            w: item.w,
-                            h: item.h
-                        })
-                    }
-                    if !list_has_str(&unique_seen, &txt) {
-                        unique_seen.push(txt + "")
-                    }
-                }
-
-                if opts.srt_out.len > 0 && frame_block.len > 0 {
-                    $end_t := t_sec + cue_span
-                    if end_t < t_sec + 0.25 { end_t = t_sec + 0.25 }
-                    $merged := false
-                    if srt_cues.len > 0 {
-                        li := srt_cues.len - 1
-                        if srt_cues[li].text == frame_block && (t_sec - srt_cues[li].end_sec) <= (cue_span * 1.5 + 0.05) {
-                            srt_cues[li].end_sec = end_t
-                            merged = true
+        if loop_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
                         }
                     }
-                    if !merged {
-                        srt_cues.push(SrtCueBuf{start_sec: t_sec, end_sec: end_t, text: frame_block})
-                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := va.flush()
                 }
-                prev_frame_texts = cur_texts
+
+                do_sample := (fidx % step) == 0
+                $fl := hw.VIS_FLAG_SKIP
+                if do_sample { fl = ocr_flags }
+                res := va.pop_step(fl)
+                if !res.ok { <- }
+
+                if do_sample {
+                    frames_analyzed += 1
+                    t_sec := f64(fidx) / fps_val
+                    $cur_texts := []string{}
+                    $frame_block := ""
+
+                    for oi in 0:res.ocr.len {
+                        item := &res.ocr[oi]
+                        txt := strings.trim_space(&item.text)
+                        if txt.len == 0 { -> }
+                        if !list_has_str(&cur_texts, &txt) {
+                            cur_texts.push(txt + "")
+                            if frame_block.len > 0 { frame_block = frame_block + "\n" + txt }
+                            else { frame_block = txt + "" }
+                        }
+                        if !list_has_str(&prev_frame_texts, &txt) {
+                            entries.push(OcrEntry{
+                                time_sec: t_sec,
+                                text: txt + "",
+                                conf: item.conf,
+                                x: item.x,
+                                y: item.y,
+                                w: item.w,
+                                h: item.h
+                            })
+                        }
+                        if !list_has_str(&unique_seen, &txt) {
+                            unique_seen.push(txt + "")
+                        }
+                    }
+
+                    if opts.srt_out.len > 0 && frame_block.len > 0 {
+                        $end_t := t_sec + cue_span
+                        if end_t < t_sec + 0.25 { end_t = t_sec + 0.25 }
+                        $merged := false
+                        if srt_cues.len > 0 {
+                            li := srt_cues.len - 1
+                            if srt_cues[li].text == frame_block && (t_sec - srt_cues[li].end_sec) <= (cue_span * 1.5 + 0.05) {
+                                srt_cues[li].end_sec = end_t
+                                merged = true
+                            }
+                        }
+                        if !merged {
+                            srt_cues.push(SrtCueBuf{start_sec: t_sec, end_sec: end_t, text: frame_block})
+                        }
+                    }
+                    prev_frame_texts = cur_texts
+                }
+                fidx += 1
             }
-            fidx += 1
         }
     }
     va.close()
-    close_map_v($&m)
+    src.close()
+    if loop_err.len > 0 {
+        >> errors.new("xum ocr: " + loop_err)
+    }
 
     $srt_written := ""
     if opts.srt_out.len > 0 {
@@ -1158,27 +1171,24 @@ pub fn run_smart_thumb(opts &SmartThumbOptions) SmartThumbReport {
         >> errors.new("xum smart-thumb: Apple Neural Engine Vision unavailable")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_v($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_v(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_thmb") >>>
+    info := &src.info
+    vidx := find_vid_v(info)
     if vidx < 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum smart-thumb: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum smart-thumb: invalid video dimensions")
     }
     $fps_val := vs.fps.to_f64()
     if fps_val <= 0.5 { fps_val = 30.0 }
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $out_w := opts.width
     if out_w <= 0 { out_w = 1280 }
@@ -1197,7 +1207,7 @@ pub fn run_smart_thumb(opts &SmartThumbOptions) SmartThumbReport {
     }
 
     $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1212,59 +1222,77 @@ pub fn run_smart_thumb(opts &SmartThumbOptions) SmartThumbReport {
     $best_rgb := make_bytes(rgb_bytes)
     $frames_scored := 0
     $fidx := 0
+    $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            }
-        }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := va.flush()
-            }
-
-            do_sample := (fidx % step) == 0
-            $fl := hw.VIS_FLAG_SKIP
-            if do_sample { fl = hero_flags }
-            res := va.pop_step(fl)
-            if !res.ok { <- }
-
-            if do_sample {
-                frames_scored += 1
-                if frames_scored == 1 || res.hero_score > best_score {
-                    rgb := va.copy_last_rgb24(out_w, out_h)
-                    if rgb.len >= rgb_bytes {
-                        best_score = res.hero_score
-                        best_frame = fidx
-                        best_sharp = res.sharpness
-                        best_luma = res.luma
-                        best_faces = res.num_faces
-                        if best_rgb.len < rgb_bytes { best_rgb = make_bytes(rgb_bytes) }
-                        ffi.memcpy(ffi.bytes_mut_ptr($&best_rgb), ffi.bytes_ptr(&rgb), rgb_bytes)
-                        has_best_rgb = true
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
                     }
                 }
             }
-            fidx += 1
+        }
+        if loop_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := va.flush()
+                }
+
+                do_sample := (fidx % step) == 0
+                $fl := hw.VIS_FLAG_SKIP
+                if do_sample { fl = hero_flags }
+                res := va.pop_step(fl)
+                if !res.ok { <- }
+
+                if do_sample {
+                    frames_scored += 1
+                    if frames_scored == 1 || res.hero_score > best_score {
+                        rgb := va.copy_last_rgb24(out_w, out_h)
+                        if rgb.len >= rgb_bytes {
+                            best_score = res.hero_score
+                            best_frame = fidx
+                            best_sharp = res.sharpness
+                            best_luma = res.luma
+                            best_faces = res.num_faces
+                            if best_rgb.len < rgb_bytes { best_rgb = make_bytes(rgb_bytes) }
+                            ffi.memcpy(ffi.bytes_mut_ptr($&best_rgb), ffi.bytes_ptr(&rgb), rgb_bytes)
+                            has_best_rgb = true
+                        }
+                    }
+                }
+                fidx += 1
+            }
         }
     }
     va.close()
-    close_map_v($&m)
+    src.close()
+    if loop_err.len > 0 {
+        >> errors.new("xum smart-thumb: " + loop_err)
+    }
 
     if frames_scored == 0 || !has_best_rgb {
         >> errors.new("xum smart-thumb: failed to extract winning hero frame")
@@ -1312,21 +1340,18 @@ pub fn run_auto_reframe(opts &AutoReframeOptions) AutoReframeReport {
         >> errors.new("xum auto-reframe: Apple Neural Engine Vision unavailable")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_v($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_v(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_refr") >>>
+    info := &src.info
+    vidx := find_vid_v(info)
     if vidx < 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-reframe: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-reframe: invalid video dimensions")
     }
 
@@ -1347,15 +1372,23 @@ pub fn run_auto_reframe(opts &AutoReframeOptions) AutoReframeReport {
     if zoom < 1.0 { zoom = 1.0 }
     if zoom > 4.0 { zoom = 4.0 }
 
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
+    }
+    fps_val := f64(fps_num) / f64(fps_den)
     fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     // Pass 1: Strided ANE Face + Saliency Subject Center Tracking
     $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     track_flags := hw.VIS_FLAG_FACES | hw.VIS_FLAG_SALIENCY
@@ -1367,79 +1400,98 @@ pub fn run_auto_reframe(opts &AutoReframeOptions) AutoReframeReport {
     $last_cx := 0.5
     $last_cy := 0.5
     $fcount := 0
+    $pass1_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        pass1_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := va.flush()
-            }
-
-            do_sample := (fcount % step) == 0
-            $fl := hw.VIS_FLAG_SKIP
-            if do_sample { fl = track_flags }
-            res := va.pop_step(fl)
-            if !res.ok { <- }
-
-            if do_sample {
-                $cx := last_cx * 0.85 + 0.075
-                $cy := last_cy * 0.85 + 0.075
-                if res.num_faces > 0 {
-                    faces_frames += 1
-                    cx = clamp_v(res.subject_cx, 0.0, 1.0)
-                    cy = clamp_v(res.subject_cy, 0.0, 1.0)
-                    if cx == 0.0 && cy == 0.0 && res.boxes.len > 0 {
-                        $best_area := -1.0
-                        for bi in 0:res.boxes.len {
-                            b := &res.boxes[bi]
-                            if b.is_face && b.w * b.h > best_area {
-                                best_area = b.w * b.h
-                                cx = clamp_v(b.x + b.w * 0.5, 0.0, 1.0)
-                                cy = clamp_v(b.y + b.h * 0.5, 0.0, 1.0)
-                            }
+        if pass1_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            pass1_err = err.msg()
+                            <-
                         }
                     }
-                } else if res.boxes.len > 0 {
-                    saliency_frames += 1
-                    cx = clamp_v(res.subject_cx, 0.0, 1.0)
-                    cy = clamp_v(res.subject_cy, 0.0, 1.0)
-                    if cx == 0.0 && cy == 0.0 {
-                        b0 := &res.boxes[0]
-                        cx = clamp_v(b0.x + b0.w * 0.5, 0.0, 1.0)
-                        cy = clamp_v(b0.y + b0.h * 0.5, 0.0, 1.0)
-                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := va.flush()
                 }
-                last_cx = cx
-                last_cy = cy
-                samp_idx.push(fcount)
-                samp_cx.push(cx)
-                samp_cy.push(cy)
+
+                do_sample := (fcount % step) == 0
+                $fl := hw.VIS_FLAG_SKIP
+                if do_sample { fl = track_flags }
+                res := va.pop_step(fl)
+                if !res.ok { <- }
+
+                if do_sample {
+                    $cx := last_cx * 0.85 + 0.075
+                    $cy := last_cy * 0.85 + 0.075
+                    if res.num_faces > 0 {
+                        faces_frames += 1
+                        cx = clamp_v(res.subject_cx, 0.0, 1.0)
+                        cy = clamp_v(res.subject_cy, 0.0, 1.0)
+                        if cx == 0.0 && cy == 0.0 && res.boxes.len > 0 {
+                            $best_area := -1.0
+                            for bi in 0:res.boxes.len {
+                                b := &res.boxes[bi]
+                                if b.is_face && b.w * b.h > best_area {
+                                    best_area = b.w * b.h
+                                    cx = clamp_v(b.x + b.w * 0.5, 0.0, 1.0)
+                                    cy = clamp_v(b.y + b.h * 0.5, 0.0, 1.0)
+                                }
+                            }
+                        }
+                    } else if res.boxes.len > 0 {
+                        saliency_frames += 1
+                        cx = clamp_v(res.subject_cx, 0.0, 1.0)
+                        cy = clamp_v(res.subject_cy, 0.0, 1.0)
+                        if cx == 0.0 && cy == 0.0 {
+                            b0 := &res.boxes[0]
+                            cx = clamp_v(b0.x + b0.w * 0.5, 0.0, 1.0)
+                            cy = clamp_v(b0.y + b0.h * 0.5, 0.0, 1.0)
+                        }
+                    }
+                    last_cx = cx
+                    last_cy = cy
+                    samp_idx.push(fcount)
+                    samp_cx.push(cx)
+                    samp_cy.push(cy)
+                }
+                fcount += 1
             }
-            fcount += 1
         }
     }
     va.close()
+    if pass1_err.len > 0 {
+        src.close()
+        >> errors.new("xum auto-reframe: " + pass1_err)
+    }
 
     if fcount == 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-reframe: 0 frames decoded")
     }
 
@@ -1483,13 +1535,17 @@ pub fn run_auto_reframe(opts &AutoReframeOptions) AutoReframeReport {
 
     // Pass 2: 100% Zero-Copy Metal GPU Smooth-Pan Aspect Crop -> VideoToolbox Encode
     plan := resolve_codec_plan(vs, &opts.vcodec)
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
     vdat_path := opts.output_path + ".xum_refrv_" + strconv.itoa(os.getpid()) + ".tmp"
     $vp := hw.open_vision_pipe(plan.src_codec_p, plan.dst_codec_p, w, h, dst_w, dst_h,
                                &vs.extradata, vs.has_bframes, hw.VPIPE_AUTO_REFRAME,
                                out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1499,64 +1555,78 @@ pub fn run_auto_reframe(opts &AutoReframeOptions) AutoReframeReport {
     $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+        if loop_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := vp.flush_dec()
                 }
-            } else if !flushed {
-                flushed = true
-                _ := vp.flush_dec()
-            }
 
-            $ti := out_f
-            if ti >= smooth_cx.len { ti = smooth_cx.len - 1 }
-            cx := clamp_v(smooth_cx[ti], 0.0, 1.0)
-            cy := clamp_v(smooth_cy[ti], 0.0, 1.0)
-            rc := vp.step(f32(cx), f32(cy), f32(zoom), f32(0.0), &empty_boxes, pts, dur_tick)
-            if rc == 1 { <- }
-            if rc < 0 {
-                loop_err = "VisionPipe step error " + strconv.itoa(rc)
-                <-
+                $ti := out_f
+                if ti >= smooth_cx.len { ti = smooth_cx.len - 1 }
+                cx := clamp_v(smooth_cx[ti], 0.0, 1.0)
+                cy := clamp_v(smooth_cy[ti], 0.0, 1.0)
+                rc := vp.step(f32(cx), f32(cy), f32(zoom), f32(0.0), &empty_boxes, pts, dur_tick)
+                if rc == 1 { <- }
+                if rc < 0 {
+                    loop_err = "VisionPipe step error " + strconv.itoa(rc)
+                    <-
+                }
+                pts += dur_tick
+                out_f += 1
             }
-            pts += dur_tick
-            out_f += 1
         }
     }
 
     if loop_err.len > 0 {
         vp.close()
         rm_quiet_v(vdat_path + "")
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-reframe: " + loop_err)
     }
     vp.finish() >>> (err) {
         vp.close()
         rm_quiet_v(vdat_path + "")
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
-    mux := mux_vision_pipe_mp4(&m, &info, $&vp, &plan, dst_w, dst_h, out_ts, dur_tick,
+    mux := mux_vision_pipe_mp4(&src.m, info, $&vp, &plan, dst_w, dst_h, out_ts, dur_tick,
                                vdat_path + "", opts.output_path + "") >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    close_map_v($&m)
+    src.close()
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     $efps := 0.0
@@ -1680,105 +1750,133 @@ pub fn run_auto_redact(opts &AutoRedactOptions) AutoRedactReport {
     $step := opts.sample_step
     if step < 1 { step = 3 }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_v($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_v(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_red") >>>
+    info := &src.info
+    vidx := find_vid_v(info)
     if vidx < 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-redact: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-redact: invalid video dimensions")
     }
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
+    }
+    fps_val := f64(fps_num) / f64(fps_den)
     fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     // Pass 1: Strided ANE Box Detection
     $va := hw.open_vision_analyzer(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     $sampled := []FrameBoxList{}
     $fcount := 0
+    $pass1_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        pass1_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := va.flush()
-            }
-
-            do_sample := (fcount % step) == 0
-            $fl := hw.VIS_FLAG_SKIP
-            if do_sample { fl = va_flags }
-            res := va.pop_step(fl)
-            if !res.ok { <- }
-
-            if do_sample {
-                $coords := []f32{}
-                for bi in 0:res.boxes.len {
-                    if coords.len >= 64 { <- }
-                    b := &res.boxes[bi]
-                    $keep := false
-                    if target_name == "faces" { keep = b.is_face }
-                    else if target_name == "saliency" { keep = !b.is_face }
-                    else { keep = true }
-                    if keep && b.w > 0.001 && b.h > 0.001 {
-                        coords.push(f32(clamp_v(b.x, 0.0, 1.0)))
-                        coords.push(f32(clamp_v(b.y, 0.0, 1.0)))
-                        coords.push(f32(clamp_v(b.w, 0.0, 1.0)))
-                        coords.push(f32(clamp_v(b.h, 0.0, 1.0)))
+        if pass1_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            pass1_err = err.msg()
+                            <-
+                        }
                     }
+                } else if !flushed {
+                    flushed = true
+                    _ := va.flush()
                 }
-                sampled.push(FrameBoxList{frame_idx: fcount, coords: coords})
+
+                do_sample := (fcount % step) == 0
+                $fl := hw.VIS_FLAG_SKIP
+                if do_sample { fl = va_flags }
+                res := va.pop_step(fl)
+                if !res.ok { <- }
+
+                if do_sample {
+                    $coords := []f32{}
+                    for bi in 0:res.boxes.len {
+                        if coords.len >= 64 { <- }
+                        b := &res.boxes[bi]
+                        $keep := false
+                        if target_name == "faces" { keep = b.is_face }
+                        else if target_name == "saliency" { keep = !b.is_face }
+                        else { keep = true }
+                        if keep && b.w > 0.001 && b.h > 0.001 {
+                            coords.push(f32(clamp_v(b.x, 0.0, 1.0)))
+                            coords.push(f32(clamp_v(b.y, 0.0, 1.0)))
+                            coords.push(f32(clamp_v(b.w, 0.0, 1.0)))
+                            coords.push(f32(clamp_v(b.h, 0.0, 1.0)))
+                        }
+                    }
+                    sampled.push(FrameBoxList{frame_idx: fcount, coords: coords})
+                }
+                fcount += 1
             }
-            fcount += 1
         }
     }
     va.close()
+    if pass1_err.len > 0 {
+        src.close()
+        >> errors.new("xum auto-redact: " + pass1_err)
+    }
 
     if fcount == 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-redact: 0 frames decoded")
     }
 
     // Pass 2: 100% Zero-Copy Metal Multi-Box Redaction -> VideoToolbox Encode
     plan := resolve_codec_plan(vs, &opts.vcodec)
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
     vdat_path := opts.output_path + ".xum_redv_" + strconv.itoa(os.getpid()) + ".tmp"
     $vp := hw.open_vision_pipe(plan.src_codec_p, plan.dst_codec_p, w, h, w, h,
                                &vs.extradata, vs.has_bframes, hw.VPIPE_AUTO_REDACT,
                                out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1789,66 +1887,80 @@ pub fn run_auto_redact(opts &AutoRedactOptions) AutoRedactReport {
     $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+        if loop_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := vp.flush_dec()
                 }
-            } else if !flushed {
-                flushed = true
-                _ := vp.flush_dec()
-            }
 
-            fboxes := interp_redact_boxes(&sampled, out_f, step)
-            rc := vp.step(style_f, f32(strength), f32(pad), f32(0.0), &fboxes, pts, dur_tick)
-            if rc == 1 { <- }
-            if rc < 0 {
-                loop_err = "VisionPipe step error " + strconv.itoa(rc)
-                <-
+                fboxes := interp_redact_boxes(&sampled, out_f, step)
+                rc := vp.step(style_f, f32(strength), f32(pad), f32(0.0), &fboxes, pts, dur_tick)
+                if rc == 1 { <- }
+                if rc < 0 {
+                    loop_err = "VisionPipe step error " + strconv.itoa(rc)
+                    <-
+                }
+                nb := fboxes.len / 4
+                if nb > 0 {
+                    frames_with_boxes += 1
+                    total_boxes += nb
+                }
+                pts += dur_tick
+                out_f += 1
             }
-            nb := fboxes.len / 4
-            if nb > 0 {
-                frames_with_boxes += 1
-                total_boxes += nb
-            }
-            pts += dur_tick
-            out_f += 1
         }
     }
 
     if loop_err.len > 0 {
         vp.close()
         rm_quiet_v(vdat_path + "")
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum auto-redact: " + loop_err)
     }
     vp.finish() >>> (err) {
         vp.close()
         rm_quiet_v(vdat_path + "")
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
-    mux := mux_vision_pipe_mp4(&m, &info, $&vp, &plan, w, h, out_ts, dur_tick,
+    mux := mux_vision_pipe_mp4(&src.m, info, $&vp, &plan, w, h, out_ts, dur_tick,
                                vdat_path + "", opts.output_path + "") >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    close_map_v($&m)
+    src.close()
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     $efps := 0.0
@@ -1946,37 +2058,46 @@ pub fn run_bg_matte(opts &BgMatteOptions) BgMatteReport {
         p3 = f32(0.0)
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_v($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_v(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_bgm") >>>
+    info := &src.info
+    vidx := find_vid_v(info)
     if vidx < 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum bg-matte: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum bg-matte: invalid video dimensions")
     }
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
+    }
+    fps_val := f64(fps_num) / f64(fps_den)
     fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     plan := resolve_codec_plan(vs, &opts.vcodec)
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
     vdat_path := opts.output_path + ".xum_bgmv_" + strconv.itoa(os.getpid()) + ".tmp"
     $vp := hw.open_vision_pipe(plan.src_codec_p, plan.dst_codec_p, w, h, w, h,
                                &vs.extradata, vs.has_bframes, pipe_mode,
                                out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1985,59 +2106,73 @@ pub fn run_bg_matte(opts &BgMatteOptions) BgMatteReport {
     $loop_err := ""
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+        if loop_err.len == 0 {
+            while true {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := vp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := vp.flush_dec()
                 }
-            } else if !flushed {
-                flushed = true
-                _ := vp.flush_dec()
-            }
 
-            rc := vp.step(p0, p1, p2, p3, &empty_boxes, pts, dur_tick)
-            if rc == 1 { <- }
-            if rc < 0 {
-                loop_err = "VisionPipe step error " + strconv.itoa(rc)
-                <-
+                rc := vp.step(p0, p1, p2, p3, &empty_boxes, pts, dur_tick)
+                if rc == 1 { <- }
+                if rc < 0 {
+                    loop_err = "VisionPipe step error " + strconv.itoa(rc)
+                    <-
+                }
+                pts += dur_tick
             }
-            pts += dur_tick
         }
     }
 
     if loop_err.len > 0 {
         vp.close()
         rm_quiet_v(vdat_path + "")
-        close_map_v($&m)
+        src.close()
         >> errors.new("xum bg-matte: " + loop_err)
     }
     vp.finish() >>> (err) {
         vp.close()
         rm_quiet_v(vdat_path + "")
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
-    mux := mux_vision_pipe_mp4(&m, &info, $&vp, &plan, w, h, out_ts, dur_tick,
+    mux := mux_vision_pipe_mp4(&src.m, info, $&vp, &plan, w, h, out_ts, dur_tick,
                                vdat_path + "", opts.output_path + "") >>> (err) {
-        close_map_v($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    close_map_v($&m)
+    src.close()
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     $efps := 0.0

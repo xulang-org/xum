@@ -3100,7 +3100,52 @@ def main():
         assert "x < 5 \\{tag\\}" in ass_s, ass_s
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/82 groups")
+        # 83. Phase AK: MPEG-TS via MuxableSource across metrics/preview/graph, WAV output, and dim guards
+        w83_dir_frms = os.path.join(tmp, "w83_frms")
+        w83_dir_spr = os.path.join(tmp, "w83_spr")
+        w83_rev = os.path.join(tmp, "w83_rev.mp4")
+        w83_stab = os.path.join(tmp, "w83_stab.mp4")
+        run_cmd([XUM, "scenes", w82_ts, "--json"], label="w83-scenes-ts")
+        run_cmd([XUM, "anomalies", w82_ts, "--json"], label="w83-anomalies-ts")
+        run_cmd([XUM, "bitrate", w82_ts, "--json"], label="w83-bitrate-ts")
+        run_cmd([XUM, "fingerprint", w82_ts, "--json"], label="w83-fingerprint-ts")
+        run_cmd([XUM, "frames", w82_ts, "-o", w83_dir_frms, "--fps", "2", "--max-frames", "3"], label="w83-frames-ts")
+        assert any(fn.endswith(".png") for fn in os.listdir(w83_dir_frms)), os.listdir(w83_dir_frms)
+        run_cmd([XUM, "sprites", w82_ts, "-o", w83_dir_spr, "--max-tiles", "4"], label="w83-sprites-ts")
+        assert any(fn.endswith(".png") for fn in os.listdir(w83_dir_spr)), os.listdir(w83_dir_spr)
+        run_cmd([XUM, "reverse", w82_ts, "-o", w83_rev], label="w83-reverse-ts")
+        ffmpeg_decode_check(w83_rev)
+        run_cmd([XUM, "stabilize", w82_ts, "-o", w83_stab], label="w83-stabilize-ts")
+        ffmpeg_decode_check(w83_stab)
+
+        w83_in_wav = os.path.join(tmp, "w83_in.wav")
+        w83_enh_wav = os.path.join(tmp, "w83_enh.wav")
+        w83_voice_wav = os.path.join(tmp, "w83_voice.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", "-ac", "2", w83_in_wav], check=True)
+        run_cmd([XUM, "enhance", w83_in_wav, "-o", w83_enh_wav], label="w83-enhance-wav")
+        with open(w83_enh_wav, "rb") as f:
+            hdr = f.read(12)
+        assert hdr[:4] == b"RIFF" and hdr[8:12] == b"WAVE", hdr
+        ffmpeg_decode_check(w83_enh_wav)
+        run_cmd([XUM, "voice", w83_in_wav, "-o", w83_voice_wav], label="w83-voice-wav")
+        with open(w83_voice_wav, "rb") as f:
+            hdr2 = f.read(12)
+        assert hdr2[:4] == b"RIFF" and hdr2[8:12] == b"WAVE", hdr2
+        ffmpeg_decode_check(w83_voice_wav)
+
+        w83_tiny = os.path.join(tmp, "w83_tiny.mp4")
+        w83_lay = os.path.join(tmp, "w83_lay.mp4")
+        run_cmd([XUM, "generate", "--resize", "8x8", "--duration", "0.2", "-o", w83_tiny], label="w83-generate-clamp")
+        ffmpeg_decode_check(w83_tiny)
+        j_83_gen = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", w83_tiny], capture_output=True, text=True, check=True).stdout)
+        assert j_83_gen["streams"][0]["width"] == 16 and j_83_gen["streams"][0]["height"] == 16, j_83_gen
+        run_cmd([XUM, "layout", w83_tiny, w83_tiny, "--resize", "64x64", "-o", w83_lay], label="w83-layout-clamp")
+        ffmpeg_decode_check(w83_lay)
+        j_83_lay = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "json", w83_lay], capture_output=True, text=True, check=True).stdout)
+        assert j_83_lay["streams"][0]["width"] == 96 and j_83_lay["streams"][0]["height"] == 96, j_83_lay
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/83 groups")
 
 
 if __name__ == "__main__":

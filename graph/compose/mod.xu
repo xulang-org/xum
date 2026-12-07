@@ -236,33 +236,25 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
         >> errors.new("xum compose: requires <input_a> <input_b> and -o <output.mp4>")
     }
 
-    $ma := mmap.open(opts.input_a + "") >>>
-    $mb := mmap.open(opts.input_b + "") >>> (err) {
-        close_m_quiet($&ma)
+    $src_a := detect.open_muxable_source(opts.input_a + "", opts.output_path + "_a") >>>
+    $src_b := detect.open_muxable_source(opts.input_b + "", opts.output_path + "_b") >>> (err) {
+        src_a.close()
         >> errors.new(err.msg())
     }
-    ia := detect.probe_mapping(&ma, opts.input_a + "") >>> (err) {
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
-        >> errors.new(err.msg())
-    }
-    ib := detect.probe_mapping(&mb, opts.input_b + "") >>> (err) {
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
-        >> errors.new(err.msg())
-    }
-    va_i := find_vid(&ia)
-    vb_i := find_vid(&ib)
+    ia := &src_a.info
+    ib := &src_b.info
+    va_i := find_vid(ia)
+    vb_i := find_vid(ib)
     if va_i < 0 || vb_i < 0 {
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compose: both inputs must contain a video stream")
     }
     va := &ia.streams[va_i]
     vb := &ib.streams[vb_i]
     if va.width <= 0 || va.height <= 0 || vb.width <= 0 || vb.height <= 0 {
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compose: invalid input video dimensions")
     }
 
@@ -360,15 +352,13 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
     if hw.apple_available() {
         msl := codegen.emit_dual_compose_msl()
         $dp := hw.open_dual_pipe(&dcfg, &va.extradata, &vb.extradata, &msl, vdat_path + "") >>> (err) {
-            close_m_quiet($&mb)
-            close_m_quiet($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
 
-        $ts_a := 1000
-        if va.timebase.is_valid() && va.timebase.num == 1 && va.timebase.den > 0 { ts_a = va.timebase.den }
-        $ts_b := 1000
-        if vb.timebase.is_valid() && vb.timebase.num == 1 && vb.timebase.den > 0 { ts_b = vb.timebase.den }
+        ts_a := detect.timebase_scale_den(va.timebase, 1000)
+        ts_b := detect.timebase_scale_den(vb.timebase, 1000)
 
         na := va.samples.len
         nb := vb.samples.len
@@ -378,6 +368,9 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
         $flushed_b := false
         prefetch := 8
         $out_pts := 0
+        mlen_a := src_a.m.len()
+        mlen_b := src_b.m.len()
+        $feed_err := ""
 
         if is_trans_mode(mid) {
             $tf := int(opts.trans_sec * fps + 0.5)
@@ -389,19 +382,26 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
             total_f := lead_a + nb
 
             unsafe {
-                base_a := ma.raw_ptr()
-                base_b := mb.raw_ptr()
+                base_a := src_a.m.raw_ptr()
+                base_b := src_b.m.raw_ptr()
                 for fi in 0:total_f {
                     need_a := fi < na
                     need_b := fi >= lead_a
                     if need_a {
                         while fa < na && fa < fi + prefetch {
                             ea := va.samples[fa]
-                            if ea.size > 0 {
-                                _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts, ea.duration, ts_a) >>> (err) { <- }
+                            if detect.sample_in_bounds(&ea, mlen_a) {
+                                pa := detect.scale_ticks_for_den(ea.pts, va.timebase)
+                                da := detect.scale_ticks_for_den(ea.dts, va.timebase)
+                                dur_a := detect.scale_ticks_for_den(ea.duration, va.timebase)
+                                dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, pa, da, dur_a, ts_a) >>> (err) {
+                                    feed_err = err.msg()
+                                    <-
+                                }
                             }
                             fa += 1
                         }
+                        if feed_err.len > 0 { <- }
                         if fa >= na && !flushed_a {
                             _ := dp.flush_dec(0)
                             flushed_a = true
@@ -411,11 +411,18 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                         bi_cur := fi - lead_a
                         while fb < nb && fb < bi_cur + prefetch {
                             eb := vb.samples[fb]
-                            if eb.size > 0 {
-                                _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, ts_b) >>> (err) { <- }
+                            if detect.sample_in_bounds(&eb, mlen_b) {
+                                pb := detect.scale_ticks_for_den(eb.pts, vb.timebase)
+                                db := detect.scale_ticks_for_den(eb.dts, vb.timebase)
+                                dur_b := detect.scale_ticks_for_den(eb.duration, vb.timebase)
+                                dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, pb, db, dur_b, ts_b) >>> (err) {
+                                    feed_err = err.msg()
+                                    <-
+                                }
                             }
                             fb += 1
                         }
+                        if feed_err.len > 0 { <- }
                         if fb >= nb && !flushed_b {
                             _ := dp.flush_dec(1)
                             flushed_b = true
@@ -437,25 +444,39 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
             $total_f := na
             if mid != MODE_PIP && nb < total_f { total_f = nb }
             unsafe {
-                base_a := ma.raw_ptr()
-                base_b := mb.raw_ptr()
+                base_a := src_a.m.raw_ptr()
+                base_b := src_b.m.raw_ptr()
                 for fi in 0:total_f {
                     while fa < na && fa < fi + prefetch {
                         ea := va.samples[fa]
-                        if ea.size > 0 {
-                            _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts, ea.duration, ts_a) >>> (err) { <- }
+                        if detect.sample_in_bounds(&ea, mlen_a) {
+                            pa := detect.scale_ticks_for_den(ea.pts, va.timebase)
+                            da := detect.scale_ticks_for_den(ea.dts, va.timebase)
+                            dur_a := detect.scale_ticks_for_den(ea.duration, va.timebase)
+                            dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, pa, da, dur_a, ts_a) >>> (err) {
+                                feed_err = err.msg()
+                                <-
+                            }
                         }
                         fa += 1
                     }
+                    if feed_err.len > 0 { <- }
                     if fa >= na && !flushed_a { _ := dp.flush_dec(0) flushed_a = true }
 
                     while fb < nb && fb < fi + prefetch {
                         eb := vb.samples[fb]
-                        if eb.size > 0 {
-                            _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, ts_b) >>> (err) { <- }
+                        if detect.sample_in_bounds(&eb, mlen_b) {
+                            pb := detect.scale_ticks_for_den(eb.pts, vb.timebase)
+                            db := detect.scale_ticks_for_den(eb.dts, vb.timebase)
+                            dur_b := detect.scale_ticks_for_den(eb.duration, vb.timebase)
+                            dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, pb, db, dur_b, ts_b) >>> (err) {
+                                feed_err = err.msg()
+                                <-
+                            }
                         }
                         fb += 1
                     }
+                    if feed_err.len > 0 { <- }
                     if fb >= nb && !flushed_b { _ := dp.flush_dec(1) flushed_b = true }
 
                     rc := dp.step(true, true, f32(0.5), out_pts, frame_dur)
@@ -464,12 +485,19 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                 }
             }
         }
+        if feed_err.len > 0 {
+            dp.close()
+            rm_quiet(vdat_path + "")
+            src_b.close()
+            src_a.close()
+            >> errors.new("xum compose: " + feed_err)
+        }
 
         dp.finish() >>> (err) {
             dp.close()
             rm_quiet(vdat_path + "")
-            close_m_quiet($&mb)
-            close_m_quiet($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
         enc_extra = dp.extradata()
@@ -512,11 +540,11 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
             if bh > dst_h { bh = dst_h }
         }
         $deca := hw.open_portable_video_decoder(va.codec, va.width, va.height, &va.extradata, aw, ah) >>> (err) {
-            close_m_quiet($&mb) close_m_quiet($&ma)
+            src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
         $decb := hw.open_portable_video_decoder(vb.codec, vb.width, vb.height, &vb.extradata, bw, bh) >>> (err) {
-            deca.close() close_m_quiet($&mb) close_m_quiet($&ma)
+            deca.close() src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
         $fps_i := int(fps + 0.5)
@@ -524,7 +552,7 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 2500000 }
         $penc := hw.open_portable_video_encoder(dst_codec, dst_w, dst_h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
-            decb.close() deca.close() close_m_quiet($&mb) close_m_quiet($&ma)
+            decb.close() deca.close() src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
 
@@ -544,6 +572,8 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
         $pts_tmp := 0
         $out_pts := 0
 
+        mlen_pa := src_a.m.len()
+        mlen_pb := src_b.m.len()
         if is_trans_mode(mid) {
             $tf := int(opts.trans_sec * fps + 0.5)
             if tf < 2 { tf = 2 }
@@ -553,8 +583,8 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
             lead_a := na - tf
             total_f := lead_a + nb
             unsafe {
-                base_a := ma.raw_ptr()
-                base_b := mb.raw_ptr()
+                base_a := src_a.m.raw_ptr()
+                base_b := src_b.m.raw_ptr()
                 for fi in 0:total_f {
                     need_a := fi < na
                     need_b := fi >= lead_a
@@ -564,7 +594,7 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                         while deca.ready() == 0 && fa < na {
                             ea := va.samples[fa]
                             fa += 1
-                            if ea.size > 0 { _ := deca.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
+                            if detect.sample_in_bounds(&ea, mlen_pa) { _ := deca.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
                         }
                         if deca.ready() == 0 && !fl_a { fl_a = true _ := deca.flush() }
                         ok_a = deca.pop_rgb24($&buf_a, $&pts_tmp) > 0
@@ -573,7 +603,7 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                         while decb.ready() == 0 && fb < nb {
                             eb := vb.samples[fb]
                             fb += 1
-                            if eb.size > 0 { _ := decb.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
+                            if detect.sample_in_bounds(&eb, mlen_pb) { _ := decb.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
                         }
                         if decb.ready() == 0 && !fl_b { fl_b = true _ := decb.flush() }
                         ok_b = decb.pop_rgb24($&buf_b, $&pts_tmp) > 0
@@ -630,13 +660,13 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
             if sim_sq <= 0.0001 { sim_sq = 0.0784 }
 
             unsafe {
-                base_a := ma.raw_ptr()
-                base_b := mb.raw_ptr()
+                base_a := src_a.m.raw_ptr()
+                base_b := src_b.m.raw_ptr()
                 for fi in 0:total_f {
                     while deca.ready() == 0 && fa < na {
                         ea := va.samples[fa]
                         fa += 1
-                        if ea.size > 0 { _ := deca.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
+                        if detect.sample_in_bounds(&ea, mlen_pa) { _ := deca.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
                     }
                     if deca.ready() == 0 && !fl_a { fl_a = true _ := deca.flush() }
                     if deca.pop_rgb24($&buf_a, $&pts_tmp) <= 0 { <- }
@@ -646,7 +676,7 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                         while decb.ready() == 0 && fb < nb {
                             eb := vb.samples[fb]
                             fb += 1
-                            if eb.size > 0 { _ := decb.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
+                            if detect.sample_in_bounds(&eb, mlen_pb) { _ := decb.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
                         }
                         if decb.ready() == 0 && !fl_b { fl_b = true _ := decb.flush() }
                         got_b = decb.pop_rgb24($&buf_b, $&pts_tmp) > 0
@@ -685,21 +715,21 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
                         tot_px := dst_w * dst_h
                         for p in 0:tot_px {
                             o := p * 3
-                            rf := f64(int(buf_a[o])) / 255.0
-                            gf := f64(int(buf_a[o + 1])) / 255.0
-                            bf := f64(int(buf_a[o + 2])) / 255.0
+                            rf := f64(int(buf_b[o])) / 255.0
+                            gf := f64(int(buf_b[o + 1])) / 255.0
+                            bf := f64(int(buf_b[o + 2])) / 255.0
                             cb := -0.114572 * rf - 0.385428 * gf + 0.500000 * bf
                             cr := 0.500000 * rf - 0.454153 * gf - 0.045847 * bf
                             dcb := cb - k_cb
                             dcr := cr - k_cr
                             if dcb * dcb + dcr * dcr <= sim_sq {
-                                canvas[o] = buf_b[o]
-                                canvas[o + 1] = buf_b[o + 1]
-                                canvas[o + 2] = buf_b[o + 2]
-                            } else {
                                 canvas[o] = buf_a[o]
                                 canvas[o + 1] = buf_a[o + 1]
                                 canvas[o + 2] = buf_a[o + 2]
+                            } else {
+                                canvas[o] = buf_b[o]
+                                canvas[o + 1] = buf_b[o + 1]
+                                canvas[o + 2] = buf_b[o + 2]
                             }
                         }
                     } else {
@@ -733,15 +763,15 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
         decb.close()
         deca.close()
     } else {
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compose: neither Apple Metal nor portable video bridge is available")
     }
 
     if samples.len == 0 {
         rm_quiet(vdat_path + "")
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compose: video encoder produced 0 frames")
     }
 
@@ -776,15 +806,15 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
     $adat_path := ""
     $audio_mode := "none"
     ac_low := strings.to_lower(&opts.acodec)
-    if ac_low != "none" && has_aud(&ia) {
-        if is_trans_mode(mid) && has_aud(&ib) {
+    if ac_low != "none" && has_aud(ia) {
+        if is_trans_mode(mid) && has_aud(ib) {
             xf_pcm := crossfade_audio_ab(opts.input_a + "", opts.input_b + "", opts.trans_sec)
             if xf_pcm.len > 0 {
                 adat_path = opts.output_path + ".xum_compa_" + strconv.itoa(os.getpid()) + ".tmp"
                 aenc := audio_enc.encode_pcm_audio(&xf_pcm, 48000, 2, adat_path + "", ac_low, 128, 0.0, 2) >>> (err) {
                     rm_quiet(vdat_path + "")
-                    close_m_quiet($&mb)
-                    close_m_quiet($&ma)
+                    src_b.close()
+                    src_a.close()
                     >> errors.new(err.msg())
                 }
                 out_streams.push(media.clone_stream(&aenc.stream))
@@ -807,41 +837,41 @@ pub fn run_compose(opts &ComposeOptions) ComposeReport {
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_quiet(vdat_path + "")
         if adat_path.len > 0 { rm_quiet(adat_path + "") }
-        close_m_quiet($&mb)
-        close_m_quiet($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new(err.msg())
     }
     $out_bytes := 0
     if adat_path.len > 0 {
         $amap := mmap.open(adat_path + "") >>> (err) {
             close_m_quiet($&vmap) rm_quiet(vdat_path + "") rm_quiet(adat_path + "")
-            close_m_quiet($&mb) close_m_quiet($&ma)
+            src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
         out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
             close_m_quiet($&amap) close_m_quiet($&vmap) rm_quiet(vdat_path + "") rm_quiet(adat_path + "")
-            close_m_quiet($&mb) close_m_quiet($&ma)
+            src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
         close_m_quiet($&amap)
         rm_quiet(adat_path + "")
     } else if out_streams.len > 1 {
-        out_bytes = mp4.write_faststart_dual(&vmap, &ma, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart_dual(&vmap, &src_a.m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
             close_m_quiet($&vmap) rm_quiet(vdat_path + "")
-            close_m_quiet($&mb) close_m_quiet($&ma)
+            src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
     } else {
         out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
             close_m_quiet($&vmap) rm_quiet(vdat_path + "")
-            close_m_quiet($&mb) close_m_quiet($&ma)
+            src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
     }
     close_m_quiet($&vmap)
     rm_quiet(vdat_path + "")
-    close_m_quiet($&mb)
-    close_m_quiet($&ma)
+    src_b.close()
+    src_a.close()
 
     tot_ns := now_ns() - t0
     tot_ms := f64(tot_ns) / 1000000.0

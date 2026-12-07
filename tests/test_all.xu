@@ -5652,6 +5652,145 @@ fn test_wave27_phase_aj_containers_bsf() {
     aj_image_sub_tag_tests()
 }
 
+fn ak_check_bad_cube(src &string) bool {
+    _ := lut.parse_cube_text(src) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn ak_check_tiny_gen_clamped(opts &generate.GenerateOptions) bool {
+    grep := generate.run_generate(opts) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    ok := grep.width == 16 && grep.height == 16 && grep.frames_encoded >= 1
+    _ := os.remove(opts.output_path + "") >>> (err) {
+        _ := err.msg()
+        << ok
+    }
+    << ok
+}
+
+fn ak_check_bad_layout(opts &glayout.LayoutOptions) bool {
+    _ := glayout.run_layout(opts) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn test_wave28_phase_ak_gpu_dsp_graph() {
+    // 1. format/detect: rational timebase scaling & sample bounds
+    tb := rational.make(1001, 30000)
+    assert(detect.timebase_scale_den(tb, 90000) == 30000)
+    assert(detect.scale_ticks_for_den(1, tb) == 1001)
+    assert(detect.scale_ticks_for_den(2, tb) == 2002)
+    t_s := detect.sample_time_sec(1, tb)
+    assert(t_s > 0.033 && t_s < 0.034)
+
+    tb_unit := rational.make(1, 90000)
+    assert(detect.timebase_scale_den(tb_unit, 1000) == 90000)
+    assert(detect.scale_ticks_for_den(45000, tb_unit) == 45000)
+
+    s_ok := media.SampleEntry{offset: 100, size: 50, pts: 0, dts: 0, duration: 1, is_key: true}
+    s_neg := media.SampleEntry{offset: -1, size: 10, pts: 0, dts: 0, duration: 1, is_key: true}
+    s_zero := media.SampleEntry{offset: 0, size: 0, pts: 0, dts: 0, duration: 1, is_key: true}
+    assert(detect.sample_in_bounds(&s_ok, 150))
+    assert(!detect.sample_in_bounds(&s_ok, 149))
+    assert(!detect.sample_in_bounds(&s_neg, 100))
+    assert(!detect.sample_in_bounds(&s_zero, 100))
+
+    // 2. gpu_filter/codegen & lut hardening
+    fcfg := codegen.FusionConfig{
+        src_matrix: color.MAT_BT2020_NCL,
+        src_primaries: color.PRI_BT2020,
+        src_transfer: color.TRC_HLG,
+        src_full_range: false,
+        dst_matrix: color.MAT_BT709,
+        dst_primaries: color.PRI_BT709,
+        dst_transfer: color.TRC_BT709,
+        dst_full_range: false,
+        scale_filter: ir.SCALE_BICUBIC,
+        do_tonemap: true,
+        tonemap_method: ir.TONEMAP_ACES,
+        do_gamut_2020_to_709: true,
+        do_grade: true,
+        do_sharpen: true,
+        do_vignette: true,
+        do_overlay: true,
+        do_lut3d: true,
+        do_sub: true,
+        do_hq_bloom: true,
+        do_pingpong: true,
+        do_blur: false,
+        do_timecode: false,
+        rotate_deg: 0,
+        rotate_rad: 0.0,
+        flip_h: false,
+        flip_v: false,
+        reframe_mode: 0,
+        fg_x0: 0.0, fg_y0: 0.0, fg_w: 1.0, fg_h: 1.0,
+        bg_x0: 0.0, bg_y0: 0.0, bg_w: 1.0, bg_h: 1.0,
+        bg_blur_rad: 0.0,
+        redact_spec: "blur:10:10:30:30",
+        fx_spec: "oil-paint:0.6,neon:0.5,vhs:0.4",
+        fx_start: 0.0,
+        fx_end: 0.0,
+        fx_fade: 0.2,
+        denoise: 0.4,
+        grain: 0.1,
+        wb_temp: 0.1,
+        wb_tint: -0.1,
+        do_ff_eq: false,
+        hue_deg: 45.0
+    }
+    msl := codegen.emit_msl(&fcfg)
+    assert(strings.contains(&msl, "stageTex.sample"))
+    assert(strings.contains(&msl, "hcr2"))
+
+    fx_s := "bloom-hq:0.6,vhs:0.4"
+    fx_st := codegen.parse_fx_spec(&fx_s)
+    msl_no_hq := codegen.emit_msl_fx_spatial_range_ex(&fx_st, false, 0, fx_st.len, true, false)
+    msl_yes_hq := codegen.emit_msl_fx_spatial_range_ex(&fx_st, false, 0, fx_st.len, true, true)
+    assert(msl_yes_hq.len > msl_no_hq.len)
+
+    glsl := codegen.emit_vulkan_glsl(&fcfg)
+    wgsl := codegen.emit_webgpu_wgsl(&fcfg)
+    hlsl := codegen.emit_d3d12_hlsl(&fcfg)
+    assert(strings.contains(&wgsl, "rgba8unorm"))
+    assert(strings.contains(&wgsl, "texture_3d"))
+    assert(strings.contains(&wgsl, "lutTex"))
+    assert(!strings.contains(&hlsl, "select("))
+    assert(glsl.len > 1000 && hlsl.len > 500)
+
+    bad_cube := "LUT_3D_SIZE 2\n0.0 0.0 bad_float\n"
+    assert(ak_check_bad_cube(&bad_cube))
+
+    // 3. dsp: non-48kHz BS.1770-4 loudness bilinear filter
+    pcm44 := generate.generate_reference_pcm(44100, 0.6, 1000.0, -18.0, false, false)
+    m44 := loudness.analyze_pcm_loudness(&pcm44, 44100, 2)
+    assert(m44.integrated_lufs > -28.0 && m44.integrated_lufs < -10.0)
+
+    // 4. graph: dimension clamping & error guards in generate & layout
+    $g_tiny := generate.default_generate_options()
+    g_tiny.width = 8
+    g_tiny.height = 8
+    g_tiny.fps = 10
+    g_tiny.duration_sec = 0.2
+    g_tiny.no_audio = true
+    g_tiny.output_path = "/tmp/xum_ak_tiny_gen.mp4"
+    assert(ak_check_tiny_gen_clamped(&g_tiny))
+
+    $l_bad := glayout.default_layout_options()
+    l_bad.inputs = ["/tmp/xum_ak_missing_a.mp4", "/tmp/xum_ak_missing_b.mp4"]
+    l_bad.width = 64
+    l_bad.height = 64
+    l_bad.output_path = "/tmp/xum_ak_bad_lay.mp4"
+    assert(ak_check_bad_layout(&l_bad))
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -5733,6 +5872,7 @@ fn main() int {
     test_wave25_phase_ah_parity()
     test_wave26_phase_ai_native_safety()
     test_wave27_phase_aj_containers_bsf()
+    test_wave28_phase_ak_gpu_dsp_graph()
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

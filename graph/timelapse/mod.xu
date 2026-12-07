@@ -86,24 +86,21 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
         >> errors.new("xum timelapse: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_tlp($&m)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + "") >>>
+    info := &src.info
     $vidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 { vidx = i <- }
     }
     if vidx < 0 {
-        close_m_tlp($&m)
+        src.close()
         >> errors.new("xum timelapse: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_m_tlp($&m)
+        src.close()
         >> errors.new("xum timelapse: invalid video dimensions")
     }
     src_frames := vs.samples.len
@@ -233,28 +230,29 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
         }
         msl := codegen.emit_msl(&fcfg)
         $pipe := hw.open_apple_pipe(pcfg, uni, &vs.extradata, &msl, vdat_path + "") >>> (err) {
-            close_m_tlp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         if kf_fast {
             pipe.set_timelapse(1.0, 1, 0, dur_tick, 0) >>> (err) {
-                pipe.close() rm_q_tlp(vdat_path + "") close_m_tlp($&m)
+                pipe.close() rm_q_tlp(vdat_path + "") src.close()
                 >> errors.new(err.msg())
             }
         } else {
             pipe.set_timelapse(step_src, trails, dst_target, dur_tick, tmode_id) >>> (err) {
-                pipe.close() rm_q_tlp(vdat_path + "") close_m_tlp($&m)
+                pipe.close() rm_q_tlp(vdat_path + "") src.close()
                 >> errors.new(err.msg())
             }
         }
 
         $loop_err := ""
+        mlen := src.m.len()
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             if kf_fast {
                 for ki in 0:idr_indices.len {
                     ent := vs.samples[idr_indices[ki]]
-                    if ent.size <= 0 { -> }
+                    if !detect.sample_in_bounds(&ent, mlen) { -> }
                     pipe.feed_packet_ptr(ffi.offset(base, ent.offset), ent.size, ki * dur_tick, ki * dur_tick, dur_tick) >>> (err) {
                         loop_err = err.msg()
                         <-
@@ -263,7 +261,7 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
             } else {
                 for si in 0:src_frames {
                     ent := vs.samples[si]
-                    if ent.size <= 0 { -> }
+                    if !detect.sample_in_bounds(&ent, mlen) { -> }
                     pipe.feed_packet_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
                         loop_err = err.msg()
                         <-
@@ -271,7 +269,7 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
                 }
             }
         }
-        close_m_tlp($&m)
+        src.close()
 
         if loop_err.len > 0 {
             pipe.close() rm_q_tlp(vdat_path + "")
@@ -302,13 +300,13 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
         }
     } else {
         $pvdec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
-            close_m_tlp($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 2500000 }
         $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, dst_fps, 1, br_bps, dst_fps * 2, vdat_path + "") >>> (err) {
-            pvdec.close() close_m_tlp($&m)
+            pvdec.close() src.close()
             >> errors.new(err.msg())
         }
         nbytes := w * h * 3
@@ -322,12 +320,13 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
         $out_idx := 0
         $loop_err := ""
 
+        mlen_p := src.m.len()
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             if kf_fast {
                 for ki in 0:idr_indices.len {
                     ent := vs.samples[idr_indices[ki]]
-                    if ent.size <= 0 { -> }
+                    if !detect.sample_in_bounds(&ent, mlen_p) { -> }
                     _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ki * dur_tick, ki * dur_tick)
                     while pvdec.ready() > 0 {
                         if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
@@ -353,7 +352,7 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
             } else {
                 for si in 0:src_frames {
                     ent := vs.samples[si]
-                    if ent.size <= 0 { -> }
+                    if !detect.sample_in_bounds(&ent, mlen_p) { -> }
                     _ := pvdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                     while pvdec.ready() > 0 && out_idx < dst_target {
                         if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
@@ -401,7 +400,7 @@ pub fn run_timelapse(opts &TimelapseOptions) TimelapseReport {
                 }
             }
         }
-        close_m_tlp($&m)
+        src.close()
         if loop_err.len > 0 {
             pvenc.close() pvdec.close() rm_q_tlp(vdat_path + "")
             >> errors.new("xum timelapse: " + loop_err)

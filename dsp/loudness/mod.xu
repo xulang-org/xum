@@ -64,6 +64,13 @@ struct BiquadState {
 pub struct R128Meter {
     pub sample_rate int
     pub channels int
+    s1_b0 f64
+    s1_b1 f64
+    s1_b2 f64
+    s1_a1 f64
+    s1_a2 f64
+    s2_a1 f64
+    s2_a2 f64
     s1 []BiquadState   // Stage 1: ITU-R BS.1770-4 Pre-filter high-shelf
     s2 []BiquadState   // Stage 2: ITU-R BS.1770-4 RLB high-pass
     // 100ms sub-block energy accumulators (4800 samples at 48kHz; 4 sub-blocks = 400ms block with 75% overlap!)
@@ -81,6 +88,8 @@ pub struct R128Meter {
 }
 
 pub fn new_r128_meter(sr int, channels int) R128Meter {
+    $eff_sr := sr
+    if eff_sr <= 0 { eff_sr = 48000 }
     $ch := channels
     if ch <= 0 { ch = 2 }
     if ch > 8 { ch = 8 }
@@ -98,11 +107,53 @@ pub fn new_r128_meter(sr int, channels int) R128Meter {
         p1.push(0.0)
         p2.push(0.0)
     }
-    $hop := sr / 10
+    $hop := eff_sr / 10
     if hop < 100 { hop = 4800 }
+
+    // Exact ITU-R BS.1770-4 Stage 1 & Stage 2 coefficients at 48000 Hz, bilinear transform for other rates
+    $s1_b0 := 1.53512485958697
+    $s1_b1 := -2.69169618940638
+    $s1_b2 := 1.19839281085285
+    $s1_a1 := -1.69065929318241
+    $s1_a2 := 0.73248077421585
+    $s2_a1 := -1.99004745483398
+    $s2_a2 := 0.99007225036621
+    if eff_sr != 48000 {
+        fs := f64(eff_sr)
+        db := 3.999843853973347
+        f0_1 := 1681.974450955533
+        q1 := 0.7071752369554196
+        vh := math.pow_f64(10.0, db / 20.0)
+        vb := math.pow_f64(vh, 0.4996667741545416)
+        w1 := 3.141592653589793 * f0_1 / fs
+        k1 := math.sin(w1) / math.cos(w1)
+        a0_1 := 1.0 + k1 / q1 + k1 * k1
+        s1_b0 = (vh + vb * k1 / q1 + k1 * k1) / a0_1
+        s1_b1 = 2.0 * (k1 * k1 - vh) / a0_1
+        s1_b2 = (vh - vb * k1 / q1 + k1 * k1) / a0_1
+        s1_a1 = 2.0 * (k1 * k1 - 1.0) / a0_1
+        s1_a2 = (1.0 - k1 / q1 + k1 * k1) / a0_1
+
+        f0_2 := 38.13547087602444
+        q2 := 0.5003270373238773
+        w2 := 3.141592653589793 * f0_2 / fs
+        k2 := math.sin(w2) / math.cos(w2)
+        a0_2 := 1.0 + k2 / q2 + k2 * k2
+        // Note: RLB filter gain absorbed into Stage 1 per BS.1770-4; Stage 2 uses [1, -2, 1] numerator
+        s2_a1 = 2.0 * (k2 * k2 - 1.0) / a0_2
+        s2_a2 = (1.0 - k2 / q2 + k2 * k2) / a0_2
+    }
+
     << R128Meter{
-        sample_rate: sr,
+        sample_rate: eff_sr,
         channels: ch,
+        s1_b0: s1_b0,
+        s1_b1: s1_b1,
+        s1_b2: s1_b2,
+        s1_a1: s1_a1,
+        s1_a2: s1_a2,
+        s2_a1: s2_a1,
+        s2_a2: s2_a2,
         s1: s1,
         s2: s2,
         hop_samples: hop,
@@ -134,14 +185,14 @@ pub fn (m $&R128Meter) feed_f32_slice(pcm &[]f32, n_frames int) {
     ch := m.channels
     if n_frames <= 0 || ch <= 0 || pcm.len < n_frames * ch { << }
 
-    s1_b0 := 1.53512485958697
-    s1_b1 := -2.69169618940638
-    s1_b2 := 1.19839281085285
-    s1_a1 := -1.69065929318241
-    s1_a2 := 0.73248077421585
+    s1_b0 := m.s1_b0
+    s1_b1 := m.s1_b1
+    s1_b2 := m.s1_b2
+    s1_a1 := m.s1_a1
+    s1_a2 := m.s1_a2
 
-    s2_a1 := -1.99004745483398
-    s2_a2 := 0.99007225036621
+    s2_a1 := m.s2_a1
+    s2_a2 := m.s2_a2
 
     $sp := m.sample_peak
     $tp := m.true_peak
@@ -363,18 +414,17 @@ pub unsafe fn (m $&R128Meter) feed_f32_ptr(pcm c_ptr, n_frames int) {
     ch := m.channels
     if n_frames <= 0 || ch <= 0 || ffi.is_null(pcm) { << }
 
-    // Exact ITU-R BS.1770-4 Stage 1 & Stage 2 coefficients at 48000 Hz
-    s1_b0 := 1.53512485958697
-    s1_b1 := -2.69169618940638
-    s1_b2 := 1.19839281085285
-    s1_a1 := -1.69065929318241
-    s1_a2 := 0.73248077421585
+    s1_b0 := m.s1_b0
+    s1_b1 := m.s1_b1
+    s1_b2 := m.s1_b2
+    s1_a1 := m.s1_a1
+    s1_a2 := m.s1_a2
 
     s2_b0 := 1.0
     s2_b1 := -2.0
     s2_b2 := 1.0
-    s2_a1 := -1.99004745483398
-    s2_a2 := 0.99007225036621
+    s2_a1 := m.s2_a1
+    s2_a2 := m.s2_a2
 
     $sp := m.sample_peak
     $tp := m.true_peak
@@ -1142,12 +1192,13 @@ pub fn decode_mapping_audio_f32(m &mmap.Mapping, info &media.ContainerInfo) Deco
     $pcm := []f32{}
     pcm.resize_zero(cap_floats)
     $used := 0
+    mlen := m.len()
     unsafe {
         base := m.raw_ptr()
         tmp := ffi.malloc(max_f * ch * 4)
         for i in 0:au.samples.len {
             ent := au.samples[i]
-            if ent.size <= 0 { -> }
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
             nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
             if nf > 0 {
                 cnt := nf * ch
@@ -1174,6 +1225,13 @@ pub fn decode_mapping_audio_f32(m &mmap.Mapping, info &media.ContainerInfo) Deco
         << DecodedAudio{sample_rate: 48000, channels: ch, pcm: exact}
     }
     << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
+}
+
+fn close_m_lq(m $&mmap.Mapping) {
+    m.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
 }
 
 pub fn decode_file_audio_f32(path string) DecodedAudio {
@@ -1229,18 +1287,37 @@ pub fn decode_file_audio_f32(path string) DecodedAudio {
         m.close() >>> (e2) { << da }
         << da
     }
-    info := detect.probe_mapping(&m, path + "") >>> (err) {
-        m.close() >>> (e2) { >> errors.new(err.msg()) }
+    close_m_lq($&m)
+    $src := detect.open_muxable_source(path + "", "") >>>
+    da := decode_mapping_audio_f32(&src.m, &src.info) >>> (err) {
+        src.close()
         >> errors.new(err.msg())
     }
-    da := decode_mapping_audio_f32(&m, &info) >>> (err) {
-        m.close() >>> (e2) { >> errors.new(err.msg()) }
-        >> errors.new(err.msg())
-    }
-    m.close() >>> (e2) {
-        << da
-    }
+    src.close()
     << da
+}
+
+fn slice_decoded_audio(da DecodedAudio, st_sec f64, dur_sec f64) DecodedAudio {
+    if da.channels <= 0 || da.sample_rate <= 0 { << da }
+    total_frames := da.pcm.len / da.channels
+    $f0 := int(st_sec * f64(da.sample_rate) + 0.5)
+    if f0 < 0 { f0 = 0 }
+    if f0 > total_frames { f0 = total_frames }
+    $f1 := total_frames
+    if dur_sec > 0.0 {
+        f1 = f0 + int(dur_sec * f64(da.sample_rate) + 0.5)
+        if f1 > total_frames { f1 = total_frames }
+    }
+    $out := []f32{}
+    if f1 > f0 {
+        s := f0 * da.channels
+        n := (f1 - f0) * da.channels
+        out.resize_zero(n)
+        unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&out), ffi.offset(ffi.f32_ptr(&da.pcm), s * 4), n * 4)
+        }
+    }
+    << DecodedAudio{sample_rate: da.sample_rate, channels: da.channels, pcm: out}
 }
 
 // Fast PTS Range-Seeking Audio Decoder: skips decoding packets outside [start_sec - 0.25 .. start_sec + dur_sec + 0.15]!
@@ -1292,21 +1369,20 @@ pub fn decode_file_audio_range_f32(path string, start_sec f64, dur_sec f64) Deco
             m.close() >>> (e2) { >> errors.new(err.msg()) }
             >> errors.new(err.msg())
         }
-        m.close() >>> (e2) { << da }
-        << da
+        close_m_lq($&m)
+        << slice_decoded_audio(da, st_sec, dur_sec)
     }
     if is_raw_flac(&m, &low) {
         da := decode_raw_flac_mapping(&m) >>> (err) {
             m.close() >>> (e2) { >> errors.new(err.msg()) }
             >> errors.new(err.msg())
         }
-        m.close() >>> (e2) { << da }
-        << da
+        close_m_lq($&m)
+        << slice_decoded_audio(da, st_sec, dur_sec)
     }
-    info := detect.probe_mapping(&m, path + "") >>> (err) {
-        m.close() >>> (e2) { >> errors.new(err.msg()) }
-        >> errors.new(err.msg())
-    }
+    close_m_lq($&m)
+    $src := detect.open_muxable_source(path + "", "") >>>
+    info := &src.info
     $aidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 {
@@ -1315,7 +1391,7 @@ pub fn decode_file_audio_range_f32(path string, start_sec f64, dur_sec f64) Deco
         }
     }
     if aidx < 0 {
-        m.close() >>> (e2) { >> errors.new("dsp/loudness: input has no audio stream") }
+        src.close()
         >> errors.new("dsp/loudness: input has no audio stream")
     }
     au := &info.streams[aidx]
@@ -1341,7 +1417,7 @@ pub fn decode_file_audio_range_f32(path string, start_sec f64, dur_sec f64) Deco
     if s_idx >= 2 { s_idx = s_idx - 2 } else { s_idx = 0 }
 
     $dec := audio.open_decoder(au.codec, au.sample_rate, ch, &au.extradata) >>> (err) {
-        m.close() >>> (e2) { >> errors.new(err.msg()) }
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1357,14 +1433,15 @@ pub fn decode_file_audio_range_f32(path string, start_sec f64, dur_sec f64) Deco
     max_f := 8192
     $seen_frames := 0
     $kept_frames := 0
+    mlen := src.m.len()
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         tmp := ffi.malloc(max_f * ch * 4)
         for i in s_idx:au.samples.len {
             ent := au.samples[i]
             pkt_t := f64(ent.pts - base_pts) * tb_sec
             if pkt_t > stop_pkt_sec && kept_frames >= want_frames { <- }
-            if ent.size <= 0 { -> }
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
             nf := dec.decode_ptr(ffi.offset(base, ent.offset), ent.size, tmp, max_f)
             if nf > 0 {
                 for fi in 0:nf {
@@ -1381,9 +1458,7 @@ pub fn decode_file_audio_range_f32(path string, start_sec f64, dur_sec f64) Deco
         ffi.free(tmp)
     }
     dec.close()
-    m.close() >>> (e2) {
-        << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
-    }
+    src.close()
     << DecodedAudio{sample_rate: 48000, channels: ch, pcm: pcm}
 }
 

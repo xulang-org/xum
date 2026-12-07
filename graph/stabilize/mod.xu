@@ -548,28 +548,34 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
         >> errors.new("xum stabilize: neither Apple Metal/VideoToolbox nor portable video backend is available")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_st($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_vid_st(&info)
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_stab") >>>
+    info := &src.info
+    vidx := find_vid_st(info)
     if vidx < 0 {
-        close_m_st($&m)
+        src.close()
         >> errors.new("xum stabilize: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_m_st($&m)
+        src.close()
         >> errors.new("xum stabilize: invalid video dimensions")
     }
-    $fps_val := vs.fps.to_f64()
-    if fps_val <= 0.5 { fps_val = 30.0 }
-    fps_i := int(fps_val + 0.5)
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        rf := f64(vs.fps.num) / f64(vs.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vs.fps.num
+            fps_den = vs.fps.den
+        }
+    }
+    fps_val := f64(fps_num) / f64(fps_den)
+    $fps_i := int(fps_val + 0.5)
+    if fps_i <= 0 { fps_i = 30 }
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     // Auto-preserve 10-bit HDR10/HLG (P010 BT.2020) when input is HDR (Apple Metal/VT)
     $is_hdr := use_apple && (vs.color.is_hdr() || vs.color.bit_depth >= 10)
@@ -594,60 +600,80 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
 
     if use_apple {
         $mp1 := hw.open_motion_analyzer(src_codec_p, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-            close_m_st($&m)
+            src.close()
             >> errors.new(err.msg())
         }
+        $pass1_err := ""
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             $fed := 0
             $flushed := false
             for p in 0:6 {
                 if fed < vs.samples.len {
                     ent := vs.samples[fed]
                     fed += 1
-                    if ent.size > 0 {
-                        _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            pass1_err = err.msg()
+                            <-
+                        }
                     }
                 }
             }
-            while true {
-                if fed < vs.samples.len {
-                    ent := vs.samples[fed]
-                    fed += 1
-                    if ent.size > 0 {
-                        _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+            if pass1_err.len == 0 {
+                while true {
+                    if fed < vs.samples.len {
+                        ent := vs.samples[fed]
+                        fed += 1
+                        if detect.sample_in_bounds(&ent, mlen) {
+                            epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                            edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                            edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                            _ := mp1.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                                pass1_err = err.msg()
+                                <-
+                            }
+                        }
+                    } else if !flushed {
+                        flushed = true
+                        _ := mp1.flush_dec()
                     }
-                } else if !flushed {
-                    flushed = true
-                    _ := mp1.flush_dec()
+                    got := mp1.pop_luma160($&curr_f)
+                    if got < FLOW_N { <- }
+                    if fcount == 0 {
+                        traj_x.push(0.0)
+                        traj_y.push(0.0)
+                        traj_r.push(0.0)
+                    } else {
+                        sh := estimate_3dof_flow(&prev_f, &curr_f, 12, scale_x, scale_y)
+                        cx = cx + sh[0] * scale_x
+                        cy = cy + sh[1] * scale_y
+                        cr = cr + sh[2]
+                        traj_x.push(cx)
+                        traj_y.push(cy)
+                        traj_r.push(cr)
+                    }
+                    for k in 0:FLOW_N { prev_f[k] = curr_f[k] }
+                    fcount += 1
                 }
-                got := mp1.pop_luma160($&curr_f)
-                if got < FLOW_N { <- }
-                if fcount == 0 {
-                    traj_x.push(0.0)
-                    traj_y.push(0.0)
-                    traj_r.push(0.0)
-                } else {
-                    sh := estimate_3dof_flow(&prev_f, &curr_f, 12, scale_x, scale_y)
-                    cx = cx + sh[0] * scale_x
-                    cy = cy + sh[1] * scale_y
-                    cr = cr + sh[2]
-                    traj_x.push(cx)
-                    traj_y.push(cy)
-                    traj_r.push(cr)
-                }
-                for k in 0:FLOW_N { prev_f[k] = curr_f[k] }
-                fcount += 1
             }
         }
         mp1.close()
+        if pass1_err.len > 0 {
+            src.close()
+            >> errors.new("xum stabilize: " + pass1_err)
+        }
     } else {
         $dec1 := hw.open_portable_decoder_luma_tiny(vs.codec, w, h, &vs.extradata, FLOW_W, FLOW_H) >>> (err) {
-            close_m_st($&m)
+            src.close()
             >> errors.new(err.msg())
         }
+        $pass1_err := ""
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             dst1 := ffi.bytes_mut_ptr($&curr_f)
             $fed := 0
             $flushed := false
@@ -656,14 +682,21 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
                     if fed < vs.samples.len {
                         ent := vs.samples[fed]
                         fed += 1
-                        if ent.size > 0 {
-                            _ := dec1.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                        if detect.sample_in_bounds(&ent, mlen) {
+                            epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                            edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                            edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                            _ := dec1.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                                pass1_err = err.msg()
+                                <-
+                            }
                         }
                     } else {
                         flushed = true
                         _ := dec1.flush()
                     }
                 }
+                if pass1_err.len > 0 { <- }
                 got := dec1.pop_y_into(dst1, FLOW_N)
                 if got < FLOW_N { <- }
                 if fcount == 0 {
@@ -684,10 +717,14 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
             }
         }
         dec1.close()
+        if pass1_err.len > 0 {
+            src.close()
+            >> errors.new("xum stabilize: " + pass1_err)
+        }
     }
 
     if fcount == 0 {
-        close_m_st($&m)
+        src.close()
         >> errors.new("xum stabilize: 0 frames decoded")
     }
 
@@ -784,8 +821,12 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
         out_col.explicit = true
     }
 
-    out_ts := fps_i * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
     vdat_path := opts.output_path + ".xum_stabv_" + strconv.itoa(os.getpid()) + ".tmp"
     $pts := 0
     $out_f := 0
@@ -796,57 +837,71 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
     if use_apple {
         $mp := hw.open_motion_pipe(src_codec_p, dst_codec_p, w, h, &vs.extradata, vs.has_bframes,
                                    out_ts, opts.bitrate_kbps * 1000, fps_i * 2, 0.72, vdat_path + "") >>> (err) {
-            close_m_st($&m)
+            src.close()
             >> errors.new(err.msg())
         }
 
         $loop_err := ""
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             $fed := 0
             $flushed := false
             for p in 0:6 {
                 if fed < vs.samples.len {
                     ent := vs.samples[fed]
                     fed += 1
-                    if ent.size > 0 {
-                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            loop_err = err.msg()
+                            <-
+                        }
                     }
                 }
             }
-            while out_f < fcount {
-                if fed < vs.samples.len {
-                    ent := vs.samples[fed]
-                    fed += 1
-                    if ent.size > 0 {
-                        _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
+            if loop_err.len == 0 {
+                while out_f < fcount {
+                    if fed < vs.samples.len {
+                        ent := vs.samples[fed]
+                        fed += 1
+                        if detect.sample_in_bounds(&ent, mlen) {
+                            epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                            edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                            edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                            _ := mp.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                                loop_err = err.msg()
+                                <-
+                            }
+                        }
+                    } else if !flushed {
+                        flushed = true
+                        _ := mp.flush_dec()
                     }
-                } else if !flushed {
-                    flushed = true
-                    _ := mp.flush_dec()
+                    if !mp.advance() { <- }
+                    pan_x := corr_px_x[out_f] / f64(w)
+                    pan_y := corr_px_y[out_f] / f64(h)
+                    mp.render(4, corr_rot[out_f], zoom, pan_x, pan_y, 0.0, pts, dur_tick) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
+                    pts += dur_tick
+                    out_f += 1
                 }
-                if !mp.advance() { <- }
-                pan_x := corr_px_x[out_f] / f64(w)
-                pan_y := corr_px_y[out_f] / f64(h)
-                mp.render(4, corr_rot[out_f], zoom, pan_x, pan_y, 0.0, pts, dur_tick) >>> (err) {
-                    loop_err = err.msg()
-                    <-
-                }
-                pts += dur_tick
-                out_f += 1
             }
         }
 
         if loop_err.len > 0 {
             mp.close()
             rm_q_st(vdat_path + "")
-            close_m_st($&m)
+            src.close()
             >> errors.new("xum stabilize: " + loop_err)
         }
         mp.finish() >>> (err) {
             mp.close()
             rm_q_st(vdat_path + "")
-            close_m_st($&m)
+            src.close()
             >> errors.new(err.msg())
         }
 
@@ -869,14 +924,14 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
         if fc > 0 { zc_pct = (f64(zc) * 100.0) / f64(fc) }
     } else {
         $dec2 := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
-            close_m_st($&m)
+            src.close()
             >> errors.new(err.msg())
         }
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 4000000 }
-        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+        $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_num, fps_den, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
             dec2.close()
-            close_m_st($&m)
+            src.close()
             >> errors.new(err.msg())
         }
 
@@ -884,7 +939,7 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
         $pop_pts := 0
         $loop_err := ""
         unsafe {
-            base := m.raw_ptr()
+            base := src.m.raw_ptr()
             $fed := 0
             $flushed := false
             while out_f < fcount {
@@ -892,14 +947,19 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
                     if fed < vs.samples.len {
                         ent := vs.samples[fed]
                         fed += 1
-                        if ent.size > 0 {
-                            _ := dec2.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                        if detect.sample_in_bounds(&ent, mlen) {
+                            frc := dec2.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
+                            if frc < 0 {
+                                loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
+                                <-
+                            }
                         }
                     } else {
                         flushed = true
                         _ := dec2.flush()
                     }
                 }
+                if loop_err.len > 0 { <- }
                 got := dec2.pop_rgb24($&frame_rgb, $&pop_pts)
                 if got <= 0 { <- }
                 warped := warp_stab_rgb24(&frame_rgb, w, h, zoom, corr_px_x[out_f], corr_px_y[out_f], corr_rot[out_f])
@@ -915,7 +975,7 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
             pvenc.close()
             dec2.close()
             rm_q_st(vdat_path + "")
-            close_m_st($&m)
+            src.close()
             >> errors.new("xum stabilize: " + loop_err)
         }
         _ := pvenc.flush()
@@ -966,18 +1026,18 @@ pub fn run_stabilize(opts &StabilizeOptions) StabilizeReport {
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_q_st(vdat_path + "")
-        close_m_st($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    out_bytes := mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+    out_bytes := mp4.write_faststart_dual(&src.m, &vmap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
         close_m_st($&vmap)
         rm_q_st(vdat_path + "")
-        close_m_st($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     close_m_st($&vmap)
     rm_q_st(vdat_path + "")
-    close_m_st($&m)
+    src.close()
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     $efps := 0.0
