@@ -4962,6 +4962,138 @@ fn test_wave25_phase_ah_parity() {
     assert(strings.contains(&j_tags, "\"streams\"") && !strings.contains(&j_tags, "\"width\"") && strings.contains(&j_tags, "\"language\": \"eng\""))
 }
 
+fn helper_test_ai_apple_save() bool {
+    if !hw.apple_vt_available() { << true }
+    p := platform.join_path(platform.temp_dir(), "xum_ai_save_" + strconv.itoa(os.getpid()) + ".png")
+    w := 16
+    h := 16
+    $rgb := []u8{}
+    rgb.resize_zero(w * h * 3)
+    for i in 0:(w * h) {
+        rgb[i * 3 + 0] = u8((i * 11) & 255)
+        rgb[i * 3 + 1] = u8((i * 7) & 255)
+        rgb[i * 3 + 2] = u8(200)
+    }
+    $rc := -1
+    unsafe {
+        rc = hw.apple_save_rgb24_image_ptr(p + "", ffi.bytes_ptr(&rgb), w, h, false, 90)
+    }
+    raw := os.read(p + "") >>> (err) {
+        _ := err.msg()
+        helper_rm_quiet(p + "")
+        << false
+    }
+    helper_rm_quiet(p + "")
+    << rc == 0 && raw.len > 64
+}
+
+fn helper_test_ai_aac_flush() bool {
+    if !platform.is_macos() && !hw.portable_video_available() { << true }
+    $enc := audio.open_aac_encoder(48000, 2, 128000) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    $pcm := []f32{}
+    pcm.resize_zero(512 * 2)
+    $out := []u8{}
+    out.resize_zero(8192)
+    $got_pkt := 0
+    $done_ok := true
+    unsafe {
+        p_in := ffi.f32_ptr(&pcm)
+        p_out := ffi.bytes_mut_ptr($&out)
+        n0 := enc.encode_f32_ptr(p_in, 512, p_out, 8192)
+        if n0 < 0 { done_ok = false }
+        if n0 > 0 { got_pkt += 1 }
+        for _iter in 0:8 {
+            nf := enc.encode_f32_ptr(ffi.null(), 0, p_out, 8192)
+            if nf < 0 {
+                done_ok = false
+                <-
+            }
+            if nf > 0 { got_pkt += 1 }
+            if nf == 0 { <- }
+        }
+    }
+    enc.close()
+    << done_ok && got_pkt >= 1
+}
+
+fn helper_test_ai_enc_bounds() bool {
+    tiny := [u8(0), u8(0), u8(0)]
+    if hw.portable_video_available() {
+        tmp_vdat := platform.join_path(platform.temp_dir(), "xum_ai_vdat_" + strconv.itoa(os.getpid()) + ".bin")
+        $pe := hw.open_portable_video_encoder(media.CODEC_H264, 64, 64, 30, 1, 200000, 30, tmp_vdat + "") >>> (err) {
+            _ := err.msg()
+            << true
+        }
+        r1 := pe.feed_rgb24(&tiny, 0, 1)
+        r2 := pe.feed_rgba(&tiny, 0, 1)
+        pe.close()
+        helper_rm_quiet(tmp_vdat + "")
+        if r1 != -1 || r2 != -1 { << false }
+
+        $ple := hw.portable_live_enc_create(media.CODEC_H264, 64, 64, 30, 1, 200, 300, 400, 30, true) >>> (err) {
+            _ := err.msg()
+            << true
+        }
+        r3 := ple.feed_rgba(&tiny, 0, 1)
+        ple.close()
+        if r3 != -1 { << false }
+    }
+    if hw.apple_vt_available() {
+        $ale := hw.apple_live_enc_create(1, 64, 64, 30, 1, 200, 300, 400, 30, true) >>> (err) {
+            _ := err.msg()
+            << true
+        }
+        r4 := ale.feed_rgba(&tiny, 0, false)
+        ale.close()
+        if r4 != -1 { << false }
+    }
+    << true
+}
+
+fn test_wave26_phase_ai_native_safety() {
+    // 1. Apple ImageIO RGB24 fast save returns 0 and writes non-empty PNG
+    assert(helper_test_ai_apple_save())
+
+    // 2. Odd-width NV12 -> RGB24 checks padded chroma row stride (cw*2 * uv_rows = 12 for 5x4)
+    if hw.portable_available() {
+        $y5 := []u8{}
+        y5.resize_zero(20)
+        $uv_good := []u8{}
+        uv_good.resize_zero(12)
+        $uv_short := []u8{}
+        uv_short.resize_zero(10)
+        rgb5 := hw.portable_nv12_to_rgb24(&y5, &uv_good, 5, 4)
+        assert(rgb5.len == 60)
+        rgb_bad := hw.portable_nv12_to_rgb24(&y5, &uv_short, 5, 4)
+        assert(rgb_bad.len == 0)
+    }
+
+    // 3. Audio decoder channel count > 8 clamps cleanly to 2 matching C bridge
+    if platform.is_macos() || hw.portable_video_available() {
+        $enc := audio.open_aac_encoder(48000, 2, 128000) >>> (err) {
+            _ := err.msg()
+            assert(false)
+            <<
+        }
+        $dec := audio.open_decoder(media.CODEC_AAC, 48000, 12, &enc.asc) >>> (err) {
+            _ := err.msg()
+            enc.close()
+            assert(false)
+            <<
+        }
+        assert(dec.channels == 2)
+        dec.close()
+        enc.close()
+    }
+
+    // 4. AudioToolbox/libavcodec AAC trailing partial-frame flush + encoder frame bounds
+    assert(helper_test_ai_aac_flush())
+    assert(helper_test_ai_enc_bounds())
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -5041,6 +5173,7 @@ fn main() int {
     test_reusable_jpeg_encoder()
     test_wave24_phase_af_ag_parity()
     test_wave25_phase_ah_parity()
+    test_wave26_phase_ai_native_safety()
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
     << 0
 }

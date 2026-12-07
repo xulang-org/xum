@@ -198,10 +198,66 @@ typedef struct {
 } XumApplePipe;
 
 static void pipe_set_err(XumApplePipe *p, int32_t code, const char *msg) {
-    if (!p) return;
-    if (p->last_err == 0) {
-        p->last_err = code;
+    if (!p || code == 0) return;
+    if (__sync_bool_compare_and_swap(&p->last_err, 0, code)) {
         snprintf(p->err_msg, sizeof(p->err_msg), "%s", msg ? msg : "unknown error");
+    }
+}
+
+static void pipe_nil_arc_fields(XumApplePipe *p) {
+    if (!p) return;
+    p->enc_serial_q = nil;
+    p->in_flight_sem = nil;
+    p->overlay_tex = nil;
+    p->lut3d_tex = nil;
+    p->sub_tex = nil;
+    p->sub_dummy_tex = nil;
+    for (int i = 0; i < 4; i++) {
+        p->stage_tex_a[i] = nil;
+        p->stage_tex_b[i] = nil;
+        p->bloom_tmp[i] = nil;
+        p->bloom_tex[i] = nil;
+    }
+    for (int i = 0; i < 3; i++) p->stage_pso[i] = nil;
+    p->bloom_h_pso = nil;
+    p->bloom_v_pso = nil;
+    p->tlp_accum_tex = nil;
+    p->tlp_acc_pso = nil;
+    p->tlp_emit_pso = nil;
+    p->mtl_pso = nil;
+    p->mtl_queue = nil;
+    p->mtl_device = nil;
+}
+
+static void pipe_encode_pb(XumApplePipe *p, CVPixelBufferRef dstPB, int64_t pts, int64_t dur) {
+    if (p->av1_enc != NULL) {
+        // Unified Memory zero-PCIe handoff from Metal IOSurface -> dynamic SVT-AV1 plugin
+        CVPixelBufferLockBaseAddress(dstPB, kCVPixelBufferLock_ReadOnly);
+        const uint8_t *y_p = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstPB, 0);
+        size_t y_s = CVPixelBufferGetBytesPerRowOfPlane(dstPB, 0);
+        const uint8_t *uv_p = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstPB, 1);
+        size_t uv_s = CVPixelBufferGetBytesPerRowOfPlane(dstPB, 1);
+        int64_t arc = 0;
+        if (p->cfg.dst_pix_fmt == XUM_PIX_P010) {
+            arc = g_av1.enc_feed_p010(p->av1_enc, (const uint16_t *)y_p, (int64_t)y_s,
+                                      (const uint16_t *)uv_p, (int64_t)uv_s, pts, dur);
+        } else {
+            arc = g_av1.enc_feed_nv12(p->av1_enc, y_p, (int64_t)y_s,
+                                      uv_p, (int64_t)uv_s, pts, dur);
+        }
+        CVPixelBufferUnlockBaseAddress(dstPB, kCVPixelBufferLock_ReadOnly);
+        if (arc != 0) {
+            pipe_set_err(p, (int32_t)arc, "SVT-AV1 encode frame failed");
+        }
+    } else if (p->enc_session != NULL) {
+        CMTime cm_pts = CMTimeMake(pts, p->cfg.timescale);
+        CMTime cm_dur = (dur > 0) ? CMTimeMake(dur, p->cfg.timescale) : kCMTimeInvalid;
+        VTEncodeInfoFlags flags = 0;
+        OSStatus est = VTCompressionSessionEncodeFrame(
+            p->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &flags);
+        if (est != noErr) {
+            pipe_set_err(p, (int32_t)est, "VTCompressionSessionEncodeFrame failed");
+        }
     }
 }
 
@@ -264,19 +320,32 @@ static void enc_output_cb(void *refCon, void *sourceFrameRefCon, OSStatus status
     pthread_mutex_lock(&p->out_lock);
     capture_extradata(p, fmt);
 
+    if (!p->out_fp) {
+        pipe_set_err(p, -13, "vdat output file closed");
+        pthread_mutex_unlock(&p->out_lock);
+        return;
+    }
+
     int64_t start_off = p->out_offset;
     char *data_ptr = NULL;
     size_t at_offset_len = 0;
+    int write_ok = 0;
     OSStatus bst = CMBlockBufferGetDataPointer(bb, 0, &at_offset_len, &total_len, &data_ptr);
     if (bst == kCMBlockBufferNoErr && data_ptr && at_offset_len == total_len) {
-        fwrite(data_ptr, 1, total_len, p->out_fp);
+        write_ok = (fwrite(data_ptr, 1, total_len, p->out_fp) == total_len);
     } else {
         uint8_t *tmp = (uint8_t *)malloc(total_len);
         if (tmp) {
-            CMBlockBufferCopyDataBytes(bb, 0, total_len, tmp);
-            fwrite(tmp, 1, total_len, p->out_fp);
+            if (CMBlockBufferCopyDataBytes(bb, 0, total_len, tmp) == kCMBlockBufferNoErr) {
+                write_ok = (fwrite(tmp, 1, total_len, p->out_fp) == total_len);
+            }
             free(tmp);
         }
+    }
+    if (!write_ok) {
+        pipe_set_err(p, -13, "vdat write failed");
+        pthread_mutex_unlock(&p->out_lock);
+        return;
     }
     p->out_offset += (int64_t)total_len;
 
@@ -525,9 +594,11 @@ static void process_and_encode_frame(XumApplePipe *p, CVPixelBufferRef srcPB, in
                     }
                     MTLPixelFormat dyf  = (p->cfg.dst_pix_fmt == XUM_PIX_P010) ? MTLPixelFormatR16Unorm  : MTLPixelFormatR8Unorm;
                     MTLPixelFormat duvf = (p->cfg.dst_pix_fmt == XUM_PIX_P010) ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm;
+                    size_t dcw = CVPixelBufferGetWidthOfPlane(dstPB, 1);
+                    size_t dch = CVPixelBufferGetHeightOfPlane(dstPB, 1);
                     CVMetalTextureRef dYRef = NULL, dUVRef = NULL;
                     if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, p->tex_cache, dstPB, NULL, dyf, dw, dh, 0, &dYRef) != kCVReturnSuccess ||
-                        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, p->tex_cache, dstPB, NULL, duvf, dw / 2, dh / 2, 1, &dUVRef) != kCVReturnSuccess) {
+                        CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, p->tex_cache, dstPB, NULL, duvf, dcw, dch, 1, &dUVRef) != kCVReturnSuccess) {
                         if (dYRef) CFRelease(dYRef); if (dUVRef) CFRelease(dUVRef);
                         CFRelease(sYRef); CFRelease(sUVRef);
                         CVPixelBufferRelease(srcPB); CVPixelBufferRelease(dstPB);
@@ -574,11 +645,7 @@ static void process_and_encode_frame(XumApplePipe *p, CVPixelBufferRef srcPB, in
                             p->gpu_ns += (int64_t)(t_gpu1 - t_gpu0);
                             p->frames_filtered++;
                             p->zero_copy_frames++;
-                            CMTime cm_pts = CMTimeMake(out_pts, p->cfg.timescale);
-                            CMTime cm_dur = (out_dur > 0) ? CMTimeMake(out_dur, p->cfg.timescale) : kCMTimeInvalid;
-                            VTEncodeInfoFlags flags = 0;
-                            OSStatus est = VTCompressionSessionEncodeFrame(p->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &flags);
-                            if (est != noErr) pipe_set_err(p, (int32_t)est, "VTCompressionSessionEncodeFrame failed");
+                            pipe_encode_pb(p, dstPB, out_pts, out_dur);
                             CVPixelBufferRelease(dstPB);
                             dispatch_semaphore_signal(p->in_flight_sem);
                         });
@@ -871,36 +938,7 @@ static void process_and_encode_frame(XumApplePipe *p, CVPixelBufferRef srcPB, in
                 p->gpu_ns += (int64_t)(t_gpu1 - t_gpu0);
                 p->frames_filtered++;
                 p->zero_copy_frames++;
-
-                if (p->av1_enc != NULL) {
-                    // Unified Memory zero-PCIe handoff from Metal IOSurface -> dynamic SVT-AV1 plugin
-                    CVPixelBufferLockBaseAddress(dstPB, kCVPixelBufferLock_ReadOnly);
-                    const uint8_t *y_p = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstPB, 0);
-                    size_t y_s = CVPixelBufferGetBytesPerRowOfPlane(dstPB, 0);
-                    const uint8_t *uv_p = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(dstPB, 1);
-                    size_t uv_s = CVPixelBufferGetBytesPerRowOfPlane(dstPB, 1);
-                    int64_t arc = 0;
-                    if (p->cfg.dst_pix_fmt == XUM_PIX_P010) {
-                        arc = g_av1.enc_feed_p010(p->av1_enc, (const uint16_t *)y_p, (int64_t)y_s,
-                                                  (const uint16_t *)uv_p, (int64_t)uv_s, pts, dur);
-                    } else {
-                        arc = g_av1.enc_feed_nv12(p->av1_enc, y_p, (int64_t)y_s,
-                                                  uv_p, (int64_t)uv_s, pts, dur);
-                    }
-                    CVPixelBufferUnlockBaseAddress(dstPB, kCVPixelBufferLock_ReadOnly);
-                    if (arc != 0) {
-                        pipe_set_err(p, (int32_t)arc, "SVT-AV1 encode frame failed");
-                    }
-                } else {
-                    CMTime cm_pts = CMTimeMake(pts, p->cfg.timescale);
-                    CMTime cm_dur = (dur > 0) ? CMTimeMake(dur, p->cfg.timescale) : kCMTimeInvalid;
-                    VTEncodeInfoFlags flags = 0;
-                    OSStatus est = VTCompressionSessionEncodeFrame(
-                        p->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &flags);
-                    if (est != noErr) {
-                        pipe_set_err(p, (int32_t)est, "VTCompressionSessionEncodeFrame failed");
-                    }
-                }
+                pipe_encode_pb(p, dstPB, pts, dur);
                 CVPixelBufferRelease(dstPB);
                 dispatch_semaphore_signal(p->in_flight_sem);
             });
@@ -1057,8 +1095,17 @@ static int ensure_metal_initialized(XumApplePipe *p) {
 static void pipe_cleanup_partial(XumApplePipe *p) {
     if (!p) return;
     if (p->dec_session) {
+        VTDecompressionSessionWaitForAsynchronousFrames(p->dec_session);
         VTDecompressionSessionInvalidate(p->dec_session);
         CFRelease(p->dec_session);
+    }
+    if (p->mtl_queue) {
+        id<MTLCommandBuffer> syncCmd = [p->mtl_queue commandBuffer];
+        [syncCmd commit];
+        [syncCmd waitUntilCompleted];
+    }
+    if (p->enc_serial_q) {
+        dispatch_sync(p->enc_serial_q, ^{});
     }
     if (p->enc_session) {
         VTCompressionSessionInvalidate(p->enc_session);
@@ -1073,9 +1120,11 @@ static void pipe_cleanup_partial(XumApplePipe *p) {
     if (p->dst_pool) CVPixelBufferPoolRelease(p->dst_pool);
     if (p->tex_cache) CFRelease(p->tex_cache);
     if (p->out_fp) fclose(p->out_fp);
+    free(p->reorder_buf);
     pthread_mutex_destroy(&p->out_lock);
     pthread_mutex_destroy(&p->reorder_lock);
     free(p->saved_msl);
+    pipe_nil_arc_fields(p);
     free(p);
 }
 
@@ -1160,7 +1209,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             p->out_fp = fopen(out_vdat_path, "wb");
             if (!p->out_fp) {
                 if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "failed to open temp vdat file");
-                free(p);
+                pipe_cleanup_partial(p);
                 return NULL;
             }
             // Use a 1 MiB stdio buffer for fast sequential output writes
@@ -1179,9 +1228,7 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
             if (!p->fast_passthrough) {
                 if (VTPixelTransferSessionCreate(kCFAllocatorDefault, &p->vt_transfer) != noErr || !p->vt_transfer) {
                     if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "VTPixelTransferSessionCreate failed");
-                    if (p->out_fp) fclose(p->out_fp);
-                    free(p->saved_msl);
-                    free(p);
+                    pipe_cleanup_partial(p);
                     return NULL;
                 }
                 VTSessionSetProperty(p->vt_transfer, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
@@ -1488,6 +1535,11 @@ void *xum_pipe_create(const XumPipeConfig *cfg,
         p->reorder_depth = cfg->src_has_bframes ? 6 : 0;
         p->reorder_cap = 16;
         p->reorder_buf = (ReorderFrame *)calloc((size_t)p->reorder_cap, sizeof(ReorderFrame));
+        if (!p->reorder_buf) {
+            if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "OOM allocating reorder buffer");
+            pipe_cleanup_partial(p);
+            return NULL;
+        }
         p->active_sub_cue = -2;
         if (!p->fast_path && p->mtl_device) {
             MTLTextureDescriptor *dtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
@@ -1709,7 +1761,7 @@ int64_t xum_pipe_sample_field(void *handle, int64_t idx, int64_t field) {
     XumApplePipe *p = (XumApplePipe *)handle;
     if (!p) return 0;
     if (p->av1_enc != NULL) return g_av1.enc_sample_field(p->av1_enc, idx, field);
-    if (idx < 0 || idx >= p->sample_count) return 0;
+    if (idx < 0 || idx >= p->sample_count || !p->samples) return 0;
     XumEncodedSample s = p->samples[idx];
     if (field == 0) return s.offset;
     if (field == 1) return s.size;
@@ -1746,12 +1798,27 @@ void xum_pipe_destroy(void *handle) {
     if (!p) return;
     @autoreleasepool {
         if (p->dec_session) {
+            VTDecompressionSessionWaitForAsynchronousFrames(p->dec_session);
             VTDecompressionSessionInvalidate(p->dec_session);
             CFRelease(p->dec_session);
+            p->dec_session = NULL;
+        }
+        if (p->tlp_enabled && p->mtl_queue) {
+            id<MTLCommandBuffer> syncCmd = [p->mtl_queue commandBuffer];
+            [syncCmd commit];
+            [syncCmd waitUntilCompleted];
+        }
+        if (p->in_flight_sem) {
+            for (int i = 0; i < 8; i++) dispatch_semaphore_wait(p->in_flight_sem, DISPATCH_TIME_FOREVER);
+            for (int i = 0; i < 8; i++) dispatch_semaphore_signal(p->in_flight_sem);
+        }
+        if (p->enc_serial_q) {
+            dispatch_sync(p->enc_serial_q, ^{});
         }
         if (p->enc_session) {
             VTCompressionSessionInvalidate(p->enc_session);
             CFRelease(p->enc_session);
+            p->enc_session = NULL;
         }
         if (p->av1_enc) {
             g_av1.enc_destroy(p->av1_enc);
@@ -1789,25 +1856,7 @@ void xum_pipe_destroy(void *handle) {
         free(p->audio_bass_curve);
         pthread_mutex_destroy(&p->out_lock);
         pthread_mutex_destroy(&p->reorder_lock);
-        p->overlay_tex = nil;
-        p->lut3d_tex = nil;
-        p->sub_tex = nil;
-        p->sub_dummy_tex = nil;
-        for (int i = 0; i < 4; i++) {
-            p->stage_tex_a[i] = nil;
-            p->stage_tex_b[i] = nil;
-            p->bloom_tmp[i] = nil;
-            p->bloom_tex[i] = nil;
-        }
-        for (int i = 0; i < 3; i++) p->stage_pso[i] = nil;
-        p->bloom_h_pso = nil;
-        p->bloom_v_pso = nil;
-        p->tlp_accum_tex = nil;
-        p->tlp_acc_pso = nil;
-        p->tlp_emit_pso = nil;
-        p->mtl_pso = nil;
-        p->mtl_queue = nil;
-        p->mtl_device = nil;
+        pipe_nil_arc_fields(p);
         free(p);
     }
 }

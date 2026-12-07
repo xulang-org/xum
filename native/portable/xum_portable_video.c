@@ -6,6 +6,7 @@
 #include "xum_portable_abi.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -551,6 +552,7 @@ typedef struct {
     uint8_t *rgb;
     int32_t w;
     int32_t h;
+    size_t alloc_size;
     int64_t pts;
 } XumPvDecFrame;
 
@@ -880,6 +882,7 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
     }
 
     uint8_t *dst_rgb = NULL;
+    size_t alloc_bytes = 0;
     if (d->y_only) {
         if (!p0 || (fmt != XUM_AV_PIX_FMT_NV12 && fmt != XUM_AV_PIX_FMT_YUV420P && fmt != XUM_AV_PIX_FMT_YUVJ420P)) {
             return;
@@ -887,6 +890,7 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
         size_t dst_bytes = (size_t)tw * (size_t)th;
         dst_rgb = pvdec_alloc_buf(d, dst_bytes);
         if (!dst_rgb) return;
+        alloc_bytes = dst_bytes;
         if (fw == tw && fh == th) {
             if (ls0 == fw) {
                 memcpy(dst_rgb, p0, dst_bytes);
@@ -916,11 +920,13 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
 
         dst_rgb = pvdec_alloc_buf(d, dst_bytes);
         if (!dst_rgb) return;
+        alloc_bytes = dst_bytes;
 
         int need_resize = (fw != tw || fh != th);
         int ok = 0;
         int is_bt709 = (d->color_matrix == 1);
-        if (need_resize) {
+        int force_bt601 = (d->color_matrix == 5 || d->color_matrix == 6);
+        if (need_resize || (force_bt601 && fmt != XUM_AV_PIX_FMT_YUVJ420P)) {
             if (fmt == XUM_AV_PIX_FMT_NV12) {
                 if (p0 && p1) {
                     pvdec_yuv_scale_to_rgb24(p0, ls0, p1, ls1, NULL, 0, 1, 0, is_bt709, fw, fh, tw, th, dst_rgb);
@@ -1026,6 +1032,7 @@ static void pvdec_push_frame(XumPvDecoder *d, void *frame) {
     d->queue[d->q_tail].rgb = dst_rgb;
     d->queue[d->q_tail].w = tw;
     d->queue[d->q_tail].h = th;
+    d->queue[d->q_tail].alloc_size = alloc_bytes;
     d->queue[d->q_tail].pts = fpts;
     d->q_tail++;
 }
@@ -1162,7 +1169,7 @@ XUM_EXPORT void *xum_pvdec_create_y(int64_t codec_id, int64_t src_w, int64_t src
 XUM_EXPORT int64_t xum_pvdec_feed(void *handle, const uint8_t *data, int64_t size,
                                   int64_t pts, int64_t dts) {
     XumPvDecoder *d = (XumPvDecoder *)handle;
-    if (!d || !data || size <= 0) return -1;
+    if (!d || !data || size <= 0 || size > (int64_t)INT32_MAX) return -1;
 
     if (g_av.new_packet(d->pkt, (int)size) < 0) return -2;
     uint8_t *pdata = (uint8_t *)rd_ptr(d->pkt, OFF_PKT_DATA);
@@ -1215,7 +1222,7 @@ XUM_EXPORT int64_t xum_pvdec_pop_rgb24(void *handle, uint8_t *dst_rgb, int64_t c
     memcpy(dst_rgb, f.rgb, (size_t)n);
     if (out_pts) *out_pts = f.pts;
 
-    if (d->free_cnt < 16 && (size_t)n <= d->buf_cap) {
+    if (d->free_cnt < 16 && f.alloc_size == d->buf_cap) {
         d->free_bufs[d->free_cnt++] = f.rgb;
     } else {
         free(f.rgb);
@@ -1600,6 +1607,7 @@ typedef struct {
     int64_t dts;
     int64_t duration;
     int64_t is_key;
+    int64_t in_idx;
 } XumPvEncSample;
 
 typedef struct {
@@ -2029,6 +2037,50 @@ static int pv_pack_pkt_bytes(int64_t codec_id, const uint8_t *data, int32_t size
     return 0;
 }
 
+static void pv_resolve_sample_timing(int64_t pkt_pts, int64_t pkt_dts, int64_t pkt_dur,
+                                     int64_t sample_idx,
+                                     const XumPvInTiming *in_timings, int64_t in_count,
+                                     int64_t *out_pts, int64_t *out_dts, int64_t *out_dur,
+                                     int64_t *out_in_idx) {
+    int64_t in_idx = -1;
+    if (pkt_pts >= 0 && pkt_pts < in_count) {
+        in_idx = pkt_pts;
+    } else if (sample_idx >= 0 && sample_idx < in_count) {
+        in_idx = sample_idx;
+    }
+    int64_t s_pts = (in_idx >= 0) ? in_timings[in_idx].pts : pkt_pts;
+    int64_t s_dur = (in_idx >= 0) ? in_timings[in_idx].dur : pkt_dur;
+    int64_t s_dts = s_pts;
+    if (pkt_dts != pkt_pts && pkt_dts != INT64_MIN) {
+        if (pkt_dts >= 0 && pkt_dts < in_count) {
+            s_dts = in_timings[pkt_dts].pts;
+        } else if (pkt_dts < 0 && in_count > 0) {
+            int64_t d0 = (in_timings[0].dur > 0) ? in_timings[0].dur : 1;
+            s_dts = in_timings[0].pts + pkt_dts * d0;
+        }
+    }
+    *out_pts = s_pts;
+    *out_dts = s_dts;
+    *out_dur = s_dur;
+    if (out_in_idx) *out_in_idx = in_idx;
+}
+
+static int32_t pv_encoder_pix_fmt(int64_t codec_id) {
+    int64_t base_cid = codec_id & 0xFF;
+    int64_t prof_idx = (codec_id >> 8) & 0xFF;
+    int64_t want_alpha = (codec_id >> 16) & 1;
+    if (base_cid == XUM_VCODEC_PRORES) {
+        return (prof_idx == 4 || want_alpha) ? XUM_AV_PIX_FMT_YUVA444P10LE : XUM_AV_PIX_FMT_YUV422P10LE;
+    } else if (base_cid == XUM_VCODEC_DNXHD) {
+        return XUM_AV_PIX_FMT_YUV422P;
+    } else if (base_cid == XUM_VCODEC_QTRLE) {
+        return XUM_AV_PIX_FMT_ARGB;
+    } else if (base_cid == XUM_VCODEC_PNG) {
+        return XUM_AV_PIX_FMT_RGBA;
+    }
+    return XUM_AV_PIX_FMT_YUV420P;
+}
+
 static void pvenc_drain(XumPvEncoder *e) {
     while (1) {
         int r = g_av.receive_packet(e->ctx, e->pkt);
@@ -2044,6 +2096,7 @@ static void pvenc_drain(XumPvEncoder *e) {
         int32_t psize = rd_i32(e->pkt, OFF_PKT_SIZE);
         int32_t pflags = rd_i32(e->pkt, OFF_PKT_FLAGS);
         int64_t pkt_pts = rd_i64(e->pkt, OFF_PKT_PTS);
+        int64_t pkt_dts = rd_i64(e->pkt, OFF_PKT_DTS);
         int64_t pkt_dur = rd_i64(e->pkt, OFF_PKT_DURATION);
 
         if (e->is_live) {
@@ -2055,13 +2108,10 @@ static void pvenc_drain(XumPvEncoder *e) {
                 break;
             }
             if (lsz > 0 && lbuf) {
-                int64_t idx = e->sample_count;
-                int64_t s_pts = pkt_pts;
-                int64_t s_dur = pkt_dur;
-                if (idx < e->in_count) {
-                    s_pts = e->in_timings[idx].pts;
-                    s_dur = e->in_timings[idx].dur;
-                }
+                int64_t s_pts = 0, s_dts = 0, s_dur = 0;
+                pv_resolve_sample_timing(pkt_pts, pkt_dts, pkt_dur, e->sample_count,
+                                         e->in_timings, e->in_count,
+                                         &s_pts, &s_dts, &s_dur, NULL);
                 if (e->live_count >= e->live_cap) {
                     int64_t ncap = (e->live_cap == 0) ? 32 : (e->live_cap * 2);
                     XumPvLivePkt *nl = (XumPvLivePkt *)realloc(
@@ -2078,7 +2128,7 @@ static void pvenc_drain(XumPvEncoder *e) {
                 e->live_pkts[e->live_count].data = lbuf;
                 e->live_pkts[e->live_count].size = lsz;
                 e->live_pkts[e->live_count].pts = s_pts;
-                e->live_pkts[e->live_count].dts = s_pts;
+                e->live_pkts[e->live_count].dts = s_dts;
                 e->live_pkts[e->live_count].is_key = (pflags & 1) ? 1 : 0;
                 e->live_pkts[e->live_count].dur = s_dur;
                 e->live_count++;
@@ -2098,13 +2148,10 @@ static void pvenc_drain(XumPvEncoder *e) {
         }
 
         if (written > 0) {
-            int64_t idx = e->sample_count;
-            int64_t s_pts = pkt_pts;
-            int64_t s_dur = pkt_dur;
-            if (idx < e->in_count) {
-                s_pts = e->in_timings[idx].pts;
-                s_dur = e->in_timings[idx].dur;
-            }
+            int64_t s_pts = 0, s_dts = 0, s_dur = 0, in_idx = -1;
+            pv_resolve_sample_timing(pkt_pts, pkt_dts, pkt_dur, e->sample_count,
+                                     e->in_timings, e->in_count,
+                                     &s_pts, &s_dts, &s_dur, &in_idx);
 
             if (e->sample_count >= e->sample_cap) {
                 int64_t ncap = (e->sample_cap == 0) ? 128 : (e->sample_cap * 2);
@@ -2122,9 +2169,10 @@ static void pvenc_drain(XumPvEncoder *e) {
             e->samples[e->sample_count].offset = e->out_offset;
             e->samples[e->sample_count].size = written;
             e->samples[e->sample_count].pts = s_pts;
-            e->samples[e->sample_count].dts = s_pts;
+            e->samples[e->sample_count].dts = s_dts;
             e->samples[e->sample_count].duration = s_dur;
             e->samples[e->sample_count].is_key = (pflags & 1) ? 1 : 0;
+            e->samples[e->sample_count].in_idx = -1;
             e->sample_count++;
             e->out_offset += written;
         }
@@ -2164,18 +2212,7 @@ XUM_EXPORT void *xum_pvenc_create(int64_t codec_id, int64_t w, int64_t h,
     }
 
     int64_t base_cid = codec_id & 0xFF;
-    int64_t prof_idx = (codec_id >> 8) & 0xFF;
-    int64_t want_alpha = (codec_id >> 16) & 1;
-    int32_t frame_pix_fmt = XUM_AV_PIX_FMT_YUV420P;
-    if (base_cid == XUM_VCODEC_PRORES) {
-        frame_pix_fmt = (prof_idx == 4 || want_alpha) ? XUM_AV_PIX_FMT_YUVA444P10LE : XUM_AV_PIX_FMT_YUV422P10LE;
-    } else if (base_cid == XUM_VCODEC_DNXHD) {
-        frame_pix_fmt = XUM_AV_PIX_FMT_YUV422P;
-    } else if (base_cid == XUM_VCODEC_QTRLE) {
-        frame_pix_fmt = XUM_AV_PIX_FMT_ARGB;
-    } else if (base_cid == XUM_VCODEC_PNG) {
-        frame_pix_fmt = XUM_AV_PIX_FMT_RGBA;
-    }
+    int32_t frame_pix_fmt = pv_encoder_pix_fmt(codec_id);
 
     wr_i32(frame, OFF_FRAME_WIDTH, (int32_t)w);
     wr_i32(frame, OFF_FRAME_HEIGHT, (int32_t)h);
@@ -2432,7 +2469,7 @@ XUM_EXPORT int64_t xum_pvenc_sample_count(void *handle) {
 
 XUM_EXPORT int64_t xum_pvenc_sample_field(void *handle, int64_t idx, int64_t field) {
     XumPvEncoder *e = (XumPvEncoder *)handle;
-    if (!e || idx < 0 || idx >= e->sample_count) return 0;
+    if (!e || !e->samples || idx < 0 || idx >= e->sample_count) return 0;
     XumPvEncSample s = e->samples[idx];
     if (field == 0) return s.offset;
     if (field == 1) return s.size;
@@ -2501,9 +2538,10 @@ XUM_EXPORT void *xum_pvenc_create_live(int64_t codec_id, int64_t w, int64_t h,
         return NULL;
     }
 
+    int32_t frame_pix_fmt = pv_encoder_pix_fmt(codec_id);
     wr_i32(frame, OFF_FRAME_WIDTH, (int32_t)w);
     wr_i32(frame, OFF_FRAME_HEIGHT, (int32_t)h);
-    wr_i32(frame, OFF_FRAME_FORMAT, XUM_AV_PIX_FMT_YUV420P);
+    wr_i32(frame, OFF_FRAME_FORMAT, frame_pix_fmt);
     if (g_av.av_frame_get_buffer(frame, 0) < 0) {
         g_av.av_frame_free(&frame);
         g_av.packet_free(&pkt);
@@ -2522,7 +2560,7 @@ XUM_EXPORT void *xum_pvenc_create_live(int64_t codec_id, int64_t w, int64_t h,
     e->codec_id = base_cid;
     e->w = (int32_t)w;
     e->h = (int32_t)h;
-    e->pix_fmt = XUM_AV_PIX_FMT_YUV420P;
+    e->pix_fmt = frame_pix_fmt;
     e->ctx = ctx;
     e->frame = frame;
     e->pkt = pkt;
@@ -2537,7 +2575,10 @@ XUM_EXPORT int64_t xum_pvenc_pop_packet(void *handle, uint8_t *dst, int64_t dst_
     XumPvEncoder *e = (XumPvEncoder *)handle;
     if (!e || !e->is_live || e->live_count <= 0) return 0;
     XumPvLivePkt pkt = e->live_pkts[0];
-    if (!dst || dst_cap < pkt.size) return -2;
+    if (!dst || dst_cap < pkt.size) {
+        if (out_meta) out_meta[0] = pkt.size;
+        return -2;
+    }
     memcpy(dst, pkt.data, (size_t)pkt.size);
     if (out_meta) {
         out_meta[0] = pkt.pts;
@@ -2665,23 +2706,21 @@ static void pvpipe_enc_drain(XumPvPipe *p) {
         int32_t psize = rd_i32(p->enc_pkt, OFF_PKT_SIZE);
         int32_t pflags = rd_i32(p->enc_pkt, OFF_PKT_FLAGS);
         int64_t pkt_pts = rd_i64(p->enc_pkt, OFF_PKT_PTS);
+        int64_t pkt_dts = rd_i64(p->enc_pkt, OFF_PKT_DTS);
         int64_t pkt_dur = rd_i64(p->enc_pkt, OFF_PKT_DURATION);
 
         int64_t written = 0;
-        if (pv_write_pkt_bytes(p->cfg.dst_codec, p->vdat_fp, pdata, psize, &written) != 0) {
+        if (pv_write_pkt_bytes(p->cfg.dst_codec & 0xFF, p->vdat_fp, pdata, psize, &written) != 0) {
             p->last_err = -3;
             g_av.packet_unref(p->enc_pkt);
             break;
         }
 
         if (written > 0) {
-            int64_t idx = p->sample_count;
-            int64_t s_pts = pkt_pts;
-            int64_t s_dur = pkt_dur;
-            if (idx < p->in_count) {
-                s_pts = p->in_timings[idx].pts;
-                s_dur = p->in_timings[idx].dur;
-            }
+            int64_t s_pts = 0, s_dts = 0, s_dur = 0, in_idx = -1;
+            pv_resolve_sample_timing(pkt_pts, pkt_dts, pkt_dur, p->sample_count,
+                                     p->in_timings, p->in_count,
+                                     &s_pts, &s_dts, &s_dur, &in_idx);
 
             if (p->sample_count >= p->sample_cap) {
                 int64_t ncap = (p->sample_cap == 0) ? 128 : (p->sample_cap * 2);
@@ -2699,9 +2738,10 @@ static void pvpipe_enc_drain(XumPvPipe *p) {
             p->samples[p->sample_count].offset = p->out_offset;
             p->samples[p->sample_count].size = written;
             p->samples[p->sample_count].pts = s_pts;
-            p->samples[p->sample_count].dts = s_pts;
+            p->samples[p->sample_count].dts = s_dts;
             p->samples[p->sample_count].duration = s_dur;
             p->samples[p->sample_count].is_key = (pflags & 1) ? 1 : 0;
+            p->samples[p->sample_count].in_idx = in_idx;
             p->sample_count++;
             p->out_offset += written;
         }
@@ -2712,6 +2752,7 @@ static void pvpipe_enc_drain(XumPvPipe *p) {
 
 static void *pvpipe_encoder_main(void *arg) {
     XumPvPipe *p = (XumPvPipe *)arg;
+    int64_t last_dur = (p->cfg.fps_den > 0) ? p->cfg.fps_den : 1;
     while (1) {
         xum_mutex_lock(&p->q_lock);
         while (p->q_count == 0 && !p->eof && !p->stop) {
@@ -2726,6 +2767,12 @@ static void *pvpipe_encoder_main(void *arg) {
             if (p->last_err == 0) {
                 (void)g_av.send_frame(p->enc_ctx, NULL);
                 pvpipe_enc_drain(p);
+                for (int64_t k = 0; k < p->sample_count; k++) {
+                    int64_t ii = p->samples[k].in_idx;
+                    if (ii >= 0 && ii < p->in_count && p->in_timings[ii].dur > 0) {
+                        p->samples[k].duration = p->in_timings[ii].dur;
+                    }
+                }
                 if (p->last_err != 0) {
                     xum_mutex_lock(&p->q_lock);
                     p->enc_err = p->last_err;
@@ -2751,9 +2798,16 @@ static void *pvpipe_encoder_main(void *arg) {
                 }
             }
             if (p->last_err == 0) {
-                int64_t dur = (p->cfg.fps_den > 0) ? p->cfg.fps_den : 1;
+                if (p->in_count > 0) {
+                    int64_t prev_pts = p->in_timings[p->in_count - 1].pts;
+                    if (s->pts > prev_pts) {
+                        int64_t delta = s->pts - prev_pts;
+                        p->in_timings[p->in_count - 1].dur = delta;
+                        last_dur = delta;
+                    }
+                }
                 p->in_timings[p->in_count].pts = s->pts;
-                p->in_timings[p->in_count].dur = dur;
+                p->in_timings[p->in_count].dur = last_dur;
                 int64_t frame_idx = p->in_count;
                 p->in_count++;
 
@@ -2834,6 +2888,27 @@ static int pvpipe_scale_planar_yuv(XumPvPipe *p, int32_t fmt,
     return 1;
 }
 
+static void pvpipe_apply_hue_uv(uint8_t *du, int32_t dus, uint8_t *dv, int32_t dvs,
+                                int32_t tw, int32_t th, float hue_deg, float sat_scale) {
+    const int32_t ctw = (tw + 1) >> 1;
+    const int32_t cth = (th + 1) >> 1;
+    const float rad = hue_deg * 0.017453292519943295f;
+    const float ch = cosf(rad) * sat_scale;
+    const float sh = sinf(rad) * sat_scale;
+    for (int32_t y_i = 0; y_i < cth; y_i++) {
+        uint8_t *ur = du + (ptrdiff_t)y_i * (ptrdiff_t)dus;
+        uint8_t *vr = dv + (ptrdiff_t)y_i * (ptrdiff_t)dvs;
+        for (int32_t x_i = 0; x_i < ctw; x_i++) {
+            float u = (float)ur[x_i] - 128.0f;
+            float v = (float)vr[x_i] - 128.0f;
+            int32_t nu = (int32_t)lrintf(u * ch - v * sh + 128.0f);
+            int32_t nv = (int32_t)lrintf(u * sh + v * ch + 128.0f);
+            ur[x_i] = (uint8_t)(nu < 0 ? 0 : (nu > 255 ? 255 : nu));
+            vr[x_i] = (uint8_t)(nv < 0 ? 0 : (nv > 255 ? 255 : nv));
+        }
+    }
+}
+
 static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     int32_t fw = rd_i32(p->dec_frame, OFF_FRAME_WIDTH);
     int32_t fh = rd_i32(p->dec_frame, OFF_FRAME_HEIGHT);
@@ -2912,15 +2987,17 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     const int32_t th = p->dst_h;
 
     const int has_spatial = (p->flip_h || p->flip_v || p->rotate_deg != 0 || p->reframe_mode != 0);
+    const int has_hue = (fabsf(p->hue_deg) > 0.001f);
+    const int grade_or_hue = (p->cfg.grade_active || has_hue);
     const int is_direct_yuv_gray = (!has_spatial &&
                                     p->cfg.grade_active &&
                                     fabsf(p->cfg.saturation) < 1e-6f &&
                                     fabsf(p->cfg.sepia) <= 0.0001f &&
                                     p->cfg.blur_radius < 0.5f);
     const int is_direct_yuv_luma = (!has_spatial &&
-                                    p->cfg.grade_active &&
+                                    grade_or_hue &&
                                     !is_direct_yuv_gray &&
-                                    (fabsf(p->cfg.saturation - 1.0f) < 1e-5f || p->ff_eq_mode) &&
+                                    (!p->cfg.grade_active || fabsf(p->cfg.saturation - 1.0f) < 1e-5f || p->ff_eq_mode) &&
                                     fabsf(p->cfg.sepia) <= 0.0001f &&
                                     p->cfg.blur_radius < 0.5f);
     const int yuv_range_flags = ((fmt == XUM_AV_PIX_FMT_YUVJ420P) ? 1 : 0) | (p->ff_eq_mode ? 3 : 0);
@@ -2931,7 +3008,7 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
     }
     int px_ok = 0;
 
-    if (!p->cfg.grade_active && !has_spatial) {
+    if (!grade_or_hue && !has_spatial) {
         if (!pvpipe_scale_planar_yuv(p, fmt, p0, ls0, p1, ls1, p2, ls2, fw, fh,
                                      cx, cy, cw, ch, dy, dys, du, dus, dv, dvs, tw, th)) {
             goto done_cleanup;
@@ -2960,31 +3037,18 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
                                      cx, cy, cw, ch, dy, dys, du, dus, dv, dvs, tw, th)) {
             goto done_cleanup;
         }
-        const float grade_sat = (fabsf(p->hue_deg) > 0.001f) ? 1.0f : p->cfg.saturation;
-        (void)xum_port_yuv420p_grade_fx_mt(dy, dys, du, dus, dv, dvs, tw, th,
-                                            yuv_range_flags,
-                                            p->cfg.exposure, p->cfg.contrast,
-                                            grade_sat, p->cfg.gamma,
-                                            p->cfg.sharpen, p->cfg.vignette,
-                                            p->cfg.posterize_levels, p->cfg.invert);
-        if (fabsf(p->hue_deg) > 0.001f) {
-            const int32_t ctw = (tw + 1) >> 1;
-            const int32_t cth = (th + 1) >> 1;
-            const float rad = p->hue_deg * 0.017453292519943295f;
-            const float ch = cosf(rad) * p->cfg.saturation;
-            const float sh = sinf(rad) * p->cfg.saturation;
-            for (int32_t y_i = 0; y_i < cth; y_i++) {
-                uint8_t *ur = du + (ptrdiff_t)y_i * (ptrdiff_t)dus;
-                uint8_t *vr = dv + (ptrdiff_t)y_i * (ptrdiff_t)dvs;
-                for (int32_t x_i = 0; x_i < ctw; x_i++) {
-                    float u = (float)ur[x_i] - 128.0f;
-                    float v = (float)vr[x_i] - 128.0f;
-                    int32_t nu = (int32_t)lrintf(u * ch - v * sh + 128.0f);
-                    int32_t nv = (int32_t)lrintf(u * sh + v * ch + 128.0f);
-                    ur[x_i] = (uint8_t)(nu < 0 ? 0 : (nu > 255 ? 255 : nu));
-                    vr[x_i] = (uint8_t)(nv < 0 ? 0 : (nv > 255 ? 255 : nv));
-                }
-            }
+        if (p->cfg.grade_active) {
+            const float grade_sat = has_hue ? 1.0f : p->cfg.saturation;
+            (void)xum_port_yuv420p_grade_fx_mt(dy, dys, du, dus, dv, dvs, tw, th,
+                                                yuv_range_flags,
+                                                p->cfg.exposure, p->cfg.contrast,
+                                                grade_sat, p->cfg.gamma,
+                                                p->cfg.sharpen, p->cfg.vignette,
+                                                p->cfg.posterize_levels, p->cfg.invert);
+        }
+        if (has_hue) {
+            pvpipe_apply_hue_uv(du, dus, dv, dvs, tw, th, p->hue_deg,
+                                p->cfg.grade_active ? p->cfg.saturation : 1.0f);
         }
         p->direct_yuv_frames++;
         p->graded_frames++;
@@ -3133,6 +3197,9 @@ static void pvpipe_push_decoded_frame(XumPvPipe *p) {
                                           p->cfg.posterize_levels, p->cfg.invert);
         }
         xum_port_rgb24_to_yuv420p_mt(work_rgb, tw, th, dy, dys, du, dus, dv, dvs);
+        if (has_hue) {
+            pvpipe_apply_hue_uv(du, dus, dv, dvs, tw, th, p->hue_deg, 1.0f);
+        }
         p->graded_frames++;
         px_ok = 1;
     }
@@ -3173,6 +3240,11 @@ XUM_EXPORT void *xum_pvpipe_create_ex(const XumPvPipeConfig *cfg,
                                       const uint8_t *src_extradata, int64_t src_extra_len,
                                       const char *vdat_path, const char *enc_opts) {
     if (!cfg) return NULL;
+    int64_t base_dst_cid = cfg->dst_codec & 0xFF;
+    if (base_dst_cid == XUM_VCODEC_PRORES || base_dst_cid == XUM_VCODEC_DNXHD ||
+        base_dst_cid == XUM_VCODEC_QTRLE || base_dst_cid == XUM_VCODEC_PNG) {
+        return NULL;
+    }
     int32_t tw = (cfg->dst_w > 0) ? (int32_t)cfg->dst_w : (int32_t)cfg->src_w;
     int32_t th = (cfg->dst_h > 0) ? (int32_t)cfg->dst_h : (int32_t)cfg->src_h;
     if (tw <= 0 || th <= 0) return NULL;
@@ -3297,7 +3369,7 @@ XUM_EXPORT void *xum_pvpipe_create_ex(const XumPvPipeConfig *cfg,
         return NULL;
     }
 
-    pv_populate_extradata(cfg->dst_codec, enc_ctx, &p->extradata, &p->extradata_len);
+    pv_populate_extradata(base_dst_cid, enc_ctx, &p->extradata, &p->extradata_len);
 
     if (xum_thread_create(&p->enc_thread, pvpipe_encoder_main, p) != 0) {
         xum_pvpipe_destroy(p);
@@ -3316,7 +3388,7 @@ XUM_EXPORT void *xum_pvpipe_create(const XumPvPipeConfig *cfg,
 XUM_EXPORT int64_t xum_pvpipe_feed(void *handle, const uint8_t *data, int64_t size,
                                    int64_t pts, int64_t dts) {
     XumPvPipe *p = (XumPvPipe *)handle;
-    if (!p || !data || size <= 0) return -1;
+    if (!p || !data || size <= 0 || size > (int64_t)INT32_MAX) return -1;
 
     xum_mutex_lock(&p->q_lock);
     int32_t ee = p->enc_err;
@@ -3398,7 +3470,7 @@ XUM_EXPORT int64_t xum_pvpipe_sample_count(void *handle) {
 
 XUM_EXPORT int64_t xum_pvpipe_sample_field(void *handle, int64_t idx, int64_t field) {
     XumPvPipe *p = (XumPvPipe *)handle;
-    if (!p || idx < 0 || idx >= p->sample_count) return 0;
+    if (!p || !p->samples || idx < 0 || idx >= p->sample_count) return 0;
     XumPvEncSample s = p->samples[idx];
     if (field == 0) return s.offset;
     if (field == 1) return s.size;

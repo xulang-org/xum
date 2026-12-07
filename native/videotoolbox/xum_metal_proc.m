@@ -128,7 +128,7 @@ static void imgenc_cb(void *refCon, void *frameRef, OSStatus status, VTEncodeInf
     (void)frameRef; (void)flags;
     XumImgEnc *e = (XumImgEnc *)refCon;
     if (!e || status != noErr || !sbuf) {
-        if (e && status != noErr) e->last_err = (int32_t)status;
+        if (e && status != noErr) __sync_bool_compare_and_swap(&e->last_err, 0, (int32_t)status);
         return;
     }
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
@@ -172,19 +172,31 @@ static void imgenc_cb(void *refCon, void *frameRef, OSStatus status, VTEncodeInf
             }
         }
     }
+    if (!e->out_fp) {
+        __sync_bool_compare_and_swap(&e->last_err, 0, -13);
+        pthread_mutex_unlock(&e->out_lock);
+        return;
+    }
     int64_t start_off = e->out_offset;
     char *dp = NULL;
     size_t at_len = 0;
+    int write_ok = 0;
     OSStatus bst = CMBlockBufferGetDataPointer(bb, 0, &at_len, &total_len, &dp);
     if (bst == kCMBlockBufferNoErr && dp && at_len == total_len) {
-        fwrite(dp, 1, total_len, e->out_fp);
+        write_ok = (fwrite(dp, 1, total_len, e->out_fp) == total_len);
     } else {
         uint8_t *tmp = (uint8_t *)malloc(total_len);
         if (tmp) {
-            CMBlockBufferCopyDataBytes(bb, 0, total_len, tmp);
-            fwrite(tmp, 1, total_len, e->out_fp);
+            if (CMBlockBufferCopyDataBytes(bb, 0, total_len, tmp) == kCMBlockBufferNoErr) {
+                write_ok = (fwrite(tmp, 1, total_len, e->out_fp) == total_len);
+            }
             free(tmp);
         }
+    }
+    if (!write_ok) {
+        __sync_bool_compare_and_swap(&e->last_err, 0, -13);
+        pthread_mutex_unlock(&e->out_lock);
+        return;
     }
     e->out_offset += (int64_t)total_len;
     if (e->sample_count >= e->sample_cap) {
@@ -199,6 +211,20 @@ static void imgenc_cb(void *refCon, void *frameRef, OSStatus status, VTEncodeInf
         };
     }
     pthread_mutex_unlock(&e->out_lock);
+}
+
+static void imgenc_nil_arc(XumImgEnc *e) {
+    if (!e) return;
+    e->enc_serial_q = nil;
+    e->in_flight_sem = nil;
+    for (int s = 0; s < 2; s++) {
+        for (int r = 0; r < 16; r++) e->slot_ring[s][r] = nil;
+    }
+    e->slot_tex[0] = nil;
+    e->slot_tex[1] = nil;
+    e->mtl_pso = nil;
+    e->mtl_queue = nil;
+    e->mtl_device = nil;
 }
 
 void *xum_imgenc_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
@@ -225,7 +251,7 @@ void *xum_imgenc_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         if (!e->out_fp) { pthread_mutex_destroy(&e->out_lock); free(e); return NULL; }
 
         e->mtl_device = MTLCreateSystemDefaultDevice();
-        if (!e->mtl_device) { fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); free(e); return NULL; }
+        if (!e->mtl_device) { fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); imgenc_nil_arc(e); free(e); return NULL; }
         e->mtl_queue = [e->mtl_device newCommandQueue];
         NSError *nsErr = nil;
         NSString *src = [NSString stringWithUTF8String:XUM_IMG_KB_MSL];
@@ -233,7 +259,7 @@ void *xum_imgenc_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         NSString *kname = e->is_alpha_bgra ? @"xum_img_kb_bgra" : @"xum_img_kb_nv12";
         id<MTLFunction> fn = lib ? [lib newFunctionWithName:kname] : nil;
         if (fn) e->mtl_pso = [e->mtl_device newComputePipelineStateWithFunction:fn error:&nsErr];
-        if (!e->mtl_pso) { fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); free(e); return NULL; }
+        if (!e->mtl_pso) { fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); imgenc_nil_arc(e); free(e); return NULL; }
 
         // Seed 2x2 dummy textures for both slots
         uint8_t black[16] = {0};
@@ -246,7 +272,7 @@ void *xum_imgenc_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         }
 
         if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, e->mtl_device, NULL, &e->tex_cache) != kCVReturnSuccess) {
-            fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); free(e); return NULL;
+            fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); imgenc_nil_arc(e); free(e); return NULL;
         }
         OSType pool_fmt = e->is_alpha_bgra ? kCVPixelFormatType_32BGRA : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         NSDictionary *poolAttrs = @{ (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @8 };
@@ -259,7 +285,7 @@ void *xum_imgenc_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         };
         if (CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
                                     (__bridge CFDictionaryRef)pbAttrs, &e->dst_pool) != kCVReturnSuccess) {
-            CFRelease(e->tex_cache); fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); free(e); return NULL;
+            CFRelease(e->tex_cache); fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); imgenc_nil_arc(e); free(e); return NULL;
         }
 
         CMVideoCodecType enc_ct = kCMVideoCodecType_HEVC;
@@ -281,7 +307,7 @@ void *xum_imgenc_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
             imgenc_cb, e, &e->enc_session);
         if (est != noErr || !e->enc_session) {
             CVPixelBufferPoolRelease(e->dst_pool); CFRelease(e->tex_cache);
-            fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); free(e); return NULL;
+            fclose(e->out_fp); pthread_mutex_destroy(&e->out_lock); imgenc_nil_arc(e); free(e); return NULL;
         }
         VTSessionSetProperty(e->enc_session, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
         VTSessionSetProperty(e->enc_session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
@@ -381,7 +407,7 @@ int64_t xum_imgenc_render(void *handle,
             [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
                 if (dBgRef) CFRelease(dBgRef);
                 if (cb.status != MTLCommandBufferStatusCompleted) {
-                    e->last_err = -11;
+                    __sync_bool_compare_and_swap(&e->last_err, 0, -11);
                     CVPixelBufferRelease(dstPB);
                     dispatch_semaphore_signal(e->in_flight_sem);
                     return;
@@ -389,20 +415,22 @@ int64_t xum_imgenc_render(void *handle,
                 dispatch_async(e->enc_serial_q, ^{
                     CMTime cm_pts = CMTimeMake(pts, e->timescale);
                     CMTime cm_dur = (dur > 0) ? CMTimeMake(dur, e->timescale) : kCMTimeInvalid;
-                    OSStatus st = VTCompressionSessionEncodeFrame(e->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, NULL);
-                    if (st != noErr) e->last_err = (int)st;
+                    OSStatus st = e->enc_session ? VTCompressionSessionEncodeFrame(e->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, NULL) : noErr;
+                    if (st != noErr) __sync_bool_compare_and_swap(&e->last_err, 0, (int32_t)st);
                     CVPixelBufferRelease(dstPB);
                     dispatch_semaphore_signal(e->in_flight_sem);
                 });
             }];
             [cmd commit];
-            return 0;
+            return (int64_t)e->last_err;
         }
         CVMetalTextureRef dYRef = NULL, dUVRef = NULL;
+        size_t dcw = CVPixelBufferGetWidthOfPlane(dstPB, 1);
+        size_t dch = CVPixelBufferGetHeightOfPlane(dstPB, 1);
         if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, e->tex_cache, dstPB, NULL,
                                                       MTLPixelFormatR8Unorm, dw, dh, 0, &dYRef) != kCVReturnSuccess ||
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, e->tex_cache, dstPB, NULL,
-                                                      MTLPixelFormatRG8Unorm, dw / 2, dh / 2, 1, &dUVRef) != kCVReturnSuccess) {
+                                                      MTLPixelFormatRG8Unorm, dcw, dch, 1, &dUVRef) != kCVReturnSuccess) {
             if (dYRef) CFRelease(dYRef); if (dUVRef) CFRelease(dUVRef);
             CVPixelBufferRelease(dstPB);
             dispatch_semaphore_signal(e->in_flight_sem);
@@ -423,7 +451,7 @@ int64_t xum_imgenc_render(void *handle,
             if (dYRef) CFRelease(dYRef);
             if (dUVRef) CFRelease(dUVRef);
             if (cb.status != MTLCommandBufferStatusCompleted) {
-                e->last_err = -11;
+                __sync_bool_compare_and_swap(&e->last_err, 0, -11);
                 CVPixelBufferRelease(dstPB);
                 dispatch_semaphore_signal(e->in_flight_sem);
                 return;
@@ -432,8 +460,8 @@ int64_t xum_imgenc_render(void *handle,
                 CMTime cm_pts = CMTimeMake(pts, e->timescale);
                 CMTime cm_dur = (dur > 0) ? CMTimeMake(dur, e->timescale) : kCMTimeInvalid;
                 VTEncodeInfoFlags efl = 0;
-                OSStatus est = VTCompressionSessionEncodeFrame(e->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &efl);
-                if (est != noErr) e->last_err = (int32_t)est;
+                OSStatus est = e->enc_session ? VTCompressionSessionEncodeFrame(e->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &efl) : noErr;
+                if (est != noErr) __sync_bool_compare_and_swap(&e->last_err, 0, (int32_t)est);
                 CVPixelBufferRelease(dstPB);
                 dispatch_semaphore_signal(e->in_flight_sem);
             });
@@ -478,7 +506,7 @@ int64_t xum_imgenc_sample_count(void *handle) {
 
 int64_t xum_imgenc_sample_field(void *handle, int64_t idx, int64_t field) {
     XumImgEnc *e = (XumImgEnc *)handle;
-    if (!e || idx < 0 || idx >= e->sample_count) return 0;
+    if (!e || !e->samples || idx < 0 || idx >= e->sample_count) return 0;
     XumEncodedSample s = e->samples[idx];
     if (field == 0) return s.offset;
     if (field == 1) return s.size;
@@ -492,19 +520,19 @@ void xum_imgenc_destroy(void *handle) {
     XumImgEnc *e = (XumImgEnc *)handle;
     if (!e) return;
     @autoreleasepool {
-        if (e->enc_session) { VTCompressionSessionInvalidate(e->enc_session); CFRelease(e->enc_session); }
+        if (e->in_flight_sem) {
+            for (int i = 0; i < 6; i++) dispatch_semaphore_wait(e->in_flight_sem, DISPATCH_TIME_FOREVER);
+            for (int i = 0; i < 6; i++) dispatch_semaphore_signal(e->in_flight_sem);
+        }
+        if (e->enc_serial_q) dispatch_sync(e->enc_serial_q, ^{});
+        if (e->enc_session) { VTCompressionSessionInvalidate(e->enc_session); CFRelease(e->enc_session); e->enc_session = NULL; }
         if (e->dst_pool) CVPixelBufferPoolRelease(e->dst_pool);
         if (e->tex_cache) CFRelease(e->tex_cache);
         if (e->out_fp) fclose(e->out_fp);
         free(e->extradata);
         free(e->samples);
         pthread_mutex_destroy(&e->out_lock);
-        e->enc_serial_q = nil; e->in_flight_sem = nil;
-        for (int s = 0; s < 2; s++) {
-            for (int r = 0; r < 16; r++) e->slot_ring[s][r] = nil;
-        }
-        e->slot_tex[0] = nil; e->slot_tex[1] = nil;
-        e->mtl_pso = nil; e->mtl_queue = nil; e->mtl_device = nil;
+        imgenc_nil_arc(e);
         free(e);
     }
 }
@@ -713,7 +741,7 @@ static void visenc_cb(void *refCon, void *frameRef, OSStatus status, VTEncodeInf
     (void)frameRef; (void)flags;
     XumVisEnc *v = (XumVisEnc *)refCon;
     if (!v || status != noErr || !sbuf) {
-        if (v && status != noErr) v->last_err = (int32_t)status;
+        if (v && status != noErr) __sync_bool_compare_and_swap(&v->last_err, 0, (int32_t)status);
         return;
     }
     CMBlockBufferRef bb = CMSampleBufferGetDataBuffer(sbuf);
@@ -757,19 +785,31 @@ static void visenc_cb(void *refCon, void *frameRef, OSStatus status, VTEncodeInf
             }
         }
     }
+    if (!v->out_fp) {
+        __sync_bool_compare_and_swap(&v->last_err, 0, -13);
+        pthread_mutex_unlock(&v->out_lock);
+        return;
+    }
     int64_t start_off = v->out_offset;
     char *dp = NULL;
     size_t at_len = 0;
+    int write_ok = 0;
     OSStatus bst = CMBlockBufferGetDataPointer(bb, 0, &at_len, &total_len, &dp);
     if (bst == kCMBlockBufferNoErr && dp && at_len == total_len) {
-        fwrite(dp, 1, total_len, v->out_fp);
+        write_ok = (fwrite(dp, 1, total_len, v->out_fp) == total_len);
     } else {
         uint8_t *tmp = (uint8_t *)malloc(total_len);
         if (tmp) {
-            CMBlockBufferCopyDataBytes(bb, 0, total_len, tmp);
-            fwrite(tmp, 1, total_len, v->out_fp);
+            if (CMBlockBufferCopyDataBytes(bb, 0, total_len, tmp) == kCMBlockBufferNoErr) {
+                write_ok = (fwrite(tmp, 1, total_len, v->out_fp) == total_len);
+            }
             free(tmp);
         }
+    }
+    if (!write_ok) {
+        __sync_bool_compare_and_swap(&v->last_err, 0, -13);
+        pthread_mutex_unlock(&v->out_lock);
+        return;
     }
     v->out_offset += (int64_t)total_len;
     if (v->sample_count >= v->sample_cap) {
@@ -784,6 +824,17 @@ static void visenc_cb(void *refCon, void *frameRef, OSStatus status, VTEncodeInf
         };
     }
     pthread_mutex_unlock(&v->out_lock);
+}
+
+static void vis_nil_arc(XumVisEnc *v) {
+    if (!v) return;
+    v->enc_serial_q = nil;
+    v->in_flight_sem = nil;
+    v->dummy_rgba = nil;
+    v->hud_tex = nil;
+    v->mtl_pso = nil;
+    v->mtl_queue = nil;
+    v->mtl_device = nil;
 }
 
 void *xum_vis_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
@@ -807,10 +858,10 @@ void *xum_vis_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         setvbuf(v->out_fp, NULL, _IOFBF, 1024 * 1024);
 
         v->mtl_device = MTLCreateSystemDefaultDevice();
-        if (!v->mtl_device) { fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); free(v); return NULL; }
+        if (!v->mtl_device) { fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); vis_nil_arc(v); free(v); return NULL; }
         v->mtl_queue = [v->mtl_device newCommandQueue];
         v->mtl_pso = xum_compile_cached_pso(v->mtl_device, XUM_VIS_MSL, (int64_t)strlen(XUM_VIS_MSL), "xum_vis_nv12", NULL, 0);
-        if (!v->mtl_pso) { fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); free(v); return NULL; }
+        if (!v->mtl_pso) { fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); vis_nil_arc(v); free(v); return NULL; }
 
         MTLTextureDescriptor *dtd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1 height:1 mipmapped:NO];
         dtd.usage = MTLTextureUsageShaderRead;
@@ -819,7 +870,7 @@ void *xum_vis_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         [v->dummy_rgba replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:z4 bytesPerRow:4];
 
         if (CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, v->mtl_device, NULL, &v->tex_cache) != kCVReturnSuccess) {
-            fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); free(v); return NULL;
+            fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); vis_nil_arc(v); free(v); return NULL;
         }
         NSDictionary *poolAttrs = @{ (__bridge NSString *)kCVPixelBufferPoolMinimumBufferCountKey : @8 };
         NSDictionary *pbAttrs = @{
@@ -831,7 +882,7 @@ void *xum_vis_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
         };
         if (CVPixelBufferPoolCreate(kCFAllocatorDefault, (__bridge CFDictionaryRef)poolAttrs,
                                     (__bridge CFDictionaryRef)pbAttrs, &v->dst_pool) != kCVReturnSuccess) {
-            CFRelease(v->tex_cache); fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); free(v); return NULL;
+            CFRelease(v->tex_cache); fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); vis_nil_arc(v); free(v); return NULL;
         }
 
         CMVideoCodecType enc_ct = (v->dst_codec == XUM_CODEC_H264) ? kCMVideoCodecType_H264
@@ -846,7 +897,7 @@ void *xum_vis_create(int64_t dst_codec, int64_t dst_w, int64_t dst_h,
             visenc_cb, v, &v->enc_session);
         if (est != noErr || !v->enc_session) {
             CVPixelBufferPoolRelease(v->dst_pool); CFRelease(v->tex_cache);
-            fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); free(v); return NULL;
+            fclose(v->out_fp); pthread_mutex_destroy(&v->out_lock); vis_nil_arc(v); free(v); return NULL;
         }
         VTSessionSetProperty(v->enc_session, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse);
         VTSessionSetProperty(v->enc_session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
@@ -914,10 +965,12 @@ int64_t xum_vis_render(void *handle, int64_t style, int64_t theme,
         }
         CVMetalTextureRef dYRef = NULL, dUVRef = NULL;
         uint32_t dw = (uint32_t)v->dst_w, dh = (uint32_t)v->dst_h;
+        size_t dcw = CVPixelBufferGetWidthOfPlane(dstPB, 1);
+        size_t dch = CVPixelBufferGetHeightOfPlane(dstPB, 1);
         if (CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, v->tex_cache, dstPB, NULL,
                                                       MTLPixelFormatR8Unorm, dw, dh, 0, &dYRef) != kCVReturnSuccess ||
             CVMetalTextureCacheCreateTextureFromImage(kCFAllocatorDefault, v->tex_cache, dstPB, NULL,
-                                                      MTLPixelFormatRG8Unorm, dw / 2, dh / 2, 1, &dUVRef) != kCVReturnSuccess) {
+                                                      MTLPixelFormatRG8Unorm, dcw, dch, 1, &dUVRef) != kCVReturnSuccess) {
             if (dYRef) CFRelease(dYRef); if (dUVRef) CFRelease(dUVRef);
             CVPixelBufferRelease(dstPB);
             dispatch_semaphore_signal(v->in_flight_sem);
@@ -951,7 +1004,7 @@ int64_t xum_vis_render(void *handle, int64_t style, int64_t theme,
             if (dYRef) CFRelease(dYRef);
             if (dUVRef) CFRelease(dUVRef);
             if (cb.status != MTLCommandBufferStatusCompleted) {
-                v->last_err = -11;
+                __sync_bool_compare_and_swap(&v->last_err, 0, -11);
                 CVPixelBufferRelease(dstPB);
                 dispatch_semaphore_signal(v->in_flight_sem);
                 return;
@@ -960,8 +1013,8 @@ int64_t xum_vis_render(void *handle, int64_t style, int64_t theme,
                 CMTime cm_pts = CMTimeMake(pts, v->timescale);
                 CMTime cm_dur = (dur > 0) ? CMTimeMake(dur, v->timescale) : kCMTimeInvalid;
                 VTEncodeInfoFlags efl = 0;
-                OSStatus est = VTCompressionSessionEncodeFrame(v->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &efl);
-                if (est != noErr) v->last_err = (int32_t)est;
+                OSStatus est = v->enc_session ? VTCompressionSessionEncodeFrame(v->enc_session, dstPB, cm_pts, cm_dur, NULL, NULL, &efl) : noErr;
+                if (est != noErr) __sync_bool_compare_and_swap(&v->last_err, 0, (int32_t)est);
                 CVPixelBufferRelease(dstPB);
                 dispatch_semaphore_signal(v->in_flight_sem);
             });
@@ -1006,7 +1059,7 @@ int64_t xum_vis_sample_count(void *handle) {
 
 int64_t xum_vis_sample_field(void *handle, int64_t idx, int64_t field) {
     XumVisEnc *v = (XumVisEnc *)handle;
-    if (!v || idx < 0 || idx >= v->sample_count) return 0;
+    if (!v || !v->samples || idx < 0 || idx >= v->sample_count) return 0;
     XumEncodedSample s = v->samples[idx];
     if (field == 0) return s.offset;
     if (field == 1) return s.size;
@@ -1020,16 +1073,19 @@ void xum_vis_destroy(void *handle) {
     XumVisEnc *v = (XumVisEnc *)handle;
     if (!v) return;
     @autoreleasepool {
-        if (v->enc_session) { VTCompressionSessionInvalidate(v->enc_session); CFRelease(v->enc_session); }
+        if (v->in_flight_sem) {
+            for (int i = 0; i < 6; i++) dispatch_semaphore_wait(v->in_flight_sem, DISPATCH_TIME_FOREVER);
+            for (int i = 0; i < 6; i++) dispatch_semaphore_signal(v->in_flight_sem);
+        }
+        if (v->enc_serial_q) dispatch_sync(v->enc_serial_q, ^{});
+        if (v->enc_session) { VTCompressionSessionInvalidate(v->enc_session); CFRelease(v->enc_session); v->enc_session = NULL; }
         if (v->dst_pool) CVPixelBufferPoolRelease(v->dst_pool);
         if (v->tex_cache) CFRelease(v->tex_cache);
         if (v->out_fp) fclose(v->out_fp);
         free(v->extradata);
         free(v->samples);
         pthread_mutex_destroy(&v->out_lock);
-        v->enc_serial_q = nil; v->in_flight_sem = nil;
-        v->dummy_rgba = nil; v->hud_tex = nil;
-        v->mtl_pso = nil; v->mtl_queue = nil; v->mtl_device = nil;
+        vis_nil_arc(v);
         free(v);
     }
 }

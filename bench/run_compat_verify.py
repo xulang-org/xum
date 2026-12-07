@@ -3016,7 +3016,57 @@ def main():
         assert j_80_wf["steps"][0]["args"][0] == "-i", j_80_wf
         passed += 1
 
-    print(f"compat verify suite passed: {passed}/80 groups")
+        # 81. Phase AI: AV1 RGB24 thumb + ImageIO save, AV1 RGBA filmstrip, portable pvpipe hue/duration, mono FLAC -> stereo AAC
+        av1_81_mp4 = os.path.join(tmp, "w81_av1.mp4")
+        av1_81_png = os.path.join(tmp, "w81_av1.png")
+        av1_81_strip = os.path.join(tmp, "w81_av1_strip.png")
+        av1_enc_rc = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=10:d=0.3", "-c:v", "libsvtav1", "-g", "10", av1_81_mp4],
+            capture_output=True, text=True
+        )
+        if av1_enc_rc.returncode != 0:
+            av1_enc_rc = subprocess.run(
+                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=160x120:r=10:d=0.3", "-c:v", "libaom-av1", "-g", "10", av1_81_mp4],
+                capture_output=True, text=True
+            )
+        assert av1_enc_rc.returncode == 0 and os.path.getsize(av1_81_mp4) > 0, av1_enc_rc.stderr
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", av1_81_mp4, "-vframes", "1", av1_81_png], label="w81-av1-png")
+        assert os.path.getsize(av1_81_png) > 100
+        ffmpeg_decode_check(av1_81_png)
+        run_cmd([XUM, "filmstrip", av1_81_mp4, "--frames", "2", "-o", av1_81_strip], label="w81-av1-filmstrip")
+        assert os.path.getsize(av1_81_strip) > 100
+        ffmpeg_decode_check(av1_81_strip)
+
+        port_env = dict(os.environ)
+        port_env["XUM_FORCE_PORTABLE"] = "1"
+        out_81_base = os.path.join(tmp, "w81_base.mp4")
+        out_81_hue = os.path.join(tmp, "w81_hue.mp4")
+        out_81_hfh = os.path.join(tmp, "w81_hf_hue.mp4")
+        for args, lbl in [
+            ([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.4", "-an", out_81_base], "w81-pv-base"),
+            ([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.4", "-an", "-vf", "hue=h=90", out_81_hue], "w81-pv-hue"),
+            ([XUM, "--ffmpeg", "-y", "--strict", "-i", clip_a, "-t", "0.4", "-an", "-vf", "hflip,hue=h=90", out_81_hfh], "w81-pv-hflip-hue"),
+        ]:
+            pr = subprocess.run(args, env=port_env, capture_output=True, text=True)
+            assert pr.returncode == 0, f"{lbl} failed: {pr.stderr}\n{pr.stdout}"
+            ffmpeg_decode_check(args[-1])
+        j_81_hue = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", out_81_hue], capture_output=True, text=True, check=True).stdout)
+        assert float(j_81_hue["format"]["duration"]) > 0.25, j_81_hue
+        rgb_base = subprocess.run(["ffmpeg", "-v", "error", "-i", out_81_base, "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        rgb_hue = subprocess.run(["ffmpeg", "-v", "error", "-i", out_81_hue, "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        rgb_hfh = subprocess.run(["ffmpeg", "-v", "error", "-i", out_81_hfh, "-vframes", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        assert len(rgb_base) > 0 and rgb_base != rgb_hue and rgb_base != rgb_hfh
+
+        mono_81_flac = os.path.join(tmp, "w81_mono.flac")
+        mono_81_mp4 = os.path.join(tmp, "w81_stereo.mp4")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.4", "-ac", "1", mono_81_flac], check=True)
+        run_cmd([XUM, "--ffmpeg", "-y", "--strict", "-i", mono_81_flac, "-c:a", "aac", "-ac", "2", mono_81_mp4], label="w81-mono-flac-aac")
+        ffmpeg_decode_check(mono_81_mp4)
+        j_81_aud = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "json", mono_81_mp4], capture_output=True, text=True, check=True).stdout)
+        assert j_81_aud["streams"][0]["channels"] == 2, j_81_aud
+        passed += 1
+
+    print(f"compat verify suite passed: {passed}/81 groups")
 
 
 if __name__ == "__main__":

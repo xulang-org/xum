@@ -410,6 +410,7 @@ typedef struct {
     int32_t w;
     int32_t h;
     size_t byte_len;
+    size_t alloc_cap;
     int64_t pts;
 } DecYFrame;
 
@@ -437,20 +438,18 @@ typedef struct {
     OSType rgb_pb_fmt;
     int reorder_depth;
     int flushed;
-    int inflight_held;
+    int in_flight_vt;
     int has_min_pts;
     int64_t min_pts;
     int32_t last_err;
     pthread_mutex_t lock;
     pthread_cond_t cond;
-    dispatch_semaphore_t inflight_sem;
 } XumAppleDecoder;
 
 static void qdec_release_slot(XumAppleDecoder *d) {
     pthread_mutex_lock(&d->lock);
-    if (d->inflight_held > 0) d->inflight_held--;
+    if (d->in_flight_vt > 0) d->in_flight_vt--;
     pthread_mutex_unlock(&d->lock);
-    dispatch_semaphore_signal(d->inflight_sem);
 }
 
 static inline void qdec_ycbcr_to_rgb_px(int yi, int cbi, int cri, uint8_t *out, int px_stride) {
@@ -471,12 +470,14 @@ static int vt_transfer_pb_to_rgb(VTPixelTransferSessionRef *xfer_slot,
                                    int32_t *pb_w, int32_t *pb_h, OSType *pb_fmt,
                                    CVPixelBufferRef srcPB,
                                    int32_t dw, int32_t dh, int px_stride,
+                                   int trim_aspect,
                                    uint8_t *dst_buf) {
     if (!xfer_slot || !pb_slot || !srcPB || !dst_buf || dw <= 0 || dh <= 0) return 0;
     OSType dst_fmt = (px_stride == 4) ? kCVPixelFormatType_32RGBA : kCVPixelFormatType_24RGB;
     if (!*xfer_slot) {
         if (VTPixelTransferSessionCreate(kCFAllocatorDefault, xfer_slot) != noErr || !*xfer_slot) return 0;
-        VTSessionSetProperty(*xfer_slot, kVTPixelTransferPropertyKey_ScalingMode, kVTScalingMode_Normal);
+        VTSessionSetProperty(*xfer_slot, kVTPixelTransferPropertyKey_ScalingMode,
+                             trim_aspect ? kVTScalingMode_Trim : kVTScalingMode_Normal);
     }
     if (!*pb_slot || *pb_w != dw || *pb_h != dh || *pb_fmt != dst_fmt) {
         if (*pb_slot) { CVPixelBufferRelease(*pb_slot); *pb_slot = NULL; }
@@ -528,21 +529,30 @@ static void qdec_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
                 : (w * h);
 
     pthread_mutex_lock(&d->lock);
+    if (need > d->buf_cap) {
+        for (int i = 0; i < d->free_cnt; i++) free(d->free_bufs[i]);
+        d->free_cnt = 0;
+        d->buf_cap = need;
+    }
     uint8_t *copy = NULL;
-    if (d->free_cnt > 0 && d->buf_cap >= need) {
+    size_t alloc_sz = 0;
+    if (d->free_cnt > 0) {
         copy = d->free_bufs[--d->free_cnt];
+        alloc_sz = d->buf_cap;
     }
     pthread_mutex_unlock(&d->lock);
 
     if (!copy) {
         copy = (uint8_t *)malloc(need);
+        alloc_sz = need;
     }
 
     int fast_rgb_done = 0;
-    if (copy && (d->is_rgb24 == 1 || d->is_rgb24 == 2) && ((int)w != d->rgb_w || (int)h != d->rgb_h)) {
+    if (copy && (d->is_rgb24 == 2 || ((d->is_rgb24 == 1) && ((int)w != d->rgb_w || (int)h != d->rgb_h)))) {
         int px_stride = (d->is_rgb24 == 2) ? 4 : 3;
+        int trim_aspect = (d->is_rgb24 == 2) ? 1 : 0;
         fast_rgb_done = vt_transfer_pb_to_rgb(&d->rgb_xfer, &d->rgb_pb, &d->rgb_pb_w, &d->rgb_pb_h, &d->rgb_pb_fmt,
-                                              pb, d->rgb_w, d->rgb_h, px_stride, copy);
+                                              pb, d->rgb_w, d->rgb_h, px_stride, trim_aspect, copy);
     }
 
     if (copy && !fast_rgb_done) {
@@ -688,7 +698,7 @@ static void qdec_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
     }
 
     pthread_mutex_lock(&d->lock);
-    if (need > d->buf_cap) d->buf_cap = need;
+    if (d->in_flight_vt > 0) d->in_flight_vt--;
     if (d->q_len >= d->q_cap) {
         int ncap = (d->q_cap == 0) ? 32 : (d->q_cap * 2);
         DecYFrame *nq = (DecYFrame *)realloc(d->queue, (size_t)ncap * sizeof(DecYFrame));
@@ -700,15 +710,12 @@ static void qdec_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
             .w = d->is_rgb24 ? d->rgb_w : (int32_t)w,
             .h = d->is_rgb24 ? d->rgb_h : (int32_t)h,
             .byte_len = need,
+            .alloc_cap = alloc_sz,
             .pts = pts_v
         };
         pthread_cond_signal(&d->cond);
     } else {
         free(copy);
-        if (d->inflight_held > 0) d->inflight_held--;
-        pthread_mutex_unlock(&d->lock);
-        dispatch_semaphore_signal(d->inflight_sem);
-        return;
     }
     pthread_mutex_unlock(&d->lock);
 }
@@ -730,7 +737,6 @@ void *xum_dec_create(int64_t codec, int64_t w, int64_t h,
         if (!d) return NULL;
         pthread_mutex_init(&d->lock, NULL);
         pthread_cond_init(&d->cond, NULL);
-        d->inflight_sem = dispatch_semaphore_create(QDEC_MAX_INFLIGHT);
         d->reorder_depth = has_bframes ? 6 : 0;
         d->buf_cap = (size_t)w * (size_t)h;
         d->fmt = make_format_desc((int32_t)codec, (int32_t)w, (int32_t)h, extradata, (int32_t)extra_len);
@@ -766,7 +772,7 @@ void *xum_dec_create(int64_t codec, int64_t w, int64_t h,
 void *xum_dec_create_rgb24(int64_t codec, int64_t w, int64_t h,
                            const uint8_t *extradata, int64_t extra_len, int64_t has_bframes,
                            int64_t dst_w, int64_t dst_h) {
-    if (dst_w <= 0 || dst_h <= 0) return NULL;
+    if (dst_w <= 0 || dst_h <= 0 || codec == XUM_CODEC_AV1) return NULL;
     XumAppleDecoder *d = (XumAppleDecoder *)xum_dec_create(codec, w, h, extradata, extra_len, has_bframes);
     if (!d) return NULL;
     d->is_rgb24 = 1;
@@ -779,7 +785,7 @@ void *xum_dec_create_rgb24(int64_t codec, int64_t w, int64_t h,
 void *xum_dec_create_rgba(int64_t codec, int64_t w, int64_t h,
                           const uint8_t *extradata, int64_t extra_len, int64_t has_bframes,
                           int64_t dst_w, int64_t dst_h) {
-    if (dst_w <= 0 || dst_h <= 0) return NULL;
+    if (dst_w <= 0 || dst_h <= 0 || codec == XUM_CODEC_AV1) return NULL;
     XumAppleDecoder *d = (XumAppleDecoder *)xum_dec_create(codec, w, h, extradata, extra_len, has_bframes);
     if (!d) return NULL;
     d->is_rgb24 = 2;
@@ -816,9 +822,14 @@ int64_t xum_dec_feed(void *handle, const uint8_t *data, int64_t size, int64_t pt
     XumAppleDecoder *d = (XumAppleDecoder *)handle;
     if (!d || !data || size <= 0) return -1;
     if (d->av1_dec) return d->av1_api->dec_feed(d->av1_dec, data, size);
-    dispatch_semaphore_wait(d->inflight_sem, DISPATCH_TIME_FOREVER);
     pthread_mutex_lock(&d->lock);
-    d->inflight_held++;
+    if (d->in_flight_vt >= QDEC_MAX_INFLIGHT) {
+        pthread_mutex_unlock(&d->lock);
+        VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+        pthread_mutex_lock(&d->lock);
+        d->in_flight_vt = 0;
+    }
+    d->in_flight_vt++;
     pthread_mutex_unlock(&d->lock);
     @autoreleasepool {
         CMBlockBufferRef bb = NULL;
@@ -905,14 +916,12 @@ int64_t xum_dec_pop_y(void *handle, uint8_t *dst, int64_t cap) {
 
     // Recycle Y buffer back to pool (zero vm_deallocate churn!)
     pthread_mutex_lock(&d->lock);
-    if (d->free_cnt < 32 && (size_t)n <= d->buf_cap) {
+    if (d->free_cnt < 32 && f.alloc_cap == d->buf_cap) {
         d->free_bufs[d->free_cnt++] = f.y_buf;
     } else {
         free(f.y_buf);
     }
-    if (d->inflight_held > 0) d->inflight_held--;
     pthread_mutex_unlock(&d->lock);
-    dispatch_semaphore_signal(d->inflight_sem);
     return n;
 }
 
@@ -928,6 +937,7 @@ void xum_dec_destroy(void *handle) {
         VTDecompressionSessionWaitForAsynchronousFrames(d->session);
         VTDecompressionSessionInvalidate(d->session);
         CFRelease(d->session);
+        d->session = NULL;
     }
     if (d->rgb_xfer) {
         VTPixelTransferSessionInvalidate(d->rgb_xfer);
@@ -942,14 +952,8 @@ void xum_dec_destroy(void *handle) {
     for (int i = 0; i < d->q_len; i++) free(d->queue[i].y_buf);
     for (int i = 0; i < d->free_cnt; i++) free(d->free_bufs[i]);
     free(d->queue);
-    // Restore dispatch_semaphore to its initial count before ARC release (avoids libdispatch SIGTRAP!)
-    while (d->inflight_held > 0) {
-        dispatch_semaphore_signal(d->inflight_sem);
-        d->inflight_held--;
-    }
     pthread_cond_destroy(&d->cond);
     pthread_mutex_destroy(&d->lock);
-    d->inflight_sem = nil;
     free(d);
 }
 
@@ -981,7 +985,7 @@ static void keythumb_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
     if ((int)sw != k->dst_w || (int)sh != k->dst_h) {
         if (pthread_mutex_trylock(&s_kx_lk) == 0) {
             int ok = vt_transfer_pb_to_rgb(&s_kx, &s_kpb, &s_kw, &s_kh, &s_kfmt,
-                                            pb, k->dst_w, k->dst_h, 3, k->out_rgb);
+                                            pb, k->dst_w, k->dst_h, 3, 0, k->out_rgb);
             pthread_mutex_unlock(&s_kx_lk);
             if (ok) {
                 k->got_frame = 1;
@@ -993,7 +997,7 @@ static void keythumb_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
             int32_t tw = 0, th = 0;
             OSType tfmt = 0;
             int ok = vt_transfer_pb_to_rgb(&tx, &tpb, &tw, &th, &tfmt,
-                                            pb, k->dst_w, k->dst_h, 3, k->out_rgb);
+                                            pb, k->dst_w, k->dst_h, 3, 0, k->out_rgb);
             if (tpb) CVPixelBufferRelease(tpb);
             if (tx) { VTPixelTransferSessionInvalidate(tx); CFRelease(tx); }
             if (ok) {

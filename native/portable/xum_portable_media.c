@@ -1864,25 +1864,86 @@ static inline int64_t clamp_idx(int64_t v, int64_t hi) {
 }
 
 #define XUM_TLS_FX_SCRATCH_MAX (64u * 1024u * 1024u)
-static _Thread_local uint8_t *tls_fx_scratch = NULL;
-static _Thread_local size_t   tls_fx_scratch_cap = 0;
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+} XumTlsFxScratch;
+
+#if XUM_OS_WINDOWS
+static xum_once_t g_tls_fx_once = XUM_ONCE_INIT;
+static DWORD g_tls_fx_fls = FLS_OUT_OF_INDEXES;
+static void WINAPI xum_tls_fx_dtor(void *ptr) {
+    XumTlsFxScratch *s = (XumTlsFxScratch *)ptr;
+    if (s) {
+        free(s->buf);
+        free(s);
+    }
+}
+static void xum_tls_fx_init(void) {
+    g_tls_fx_fls = FlsAlloc(xum_tls_fx_dtor);
+}
+static XumTlsFxScratch *xum_get_tls_fx_state(void) {
+    xum_call_once(&g_tls_fx_once, xum_tls_fx_init);
+    if (g_tls_fx_fls == FLS_OUT_OF_INDEXES) return NULL;
+    XumTlsFxScratch *s = (XumTlsFxScratch *)FlsGetValue(g_tls_fx_fls);
+    if (!s) {
+        s = (XumTlsFxScratch *)calloc(1, sizeof(XumTlsFxScratch));
+        if (s) FlsSetValue(g_tls_fx_fls, s);
+    }
+    return s;
+}
+#else
+static xum_once_t g_tls_fx_once = XUM_ONCE_INIT;
+static pthread_key_t g_tls_fx_key;
+static int g_tls_fx_key_ready = 0;
+static void xum_tls_fx_dtor(void *ptr) {
+    XumTlsFxScratch *s = (XumTlsFxScratch *)ptr;
+    if (s) {
+        free(s->buf);
+        free(s);
+    }
+}
+static void xum_tls_fx_init(void) {
+    if (pthread_key_create(&g_tls_fx_key, xum_tls_fx_dtor) == 0) {
+        g_tls_fx_key_ready = 1;
+    }
+}
+static XumTlsFxScratch *xum_get_tls_fx_state(void) {
+    xum_call_once(&g_tls_fx_once, xum_tls_fx_init);
+    if (!g_tls_fx_key_ready) return NULL;
+    XumTlsFxScratch *s = (XumTlsFxScratch *)pthread_getspecific(g_tls_fx_key);
+    if (!s) {
+        s = (XumTlsFxScratch *)calloc(1, sizeof(XumTlsFxScratch));
+        if (s && pthread_setspecific(g_tls_fx_key, s) != 0) {
+            free(s);
+            return NULL;
+        }
+    }
+    return s;
+}
+#endif
 
 static uint8_t *xum_get_tls_fx_scratch(size_t need) {
     if (need == 0) need = 1;
     if (need > (size_t)XUM_TLS_FX_SCRATCH_MAX) {
         return (uint8_t *)malloc(need);
     }
-    if (need > tls_fx_scratch_cap) {
-        uint8_t *nb = (uint8_t *)realloc(tls_fx_scratch, need);
-        if (!nb) return NULL;
-        tls_fx_scratch = nb;
-        tls_fx_scratch_cap = need;
+    XumTlsFxScratch *s = xum_get_tls_fx_state();
+    if (!s) {
+        return (uint8_t *)malloc(need);
     }
-    return tls_fx_scratch;
+    if (need > s->cap) {
+        uint8_t *nb = (uint8_t *)realloc(s->buf, need);
+        if (!nb) return NULL;
+        s->buf = nb;
+        s->cap = need;
+    }
+    return s->buf;
 }
 
 static void xum_release_fx_scratch(uint8_t *p) {
-    if (p && p != tls_fx_scratch) {
+    XumTlsFxScratch *s = xum_get_tls_fx_state();
+    if (p && (!s || p != s->buf)) {
         free(p);
     }
 }
