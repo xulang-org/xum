@@ -73,19 +73,16 @@ pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows 
     if r <= 0 { r = 3 }
     if tw <= 0 { tw = 320 }
 
-    $m := mmap.open(input_path + "") >>>
-    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
-        close_map($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_video_stream(&info)
+    $src := detect.open_muxable_source(input_path + "", out_png + ".xum_thmb") >>>
+    info := &src.info
+    vidx := find_video_stream(info)
     if vidx < 0 {
-        close_map($&m)
+        src.close()
         >> errors.new("xum thumb: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.width <= 0 || vs.height <= 0 {
-        close_map($&m)
+        src.close()
         >> errors.new("xum thumb: invalid source dimensions")
     }
     $th := (tw * vs.height) / vs.width
@@ -106,9 +103,10 @@ pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows 
     img.fill_rgba(u8(15), u8(23), u8(42), u8(255))
 
     $decoded := 0
+    mlen := src.m.len()
     if vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC {
         unsafe {
-            base_ptr := m.raw_ptr()
+            base_ptr := src.m.raw_ptr()
             rgb_buf := ffi.malloc(tw * th * 3)
             for ti in 0:n_tiles {
                 $kpos := 0
@@ -118,6 +116,7 @@ pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows 
                 }
                 sidx := keys[kpos]
                 ent := vs.samples[sidx]
+                if !detect.sample_in_bounds(&ent, mlen) { -> }
                 rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
                                                    ffi.offset(base_ptr, ent.offset), ent.size,
                                                    tw, th, rgb_buf)
@@ -143,7 +142,7 @@ pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows 
         // AV1 keyframes decoded via dynamic dav1d (luma preview)
         y_sz := vs.width * vs.height
         unsafe {
-            base_ptr := m.raw_ptr()
+            base_ptr := src.m.raw_ptr()
             tmp_y := ffi.malloc(y_sz)
             for ti in 0:n_tiles {
                 $kpos := 0
@@ -152,6 +151,7 @@ pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows 
                     kpos = (ti * (keys.len - 1)) / tile_denom
                 }
                 ent := vs.samples[keys[kpos]]
+                if !detect.sample_in_bounds(&ent, mlen) { -> }
                 $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
                     <-
                 }
@@ -186,11 +186,11 @@ pub fn generate_contact_sheet(input_path string, out_png string, cols int, rows 
             ffi.free(tmp_y)
         }
     } else {
-        close_map($&m)
+        src.close()
         >> errors.new("xum thumb: unsupported video codec " + media.codec_name(vs.codec))
     }
 
-    close_map($&m)
+    src.close()
     if decoded == 0 {
         >> errors.new("xum thumb: failed to decode any keyframes")
     }
@@ -250,34 +250,31 @@ pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, 
     $gain := amp
     if gain <= 0.0 { gain = 6.0 }
 
-    $rm := mmap.open(ref_path + "") >>>
-    $dm := mmap.open(dist_path + "") >>> (err) {
-        close_map($&rm)
+    $src_ref := detect.open_muxable_source(ref_path + "", out_png + ".xum_dref") >>>
+    $src_dist := detect.open_muxable_source(dist_path + "", out_png + ".xum_ddist") >>> (err) {
+        src_ref.close()
         >> errors.new(err.msg())
     }
-    rinfo := detect.probe_mapping(&rm, ref_path + "") >>> (err) {
-        close_map($&dm)
-        close_map($&rm)
-        >> errors.new(err.msg())
-    }
-    dinfo := detect.probe_mapping(&dm, dist_path + "") >>> (err) {
-        close_map($&dm)
-        close_map($&rm)
-        >> errors.new(err.msg())
-    }
+    rinfo := &src_ref.info
+    dinfo := &src_dist.info
 
-    ridx := find_video_stream(&rinfo)
-    didx := find_video_stream(&dinfo)
+    ridx := find_video_stream(rinfo)
+    didx := find_video_stream(dinfo)
     if ridx < 0 || didx < 0 {
-        close_map($&dm)
-        close_map($&rm)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("xum diff: both inputs must contain a video stream")
     }
     rv := &rinfo.streams[ridx]
     dv := &dinfo.streams[didx]
+    if rv.width <= 0 || rv.height <= 0 || dv.width <= 0 || dv.height <= 0 {
+        src_dist.close()
+        src_ref.close()
+        >> errors.new("xum diff: invalid video stream dimensions")
+    }
     if rv.width != dv.width || rv.height != dv.height {
-        close_map($&dm)
-        close_map($&rm)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("xum diff: resolution mismatch (" + strconv.itoa(rv.width) + "x" + strconv.itoa(rv.height) +
             " vs " + strconv.itoa(dv.width) + "x" + strconv.itoa(dv.height) + ")")
     }
@@ -288,16 +285,16 @@ pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, 
     $n_pairs := rv.samples.len
     if dv.samples.len < n_pairs { n_pairs = dv.samples.len }
     if n_pairs <= 0 {
-        close_map($&dm)
-        close_map($&rm)
+        src_dist.close()
+        src_ref.close()
         >> errors.new("xum diff: inputs contain 0 video frames")
     }
 
     $scan_limit := n_pairs
     if target_frame >= 0 {
         if target_frame >= n_pairs {
-            close_map($&dm)
-            close_map($&rm)
+            src_dist.close()
+            src_ref.close()
             >> errors.new("xum diff: --frame " + strconv.itoa(target_frame) + " exceeds frame count " + strconv.itoa(n_pairs))
         }
         scan_limit = target_frame + 1
@@ -306,21 +303,21 @@ pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, 
     }
 
     $rdec := hw.open_apple_decoder(rv.codec, w, h, &rv.extradata, rv.has_bframes) >>> (err) {
-        close_map($&dm)
-        close_map($&rm)
+        src_dist.close()
+        src_ref.close()
         >> errors.new(err.msg())
     }
     $ddec := hw.open_apple_decoder(dv.codec, w, h, &dv.extradata, dv.has_bframes) >>> (err) {
         rdec.close()
-        close_map($&dm)
-        close_map($&rm)
+        src_dist.close()
+        src_ref.close()
         >> errors.new(err.msg())
     }
 
-    $rts := 60000
-    if rv.timebase.is_valid() && rv.timebase.num == 1 && rv.timebase.den > 0 { rts = rv.timebase.den }
-    $dts := 60000
-    if dv.timebase.is_valid() && dv.timebase.num == 1 && dv.timebase.den > 0 { dts = dv.timebase.den }
+    rts := detect.timebase_scale_den(rv.timebase, 60000)
+    dts := detect.timebase_scale_den(dv.timebase, 60000)
+    rmlen := src_ref.m.len()
+    dmlen := src_dist.m.len()
 
     $best_ref := []u8{}
     $best_dist := []u8{}
@@ -331,41 +328,67 @@ pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, 
     $d_fed := 0
     $r_flushed := false
     $d_flushed := false
+    $loop_err := ""
 
     unsafe {
-        rbase := rm.raw_ptr()
-        dbase := dm.raw_ptr()
+        rbase := src_ref.m.raw_ptr()
+        dbase := src_dist.m.raw_ptr()
         rbuf := ffi.malloc(y_sz)
         dbuf := ffi.malloc(y_sz)
 
-        while frame_i < scan_limit {
+        while frame_i < scan_limit && loop_err.len == 0 {
             while r_fed < n_pairs && !rdec.ready() {
                 ent := rv.samples[r_fed]
                 r_fed += 1
-                if ent.size > 0 {
-                    _ := rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, rts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, rmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, rv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, rv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, rv.timebase)
+                    _ := rdec.feed_ptr(ffi.offset(rbase, ent.offset), ent.size, epts, edts, edur, rts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
+            if loop_err.len > 0 { <- }
             if r_fed >= n_pairs && !r_flushed {
-                _ := rdec.flush() >>> (err) { <- }
+                _ := rdec.flush() >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
                 r_flushed = true
             }
+            if loop_err.len > 0 { <- }
 
             while d_fed < n_pairs && !ddec.ready() {
                 ent := dv.samples[d_fed]
                 d_fed += 1
-                if ent.size > 0 {
-                    _ := ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, dts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, dmlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, dv.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, dv.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, dv.timebase)
+                    _ := ddec.feed_ptr(ffi.offset(dbase, ent.offset), ent.size, epts, edts, edur, dts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
+            if loop_err.len > 0 { <- }
             if d_fed >= n_pairs && !d_flushed {
-                _ := ddec.flush() >>> (err) { <- }
+                _ := ddec.flush() >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
                 d_flushed = true
             }
+            if loop_err.len > 0 { <- }
 
             rn := rdec.pop_y_into(rbuf, y_sz)
             dn := ddec.pop_y_into(dbuf, y_sz)
-            if rn != y_sz || dn != y_sz { <- }
+            if rn != y_sz || dn != y_sz {
+                if (rn != y_sz && !r_flushed) || (dn != y_sz && !d_flushed) { -> }
+                <-
+            }
 
             // Compute fast frame MSE (stride-4 subsample when scanning for worst frame, exact on target)
             $take := false
@@ -373,13 +396,16 @@ pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, 
                 if frame_i == target_frame { take = true }
             } else {
                 $sq := 0
+                $cnt := 0
                 $k := 0
                 while k < y_sz {
                     diff := int(ffi.read_u8(rbuf, k)) - int(ffi.read_u8(dbuf, k))
                     sq += diff * diff
+                    cnt += 1
                     k += 4
                 }
-                mse := f64(sq) / f64(y_sz / 4)
+                $mse := 0.0
+                if cnt > 0 { mse = f64(sq) / f64(cnt) }
                 if best_mse < 0.0 || mse > best_mse {
                     best_mse = mse
                     take = true
@@ -406,8 +432,12 @@ pub fn generate_diff_heatmap(ref_path string, dist_path string, out_png string, 
 
     ddec.close()
     rdec.close()
-    close_map($&dm)
-    close_map($&rm)
+    src_dist.close()
+    src_ref.close()
+
+    if loop_err.len > 0 {
+        >> errors.new("xum diff: " + loop_err)
+    }
 
     if best_ref.len != y_sz {
         >> errors.new("xum diff: failed to decode target frame pair")
@@ -857,6 +887,7 @@ fn render_tile_sheet_samples(
     apple_ok := hw.apple_available()
     port_ok := hw.portable_video_available()
 
+    mlen := m.len()
     if all_targets_key && apple_ok && (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC) {
         unsafe {
             base_ptr := m.raw_ptr()
@@ -864,6 +895,7 @@ fn render_tile_sheet_samples(
             for ti in 0:n_tiles {
                 sidx := target_samples[ti]
                 ent := vs.samples[sidx]
+                if !detect.sample_in_bounds(&ent, mlen) { -> }
                 rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
                                                    ffi.offset(base_ptr, ent.offset), ent.size,
                                                    tw, th, rgb_buf)
@@ -886,6 +918,7 @@ fn render_tile_sheet_samples(
             for ti in 0:n_tiles {
                 sidx := target_samples[ti]
                 ent := vs.samples[sidx]
+                if !detect.sample_in_bounds(&ent, mlen) { -> }
                 $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
                     <-
                 }
@@ -948,27 +981,29 @@ fn render_tile_sheet_samples(
             if g_tiles.len == 0 { -> }
 
             if is_apple_h26x && max_target == idr && vs.samples[idr].is_key {
-                unsafe {
-                    base_ptr := m.raw_ptr()
-                    rgb_buf := ffi.malloc(tw * th * 3)
-                    ent := vs.samples[idr]
-                    rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
-                                                       ffi.offset(base_ptr, ent.offset), ent.size,
-                                                       tw, th, rgb_buf)
-                    if rc == 0 {
-                        for gi in 0:g_tiles.len {
-                            ti := g_tiles[gi]
-                            if !tile_ok[ti] {
-                                decoded += 1
-                                $gx := 0
-                                $gy := 0
-                                tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
-                                blit_rgb24_to_tile($&img, gx, gy, tw, th, rgb_buf)
-                                mark_tile_drawn($&img, ti, eff_c, tw, th, times[idr], $&tile_ok, $&tile_times, $&tile_labels)
+                ent := vs.samples[idr]
+                if detect.sample_in_bounds(&ent, mlen) {
+                    unsafe {
+                        base_ptr := m.raw_ptr()
+                        rgb_buf := ffi.malloc(tw * th * 3)
+                        rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                           ffi.offset(base_ptr, ent.offset), ent.size,
+                                                           tw, th, rgb_buf)
+                        if rc == 0 {
+                            for gi in 0:g_tiles.len {
+                                ti := g_tiles[gi]
+                                if !tile_ok[ti] {
+                                    decoded += 1
+                                    $gx := 0
+                                    $gy := 0
+                                    tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                    blit_rgb24_to_tile($&img, gx, gy, tw, th, rgb_buf)
+                                    mark_tile_drawn($&img, ti, eff_c, tw, th, times[idr], $&tile_ok, $&tile_times, $&tile_labels)
+                                }
                             }
                         }
+                        ffi.free(rgb_buf)
                     }
-                    ffi.free(rgb_buf)
                 }
                 ->
             }
@@ -1000,10 +1035,10 @@ fn render_tile_sheet_samples(
             }
 
             if is_apple_h26x {
-                $ts := 90000
-                if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+                ts := detect.timebase_scale_den(vs.timebase, 90000)
                 rgb_sz := tw * th * 3
                 $dec := hw.open_apple_decoder_rgb24(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, tw, th) >>>
+                $loop_err := ""
 
                 unsafe {
                     base_ptr := m.raw_ptr()
@@ -1015,24 +1050,41 @@ fn render_tile_sheet_samples(
                         if fed < feed_end {
                             ent := vs.samples[fed]
                             fed += 1
-                            if ent.size > 0 {
-                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                            if detect.sample_in_bounds(&ent, mlen) {
+                                epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                                edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                                edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                                    loop_err = err.msg()
+                                    <-
+                                }
                             }
                         }
                     }
-                    while pop_rank < pres_order.len {
+                    while pop_rank < pres_order.len && loop_err.len == 0 {
                         if fed < feed_end {
                             ent := vs.samples[fed]
                             fed += 1
-                            if ent.size > 0 {
-                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                            if detect.sample_in_bounds(&ent, mlen) {
+                                epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                                edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                                edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                                    loop_err = err.msg()
+                                    <-
+                                }
                             }
                         } else if !flushed {
                             flushed = true
                             _ := dec.flush()
                         }
+                        if loop_err.len > 0 { <- }
+                        if !dec.ready() && !flushed && fed < feed_end { -> }
                         got := dec.pop_y_into(rgb_buf, rgb_sz)
-                        if got < rgb_sz { <- }
+                        if got < rgb_sz {
+                            if flushed { <- }
+                            ->
+                        }
                         for gi in 0:g_tiles.len {
                             ti := g_tiles[gi]
                             if !tile_ok[ti] && g_ranks[gi] == pop_rank {
@@ -1050,11 +1102,12 @@ fn render_tile_sheet_samples(
                     ffi.free(rgb_buf)
                 }
                 dec.close()
+                if loop_err.len > 0 { >> errors.new("xum watch: " + loop_err) }
             } else if is_apple_av1 {
-                $ts := 90000
-                if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+                ts := detect.timebase_scale_den(vs.timebase, 90000)
                 y_sz := vs.width * vs.height
                 $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>>
+                $loop_err := ""
 
                 unsafe {
                     base_ptr := m.raw_ptr()
@@ -1062,19 +1115,30 @@ fn render_tile_sheet_samples(
                     $fed := idr
                     $flushed := false
                     $pop_rank := 0
-                    while pop_rank < pres_order.len {
+                    while pop_rank < pres_order.len && loop_err.len == 0 {
                         if fed < feed_end {
                             ent := vs.samples[fed]
                             fed += 1
-                            if ent.size > 0 {
-                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                            if detect.sample_in_bounds(&ent, mlen) {
+                                epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                                edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                                edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                                    loop_err = err.msg()
+                                    <-
+                                }
                             }
                         } else if !flushed {
                             flushed = true
                             _ := dec.flush()
                         }
+                        if loop_err.len > 0 { <- }
+                        if !dec.ready() && !flushed && fed < feed_end { -> }
                         got := dec.pop_y_into(tmp_y, y_sz)
-                        if got < y_sz { <- }
+                        if got < y_sz {
+                            if flushed { <- }
+                            ->
+                        }
                         for gi in 0:g_tiles.len {
                             ti := g_tiles[gi]
                             if !tile_ok[ti] && g_ranks[gi] == pop_rank {
@@ -1092,17 +1156,23 @@ fn render_tile_sheet_samples(
                     ffi.free(tmp_y)
                 }
                 dec.close()
+                if loop_err.len > 0 { >> errors.new("xum watch: " + loop_err) }
             } else {
                 $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, tw, th) >>>
                 $rgb := []u8{}
                 $dec_pts := 0
                 $pop_rank := 0
+                $loop_err := ""
                 unsafe {
                     base_ptr := m.raw_ptr()
                     for si in idr:feed_end {
                         ent := vs.samples[si]
-                        if ent.size > 0 {
-                            _ := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                        if detect.sample_in_bounds(&ent, mlen) {
+                            frc := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                            if frc < 0 {
+                                loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
+                                <-
+                            }
                         }
                         while pdec.ready() > 0 {
                             prc := pdec.pop_rgb24($&rgb, $&dec_pts)
@@ -1122,26 +1192,29 @@ fn render_tile_sheet_samples(
                             pop_rank += 1
                         }
                     }
-                    _ := pdec.flush()
-                    while pdec.ready() > 0 {
-                        prc := pdec.pop_rgb24($&rgb, $&dec_pts)
-                        if prc <= 0 { <- }
-                        for gi in 0:g_tiles.len {
-                            ti := g_tiles[gi]
-                            if !tile_ok[ti] && g_ranks[gi] == pop_rank {
-                                decoded += 1
-                                $gx := 0
-                                $gy := 0
-                                tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
-                                blit_rgb24_slice_to_tile($&img, gx, gy, tw, th, &rgb)
-                                sidx := target_samples[ti]
-                                mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                    if loop_err.len == 0 {
+                        _ := pdec.flush()
+                        while pdec.ready() > 0 {
+                            prc := pdec.pop_rgb24($&rgb, $&dec_pts)
+                            if prc <= 0 { <- }
+                            for gi in 0:g_tiles.len {
+                                ti := g_tiles[gi]
+                                if !tile_ok[ti] && g_ranks[gi] == pop_rank {
+                                    decoded += 1
+                                    $gx := 0
+                                    $gy := 0
+                                    tile_origin_xy(ti, eff_c, tw, th, $&gx, $&gy)
+                                    blit_rgb24_slice_to_tile($&img, gx, gy, tw, th, &rgb)
+                                    sidx := target_samples[ti]
+                                    mark_tile_drawn($&img, ti, eff_c, tw, th, times[sidx], $&tile_ok, $&tile_times, $&tile_labels)
+                                }
                             }
+                            pop_rank += 1
                         }
-                        pop_rank += 1
                     }
                 }
                 pdec.close()
+                if loop_err.len > 0 { >> errors.new("xum watch: " + loop_err) }
             }
         }
     }
@@ -1237,19 +1310,16 @@ pub fn generate_timestamped_sheet_at_times(input_path string, out_png string, ti
     if c <= 0 { c = 4 }
     if tw <= 0 { tw = 320 }
 
-    $m := mmap.open(input_path + "") >>>
-    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
-        close_map($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_video_stream(&info)
+    $src := detect.open_muxable_source(input_path + "", out_png + ".xum_wts") >>>
+    info := &src.info
+    vidx := find_video_stream(info)
     if vidx < 0 {
-        close_map($&m)
+        src.close()
         >> errors.new("xum watch: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 {
-        close_map($&m)
+        src.close()
         >> errors.new("xum watch: invalid source dimensions or 0 samples")
     }
 
@@ -1258,7 +1328,7 @@ pub fn generate_timestamped_sheet_at_times(input_path string, out_png string, ti
     if th < 16 { th = 16 }
 
     times := compute_sample_times(vs)
-    dur := compute_stream_duration_sec(&info, vs, &times)
+    dur := compute_stream_duration_sec(info, vs, &times)
 
     $all_keys := []int{}
     for i in 0:vs.samples.len {
@@ -1288,11 +1358,11 @@ pub fn generate_timestamped_sheet_at_times(input_path string, out_png string, ti
         target_samples.push(find_nearest_sample_index(&times, sorted_times[i]))
     }
 
-    rep := render_tile_sheet_samples(&m, vs, &times, &all_keys, &target_samples, c, r, tw, th, out_png + "", input_path + "", eff_start, eff_end, t0) >>> (err) {
-        close_map($&m)
+    rep := render_tile_sheet_samples(&src.m, vs, &times, &all_keys, &target_samples, c, r, tw, th, out_png + "", input_path + "", eff_start, eff_end, t0) >>> (err) {
+        src.close()
         >> errors.new(err.msg())
     }
-    close_map($&m)
+    src.close()
     << rep
 }
 
@@ -1305,19 +1375,16 @@ pub fn generate_timestamped_sheet(input_path string, out_png string, start_sec f
     if r <= 0 { r = 3 }
     if tw <= 0 { tw = 320 }
 
-    $m := mmap.open(input_path + "") >>>
-    info := detect.probe_mapping(&m, input_path + "") >>> (err) {
-        close_map($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_video_stream(&info)
+    $src := detect.open_muxable_source(input_path + "", out_png + ".xum_ts") >>>
+    info := &src.info
+    vidx := find_video_stream(info)
     if vidx < 0 {
-        close_map($&m)
+        src.close()
         >> errors.new("xum watch: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 {
-        close_map($&m)
+        src.close()
         >> errors.new("xum watch: invalid source dimensions or 0 samples")
     }
 
@@ -1326,7 +1393,7 @@ pub fn generate_timestamped_sheet(input_path string, out_png string, start_sec f
     if th < 16 { th = 16 }
 
     times := compute_sample_times(vs)
-    dur := compute_stream_duration_sec(&info, vs, &times)
+    dur := compute_stream_duration_sec(info, vs, &times)
 
     $eff_start := start_sec
     if eff_start < 0.0 { eff_start = 0.0 }
@@ -1393,10 +1460,10 @@ pub fn generate_timestamped_sheet(input_path string, out_png string, start_sec f
         target_samples.push(best_idx)
     }
 
-    rep := render_tile_sheet_samples(&m, vs, &times, &all_keys, &target_samples, c, r, tw, th, out_png + "", input_path + "", eff_start, eff_end, t0) >>> (err) {
-        close_map($&m)
+    rep := render_tile_sheet_samples(&src.m, vs, &times, &all_keys, &target_samples, c, r, tw, th, out_png + "", input_path + "", eff_start, eff_end, t0) >>> (err) {
+        src.close()
         >> errors.new(err.msg())
     }
-    close_map($&m)
+    src.close()
     << rep
 }

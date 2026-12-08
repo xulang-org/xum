@@ -120,6 +120,7 @@ pub fn read_caf_file(path string) wav.WavAudio {
     $bps := 0
     $fmt_id := ""
     $fmt_flags := 0
+    $bytes_per_pkt := 0
     $data_off := -1
     $data_sz := 0
     $pos := 8
@@ -135,6 +136,7 @@ pub fn read_caf_file(path string) wav.WavAudio {
             sr = int(decode_be_f64(&m, body) + 0.5)
             fmt_id = rd_str_caf(&m, body + 8, 4)
             fmt_flags = rd_u32_be_caf(&m, body + 12)
+            bytes_per_pkt = rd_u32_be_caf(&m, body + 16)
             ch = rd_u32_be_caf(&m, body + 24)
             bps = rd_u32_be_caf(&m, body + 28)
         } else if ctype == "data" && csz >= 4 {
@@ -154,31 +156,66 @@ pub fn read_caf_file(path string) wav.WavAudio {
         >> errors.new("caf: unsupported or missing desc/data chunk (fmt=" + fmt_id + ")")
     }
 
+    is_float := (fmt_flags & 1) != 0
     is_le := (fmt_flags & 2) != 0
+    $bytes_per_sample := (bps + 7) / 8
+    if bytes_per_pkt > 0 && ch > 0 && (bytes_per_pkt % ch) == 0 {
+        stride := bytes_per_pkt / ch
+        if stride >= bytes_per_sample { bytes_per_sample = stride }
+    }
+    if bytes_per_sample <= 0 { bytes_per_sample = 1 }
+    $audio_fmt := 1
+    if is_float { audio_fmt = 3 }
     $out := []f32{}
-    if bps == 16 && data_sz >= 2 {
-        cnt := data_sz / 2
+    if !is_float && bps == 16 && bytes_per_sample >= 2 && data_sz >= bytes_per_sample {
+        cnt := data_sz / bytes_per_sample
         out.reserve(cnt)
         inv := 1.0 / 32768.0
         for i in 0:cnt {
-            o := data_off + i * 2
+            o := data_off + i * bytes_per_sample
             $s := 0
             if is_le { s = rd_u8_caf(&m, o) | (rd_u8_caf(&m, o + 1) << 8) }
             else { s = (rd_u8_caf(&m, o) << 8) | rd_u8_caf(&m, o + 1) }
             if s >= 32768 { s -= 65536 }
             out.push(f32(f64(s) * inv))
         }
-    } else if bps == 24 && data_sz >= 3 {
-        cnt := data_sz / 3
+    } else if !is_float && bps == 24 && bytes_per_sample >= 3 && data_sz >= bytes_per_sample {
+        cnt := data_sz / bytes_per_sample
         out.reserve(cnt)
         inv := 1.0 / 8388608.0
         for i in 0:cnt {
-            o := data_off + i * 3
+            o := data_off + i * bytes_per_sample
             $s := 0
-            if is_le { s = rd_u8_caf(&m, o) | (rd_u8_caf(&m, o + 1) << 8) | (rd_u8_caf(&m, o + 2) << 16) }
-            else { s = (rd_u8_caf(&m, o) << 16) | (rd_u8_caf(&m, o + 1) << 8) | rd_u8_caf(&m, o + 2) }
+            if bytes_per_sample == 4 {
+                // CoreAudio CAF 24-in-32 LPCM stores the 24 bits high-aligned in the 32-bit sample container.
+                if is_le { s = rd_u8_caf(&m, o + 1) | (rd_u8_caf(&m, o + 2) << 8) | (rd_u8_caf(&m, o + 3) << 16) }
+                else { s = (rd_u8_caf(&m, o) << 16) | (rd_u8_caf(&m, o + 1) << 8) | rd_u8_caf(&m, o + 2) }
+            } else {
+                if is_le { s = rd_u8_caf(&m, o) | (rd_u8_caf(&m, o + 1) << 8) | (rd_u8_caf(&m, o + 2) << 16) }
+                else { s = (rd_u8_caf(&m, o) << 16) | (rd_u8_caf(&m, o + 1) << 8) | rd_u8_caf(&m, o + 2) }
+            }
             if s >= 8388608 { s -= 16777216 }
             out.push(f32(f64(s) * inv))
+        }
+    } else if bps == 32 && bytes_per_sample >= 4 && data_sz >= bytes_per_sample {
+        cnt := data_sz / bytes_per_sample
+        out.reserve(cnt)
+        inv := 1.0 / 2147483648.0
+        for i in 0:cnt {
+            o := data_off + i * bytes_per_sample
+            $bits := 0
+            if is_le {
+                bits = rd_u8_caf(&m, o) | (rd_u8_caf(&m, o + 1) << 8) | (rd_u8_caf(&m, o + 2) << 16) | (rd_u8_caf(&m, o + 3) << 24)
+            } else {
+                bits = (rd_u8_caf(&m, o) << 24) | (rd_u8_caf(&m, o + 1) << 16) | (rd_u8_caf(&m, o + 2) << 8) | rd_u8_caf(&m, o + 3)
+            }
+            if is_float {
+                out.push(f32(math.float32_from_bits(bits)))
+            } else {
+                $s := bits
+                if s >= 2147483648 { s -= 4294967296 }
+                out.push(f32(f64(s) * inv))
+            }
         }
     } else {
         m.close() >>> (e) {
@@ -190,9 +227,9 @@ pub fn read_caf_file(path string) wav.WavAudio {
 
     m.close() >>> (e) {
         _ := e.msg()
-        << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: 1, samples_f32: out}
+        << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: audio_fmt, samples_f32: out}
     }
-    << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: 1, samples_f32: out}
+    << wav.WavAudio{sample_rate: sr, channels: ch, bits_per_sample: bps, audio_format: audio_fmt, samples_f32: out}
 }
 
 pub fn write_caf_pcm16(path string, sr int, channels int, samples &[]f32) int {

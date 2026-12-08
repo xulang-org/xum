@@ -413,13 +413,20 @@ fn (r $&AmfReader) read_number() f64 {
 }
 
 fn (r $&AmfReader) skip_value() {
-    if r.pos >= r.data.len { << }
+    r.skip_value_d(0)
+}
+
+fn (r $&AmfReader) skip_value_d(depth int) {
+    if depth > 32 || r.pos >= r.data.len { << }
     t := int(r.data[r.pos])
     r.pos += 1
     if t == 0x00 { r.pos += 8 }
     else if t == 0x01 { r.pos += 1 }
-    else if t == 0x02 { n := r.read_u16() r.pos += n }
-    else if t == 0x03 || t == 0x08 {
+    else if t == 0x02 {
+        n := r.read_u16()
+        rem := r.data.len - r.pos
+        if n > rem { r.pos = r.data.len } else { r.pos += n }
+    } else if t == 0x03 || t == 0x08 {
         if t == 0x08 { _ := r.read_u32() }
         while r.pos + 3 <= r.data.len {
             if int(r.data[r.pos]) == 0 && int(r.data[r.pos + 1]) == 0 && int(r.data[r.pos + 2]) == 9 {
@@ -427,18 +434,28 @@ fn (r $&AmfReader) skip_value() {
                 <-
             }
             kl := r.read_u16()
+            if kl < 0 || kl > r.data.len - r.pos {
+                r.pos = r.data.len
+                <-
+            }
             r.pos += kl
-            r.skip_value()
+            r.skip_value_d(depth + 1)
         }
     } else if t == 0x05 || t == 0x06 {
     } else if t == 0x0A {
-        cnt := r.read_u32()
-        for k in 0:cnt { r.skip_value() }
+        $cnt := r.read_u32()
+        rem := r.data.len - r.pos
+        if cnt < 0 || cnt > rem { cnt = rem }
+        for _ in 0:cnt {
+            if r.pos >= r.data.len { <- }
+            r.skip_value_d(depth + 1)
+        }
     } else if t == 0x0B {
         r.pos += 10
     } else if t == 0x0C {
         n := r.read_u32()
-        r.pos += n
+        rem := r.data.len - r.pos
+        if n < 0 || n > rem { r.pos = r.data.len } else { r.pos += n }
     }
 }
 
@@ -503,6 +520,7 @@ struct ChunkStreamState {
     msg_type int
     stream_id int
     used_ext bool
+    ext_is_delta bool
     buf []u8
 }
 
@@ -518,10 +536,24 @@ fn (d $&RtmpDemux) find_or_add(csid int) int {
     for i in 0:d.states.len {
         if d.states[i].csid == csid { << i }
     }
+    if d.states.len >= 64 {
+        $ev := 0
+        for i in 0:d.states.len {
+            if d.states[i].buf.len == 0 {
+                ev = i
+                <-
+            }
+        }
+        d.states[ev] = ChunkStreamState{
+            csid: csid, timestamp: 0, ts_delta: 0, msg_len: 0,
+            msg_type: 0, stream_id: 0, used_ext: false, ext_is_delta: false, buf: []u8{}
+        }
+        << ev
+    }
     idx := d.states.len
     d.states.push(ChunkStreamState{
         csid: csid, timestamp: 0, ts_delta: 0, msg_len: 0,
-        msg_type: 0, stream_id: 0, used_ext: false, buf: []u8{}
+        msg_type: 0, stream_id: 0, used_ext: false, ext_is_delta: false, buf: []u8{}
     })
     << idx
 }
@@ -563,9 +595,13 @@ fn (d $&RtmpDemux) read_message(c $&RtmpConn) RtmpMsg {
             hdr := c.read_exact(11) >>>
             raw_ts := read_be24(&hdr, 0)
             d.states[si].msg_len = read_be24(&hdr, 3)
+            if d.states[si].msg_len < 0 || d.states[si].msg_len > 4 * 1024 * 1024 {
+                >> errors.new("rtmp: message length exceeds 4MB limit")
+            }
             d.states[si].msg_type = int(hdr[6])
             d.states[si].stream_id = read_le32(&hdr, 7)
             d.states[si].ts_delta = 0
+            d.states[si].ext_is_delta = false
             if raw_ts == 0xFFFFFF {
                 ex := c.read_exact(4) >>>
                 d.states[si].timestamp = read_be32(&ex, 0)
@@ -579,7 +615,11 @@ fn (d $&RtmpDemux) read_message(c $&RtmpConn) RtmpMsg {
             hdr := c.read_exact(7) >>>
             raw_d := read_be24(&hdr, 0)
             d.states[si].msg_len = read_be24(&hdr, 3)
+            if d.states[si].msg_len < 0 || d.states[si].msg_len > 4 * 1024 * 1024 {
+                >> errors.new("rtmp: message length exceeds 4MB limit")
+            }
             d.states[si].msg_type = int(hdr[6])
+            d.states[si].ext_is_delta = true
             if raw_d == 0xFFFFFF {
                 ex := c.read_exact(4) >>>
                 d.states[si].ts_delta = read_be32(&ex, 0)
@@ -593,6 +633,7 @@ fn (d $&RtmpDemux) read_message(c $&RtmpConn) RtmpMsg {
         } else if fmt == 2 {
             hdr := c.read_exact(3) >>>
             raw_d := read_be24(&hdr, 0)
+            d.states[si].ext_is_delta = true
             if raw_d == 0xFFFFFF {
                 ex := c.read_exact(4) >>>
                 d.states[si].ts_delta = read_be32(&ex, 0)
@@ -605,14 +646,19 @@ fn (d $&RtmpDemux) read_message(c $&RtmpConn) RtmpMsg {
             d.states[si].buf = []u8{}
         } else {
             // fmt == 3: continuation or repeated header
-            if d.states[si].buf.len == 0 {
-                d.states[si].timestamp = d.states[si].timestamp + d.states[si].ts_delta
-            }
             if d.states[si].used_ext {
                 ex := c.read_exact(4) >>>
                 if d.states[si].buf.len == 0 {
-                    d.states[si].timestamp = read_be32(&ex, 0)
+                    ev := read_be32(&ex, 0)
+                    if d.states[si].ext_is_delta {
+                        d.states[si].ts_delta = ev
+                        d.states[si].timestamp = d.states[si].timestamp + ev
+                    } else {
+                        d.states[si].timestamp = ev
+                    }
                 }
+            } else if d.states[si].buf.len == 0 {
+                d.states[si].timestamp = d.states[si].timestamp + d.states[si].ts_delta
             }
         }
 
@@ -760,7 +806,7 @@ fn extract_query_param(raw &string, key string) string {
 fn rtmp_auth_ok_action(opts &RtmpServerOptions, action string, raw_name &string) bool {
     tok := extract_query_param(raw_name, "token")
     sk := strip_query_str(raw_name)
-    if opts.auth_token.len > 0 && tok != opts.auth_token { << false }
+    if opts.auth_token.len > 0 && !live.ct_eq(&tok, &opts.auth_token) { << false }
     if opts.has_hub { << opts.hub.check_auth_action(action + "", sk + "", tok + "") }
     << true
 }
@@ -1905,6 +1951,9 @@ fn handle_rtmp_conn(conn $&RtmpConn, opts &RtmpServerOptions) RtmpIngestReport {
             }
         } else if msg.msg_type == 9 || msg.msg_type == 8 {
             if !pub_started {
+                if !rtmp_auth_ok_action(opts, "publish", &stream_key) {
+                    >> errors.new("rtmp server: unauthorized media publish before publish command")
+                }
                 pub_started = true
                 safe_key := sanitize_key(&stream_key)
                 if opts.has_hub { sess_id = opts.hub.publish_start_session(stream_key + "") }
@@ -2041,6 +2090,22 @@ fn rtmp_session_worker(client_fd int, opts RtmpServerOptions, done chan RtmpInge
     done <- rep
 }
 
+fn set_sock_timeout_quiet(fd int, ns int) {
+    _ := os.set_sock_timeout(fd, ns) >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn rtmp_session_worker_tracked(client_fd int, opts RtmpServerOptions, done chan RtmpIngestReport, track_done bool) {
+    if track_done {
+        rtmp_session_worker(client_fd, opts, done)
+        <<
+    }
+    local_done := chan RtmpIngestReport{cap: 1}
+    rtmp_session_worker(client_fd, opts, local_done)
+}
+
 pub fn serve_rtmp(opts &RtmpServerOptions) []RtmpIngestReport {
     live.ignore_sigpipe()
     lfd := net.listen(opts.listen_addr + "") >>>
@@ -2051,6 +2116,7 @@ pub fn serve_rtmp(opts &RtmpServerOptions) []RtmpIngestReport {
             close_fd_quiet(lfd)
             >> errors.new("rtmp server accept failed: " + err.msg())
         }
+        set_sock_timeout_quiet(cfd, 30000000000)
         rep := handle_rtmp_session(cfd, opts) >>> (err) {
             close_fd_quiet(cfd)
             close_fd_quiet(lfd)
@@ -2068,6 +2134,7 @@ pub fn serve_rtmp(opts &RtmpServerOptions) []RtmpIngestReport {
         eff.hub = live.new_hub()
         eff.has_hub = true
     }
+    track_done := eff.max_sessions > 0
     done_ch := chan RtmpIngestReport{cap: 64}
     $accepted := 0
     while true {
@@ -2076,9 +2143,14 @@ pub fn serve_rtmp(opts &RtmpServerOptions) []RtmpIngestReport {
             close_fd_quiet(lfd)
             >> errors.new("rtmp server accept failed: " + err.msg())
         }
+        _ := os.set_sock_timeout(cfd, 30000000000) >>> (e) {
+            _ := e.msg()
+            close_fd_quiet(cfd)
+            ->
+        }
         accepted += 1
         worker_opts := clone_server_options(&eff)
-        xu rtmp_session_worker(cfd, worker_opts, done_ch)
+        xu rtmp_session_worker_tracked(cfd, worker_opts, done_ch, track_done)
     }
     for _ in 0:accepted {
         rep := <- done_ch
@@ -2118,6 +2190,15 @@ fn rtmps_session_worker(tc tls.Conn, opts RtmpServerOptions, done chan RtmpInges
     done <- rep
 }
 
+fn rtmps_session_worker_tracked(tc tls.Conn, opts RtmpServerOptions, done chan RtmpIngestReport, track_done bool) {
+    if track_done {
+        rtmps_session_worker(tc, opts, done)
+        <<
+    }
+    local_done := chan RtmpIngestReport{cap: 1}
+    rtmps_session_worker(tc, opts, local_done)
+}
+
 pub fn serve_rtmps(opts &RtmpServerOptions) []RtmpIngestReport {
     if opts.tls_cert_path.len == 0 || opts.tls_key_path.len == 0 {
         >> errors.new("rtmps: tls_cert_path and tls_key_path are required")
@@ -2139,6 +2220,7 @@ pub fn serve_rtmps(opts &RtmpServerOptions) []RtmpIngestReport {
         eff.hub = live.new_hub()
         eff.has_hub = true
     }
+    track_done := eff.max_sessions > 0
     done_ch := chan RtmpIngestReport{cap: 64}
     $accepted := 0
     while true {
@@ -2151,7 +2233,7 @@ pub fn serve_rtmps(opts &RtmpServerOptions) []RtmpIngestReport {
         }
         accepted += 1
         worker_opts := clone_server_options(&eff)
-        xu rtmps_session_worker(tc, worker_opts, done_ch)
+        xu rtmps_session_worker_tracked(tc, worker_opts, done_ch, track_done)
     }
     for _ in 0:accepted {
         rep := <- done_ch

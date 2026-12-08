@@ -85,6 +85,7 @@ contract #"github.com/xulang-org/xum/agent/contract"
 catalog #"github.com/xulang-org/xum/agent/catalog"
 cache #"github.com/xulang-org/xum/agent/cache"
 deliver #"github.com/xulang-org/xum/agent/deliver"
+jobs #"github.com/xulang-org/xum/agent/jobs"
 workflow #"github.com/xulang-org/xum/agent/workflow"
 watch #"github.com/xulang-org/xum/agent/watch"
 rtsp #"github.com/xulang-org/xum/protocol/rtsp"
@@ -94,6 +95,9 @@ udp #"github.com/xulang-org/xum/protocol/udp"
 aiff #"github.com/xulang-org/xum/format/aiff"
 caf #"github.com/xulang-org/xum/format/caf"
 avif #"github.com/xulang-org/xum/format/avif"
+mkv #"github.com/xulang-org/xum/format/mkv"
+apng #"github.com/xulang-org/xum/format/apng"
+webp #"github.com/xulang-org/xum/format/webp"
 mpegts #"github.com/xulang-org/xum/format/mpegts"
 cmaf #"github.com/xulang-org/xum/format/cmaf"
 mp4mux #"github.com/xulang-org/xum/format/mp4"
@@ -1609,6 +1613,55 @@ fn test_m42_v43_native_img_codec_and_grade() {
     }
 }
 
+fn has_jpeg_sof0(buf &[]u8, n int) bool {
+    $i := 0
+    while i + 1 < n {
+        if int(buf[i]) == 0xFF && int(buf[i + 1]) == 0xC0 { << true }
+        i += 1
+    }
+    << false
+}
+
+fn test_reusable_jpeg_encoder() {
+    if !hw.portable_available() { << }
+    if (hw.portable_img_caps() & hw.IMGCAP_TURBOJPEG) == 0 { << }
+    $jenc := hw.portable_jpeg_enc_create() >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    w := 64
+    h := 64
+    $rgba := []u8{}
+    rgba.resize_zero(w * h * 4)
+    $jbuf := []u8{}
+    for frame in 0:3 {
+        for y in 0:h {
+            for x in 0:w {
+                off := (y * w + x) * 4
+                rgba[off] = u8((x * 4 + frame * 17) & 255)
+                rgba[off + 1] = u8((y * 4 + 20) & 255)
+                rgba[off + 2] = u8(((x + y) * 2 + 40) & 255)
+                rgba[off + 3] = u8(255)
+            }
+        }
+        n := jenc.encode_rgba(&rgba, w, h, 75, $&jbuf)
+        assert(n > 100)
+        assert(int(jbuf[0]) == 0xFF && int(jbuf[1]) == 0xD8)
+        assert(int(jbuf[n - 2]) == 0xFF && int(jbuf[n - 1]) == 0xD9)
+        assert(has_jpeg_sof0(&jbuf, n))
+
+        $pkt := []u8{}
+        pkt.reserve(n)
+        for k in 0:n { pkt.push(jbuf[k]) }
+        $dw := 0
+        $dh := 0
+        dec := hw.portable_img_decode_rgb24(&pkt, $&dw, $&dh)
+        assert(dw == w && dh == h && dec.len == w * h * 3)
+    }
+    jenc.close()
+}
+
 fn test_m43_v44_i64rgba_png_and_hw_caps() {
     if hw.portable_available() && hw.portable_img_caps() > 0 {
         w := 32
@@ -2082,6 +2135,18 @@ fn test_compat_ffmpeg_and_flag() {
     p_to := ff_parse(["-i", "in.mp4", "-ss", "1.0", "-to", "3.5", "out.mp4"])
     assert(p_to.mode == "trim" && p_to.inputs[0].ss_ms == 1000 && p_to.inputs[0].t_ms == 2500)
 
+    p_to_in := ff_parse(["-ss", "1.0", "-i", "in.mp4", "-to", "0.8", "out.mp4"])
+    assert(p_to_in.spec.trim_start_ms == 1000 && p_to_in.spec.trim_duration_ms == 800)
+
+    p_to_copyts := ff_parse(["-ss", "1.0", "-i", "in.mp4", "-copyts", "-to", "1.8", "out.mp4"])
+    assert(p_to_copyts.spec.trim_start_ms == 1000 && p_to_copyts.spec.trim_duration_ms == 800)
+
+    p_to_split := ff_parse(["-ss", "0.5", "-i", "in.mp4", "-ss", "0.3", "-to", "1.0", "out.mp4"])
+    assert(p_to_split.spec.trim_start_ms == 800 && p_to_split.spec.trim_duration_ms == 700)
+
+    p_t_min := ff_parse(["-t", "1.0", "-i", "in.mp4", "-t", "0.5", "out.mp4"])
+    assert(p_t_min.spec.trim_start_ms == 0 && p_t_min.spec.trim_duration_ms == 500)
+
     p_def := ff_parse(["-ss", "0.5", "-t", "1.0", "-i", "in.mp4", "-vf", "scale=iw/2:ih/2", "out.mp4"])
     assert(p_def.mode == "run" && p_def.scale_deferred)
 
@@ -2094,7 +2159,10 @@ fn test_compat_ffmpeg_and_flag() {
     assert(p_comp.mode == "compose" && p_comp.compose_mode == "hstack" && p_comp.inputs.len == 2)
 
     p_mux := ff_parse(["-i", "v.mp4", "-i", "a.m4a", "-map", "0:v", "-map", "1:a", "-c", "copy", "-metadata:s:a:0", "title=Demo", "-shortest", "out.mp4"])
-    assert(p_mux.mode == "mux" && p_mux.shortest && p_mux.tags.len == 1)
+    assert(p_mux.mode == "mux" && p_mux.shortest && p_mux.stream_tags.len == 1 && p_mux.tags.len == 0)
+
+    p_meta_iso := ff_parse(["-i", "in.mp4", "-c", "copy", "-metadata", "title=Cont", "-metadata:s:a:0", "title=AudTrack", "out.mp4"])
+    assert(p_meta_iso.tags.len == 1 && p_meta_iso.tags[0].value == "Cont" && p_meta_iso.stream_tags.len == 1 && p_meta_iso.stream_tags[0].value == "AudTrack")
 
     p_spd := ff_parse(["-i", "in.mp4", "-af", "atempo=2.0,atempo=1.5", "out.mp4"])
     assert(p_spd.mode == "speed" && p_spd.speed_rate > 2.9 && p_spd.speed_rate < 3.1)
@@ -2498,6 +2566,50 @@ fn test_compat_ffmpeg_and_flag() {
 
     p_w9a := ff_parse(["-i", "in.wav", "-af", "lowshelf=f=100:g=3,highshelf=f=4000:g=-2,biquad=b0=1:a0=1,asoftclip=type=tanh,acrusher=bits=8,crystalizer=i=1.5,stereowiden=delay=15,crossfeed=strength=0.2,superequalizer=1b=1.2,firequalizer=gain_entry='entry(100,2);entry(4000,-2)'", "out.wav"])
     assert(p_w9a.mode == "audio_dsp" && p_w9a.wave9_afilters.len == 10)
+
+    // Phase Z–AC parser, filter & multi-stage pipeline regression checks
+    p_vol_kv := ff_parse(["-i", "in.wav", "-af", "volume=eval=frame:volume=-6dB", "out.wav"])
+    assert(p_vol_kv.has_volume && p_vol_kv.volume_db < -5.9 && p_vol_kv.volume_db > -6.1)
+    p_vol_q := ff_parse(["-i", "in.wav", "-af", "volume='0.5'", "out.wav"])
+    assert(p_vol_q.has_volume && p_vol_q.volume_db < -5.9 && p_vol_q.volume_db > -6.1)
+
+    p_ad1 := ff_parse(["-i", "in.wav", "-af", "adelay=500:all=1", "out.wav"])
+    assert(p_ad1.adelay_ms == 500)
+    p_ad2 := ff_parse(["-i", "in.wav", "-af", "adelay=all=1:delays=500", "out.wav"])
+    assert(p_ad2.adelay_ms == 500)
+    p_ad3 := ff_parse(["-i", "in.wav", "-af", "adelay=0.5s", "out.wav"])
+    assert(p_ad3.adelay_ms == 500)
+
+    p_dtt := ff_parse(["-i", "in.mp4", "-vf", "drawtext=text='Show timecode':fontsize=24", "out.mp4"])
+    assert(!p_dtt.spec.burn_timecode && p_dtt.drawtext_items.len == 1 && p_dtt.drawtext_items[0].text == "Show timecode")
+    p_dtc := ff_parse(["-i", "in.mp4", "-vf", "drawtext=timecode='00\\:00\\:00\\:00':rate=25", "out.mp4"])
+    assert(p_dtc.spec.burn_timecode)
+
+    p_cc := ff_parse(["-i", "in.mp4", "-vf", "crop=320:240", "out.mp4"])
+    assert(p_cc.crop_deferred && p_cc.crop_expr_x == "(iw-ow)/2" && p_cc.crop_expr_y == "(ih-oh)/2")
+
+    p_calias := ff_parse(["-i", "in.mp4", "-codec:v", "libx264", "-codec:a", "aac", "-filter_threads", "2", "out.mp4"])
+    assert(p_calias.warnings.len == 0 && p_calias.spec.vcodec == "h264" && p_calias.spec.acodec == "aac")
+
+    p_ms_pad := ff_parse(["-i", "in.mp4", "-vf", "pad=400:300:40:60:black,setpts=0.5*PTS", "out.mp4"])
+    assert(compat.needs_multi_stage(&p_ms_pad))
+    p_ms_hue := ff_parse(["-i", "in.mp4", "-vf", "hue=h=90", "-af", "volume=-6dB", "out.mp4"])
+    assert(compat.needs_multi_stage(&p_ms_hue))
+
+    p_fc_post := ff_parse(["-i", "a.mp4", "-i", "b.mp4", "-filter_complex", "[0:v][1:v]overlay=10:10,null[v]", "-map", "[v]", "out.mp4"])
+    assert(p_fc_post.compose_mode == "pip")
+
+    // Batch 1 (Phase AD/AE) unit checks: guard precedence & mode resolution priority
+    p_nc_y := ff_parse(["--no-clobber", "-y", "-i", "in.mp4", "out.mp4"])
+    assert(p_nc_y.guard_no_clobber && p_nc_y.no_clobber)
+    p_dyn_y4m := ff_parse(["-i", "in.mp4", "-vf", "drawbox=x=8:y=8:w=20:h=20:color=red", "-f", "yuv4mpegpipe", "out.y4m"])
+    assert(compat.resolve_compat_mode(&p_dyn_y4m) == "y4m_out")
+    p_dyn_raw := ff_parse(["-i", "in.mp4", "-vf", "drawbox=x=8:y=8:w=20:h=20:color=red", "-f", "rawvideo", "-pix_fmt", "yuv444p", "out.raw"])
+    assert(compat.resolve_compat_mode(&p_dyn_raw) == "rawvideo_out")
+    p_dyn_si := ff_parse(["-i", "in.mp4", "-vf", "yadif,showinfo", "-f", "null", "-"])
+    assert(compat.resolve_compat_mode(&p_dyn_si) == "showinfo")
+    p_mp3_cp := ff_parse(["-i", "in.mkv", "-vn", "-c:a", "copy", "out.mp3"])
+    assert(compat.resolve_compat_mode(&p_mp3_cp) == "extract")
 }
 
 fn helper_ffmeta_roundtrip_ok(meta_txt &string) bool {
@@ -4668,7 +4780,7 @@ fn test_v040_mcp_catalog_parity() {
     // 1. Strict tools/list counts across agent / core / full profiles
     assert(helper_mcp_list_count("agent") == 19)
     assert(helper_mcp_list_count("core") == 36)
-    assert(helper_mcp_list_count("full") == 158)
+    assert(helper_mcp_list_count("full") == 173)
 
     // 2. All 31 catalog tools + xum_pull + xum_push + xum_ffprobe dispatch with zero -32601 unknown-tool errors
     defs_j := catalog.export_tool_defs_json("mcp") >>> (err) {
@@ -4747,6 +4859,1374 @@ fn test_v040_mcp_catalog_parity() {
     }
 }
 
+fn test_wave24_phase_af_ag_parity() {
+    // AF-12: lowercase w/h stays iw/ih outside overlay unless W/H or overlay helper is used
+    v_dt_w := compat.eval_ff_expr(&"(w-text_w)/2", 640.0, 360.0, 100.0, 40.0, 0.0)
+    assert(v_dt_w > 269.99 && v_dt_w < 270.01)
+    v_cr_w := compat.eval_ff_expr(&"(w-ow)/2", 640.0, 360.0, 320.0, 180.0, 0.0)
+    assert(v_cr_w > 159.99 && v_cr_w < 160.01)
+    v_ov_w := compat.eval_ff_overlay_expr(&"main_w-w-10", 640.0, 360.0, 96.0, 48.0, 0.0)
+    assert(v_ov_w > 533.99 && v_ov_w < 534.01)
+
+    // AF-13: -c copy override, colon stream specifiers, clone_spec subtitle styles, per-input negative map
+    a_cc := ["xum", "--ffmpeg", "-i", "in.mp4", "-c", "copy", "-c:v", "libx264", "out.mp4"]
+    p_cc := compat.parse_ffmpeg_args(&a_cc)
+    assert(!p_cc.is_remux && p_cc.spec.vcodec == "h264" && p_cc.spec.acodec == "copy")
+
+    a_cs := ["xum", "--ffmpeg", "-i", "in.mp4", "-c:0", "libx264", "-c:1", "aac", "-profile:a", "aac_low", "-frames:s", "5", "out.mp4"]
+    p_cs := compat.parse_ffmpeg_args(&a_cs)
+    assert(p_cs.warnings.len == 0 && p_cs.spec.vcodec == "h264" && p_cs.spec.acodec == "aac" && p_cs.vframes == 0)
+    assert(!strings.contains(&p_cs.spec.encoder_opts, "profile=aac_low"))
+
+    a_sub_fs := ["xum", "--ffmpeg", "-i", "in.mp4", "-vf", "subtitles=s.srt:force_style='FontSize=28,MarginV=40'", "out.mp4"]
+    p_sub_fs := compat.parse_ffmpeg_args(&a_sub_fs)
+    c_sub_fs := compat.clone_spec(&p_sub_fs.spec)
+    assert(c_sub_fs.sub_font_size == 28 && c_sub_fs.sub_margin_bottom == 40)
+
+    a_neg1 := ["xum", "--ffmpeg", "-i", "a.mp4", "-map", "0", "-map", "-0:a", "-c", "copy", "out.mp4"]
+    p_neg1 := compat.parse_ffmpeg_args(&a_neg1)
+    assert(p_neg1.no_audio)
+
+    a_neg2 := ["xum", "--ffmpeg", "-i", "a.mp4", "-i", "b.mp4", "-map", "0", "-map", "-0:a", "-map", "1:a", "-c", "copy", "out.mp4"]
+    p_neg2 := compat.parse_ffmpeg_args(&a_neg2)
+    assert(!p_neg2.no_audio && p_neg2.map_audio_input == 1)
+
+    // AF-14/15/16: rational fps/filters, bps bitrate, duration units, quoted/named filter options
+    a_rb := ["xum", "--ffmpeg", "-i", "in.mp4", "-r", "30000/1001", "-b:v", "2000000", "-b:a", "128000", "out.mp4"]
+    p_rb := compat.parse_ffmpeg_args(&a_rb)
+    assert(p_rb.out_fps > 29.96 && p_rb.out_fps < 29.98 && p_rb.spec.bitrate_kbps == 2000 && p_rb.spec.abitrate_kbps == 128)
+
+    a_flt := ["xum", "--ffmpeg", "-i", "in.mp4", "-vf", "setpts=1/2*PTS,fade=t=in:st=500ms:d=1500ms,lut3d=file=test.cube:interp=tetrahedral,select='e=gt(n,2)'", "-af", "atempo=3/2,volume=1/2,afade=t=in:st=250ms:d=750ms,channelmap=FL-FR|FR-FL:channel_layout=stereo,aresample=48000:async=1,silencedetect=n=0.001:d=500ms", "out.mp4"]
+    p_flt := compat.parse_ffmpeg_args(&a_flt)
+    assert(p_flt.warnings.len == 0)
+    assert(p_flt.video_speed_rate > 1.99 && p_flt.video_speed_rate < 2.01)
+    assert(p_flt.audio_speed_rate > 1.49 && p_flt.audio_speed_rate < 1.51)
+    assert(p_flt.volume_db > -6.1 && p_flt.volume_db < -5.9)
+    assert(p_flt.fade_in_start > 0.49 && p_flt.fade_in_start < 0.51 && p_flt.fade_in_sec > 1.49 && p_flt.fade_in_sec < 1.51)
+    assert(p_flt.afade_in_start > 0.24 && p_flt.afade_in_start < 0.26 && p_flt.afade_in_sec > 0.74 && p_flt.afade_in_sec < 0.76)
+    assert(p_flt.spec.lut_path == "test.cube" && p_flt.select_expr == "gt(n,2)" && p_flt.ar == 48000)
+    assert(p_flt.silence_thresh_db > -60.1 && p_flt.silence_thresh_db < -59.9 && p_flt.silence_min_sec > 0.49 && p_flt.silence_min_sec < 0.51)
+    assert(strings.contains(&p_flt.pan_spec, "FR=FL|FL=FR") && !strings.contains(&p_flt.pan_spec, "cFL"))
+
+    // AG-18: AudioEqBand slope vs Q distinction
+    a_eq_s := ["xum", "--ffmpeg", "-i", "in.wav", "-af", "bass=f=200:g=6:t=s:w=0.2", "out.wav"]
+    p_eq_s := compat.parse_ffmpeg_args(&a_eq_s)
+    assert(p_eq_s.eq_bands.len == 1 && p_eq_s.eq_bands[0].is_slope && p_eq_s.eq_bands[0].q < 0.25)
+
+    a_eq_q := ["xum", "--ffmpeg", "-i", "in.wav", "-af", "bass=f=200:g=6:t=q:w=2.0", "out.wav"]
+    p_eq_q := compat.parse_ffmpeg_args(&a_eq_q)
+    assert(p_eq_q.eq_bands.len == 1 && !p_eq_q.eq_bands[0].is_slope && p_eq_q.eq_bands[0].q > 1.99)
+}
+
+fn helper_ffmeta_multiline_ok() bool {
+    $ci := media.empty_container("in.mp4", "mp4", 1024)
+    ci.duration_ms = 2000
+    ci.tags.push(media.TagEntry{key: "comment", value: "Line 1\nLine 2"})
+    ci.tags.push(media.TagEntry{key: "trail", value: "End\\"})
+    ci.tags.push(media.TagEntry{key: "after", value: "Kept"})
+    txt := compat.format_ffmetadata(&ci)
+    p := platform.join_path(platform.temp_dir(), "xum_ffmeta_ml_" + strconv.itoa(os.getpid()) + ".txt")
+    _ := os.write(p + "", txt + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    $ptags := []media.TagEntry{}
+    $pchaps := []media.ChapterEntry{}
+    _ := compat.parse_ffmetadata_file(&p, $&ptags, $&pchaps) >>> (err) {
+        _ := err.msg()
+        helper_rm_quiet(p + "")
+        << false
+    }
+    helper_rm_quiet(p + "")
+    << ptags.len == 3 && ptags[0].value == "Line 1\nLine 2" && ptags[1].value == "End\\" && ptags[2].value == "Kept"
+}
+
+fn test_wave25_phase_ah_parity() {
+    // AH-21: ffmetadata multiline \\\n + escaped trailing backslash round-trip
+    assert(helper_ffmeta_multiline_ok())
+
+    // AH-22: subcommand alias `xum ffmpeg ... --emit-workflow` strips `ffmpeg` from steps[0].args
+    a_wf := ["xum", "ffmpeg", "-i", "in.mp4", "out.mp4", "--emit-workflow"]
+    p_wf := compat.parse_ffmpeg_args(&a_wf)
+    wf_j := compat.format_workflow_from_ffmpeg(&p_wf, &a_wf)
+    assert(strings.contains(&wf_j, "\"args\":[\"-i\",\"") && !strings.contains(&wf_j, "\"args\":[\"ffmpeg\""))
+
+    // AH-20: format_ffprobe_json empty `-show_entries stream=` & `stream=:stream_tags=language`
+    $ci := media.empty_container("in.mp4", "mp4", 2048)
+    $st := media.empty_stream(1)
+    st.kind = media.TRACK_VIDEO
+    st.codec = media.CODEC_H264
+    st.width = 320
+    st.height = 180
+    st.language = "eng"
+    ci.streams.push(st)
+    j_emp := compat.format_ffprobe_json(&ci, "", "stream=")
+    assert(!strings.contains(&j_emp, "\"streams\"") && !strings.contains(&j_emp, "\"format\""))
+    j_tags := compat.format_ffprobe_json(&ci, "", "stream=:stream_tags=language")
+    assert(strings.contains(&j_tags, "\"streams\"") && !strings.contains(&j_tags, "\"width\"") && strings.contains(&j_tags, "\"language\": \"eng\""))
+}
+
+fn helper_test_ai_apple_save() bool {
+    if !hw.apple_vt_available() { << true }
+    p := platform.join_path(platform.temp_dir(), "xum_ai_save_" + strconv.itoa(os.getpid()) + ".png")
+    w := 16
+    h := 16
+    $rgb := []u8{}
+    rgb.resize_zero(w * h * 3)
+    for i in 0:(w * h) {
+        rgb[i * 3 + 0] = u8((i * 11) & 255)
+        rgb[i * 3 + 1] = u8((i * 7) & 255)
+        rgb[i * 3 + 2] = u8(200)
+    }
+    $rc := -1
+    unsafe {
+        rc = hw.apple_save_rgb24_image_ptr(p + "", ffi.bytes_ptr(&rgb), w, h, false, 90)
+    }
+    raw := os.read(p + "") >>> (err) {
+        _ := err.msg()
+        helper_rm_quiet(p + "")
+        << false
+    }
+    helper_rm_quiet(p + "")
+    << rc == 0 && raw.len > 64
+}
+
+fn helper_test_ai_aac_flush() bool {
+    if !platform.is_macos() && !hw.portable_video_available() { << true }
+    $enc := audio.open_aac_encoder(48000, 2, 128000) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    $pcm := []f32{}
+    pcm.resize_zero(512 * 2)
+    $out := []u8{}
+    out.resize_zero(8192)
+    $got_pkt := 0
+    $done_ok := true
+    unsafe {
+        p_in := ffi.f32_ptr(&pcm)
+        p_out := ffi.bytes_mut_ptr($&out)
+        n0 := enc.encode_f32_ptr(p_in, 512, p_out, 8192)
+        if n0 < 0 { done_ok = false }
+        if n0 > 0 { got_pkt += 1 }
+        for _iter in 0:8 {
+            nf := enc.encode_f32_ptr(ffi.null(), 0, p_out, 8192)
+            if nf < 0 {
+                done_ok = false
+                <-
+            }
+            if nf > 0 { got_pkt += 1 }
+            if nf == 0 { <- }
+        }
+    }
+    enc.close()
+    << done_ok && got_pkt >= 1
+}
+
+fn helper_test_ai_enc_bounds() bool {
+    tiny := [u8(0), u8(0), u8(0)]
+    if hw.portable_video_available() {
+        tmp_vdat := platform.join_path(platform.temp_dir(), "xum_ai_vdat_" + strconv.itoa(os.getpid()) + ".bin")
+        $pe := hw.open_portable_video_encoder(media.CODEC_H264, 64, 64, 30, 1, 200000, 30, tmp_vdat + "") >>> (err) {
+            _ := err.msg()
+            << true
+        }
+        r1 := pe.feed_rgb24(&tiny, 0, 1)
+        r2 := pe.feed_rgba(&tiny, 0, 1)
+        pe.close()
+        helper_rm_quiet(tmp_vdat + "")
+        if r1 != -1 || r2 != -1 { << false }
+
+        $ple := hw.portable_live_enc_create(media.CODEC_H264, 64, 64, 30, 1, 200, 300, 400, 30, true) >>> (err) {
+            _ := err.msg()
+            << true
+        }
+        r3 := ple.feed_rgba(&tiny, 0, 1)
+        ple.close()
+        if r3 != -1 { << false }
+    }
+    if hw.apple_vt_available() {
+        $ale := hw.apple_live_enc_create(1, 64, 64, 30, 1, 200, 300, 400, 30, true) >>> (err) {
+            _ := err.msg()
+            << true
+        }
+        r4 := ale.feed_rgba(&tiny, 0, false)
+        ale.close()
+        if r4 != -1 { << false }
+    }
+    << true
+}
+
+fn test_wave26_phase_ai_native_safety() {
+    // 1. Apple ImageIO RGB24 fast save returns 0 and writes non-empty PNG
+    assert(helper_test_ai_apple_save())
+
+    // 2. Odd-width NV12 -> RGB24 checks padded chroma row stride (cw*2 * uv_rows = 12 for 5x4)
+    if hw.portable_available() {
+        $y5 := []u8{}
+        y5.resize_zero(20)
+        $uv_good := []u8{}
+        uv_good.resize_zero(12)
+        $uv_short := []u8{}
+        uv_short.resize_zero(10)
+        rgb5 := hw.portable_nv12_to_rgb24(&y5, &uv_good, 5, 4)
+        assert(rgb5.len == 60)
+        rgb_bad := hw.portable_nv12_to_rgb24(&y5, &uv_short, 5, 4)
+        assert(rgb_bad.len == 0)
+    }
+
+    // 3. Audio decoder channel count > 8 clamps cleanly to 2 matching C bridge
+    if platform.is_macos() || hw.portable_video_available() {
+        $enc := audio.open_aac_encoder(48000, 2, 128000) >>> (err) {
+            _ := err.msg()
+            assert(false)
+            <<
+        }
+        $dec := audio.open_decoder(media.CODEC_AAC, 48000, 12, &enc.asc) >>> (err) {
+            _ := err.msg()
+            enc.close()
+            assert(false)
+            <<
+        }
+        assert(dec.channels == 2)
+        dec.close()
+        enc.close()
+    }
+
+    // 4. AudioToolbox/libavcodec AAC trailing partial-frame flush + encoder frame bounds
+    assert(helper_test_ai_aac_flush())
+    assert(helper_test_ai_enc_bounds())
+}
+
+fn aj_wr_u16_le(b $&[]u8, v int) {
+    b.push(u8(v & 255))
+    b.push(u8((v >> 8) & 255))
+}
+
+fn aj_wr_u32_le(b $&[]u8, v int) {
+    b.push(u8(v & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 24) & 255))
+}
+
+fn aj_wr_u16_be(b $&[]u8, v int) {
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn aj_wr_u32_be(b $&[]u8, v int) {
+    b.push(u8((v >> 24) & 255))
+    b.push(u8((v >> 16) & 255))
+    b.push(u8((v >> 8) & 255))
+    b.push(u8(v & 255))
+}
+
+fn aj_wr_str(b $&[]u8, s string) {
+    for i in 0:s.len { b.push(u8(s[i] & 255)) }
+}
+
+fn aj_rm(p string) {
+    os.remove(p + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn aj_close_m(m $&mmap.Mapping) {
+    m.close() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
+fn aj_expect_bsf_err(m &mmap.Mapping, st &media.StreamInfo, bv string, ba string, p_out string) bool {
+    $arr := []media.StreamInfo{}
+    arr.push(media.clone_stream(st))
+    _ := bitstream.apply_bsf_chain_to_streams(m, $&arr, &bv, &ba, p_out + "") >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn aj_write_bytes(path string, data &[]u8) {
+    $s := ""
+    for i in 0:data.len { s.push_byte(int(data[i]) & 255) }
+    os.write(path + "", s + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+}
+
+fn aj_bytes_find(hay &[]u8, needle &[]u8) int {
+    if needle.len == 0 || hay.len < needle.len { << -1 }
+    for i in 0:(hay.len - needle.len + 1) {
+        $ok := true
+        for j in 0:needle.len {
+            if hay[i + j] != needle[j] {
+                ok = false
+                <-
+            }
+        }
+        if ok { << i }
+    }
+    << -1
+}
+
+fn aj_bsf_tests() {
+    pid_s := strconv.itoa(os.getpid())
+    p_in := platform.join_path(platform.temp_dir(), "xum_w27_bsf_in_" + pid_s + ".bin")
+    p_out := platform.join_path(platform.temp_dir(), "xum_w27_bsf_out_" + pid_s + ".bin")
+
+    // Build payload buffer:
+    //  [0]: VP9 superframe (marker 0xC2: 2 frames [size 1, size 2], 1st invisible show=0, 2nd visible show=1)
+    //  [1]: ProRes 48B header (frame_size=48, "icpf", width/height in bytes 12..15, color in bytes 22..24)
+    //  [2]: AVCC 4B len + IDR slice (tag 0x65)
+    $raw := []u8{}
+
+    // Sample 0: 7B VP9 superframe (marker=0b10, profile=0: 0x80 has show_frame=0, 0x82 has show_frame=1)
+    raw.push(u8(0x80))
+    raw.push(u8(0x82))
+    raw.push(u8(0xAB))
+    // superframe footer: header 0xC1 (2 frames, mag=00 => 1B sizes), size0=1, size1=2, header 0xC1
+    raw.push(u8(0xC1))
+    raw.push(u8(0x01))
+    raw.push(u8(0x02))
+    raw.push(u8(0xC1))
+
+    // Sample 1: ProRes 48B frame
+    p1_off := raw.len
+    aj_wr_u32_be($&raw, 48)
+    aj_wr_str($&raw, "icpf")
+    for k in 0:40 { raw.push(u8(0x55)) }
+
+    // Sample 2: AVCC IDR packet (len=4 + payload 0x65 0x88 0x80 0x10)
+    p2_off := raw.len
+    aj_wr_u32_be($&raw, 4)
+    raw.push(u8(0x65))
+    raw.push(u8(0x88))
+    raw.push(u8(0x80))
+    raw.push(u8(0x10))
+
+    aj_write_bytes(p_in + "", &raw)
+
+    $m := mmap.open(p_in + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+
+    // 1a. vp9_superframe_split with total duration=1 preserves total duration & gives 0 to invisible frame
+    $st_vp9 := media.empty_stream(1)
+    st_vp9.kind = media.TRACK_VIDEO
+    st_vp9.codec = media.CODEC_VP9
+    st_vp9.timebase = rational.make(1, 30)
+    st_vp9.samples.push(media.SampleEntry{offset: 0, size: 7, pts: 10, dts: 10, duration: 1, is_key: true})
+    $vs := []media.StreamInfo{}
+    vs.push(st_vp9)
+    ok_vp9 := bitstream.apply_bsf_chain_to_streams(&m, $&vs, &"vp9_superframe_split", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_vp9)
+    assert(vs[0].samples.len == 2)
+    assert(vs[0].samples[0].size == 1 && vs[0].samples[0].duration == 0)
+    assert(vs[0].samples[1].size == 2 && vs[0].samples[1].duration == 1)
+    aj_rm(p_out + "")
+
+    // 1b. setts unary minus after '*' (PTS*-1)
+    $st_ts := media.empty_stream(1)
+    st_ts.kind = media.TRACK_VIDEO
+    st_ts.codec = media.CODEC_H264
+    st_ts.samples.push(media.SampleEntry{offset: p2_off, size: 8, pts: 500, dts: 500, duration: 33, is_key: true})
+    $ts_arr := []media.StreamInfo{}
+    ts_arr.push(st_ts)
+    ok_ts := bitstream.apply_bsf_chain_to_streams(&m, $&ts_arr, &"setts=pts=PTS*-1", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_ts)
+    assert(ts_arr[0].samples[0].pts == -500)
+    aj_rm(p_out + "")
+
+    // 1c. prores_metadata writes bytes 22..24 without touching bytes 12..21
+    $st_pr := media.empty_stream(1)
+    st_pr.kind = media.TRACK_VIDEO
+    st_pr.codec = media.CODEC_PRORES
+    st_pr.samples.push(media.SampleEntry{offset: p1_off, size: 48, pts: 0, dts: 0, duration: 1, is_key: true})
+    $pr_arr := []media.StreamInfo{}
+    pr_arr.push(st_pr)
+    ok_pr := bitstream.apply_bsf_chain_to_streams(&m, $&pr_arr, &"prores_metadata=color_primaries=bt709:transfer_characteristics=bt709:matrix_coefficients=bt709", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_pr)
+    pr_out := os.read(p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(pr_out.len == 48)
+    assert((pr_out[12] & 255) == 0x55 && (pr_out[22] & 255) == 1 && (pr_out[23] & 255) == 1 && (pr_out[24] & 255) == 1)
+    aj_rm(p_out + "")
+
+    // 1d. h264_mp4toannexb emits start codes, and truehd_core returns an error
+    $st_h264 := media.empty_stream(1)
+    st_h264.kind = media.TRACK_VIDEO
+    st_h264.codec = media.CODEC_H264
+    // minimal AVCC extradata (sps=[0x67,0x42,0x00,0x1E], pps=[0x68,0xCE])
+    st_h264.extradata = [u8(1), u8(0x42), u8(0), u8(0x1E), u8(0xFF), u8(0xE1), u8(0), u8(4), u8(0x67), u8(0x42), u8(0), u8(0x1E), u8(1), u8(0), u8(2), u8(0x68), u8(0xCE)]
+    st_h264.samples.push(media.SampleEntry{offset: p2_off, size: 8, pts: 0, dts: 0, duration: 33, is_key: true})
+    $h_arr := []media.StreamInfo{}
+    h_arr.push(st_h264)
+    ok_h := bitstream.apply_bsf_chain_to_streams(&m, $&h_arr, &"h264_mp4toannexb", &"", p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ok_h)
+    h_out := os.read(p_out + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(h_out.len > 8 && (h_out[0] & 255) == 0 && (h_out[1] & 255) == 0 && (h_out[2] & 255) == 0 && (h_out[3] & 255) == 1)
+    aj_rm(p_out + "")
+
+    $st_thd := media.empty_stream(1)
+    st_thd.kind = media.TRACK_AUDIO
+    st_thd.codec = media.CODEC_UNKNOWN
+    st_thd.samples.push(media.SampleEntry{offset: 0, size: 4, pts: 0, dts: 0, duration: 1, is_key: true})
+    assert(aj_expect_bsf_err(&m, &st_thd, "", "truehd_core", p_out + ""))
+
+    aj_close_m($&m)
+    aj_rm(p_in + "")
+}
+
+fn aj_mux_stsd_mkv_tests() {
+    // 2a. mp4.build_stsd_box dfLa strips leading "fLaC"
+    $st_flac := media.empty_stream(1)
+    st_flac.kind = media.TRACK_AUDIO
+    st_flac.codec = media.CODEC_FLAC
+    st_flac.sample_rate = 48000
+    st_flac.channels = 2
+    // Proper 42B FLAC extradata: "fLaC"(4) + block_hdr(0x80,0,0,0x22)(4) + STREAMINFO(34)
+    st_flac.extradata = [u8(0x66), u8(0x4C), u8(0x61), u8(0x43), u8(0x80), u8(0), u8(0), u8(0x22)]
+    for _ in 0:34 { st_flac.extradata.push(u8(0)) }
+    dfla_stsd := mp4mux.build_stsd_box(&st_flac)
+    n_dfla := [u8(0x64), u8(0x66), u8(0x4C), u8(0x61)]
+    di := aj_bytes_find(&dfla_stsd, &n_dfla)
+    assert(di >= 0 && di + 9 < dfla_stsd.len)
+    // After "dfLa"(4) + FullBox ver/flags(4), payload starts with 0x80 block header, not 'fLaC' (0x66)
+    assert(dfla_stsd[di + 8] == u8(0x80))
+
+    // 2b. mp4.build_stsd_box mp4v emits "mp4v" and base-128 varint esds for >127B extradata
+    $st_mp4v := media.empty_stream(1)
+    st_mp4v.kind = media.TRACK_VIDEO
+    st_mp4v.codec = media.CODEC_MPEG4
+    st_mp4v.width = 640
+    st_mp4v.height = 480
+    for _ in 0:140 { st_mp4v.extradata.push(u8(0x11)) }
+    mp4v_stsd := mp4mux.build_stsd_box(&st_mp4v)
+    n_mv := [u8(0x6D), u8(0x70), u8(0x34), u8(0x76)]
+    assert(aj_bytes_find(&mp4v_stsd, &n_mv) >= 0)
+    // varint for 140 = 0x81 0x0C
+    n_varint := [u8(0x81), u8(0x0C)]
+    assert(aj_bytes_find(&mp4v_stsd, &n_varint) >= 0)
+
+    // 2c. mkv.write_mkv with negative DTS & audio Track 1 / video Track 2 => CueTrack == 2 & 36B ALAC
+    pid_s2 := strconv.itoa(os.getpid())
+    p_raw := platform.join_path(platform.temp_dir(), "xum_w27_mkv_in_" + pid_s2 + ".bin")
+    p_mkv := platform.join_path(platform.temp_dir(), "xum_w27_out_" + pid_s2 + ".mkv")
+    $buf := []u8{}
+    for _ in 0:16 { buf.push(u8(0xAA)) }
+    aj_write_bytes(p_raw + "", &buf)
+    $m := mmap.open(p_raw + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+
+    $sa := media.empty_stream(1)
+    sa.kind = media.TRACK_AUDIO
+    sa.codec = media.CODEC_ALAC
+    sa.sample_rate = 48000
+    sa.channels = 2
+    for i in 0:28 { sa.extradata.push(u8(i)) } // 28B ALAC atom -> expanded to 36B MKV CodecPrivate
+    sa.timebase = rational.make(1, 1000)
+    sa.samples.push(media.SampleEntry{offset: 0, size: 8, pts: -100, dts: -100, duration: 20, is_key: true})
+
+    $sv := media.empty_stream(2)
+    sv.kind = media.TRACK_VIDEO
+    sv.codec = media.CODEC_H264
+    sv.width = 160
+    sv.height = 120
+    sv.timebase = rational.make(1, 1000)
+    sv.samples.push(media.SampleEntry{offset: 8, size: 8, pts: 0, dts: -50, duration: 33, is_key: true})
+
+    $streams := []media.StreamInfo{}
+    streams.push(sa)
+    streams.push(sv)
+    wb := mkv.write_mkv(&m, &streams, p_mkv + "", false) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wb > 0)
+    aj_close_m($&m)
+    mkv_bytes := os.read(p_mkv + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    // Verify CueTrack=2 pattern 0xF7 0x81 0x02 exists inside written MKV Cues
+    $mv := []u8{}
+    for k in 0:mkv_bytes.len { mv.push(u8(mkv_bytes[k] & 255)) }
+    n_cue2 := [u8(0xF7), u8(0x81), u8(0x02)]
+    assert(aj_bytes_find(&mv, &n_cue2) >= 0)
+    aj_rm(p_raw + "")
+    aj_rm(p_mkv + "")
+}
+
+fn aj_audio_containers_tests() {
+    // 3a. WAV 0xFFFE 24-bit + WAV 8-bit + WAV 32-bit int + WAV 64-bit float
+    pid_s := strconv.itoa(os.getpid())
+    p_w := platform.join_path(platform.temp_dir(), "xum_w27_ext_" + pid_s + ".wav")
+    $wb := []u8{}
+    aj_wr_str($&wb, "RIFF")
+    aj_wr_u32_le($&wb, 64)
+    aj_wr_str($&wb, "WAVEfmt ")
+    aj_wr_u32_le($&wb, 40) // extensible fmt chunk
+    aj_wr_u16_le($&wb, 0xFFFE)
+    aj_wr_u16_le($&wb, 1) // 1ch
+    aj_wr_u32_le($&wb, 48000)
+    aj_wr_u32_le($&wb, 144000)
+    aj_wr_u16_le($&wb, 3)
+    aj_wr_u16_le($&wb, 24)
+    aj_wr_u16_le($&wb, 22)
+    aj_wr_u16_le($&wb, 24)
+    aj_wr_u32_le($&wb, 4)
+    aj_wr_u16_le($&wb, 1) // SubFormat=1 (PCM)
+    for _ in 0:14 { wb.push(u8(0)) }
+    aj_wr_str($&wb, "data")
+    aj_wr_u32_le($&wb, 6)
+    wb.push(u8(0x00)) wb.push(u8(0x00)) wb.push(u8(0x40)) // +0.5
+    wb.push(u8(0x00)) wb.push(u8(0x00)) wb.push(u8(0xC0)) // -0.5
+    aj_write_bytes(p_w + "", &wb)
+    wa := wav.read_wav_file(p_w + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wa.samples_f32.len == 2 && wa.samples_f32[0] > f32(0.49) && wa.samples_f32[1] < f32(-0.49))
+    aj_rm(p_w + "")
+
+    // WAV 64-bit float
+    $wf := []u8{}
+    aj_wr_str($&wf, "RIFF")
+    aj_wr_u32_le($&wf, 44)
+    aj_wr_str($&wf, "WAVEfmt ")
+    aj_wr_u32_le($&wf, 16)
+    aj_wr_u16_le($&wf, 3) // IEEE float
+    aj_wr_u16_le($&wf, 1)
+    aj_wr_u32_le($&wf, 48000)
+    aj_wr_u32_le($&wf, 384000)
+    aj_wr_u16_le($&wf, 8)
+    aj_wr_u16_le($&wf, 64)
+    aj_wr_str($&wf, "data")
+    aj_wr_u32_le($&wf, 8)
+    f64b := math.float64_bits(0.25)
+    aj_wr_u32_le($&wf, f64b & 0xFFFFFFFF)
+    aj_wr_u32_le($&wf, (f64b >> 32) & 0xFFFFFFFF)
+    aj_write_bytes(p_w + "", &wf)
+    wf_a := wav.read_wav_file(p_w + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wf_a.samples_f32.len == 1 && wf_a.samples_f32[0] > f32(0.24) && wf_a.samples_f32[0] < f32(0.26))
+    aj_rm(p_w + "")
+
+    // 3b. AIFC fl32
+    p_ai := platform.join_path(platform.temp_dir(), "xum_w27_fl32_" + pid_s + ".aifc")
+    $ab := []u8{}
+    aj_wr_str($&ab, "FORM")
+    aj_wr_u32_be($&ab, 52)
+    aj_wr_str($&ab, "AIFC")
+    aj_wr_str($&ab, "COMM")
+    aj_wr_u32_be($&ab, 22)
+    aj_wr_u16_be($&ab, 1) // 1ch
+    aj_wr_u32_be($&ab, 1) // 1 frame
+    aj_wr_u16_be($&ab, 32) // 32-bit
+    // 80-bit extended 48000 Hz: exp=0x400E, mant=0xBB800000 00000000
+    aj_wr_u16_be($&ab, 0x400E)
+    aj_wr_u32_be($&ab, 0xBB800000)
+    aj_wr_u32_be($&ab, 0)
+    aj_wr_str($&ab, "fl32")
+    aj_wr_str($&ab, "SSND")
+    aj_wr_u32_be($&ab, 12)
+    aj_wr_u32_be($&ab, 0) // offset
+    aj_wr_u32_be($&ab, 0) // blockSize
+    aj_wr_u32_be($&ab, math.float32_bits(0.75))
+    aj_write_bytes(p_ai + "", &ab)
+    aa := aiff.read_aiff_file(p_ai + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(aa.audio_format == 3 && aa.samples_f32.len == 1 && aa.samples_f32[0] > f32(0.74) && aa.samples_f32[0] < f32(0.76))
+    aj_rm(p_ai + "")
+
+    // 3c. CAF 24-in-32 aligned LE LPCM (fmt_flags=2, bytes_per_pkt=4, bps=24)
+    p_cf := platform.join_path(platform.temp_dir(), "xum_w27_24in32_" + pid_s + ".caf")
+    $cb := []u8{}
+    aj_wr_str($&cb, "caff")
+    aj_wr_u16_be($&cb, 1)
+    aj_wr_u16_be($&cb, 0)
+    aj_wr_str($&cb, "desc")
+    aj_wr_u32_be($&cb, 0) aj_wr_u32_be($&cb, 32)
+    sr64 := math.float64_bits(48000.0)
+    aj_wr_u32_be($&cb, (sr64 >> 32) & 0xFFFFFFFF)
+    aj_wr_u32_be($&cb, sr64 & 0xFFFFFFFF)
+    aj_wr_str($&cb, "lpcm")
+    aj_wr_u32_be($&cb, 2)  // fmt_flags=LE
+    aj_wr_u32_be($&cb, 4)  // bytesPerPacket = 4
+    aj_wr_u32_be($&cb, 1)  // framesPerPacket = 1
+    aj_wr_u32_be($&cb, 1)  // channels = 1
+    aj_wr_u32_be($&cb, 24) // bitsPerChannel = 24
+    aj_wr_str($&cb, "data")
+    aj_wr_u32_be($&cb, 0) aj_wr_u32_be($&cb, 8)
+    aj_wr_u32_be($&cb, 0) // editCount
+    // LE high-aligned 24-in-32: byte[0]=0, bytes[1..3] = 0x00 0x00 0x40 => +0.5
+    cb.push(u8(0x00)) cb.push(u8(0x00)) cb.push(u8(0x00)) cb.push(u8(0x40))
+    aj_write_bytes(p_cf + "", &cb)
+    ca := caf.read_caf_file(p_cf + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(ca.samples_f32.len == 1 && ca.samples_f32[0] > f32(0.49) && ca.samples_f32[0] < f32(0.51))
+    aj_rm(p_cf + "")
+}
+
+fn aj_image_sub_tag_tests() {
+    // 4a. AVIF cm==1 (idat), iloc-before-pitm, pitm_id==2, ipco+ipma primary ispe (320x240)
+    pid_s := strconv.itoa(os.getpid())
+    p_av := platform.join_path(platform.temp_dir(), "xum_w27_" + pid_s + ".avif")
+    $av := []u8{}
+    // ftyp box (16 bytes)
+    aj_wr_u32_be($&av, 16) aj_wr_str($&av, "ftypavif") aj_wr_u32_be($&av, 0)
+    // build meta body children: iloc -> pitm -> iprp -> idat
+    $meta := []u8{}
+    aj_wr_u32_be($&meta, 0) // FullBox version/flags
+
+    // iloc (ver=1, off_sz=2, len_sz=2, base_sz=0, idx_sz=0, cnt=1, iid=2, cm=1, dri=0, ext_cnt=1, off=0, len=5)
+    $iloc := []u8{}
+    iloc.push(u8(1)) iloc.push(u8(0)) iloc.push(u8(0)) iloc.push(u8(0))
+    iloc.push(u8(0x22)) iloc.push(u8(0x00))
+    aj_wr_u16_be($&iloc, 1) // item_count = 1
+    aj_wr_u16_be($&iloc, 2) // iid = 2
+    aj_wr_u16_be($&iloc, 1) // cm = 1 (idat)
+    aj_wr_u16_be($&iloc, 0) // data_ref_idx
+    aj_wr_u16_be($&iloc, 1) // extent_count = 1
+    aj_wr_u16_be($&iloc, 0) // extent_offset = 0
+    aj_wr_u16_be($&iloc, 5) // extent_len = 5
+    aj_wr_u32_be($&meta, 8 + iloc.len) aj_wr_str($&meta, "iloc")
+    for k in 0:iloc.len { meta.push(iloc[k]) }
+
+    // pitm (ver=0, id=2)
+    aj_wr_u32_be($&meta, 14) aj_wr_str($&meta, "pitm")
+    aj_wr_u32_be($&meta, 0)
+    aj_wr_u16_be($&meta, 2)
+
+    // iprp -> ipco (prop1: ispe 320x240, prop2: ispe 64x64) + ipma (item 2 -> prop 1, item 1 -> prop 2)
+    $ipco := []u8{}
+    aj_wr_u32_be($&ipco, 20) aj_wr_str($&ipco, "ispe") aj_wr_u32_be($&ipco, 0) aj_wr_u32_be($&ipco, 320) aj_wr_u32_be($&ipco, 240)
+    aj_wr_u32_be($&ipco, 20) aj_wr_str($&ipco, "ispe") aj_wr_u32_be($&ipco, 0) aj_wr_u32_be($&ipco, 64) aj_wr_u32_be($&ipco, 64)
+    $ipma := []u8{}
+    aj_wr_u32_be($&ipma, 0) // ver=0, flags=0
+    aj_wr_u32_be($&ipma, 2) // 2 entries
+    aj_wr_u16_be($&ipma, 2) ipma.push(u8(1)) ipma.push(u8(1))
+    aj_wr_u16_be($&ipma, 1) ipma.push(u8(1)) ipma.push(u8(2))
+    iprp_len := 8 + 8 + ipco.len + 8 + ipma.len
+    aj_wr_u32_be($&meta, iprp_len) aj_wr_str($&meta, "iprp")
+    aj_wr_u32_be($&meta, 8 + ipco.len) aj_wr_str($&meta, "ipco")
+    for k in 0:ipco.len { meta.push(ipco[k]) }
+    aj_wr_u32_be($&meta, 8 + ipma.len) aj_wr_str($&meta, "ipma")
+    for k in 0:ipma.len { meta.push(ipma[k]) }
+
+    // idat (5 bytes payload)
+    aj_wr_u32_be($&meta, 13) aj_wr_str($&meta, "idat")
+    meta.push(u8(0x12)) meta.push(u8(0x00)) meta.push(u8(0xAA)) meta.push(u8(0xBB)) meta.push(u8(0xCC))
+
+    aj_wr_u32_be($&av, 8 + meta.len) aj_wr_str($&av, "meta")
+    for k in 0:meta.len { av.push(meta[k]) }
+    aj_write_bytes(p_av + "", &av)
+    $ma := mmap.open(p_av + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $aw := 0
+    $ah := 0
+    $aoff := 0
+    $alen := 0
+    $av1c := []u8{}
+    ok_av := avif.extract_avif_primary_item(&ma, $&aw, $&ah, $&aoff, $&alen, $&av1c)
+    assert(ok_av && aw == 320 && ah == 240 && alen == 5 && aoff > 0)
+    aj_close_m($&ma)
+    aj_rm(p_av + "")
+
+    // 4b. APNG 90kHz GCD delay (3000/90000 -> 1/30) and WebP 8ms preserved
+    p_ap := platform.join_path(platform.temp_dir(), "xum_w27_" + pid_s + ".apng")
+    p_wp := platform.join_path(platform.temp_dir(), "xum_w27_" + pid_s + ".webp")
+    $fr2 := [][]u8{}
+    fr2.push([u8(10), u8(20), u8(30), u8(255)])
+    fr2.push([u8(40), u8(50), u8(60), u8(255)])
+    _ := apng.write_apng_rgba(p_ap + "", &fr2, 1, 1, 3000, 90000, true) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    ap_str := os.read(p_ap + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $apv := []u8{}
+    for k in 0:ap_str.len { apv.push(u8(ap_str[k] & 255)) }
+    // Locate "fcTL" and check delay_num=1, delay_den=30 at +24..27 after chunk type ("fcTL")
+    n_fctl := [u8(0x66), u8(0x63), u8(0x54), u8(0x4C)]
+    fi := aj_bytes_find(&apv, &n_fctl)
+    assert(fi >= 0 && fi + 28 < apv.len)
+    f_dn := (int(apv[fi + 24]) << 8) | int(apv[fi + 25])
+    f_dd := (int(apv[fi + 26]) << 8) | int(apv[fi + 27])
+    assert(f_dn == 1 && f_dd == 30)
+    aj_rm(p_ap + "")
+
+    _ := webp.write_webp_rgba(p_wp + "", &fr2, 1, 1, 8, true) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    wp_str := os.read(p_wp + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $wpv := []u8{}
+    for k in 0:wp_str.len { wpv.push(u8(wp_str[k] & 255)) }
+    n_anmf := [u8(0x41), u8(0x4E), u8(0x4D), u8(0x46)]
+    wi := aj_bytes_find(&wpv, &n_anmf)
+    assert(wi >= 0 && wi + 22 < wpv.len)
+    // ANMF: 4B tag + 4B size + 12B x/y/w/h + 3B duration LE
+    w_dur := int(wpv[wi + 20]) | (int(wpv[wi + 21]) << 8) | (int(wpv[wi + 22]) << 16)
+    assert(w_dur == 8)
+    aj_rm(p_wp + "")
+
+    // 4c. Subtitle unmatched < / { + WebVTT tab settings + ASS escaping + sub-merge global overlap + chapter ':'
+    vtt_in := "WEBVTT\n\n00:00:01.50 --> 00:00:02.50\talign:start\nx < 5 and <3 {br}\n"
+    c_vtt := subtitle.parse_subtitles(&vtt_in)
+    assert(c_vtt.len == 1 && c_vtt[0].start_ms == 1500 && c_vtt[0].end_ms == 2500 && c_vtt[0].text == "x < 5 and <3 {br}")
+    ass_out := subtitle.format_ass(&c_vtt)
+    assert(strings.contains(&ass_out, "\\{br\\}"))
+
+    $prim := []subtitle.SubtitleCue{}
+    prim.push(subtitle.SubtitleCue{start_ms: 0, end_ms: 1000, text: "A"})
+    prim.push(subtitle.SubtitleCue{start_ms: 1000, end_ms: 2000, text: "B"})
+    $sec := []subtitle.SubtitleCue{}
+    sec.push(subtitle.SubtitleCue{start_ms: 1000, end_ms: 2000, text: "B2"})
+    mres := subtitle.merge_bilingual_cues(&prim, &sec, 400, 0)
+    assert(mres.matched_pairs == 1)
+    assert(mres.cues.len == 2 && mres.cues[0].secondary == "" && mres.cues[1].secondary == "B2")
+
+    ch_spec := "10:Part 2: Climax"
+    chaps := tag.parse_chapters_spec(&ch_spec)
+    assert(chaps.len == 1 && chaps[0].start_ms == 10000 && chaps[0].title == "Part 2: Climax")
+}
+
+fn test_wave27_phase_aj_containers_bsf() {
+    aj_bsf_tests()
+    aj_mux_stsd_mkv_tests()
+    aj_audio_containers_tests()
+    aj_image_sub_tag_tests()
+}
+
+fn ak_check_bad_cube(src &string) bool {
+    _ := lut.parse_cube_text(src) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn ak_check_tiny_gen_clamped(opts &generate.GenerateOptions) bool {
+    grep := generate.run_generate(opts) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    ok := grep.width == 16 && grep.height == 16 && grep.frames_encoded >= 1
+    _ := os.remove(opts.output_path + "") >>> (err) {
+        _ := err.msg()
+        << ok
+    }
+    << ok
+}
+
+fn ak_check_bad_layout(opts &glayout.LayoutOptions) bool {
+    _ := glayout.run_layout(opts) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn test_wave28_phase_ak_gpu_dsp_graph() {
+    // 1. format/detect: rational timebase scaling & sample bounds
+    tb := rational.make(1001, 30000)
+    assert(detect.timebase_scale_den(tb, 90000) == 30000)
+    assert(detect.scale_ticks_for_den(1, tb) == 1001)
+    assert(detect.scale_ticks_for_den(2, tb) == 2002)
+    t_s := detect.sample_time_sec(1, tb)
+    assert(t_s > 0.033 && t_s < 0.034)
+
+    tb_unit := rational.make(1, 90000)
+    assert(detect.timebase_scale_den(tb_unit, 1000) == 90000)
+    assert(detect.scale_ticks_for_den(45000, tb_unit) == 45000)
+
+    s_ok := media.SampleEntry{offset: 100, size: 50, pts: 0, dts: 0, duration: 1, is_key: true}
+    s_neg := media.SampleEntry{offset: -1, size: 10, pts: 0, dts: 0, duration: 1, is_key: true}
+    s_zero := media.SampleEntry{offset: 0, size: 0, pts: 0, dts: 0, duration: 1, is_key: true}
+    assert(detect.sample_in_bounds(&s_ok, 150))
+    assert(!detect.sample_in_bounds(&s_ok, 149))
+    assert(!detect.sample_in_bounds(&s_neg, 100))
+    assert(!detect.sample_in_bounds(&s_zero, 100))
+
+    // 2. gpu_filter/codegen & lut hardening
+    fcfg := codegen.FusionConfig{
+        src_matrix: color.MAT_BT2020_NCL,
+        src_primaries: color.PRI_BT2020,
+        src_transfer: color.TRC_HLG,
+        src_full_range: false,
+        dst_matrix: color.MAT_BT709,
+        dst_primaries: color.PRI_BT709,
+        dst_transfer: color.TRC_BT709,
+        dst_full_range: false,
+        scale_filter: ir.SCALE_BICUBIC,
+        do_tonemap: true,
+        tonemap_method: ir.TONEMAP_ACES,
+        do_gamut_2020_to_709: true,
+        do_grade: true,
+        do_sharpen: true,
+        do_vignette: true,
+        do_overlay: true,
+        do_lut3d: true,
+        do_sub: true,
+        do_hq_bloom: true,
+        do_pingpong: true,
+        do_blur: false,
+        do_timecode: false,
+        rotate_deg: 0,
+        rotate_rad: 0.0,
+        flip_h: false,
+        flip_v: false,
+        reframe_mode: 0,
+        fg_x0: 0.0, fg_y0: 0.0, fg_w: 1.0, fg_h: 1.0,
+        bg_x0: 0.0, bg_y0: 0.0, bg_w: 1.0, bg_h: 1.0,
+        bg_blur_rad: 0.0,
+        redact_spec: "blur:10:10:30:30",
+        fx_spec: "oil-paint:0.6,neon:0.5,vhs:0.4",
+        fx_start: 0.0,
+        fx_end: 0.0,
+        fx_fade: 0.2,
+        denoise: 0.4,
+        grain: 0.1,
+        wb_temp: 0.1,
+        wb_tint: -0.1,
+        do_ff_eq: false,
+        hue_deg: 45.0
+    }
+    msl := codegen.emit_msl(&fcfg)
+    assert(strings.contains(&msl, "stageTex.sample"))
+    assert(strings.contains(&msl, "hcr2"))
+
+    fx_s := "bloom-hq:0.6,vhs:0.4"
+    fx_st := codegen.parse_fx_spec(&fx_s)
+    msl_no_hq := codegen.emit_msl_fx_spatial_range_ex(&fx_st, false, 0, fx_st.len, true, false)
+    msl_yes_hq := codegen.emit_msl_fx_spatial_range_ex(&fx_st, false, 0, fx_st.len, true, true)
+    assert(msl_yes_hq.len > msl_no_hq.len)
+
+    glsl := codegen.emit_vulkan_glsl(&fcfg)
+    wgsl := codegen.emit_webgpu_wgsl(&fcfg)
+    hlsl := codegen.emit_d3d12_hlsl(&fcfg)
+    assert(strings.contains(&wgsl, "rgba8unorm"))
+    assert(strings.contains(&wgsl, "texture_3d"))
+    assert(strings.contains(&wgsl, "lutTex"))
+    assert(!strings.contains(&hlsl, "select("))
+    assert(glsl.len > 1000 && hlsl.len > 500)
+
+    bad_cube := "LUT_3D_SIZE 2\n0.0 0.0 bad_float\n"
+    assert(ak_check_bad_cube(&bad_cube))
+
+    // 3. dsp: non-48kHz BS.1770-4 loudness bilinear filter
+    pcm44 := generate.generate_reference_pcm(44100, 0.6, 1000.0, -18.0, false, false)
+    m44 := loudness.analyze_pcm_loudness(&pcm44, 44100, 2)
+    assert(m44.integrated_lufs > -28.0 && m44.integrated_lufs < -10.0)
+
+    // 4. graph: dimension clamping & error guards in generate & layout
+    pid_s := strconv.itoa(os.getpid())
+    $g_tiny := generate.default_generate_options()
+    g_tiny.width = 8
+    g_tiny.height = 8
+    g_tiny.fps = 10
+    g_tiny.duration_sec = 0.2
+    g_tiny.no_audio = true
+    g_tiny.output_path = platform.join_path(platform.temp_dir(), "xum_ak_tiny_gen_" + pid_s + ".mp4")
+    assert(ak_check_tiny_gen_clamped(&g_tiny))
+
+    $l_bad := glayout.default_layout_options()
+    l_bad.inputs = [
+        platform.join_path(platform.temp_dir(), "xum_ak_missing_a_" + pid_s + ".mp4"),
+        platform.join_path(platform.temp_dir(), "xum_ak_missing_b_" + pid_s + ".mp4")
+    ]
+    l_bad.width = 64
+    l_bad.height = 64
+    l_bad.output_path = platform.join_path(platform.temp_dir(), "xum_ak_bad_lay_" + pid_s + ".mp4")
+    assert(ak_check_bad_layout(&l_bad))
+}
+
+fn al_check_httpflv_crlf_rejected() bool {
+    _ := httpflv.open_httpflv_pull("http://127.0.0.1:9999/live\r\nX-Inject: 1", 200) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn al_check_rtsp_crlf_rejected() bool {
+    _ := rtsp.open_rtsp_pull("rtsp://127.0.0.1:8554/live\r\nCSeq: 99", 200) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn al_check_streamcheck_crlf_rejected() bool {
+    $sc_opts := streamcheck.default_stream_check_options()
+    sc_opts.target = "http://127.0.0.1:9999/live.m3u8\r\nX-Inject: 1"
+    sc_opts.timeout_ms = 200
+    _ := streamcheck.run_stream_check(&sc_opts) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn test_wave29_phase_al_protocols_security() {
+    // 1. live helpers: ct_eq, CRLF/NUL detection, JSON escaping, key sanitization, path confinement, host extraction
+    a1 := "secret-token-123"
+    a2 := "secret-token-123"
+    a3 := "secret-token-124"
+    a4 := "short"
+    assert(live.ct_eq(&a1, &a2))
+    assert(!live.ct_eq(&a1, &a3))
+    assert(!live.ct_eq(&a1, &a4))
+
+    clean_s := "https://example.com/live/stream"
+    crlf_s := "https://example.com/live\r\nInject: 1"
+    b0 := [u8(0)]
+    nul_s := "https://example.com/live" + live.live_bytes_to_str(&b0) + "rest"
+    assert(!live.has_crlf_or_nul(&clean_s))
+    assert(live.has_crlf_or_nul(&crlf_s))
+    assert(live.has_crlf_or_nul(&nul_s))
+
+    raw_j := "a\"b\\c\nd"
+    esc_j := live.json_escape(&raw_j)
+    assert(strings.contains(&esc_j, "\\\"") && strings.contains(&esc_j, "\\\\") && strings.contains(&esc_j, "\\n"))
+
+    k_bad1 := "../etc/passwd"
+    b1 := [u8(1)]
+    k_bad2 := "ch" + live.live_bytes_to_str(&b1) + "/../../x"
+    k_empty := ""
+    k_s1 := live.sanitize_stream_key(&k_bad1)
+    k_s2 := live.sanitize_stream_key(&k_bad2)
+    k_s3 := live.sanitize_stream_key(&k_empty)
+    assert(!strings.contains(&k_s1, "..") && !strings.contains(&k_s1, "/"))
+    assert(!strings.contains(&k_s2, "..") && !strings.contains(&k_s2, "/"))
+    assert(k_s3 == "stream")
+
+    base_d := "/tmp/xum_al_root"
+    rel_ok := "hls/cam1/seg_0001.m4s"
+    rel_esc1 := "../etc/passwd"
+    rel_esc2 := "hls/../../etc/passwd"
+    rel_esc3 := "hls\\seg"
+    rel_esc4 := "C:seg"
+    assert(live.resolve_confined_path(&base_d, &rel_ok) == "/tmp/xum_al_root/hls/cam1/seg_0001.m4s")
+    assert(live.resolve_confined_path(&base_d, &rel_esc1) == "")
+    assert(live.resolve_confined_path(&base_d, &rel_esc2) == "")
+    assert(live.resolve_confined_path(&base_d, &rel_esc3) == "")
+    assert(live.resolve_confined_path(&base_d, &rel_esc4) == "")
+
+    u_ref := "https://User@Sub.Example.COM:8443/player?k=1"
+    auth := live.extract_url_host(&u_ref)
+    assert(auth == "sub.example.com:8443")
+    assert(live.strip_host_port(&auth) == "sub.example.com")
+
+    // 2. LiveHub security & lifecycle checks
+    hub := live.new_hub()
+    assert(!hub.has_auth_gate())
+    hub.set_auth_token("tok_al")
+    assert(hub.has_auth_gate())
+
+    hub.add_allowed_referer("example.com")
+    assert(hub.check_access_policy("", "https://example.com/watch"))
+    assert(hub.check_access_policy("", "https://cdn.example.com/watch"))
+    assert(!hub.check_access_policy("", "https://evil-example.com/watch"))
+    assert(!hub.check_access_policy("", "https://example.com.evil.org/watch"))
+    hub.clear_allowed_referers()
+
+    hub.publish_start("al_vkey")
+    hub.set_max_viewers(1)
+    v1 := hub.try_subscribe_viewer("al_vkey", 8)
+    v2 := hub.try_subscribe_viewer("al_vkey", 8)
+    assert(v1.active && v1.id > 0 && !v2.active && v2.id < 0)
+    hub.unsubscribe("al_vkey", v1.id)
+    eof_p := v1.recv()
+    assert(eof_p.kind == live.PKT_EOF)
+    v3 := hub.try_subscribe_viewer("al_vkey", 8)
+    assert(v3.active && v3.id > 0)
+    hub.unsubscribe("al_vkey", v3.id)
+    hub.publish_stop("al_vkey")
+
+    // Stream slot recycling beyond 128 streams
+    for si in 0:136 {
+        sk := "al_rec_" + strconv.itoa(si)
+        hub.publish_start(sk + "")
+        hub.publish_stop(sk + "")
+    }
+    st_json := hub.stats_json()
+    assert(!strings.contains(&st_json, "\"key\":\"\""))
+
+    // Keyframe-DTS gated freeze QC counter
+    hub.publish_start("al_qc")
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 0) == 0)
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 0) == 0)
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 1000) == 1)
+    assert(hub.update_qc_hash_kf("al_qc", 12345, 2000) == 2)
+    hub.publish_stop("al_qc")
+
+    // 3. LL-HLS playlist v9 & PART-TARGET clamping + XML-escaped live DASH MPD
+    pid_al := strconv.itoa(os.getpid())
+    ll_path := platform.join_path(platform.temp_dir(), "xum_al_llhls_" + pid_al + ".m3u8")
+    parts := [
+        hls.HlsPartEntry{uri: "part_0_0.m4s", duration: 0.420, independent: true},
+        hls.HlsPartEntry{uri: "part_0_1.m4s", duration: 0.200, independent: false}
+    ]
+    seg_uris := ["seg_0.m4s"]
+    seg_durs := [1.0]
+    empty_tags := []string{}
+    _ := hls.write_llhls_media_playlist_v2(ll_path + "", "init.mp4", 0, &seg_uris, &seg_durs, &parts, 0.250, "", true, "", "", &empty_tags) >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    ll_txt := os.read(ll_path + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&ll_txt, "#EXT-X-VERSION:9"))
+    assert(strings.contains(&ll_txt, "PART-TARGET=0.420"))
+    am_rm_q(ll_path + "")
+
+    mpd_path := platform.join_path(platform.temp_dir(), "xum_al_live_" + pid_al + ".mpd")
+    seg_nums := [1]
+    _ := hls.write_live_dash_mpd_v2(mpd_path + "", "init\"bad&<1>.mp4", 0, &seg_nums, &seg_durs, 640, 360, "avc1\"<bad>", true, true, "2026-01-01T00:00:00Z", 500) >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    mpd_txt := os.read(mpd_path + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    assert(strings.contains(&mpd_txt, "init&quot;bad&amp;&lt;1&gt;.mp4"))
+    assert(strings.contains(&mpd_txt, "<S t=\"500\" d=\"1000\"/>"))
+    am_rm_q(mpd_path + "")
+
+    // 4. SRT salted PBKDF2 + seq-CTR encryption isolation
+    srt_pass := "al-passphrase-2026"
+    srt_salt := "0123456789abcdef"
+    plain_srt := [u8(0x47), u8(0x40), u8(0x11), u8(0x10), u8(0xAA), u8(0xBB), u8(0xCC), u8(0xDD)]
+    c_seq1 := srt.srt_encrypt_bytes_salted(&srt_pass, &srt_salt, 16, 100, &plain_srt)
+    c_seq2 := srt.srt_encrypt_bytes_salted(&srt_pass, &srt_salt, 16, 101, &plain_srt)
+    assert(c_seq1.len == plain_srt.len && c_seq2.len == plain_srt.len)
+    $seq_differs := false
+    for bi in 0:plain_srt.len {
+        if c_seq1[bi] != c_seq2[bi] { seq_differs = true }
+    }
+    assert(seq_differs)
+    d_seq1 := srt.srt_decrypt_bytes_salted(&srt_pass, &srt_salt, 16, 100, &c_seq1)
+    assert(d_seq1.len == plain_srt.len)
+    for bi in 0:plain_srt.len {
+        assert(d_seq1[bi] == plain_srt[bi])
+    }
+    wrong_pass := "wrong-passphrase"
+    d_wrong := srt.srt_decrypt_bytes_salted(&wrong_pass, &srt_salt, 16, 100, &c_seq1)
+    $wrong_differs := false
+    for bi in 0:plain_srt.len {
+        if d_wrong[bi] != plain_srt[bi] { wrong_differs = true }
+    }
+    assert(wrong_differs)
+
+    // 5. Protocol CRLF injection guards
+    assert(al_check_httpflv_crlf_rejected())
+    assert(al_check_rtsp_crlf_rejected())
+    assert(al_check_streamcheck_crlf_rejected())
+}
+
+fn am_rm_q(p string) {
+    _ := os.remove(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn am_rmdir_q(p string) {
+    _ := os.remove_all(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn am_check_in_rejected(pol &contract.GuardPolicy, p &string) bool {
+    _ := contract.check_input_path(pol, p) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_check_out_rejected(pol &contract.GuardPolicy, p &string) bool {
+    _ := contract.check_output_path(pol, p) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_check_guard_rejected(pol &contract.GuardPolicy, args &[]string) bool {
+    $plan := compat.parse_ffmpeg_args_with_guard(args, pol)
+    if plan.parse_error.len > 0 { << true }
+    if pol.sandbox_dir.len > 0 { plan.sandbox_dir = pol.sandbox_dir + "" }
+    if pol.no_clobber { plan.no_clobber = true }
+    if pol.no_network { plan.no_network = true }
+    _ := compat.check_compat_guards_err(&plan) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_job_get_rejected(jdir string, jid string) bool {
+    _ := jobs.get_job(jdir + "", jid + "") >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_job_logs_rejected(jdir string, jid string) bool {
+    _ := jobs.read_job_logs(jdir + "", jid + "", 1024) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_job_cancel_rejected(jdir string, jid string) bool {
+    _ := jobs.cancel_job(jdir + "", jid + "") >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_wf_rejected(opts &workflow.WorkflowOptions) bool {
+    _ := workflow.run_workflow(opts) >>> (err) {
+        _ := err.msg()
+        << true
+    }
+    << false
+}
+
+fn am_try_symlink(oldp string, newp string) bool {
+    _ := os.symlink(oldp + "", newp + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn test_wave30_phase_am_cli_agent_mcp_security() {
+    pid_s := strconv.itoa(os.getpid())
+    sb := platform.join_path(platform.temp_dir(), "xum_w30_sb_" + pid_s)
+    out_file := platform.join_path(platform.temp_dir(), "xum_w30_out_" + pid_s + ".txt")
+    missing_t := platform.join_path(platform.temp_dir(), "xum_w30_missing_" + pid_s + ".txt")
+    sb_in := platform.join_path(sb + "", "in.txt")
+    sb_out := platform.join_path(sb + "", "out.txt")
+    sb_link := platform.join_path(sb + "", "link.txt")
+    sb_dang := platform.join_path(sb + "", "dangling.txt")
+    _ := os.mkdir_all(sb + "") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    _ := os.write(out_file + "", "secret") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    _ := os.write(sb_in + "", "inside") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    $has_symlink := false
+    if !platform.is_windows() {
+        has_symlink = am_try_symlink(out_file + "", sb_link + "")
+        if has_symlink {
+            has_symlink = am_try_symlink(missing_t + "", sb_dang + "")
+        }
+    }
+
+    // 1. Symlink sandbox escape & dangling symlink clobber & NUL guard
+    $pol := contract.default_guard_policy()
+    pol.sandbox_dir = sb + ""
+    assert(!am_check_in_rejected(&pol, &sb_in))
+    if has_symlink {
+        assert(am_check_in_rejected(&pol, &sb_link))
+        assert(am_check_out_rejected(&pol, &sb_link))
+        $pol_nc := contract.default_guard_policy()
+        pol_nc.sandbox_dir = sb + ""
+        pol_nc.no_clobber = true
+        assert(am_check_out_rejected(&pol_nc, &sb_dang))
+    }
+    b0 := [u8(0)]
+    nul_path := platform.join_path(sb + "", "bad" + live.live_bytes_to_str(&b0) + "name.txt")
+    assert(am_check_in_rejected(&pol, &nul_path))
+
+    // 2. cache.file_sig content + mtime sensitivity
+    sig1 := cache.file_sig(&sb_in)
+    assert(sig1.len > 0)
+    assert(cache.file_sig(&missing_t) != sig1)
+    _ := os.write(sb_in + "", "inside_modified_longer") >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    sig2 := cache.file_sig(&sb_in)
+    assert(sig2 != sig1)
+
+    am_rm_q(sb_link + "")
+    am_rm_q(sb_dang + "")
+    am_rm_q(sb_in + "")
+    am_rm_q(out_file + "")
+    am_rmdir_q(sb + "")
+
+    // 3. Compat pre-parse & sidecar/filter/tee/capture guards
+    a_opt := ["xum", "--ffmpeg", "-/vf", "/etc/hosts", "-i", sb_in + "", sb_out + ""]
+    a_fcs := ["xum", "--ffmpeg", "-filter_complex_script", "/etc/hosts", "-i", sb_in + "", sb_out + ""]
+    a_dtx := ["xum", "--ffmpeg", "-vf", "drawtext=textfile=/etc/hosts:text=x", "-i", sb_in + "", sb_out + ""]
+    a_prg := ["xum", "--ffmpeg", "-i", sb_in + "", "-progress", "/tmp/w30_outside_p.txt", sb_out + ""]
+    a_vst := ["xum", "--ffmpeg", "-i", sb_in + "", "-vstats_file", "/tmp/w30_outside_v.txt", sb_out + ""]
+    a_sdp := ["xum", "--ffmpeg", "-i", sb_in + "", "-sdp_file", "/tmp/w30_outside_s.sdp", sb_out + ""]
+    a_pas := ["xum", "--ffmpeg", "-i", sb_in + "", "-pass", "1", "-passlogfile", "/tmp/w30_outside_pl", "-f", "null", "-"]
+    a_lut := ["xum", "--ffmpeg", "-i", sb_in + "", "-vf", "lut3d=/tmp/w30_outside.cube", sb_out + ""]
+    a_sub := ["xum", "--ffmpeg", "-i", sb_in + "", "-vf", "subtitles=/tmp/w30_outside.srt", sb_out + ""]
+    a_tee := ["xum", "--ffmpeg", "-i", sb_in + "", "-f", "tee", "[f=mp4]/tmp/w30_outside_tee.mp4"]
+    a_cap := ["xum", "--ffmpeg", "-f", "avfoundation", "-i", "0", "-i", "/tmp/w30_outside_in.mp4", sb_out + ""]
+    assert(am_check_guard_rejected(&pol, &a_opt))
+    assert(am_check_guard_rejected(&pol, &a_fcs))
+    assert(am_check_guard_rejected(&pol, &a_dtx))
+    assert(am_check_guard_rejected(&pol, &a_prg))
+    assert(am_check_guard_rejected(&pol, &a_vst))
+    assert(am_check_guard_rejected(&pol, &a_sdp))
+    assert(am_check_guard_rejected(&pol, &a_pas))
+    assert(am_check_guard_rejected(&pol, &a_lut))
+    assert(am_check_guard_rejected(&pol, &a_sub))
+    assert(am_check_guard_rejected(&pol, &a_tee))
+    assert(am_check_guard_rejected(&pol, &a_cap))
+
+    // 4. Jobs job_id traversal guards
+    assert(am_job_get_rejected("/tmp", "../evil"))
+    assert(am_job_logs_rejected("/tmp", "a/b"))
+    assert(am_job_cancel_rejected("/tmp", "../bad"))
+
+    // 5. Workflow substitution boundary, runtime vars, depends_on DAG sort & cycle rejection
+    raw_sub := "\$vars.base.mp4:\$s1.output.mp4"
+    vk0 := ["base"]
+    vv0 := ["clip"]
+    si0 := ["s1"]
+    so0 := ["/tmp/a"]
+    sub_out := workflow.substitute_vars(&raw_sub, &vk0, &vv0, &si0, &so0)
+    assert(sub_out == "clip.mp4:/tmp/a.mp4")
+
+    $wf_dag := workflow.default_workflow_options()
+    wf_dag.dry_run = true
+    wf_dag.var_keys = ["tag"]
+    wf_dag.var_vals = ["ok42"]
+    wf_dag.spec_json = "{\"name\":\"dag_test\",\"vars\":{\"tag\":\"old\"},\"steps\":[" +
+        "{\"id\":\"s2\",\"op\":\"probe\",\"depends_on\":[\"s1\"],\"input\":\"\$s1.output\"}," +
+        "{\"id\":\"s1\",\"op\":\"ffmpeg\",\"args\":[\"-f\",\"lavfi\",\"-i\",\"testsrc=d=0.1\",\"/tmp/w30_\$vars.tag.mp4\"]}" +
+        "]}"
+    wf_rep := workflow.run_workflow(&wf_dag) >>> (err) {
+        _ := err.msg()
+        assert(false)
+        <<
+    }
+    assert(wf_rep.steps.len == 2)
+    assert(wf_rep.steps[0].id == "s1")
+    assert(wf_rep.steps[1].id == "s2")
+    assert(wf_rep.steps[0].output_path == "/tmp/w30_ok42.mp4")
+
+    $wf_cyc := workflow.default_workflow_options()
+    wf_cyc.dry_run = true
+    wf_cyc.spec_json = "{\"steps\":[{\"id\":\"a\",\"op\":\"probe\",\"depends_on\":[\"b\"],\"input\":\"x\"},{\"id\":\"b\",\"op\":\"probe\",\"depends_on\":[\"a\"],\"input\":\"x\"}]}"
+    assert(am_wf_rejected(&wf_cyc))
+
+    // 6. MCP JSON-RPC 2.0 protocol, control char escaping & 173 full schema parity
+    ver := cfmt.XUM_VERSION + ""
+    prof := "full"
+    q_arr := "[]"
+    r_arr := mcp.mcp_dispatch_request(&ver, &prof, &q_arr)
+    assert(strings.contains(&r_arr, "-32600"))
+    q_nom := "{\"jsonrpc\":\"2.0\",\"id\":7}"
+    r_nom := mcp.mcp_dispatch_request(&ver, &prof, &q_nom)
+    assert(strings.contains(&r_nom, "-32600"))
+    q_not := "{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}"
+    r_not := mcp.mcp_dispatch_request(&ver, &prof, &q_not)
+    assert(r_not.len == 0)
+
+    b1 := [u8(8), u8(12), u8(1)]
+    ctrl_s := live.live_bytes_to_str(&b1)
+    esc_s := cfmt.json_escape(&ctrl_s)
+    assert(strings.contains(&esc_s, "\\b") && strings.contains(&esc_s, "\\f") && strings.contains(&esc_s, "\\u0001"))
+
+    tl_req := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+    tl_resp := mcp.mcp_dispatch_request(&ver, &prof, &tl_req)
+    assert(strings.contains(&tl_resp, "\"xum_ffmpeg\"") &&
+           strings.contains(&tl_resp, "\"xum_workflow\"") &&
+           strings.contains(&tl_resp, "\"xum_live\"") &&
+           strings.contains(&tl_resp, "\"xum_serve\""))
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -4823,6 +6303,14 @@ fn main() int {
     test_wave22_vfx_scene_watchdog()
     test_wave23_scheduler_epg_policy_actions()
     test_v040_mcp_catalog_parity()
-    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..23 + MCP/Catalog parity suite passed!")
+    test_reusable_jpeg_encoder()
+    test_wave24_phase_af_ag_parity()
+    test_wave25_phase_ah_parity()
+    test_wave26_phase_ai_native_safety()
+    test_wave27_phase_aj_containers_bsf()
+    test_wave28_phase_ak_gpu_dsp_graph()
+    test_wave29_phase_al_protocols_security()
+    test_wave30_phase_am_cli_agent_mcp_security()
+    println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..30 + MCP/Catalog parity suite passed!")
     << 0
 }

@@ -1,12 +1,15 @@
 @"github.com/xulang-org/xum/dsp/stems"
 
 #errors
+#ffi
 #math
 #os
 #strconv
 #strings
+#sync/pool
 wav #"github.com/xulang-org/xum/format/wav"
 loudness #"github.com/xulang-org/xum/dsp/loudness"
+enhance #"github.com/xulang-org/xum/dsp/enhance"
 
 // 100% Pure-Xu Audio Stem Splitter (`xum stems`):
 //   Mode 1 (`--mode vocals`, default): 3-stem Mid/Side + STFT soft-mask + 160Hz bass crossover
@@ -68,109 +71,8 @@ fn rms_db_s(pcm &[]f32) f64 {
     << 20.0 * math.log10(r)
 }
 
-fn build_bitrev_s(n int) []int {
-    $rev := []int{}
-    rev.resize_zero(n)
-    $j := 0
-    for i in 1:n {
-        $bit := n >> 1
-        while (j & bit) != 0 {
-            j = j ^ bit
-            bit = bit >> 1
-        }
-        j = j ^ bit
-        rev[i] = j
-    }
-    << rev
-}
-
-fn build_twiddles_s(n int, tw_re $&[]f64, tw_im $&[]f64) {
-    tw_re.resize_zero(n)
-    tw_im.resize_zero(n)
-    $len := 2
-    while len <= n {
-        half := len >> 1
-        ang := -2.0 * 3.141592653589793 / f64(len)
-        for k in 0:half {
-            ak := ang * f64(k)
-            tw_re[half + k] = math.cos(ak)
-            tw_im[half + k] = math.sin(ak)
-        }
-        len = len << 1
-    }
-}
-
-fn fft_lut_s(re $&[]f64, im $&[]f64, rev &[]int, tw_re &[]f64, tw_im &[]f64, inverse bool) {
-    n := re.len
-    if n <= 1 { << }
-    for i in 1:n {
-        j := rev[i]
-        if i < j {
-            tr := re[i] re[i] = re[j] re[j] = tr
-            ti := im[i] im[i] = im[j] im[j] = ti
-        }
-    }
-    $len := 2
-    if !inverse {
-        while len <= n {
-            half := len >> 1
-            $i := 0
-            while i < n {
-                for k in 0:half {
-                    wr := tw_re[half + k]
-                    wi := tw_im[half + k]
-                    u_idx := i + k
-                    v_idx := u_idx + half
-                    ur := re[u_idx]
-                    ui := im[u_idx]
-                    rv := re[v_idx]
-                    iv := im[v_idx]
-                    vr := rv * wr - iv * wi
-                    vi := rv * wi + iv * wr
-                    re[u_idx] = ur + vr
-                    im[u_idx] = ui + vi
-                    re[v_idx] = ur - vr
-                    im[v_idx] = ui - vi
-                }
-                i += len
-            }
-            len = len << 1
-        }
-    } else {
-        while len <= n {
-            half := len >> 1
-            $i := 0
-            while i < n {
-                for k in 0:half {
-                    wr := tw_re[half + k]
-                    wi := 0.0 - tw_im[half + k]
-                    u_idx := i + k
-                    v_idx := u_idx + half
-                    ur := re[u_idx]
-                    ui := im[u_idx]
-                    rv := re[v_idx]
-                    iv := im[v_idx]
-                    vr := rv * wr - iv * wi
-                    vi := rv * wi + iv * wr
-                    re[u_idx] = ur + vr
-                    im[u_idx] = ui + vi
-                    re[v_idx] = ur - vr
-                    im[v_idx] = ui - vi
-                }
-                i += len
-            }
-            len = len << 1
-        }
-        inv_n := 1.0 / f64(n)
-        for i in 0:n {
-            re[i] = re[i] * inv_n
-            im[i] = im[i] * inv_n
-        }
-    }
-}
-
-fn median_prefix_s(vals $&[]f64, n int) f64 {
-    if n <= 0 { << 0.0 }
+fn median_prefix_f32(vals $&[]f32, n int) f32 {
+    if n <= 0 { << f32(0.0) }
     for i in 1:n {
         key := vals[i]
         $j := i - 1
@@ -181,6 +83,42 @@ fn median_prefix_s(vals $&[]f64, n int) f64 {
         vals[j + 1] = key
     }
     << vals[n / 2]
+}
+
+// Verified exact 28-compare-swap 11-element median network (index 5).
+fn median11_f32(x0 f32, x1 f32, x2 f32, x3 f32, x4 f32, x5 f32, x6 f32, x7 f32, x8 f32, x9 f32, x10 f32) f32 {
+    $a0 := x0 $a1 := x1 $a2 := x2 $a3 := x3 $a4 := x4 $a5 := x5
+    $a6 := x6 $a7 := x7 $a8 := x8 $a9 := x9 $a10 := x10
+    $t := f32(0.0)
+    if a0 > a1 { t = a0 a0 = a1 a1 = t }
+    if a2 > a3 { t = a2 a2 = a3 a3 = t }
+    if a4 > a5 { t = a4 a4 = a5 a5 = t }
+    if a6 > a7 { t = a6 a6 = a7 a7 = t }
+    if a8 > a9 { t = a8 a8 = a9 a9 = t }
+    if a0 > a2 { t = a0 a0 = a2 a2 = t }
+    if a1 > a3 { t = a1 a1 = a3 a3 = t }
+    if a4 > a6 { t = a4 a4 = a6 a6 = t }
+    if a5 > a7 { t = a5 a5 = a7 a7 = t }
+    if a8 > a10 { t = a8 a8 = a10 a10 = t }
+    if a1 > a2 { t = a1 a1 = a2 a2 = t }
+    if a5 > a6 { t = a5 a5 = a6 a6 = t }
+    if a0 > a4 { t = a0 a0 = a4 a4 = t }
+    if a1 > a5 { t = a1 a1 = a5 a5 = t }
+    if a2 > a6 { t = a2 a2 = a6 a6 = t }
+    if a3 > a7 { t = a3 a3 = a7 a7 = t }
+    if a2 > a4 { t = a2 a2 = a4 a4 = t }
+    if a3 > a5 { t = a3 a3 = a5 a5 = t }
+    if a1 > a2 { t = a1 a1 = a2 a2 = t }
+    if a3 > a4 { t = a3 a3 = a4 a4 = t }
+    if a9 > a10 { t = a9 a9 = a10 a10 = t }
+    if a2 > a10 { t = a2 a2 = a10 a10 = t }
+    if a4 > a8 { t = a4 a4 = a8 a8 = t }
+    if a5 > a9 { t = a5 a5 = a9 a9 = t }
+    if a6 > a10 { t = a6 a6 = a10 a10 = t }
+    if a3 > a5 { t = a3 a3 = a5 a5 = t }
+    if a6 > a8 { t = a6 a6 = a8 a8 = t }
+    if a5 > a6 { t = a5 a5 = a6 a6 = t }
+    << a5
 }
 
 pub struct VocalsSplitPcm {
@@ -244,10 +182,7 @@ pub fn split_vocals_pcm(pcm &[]f32, sr int, ch int) VocalsSplitPcm {
     for k in 0:fft_n {
         win[k] = 0.5 * (1.0 - math.cos(2.0 * 3.141592653589793 * f64(k) / f64(fft_n)))
     }
-    rev := build_bitrev_s(fft_n)
-    $tw_re := []f64{}
-    $tw_im := []f64{}
-    build_twiddles_s(fft_n, $&tw_re, $&tw_im)
+    plan := enhance.make_fft_plan(fft_n)
     norm_ola := 1.0 / 1.5
 
     $voc_l := []f64{}
@@ -271,7 +206,7 @@ pub fn split_vocals_pcm(pcm &[]f32, sr int, ch int) VocalsSplitPcm {
             z_re[k] = (vl + vr) * w
             z_im[k] = (vl - vr) * w
         }
-        fft_lut_s($&z_re, $&z_im, &rev, &tw_re, &tw_im, false)
+        enhance.fft_with_plan($&z_re, $&z_im, &plan, false)
 
         // DC (k = 0) & Nyquist (k = half)
         mr0 := z_re[0]
@@ -308,7 +243,7 @@ pub fn split_vocals_pcm(pcm &[]f32, sr int, ch int) VocalsSplitPcm {
             m_re[nk] = omr
             m_im[nk] = 0.0 - omi
         }
-        fft_lut_s($&m_re, $&m_im, &rev, &tw_re, &tw_im, true)
+        enhance.fft_with_plan($&m_re, $&m_im, &plan, true)
         for k in 0:fft_n {
             idx := pos + k
             if idx < n_f {
@@ -352,6 +287,369 @@ pub struct HpssSplitPcm {
     pub recon_err_db f64
 }
 
+struct HpssMagStrip {
+    f0 int
+    f1 int
+    mag2 []f32
+}
+
+struct HpssMaskStrip {
+    f0 int
+    f1 int
+    mask []f32
+}
+
+struct HpssOlaStrip {
+    out_start int
+    acc_l []f64
+    acc_r []f64
+}
+
+fn hpss_compute_mag2_range(f0 int, f1 int, pcm_ptr c_ptr, n_f int, ch int) []f32 {
+    fft_n := 1024
+    hop := 256
+    half := fft_n / 2
+    bins := half + 1
+    rows := f1 - f0
+    if rows <= 0 { << []f32{} }
+
+    $win := []f64{}
+    win.resize_zero(fft_n)
+    for k in 0:fft_n {
+        win[k] = 0.5 * (1.0 - math.cos(2.0 * 3.141592653589793 * f64(k) / f64(fft_n)))
+    }
+    plan := enhance.make_fft_plan(fft_n)
+
+    start_f := f0 * hop
+    $end_f := (f1 - 1) * hop + fft_n
+    if end_f > n_f { end_f = n_f }
+    span_f := end_f - start_f
+    $mono := []f32{}
+    if span_f > 0 {
+        mono.resize_zero(span_f)
+        $raw := []f32{}
+        raw.resize_zero(span_f * ch)
+        unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&raw), ffi.offset(pcm_ptr, start_f * ch * 4), span_f * ch * 4)
+        }
+        if ch >= 2 {
+            hf := f32(0.5)
+            for i in 0:span_f {
+                mono[i] = (raw[i * ch] + raw[i * ch + 1]) * hf
+            }
+        } else {
+            for i in 0:span_f {
+                mono[i] = raw[i]
+            }
+        }
+    }
+
+    $mag2 := []f32{}
+    mag2.resize_zero(rows * bins)
+    $re := []f64{} $im := []f64{}
+    re.resize_zero(fft_n) im.resize_zero(fft_n)
+
+    $fi := f0
+    while fi < f1 {
+        b0 := fi * hop - start_f
+        has_pair := (fi + 1 < f1)
+        b1 := (fi + 1) * hop - start_f
+        if b0 >= 0 && b0 + fft_n <= span_f && (!has_pair || (b1 >= 0 && b1 + fft_n <= span_f)) {
+            if has_pair {
+                for k in 0:fft_n {
+                    w := win[k]
+                    re[k] = f64(mono[b0 + k]) * w
+                    im[k] = f64(mono[b1 + k]) * w
+                }
+            } else {
+                for k in 0:fft_n {
+                    re[k] = f64(mono[b0 + k]) * win[k]
+                    im[k] = 0.0
+                }
+            }
+        } else {
+            for k in 0:fft_n {
+                w := win[k]
+                i0 := b0 + k
+                if i0 >= 0 && i0 < span_f { re[k] = f64(mono[i0]) * w } else { re[k] = 0.0 }
+                if has_pair {
+                    i1 := b1 + k
+                    if i1 >= 0 && i1 < span_f { im[k] = f64(mono[i1]) * w } else { im[k] = 0.0 }
+                } else {
+                    im[k] = 0.0
+                }
+            }
+        }
+        enhance.fft_with_plan($&re, $&im, &plan, false)
+        off0 := (fi - f0) * bins
+        if has_pair {
+            off1 := (fi + 1 - f0) * bins
+            mag2[off0] = f32(re[0] * re[0])
+            mag2[off1] = f32(im[0] * im[0])
+            mag2[off0 + half] = f32(re[half] * re[half])
+            mag2[off1 + half] = f32(im[half] * im[half])
+            for b in 1:half {
+                nb := fft_n - b
+                zr := re[b] zi := im[b]
+                cr := re[nb] ci := im[nb]
+                r0 := 0.5 * (zr + cr) i0 := 0.5 * (zi - ci)
+                r1 := 0.5 * (zi + ci) i1 := 0.5 * (cr - zr)
+                mag2[off0 + b] = f32(r0 * r0 + i0 * i0)
+                mag2[off1 + b] = f32(r1 * r1 + i1 * i1)
+            }
+            fi += 2
+        } else {
+            for b in 0:bins {
+                mag2[off0 + b] = f32(re[b] * re[b] + im[b] * im[b])
+            }
+            fi += 1
+        }
+    }
+    << mag2
+}
+
+fn hpss_mag_worker(f0 int, f1 int, pcm_ptr c_ptr, n_f int, ch int, done chan HpssMagStrip) {
+    m2 := hpss_compute_mag2_range(f0, f1, pcm_ptr, n_f, ch)
+    done <- HpssMagStrip{f0: f0, f1: f1, mag2: m2}
+}
+
+fn hpss_compute_mask_range(f0 int, f1 int, mag2_ptr c_ptr, n_frames int, bins int) []f32 {
+    rows := f1 - f0
+    if rows <= 0 { << []f32{} }
+    $r0 := f0 - 5
+    if r0 < 0 { r0 = 0 }
+    $r1 := f1 + 5
+    if r1 > n_frames { r1 = n_frames }
+    local_rows := r1 - r0
+    $lm := []f32{}
+    lm.resize_zero(local_rows * bins)
+    unsafe {
+        ffi.memcpy(ffi.f32_mut_ptr($&lm), ffi.offset(mag2_ptr, r0 * bins * 4), local_rows * bins * 4)
+    }
+
+    $mask := []f32{}
+    mask.resize_zero(rows * bins)
+    $med_buf := []f32{}
+    med_buf.resize_zero(11)
+
+    for f_i in f0:f1 {
+        lf := f_i - r0
+        row_o := lf * bins
+        out_o := (f_i - f0) * bins
+        if f_i >= 5 && f_i + 5 < n_frames {
+            // Border low b: 0..5
+            for b in 0:5 {
+                $cnt_h := 0
+                for dt in -5:6 {
+                    med_buf[cnt_h] = lm[(lf + dt) * bins + b]
+                    cnt_h += 1
+                }
+                h2 := f64(median_prefix_f32($&med_buf, cnt_h))
+                $cnt_p := 0
+                for df in -5:6 {
+                    bf := b + df
+                    if bf >= 0 && bf < bins {
+                        med_buf[cnt_p] = lm[row_o + bf]
+                        cnt_p += 1
+                    }
+                }
+                p2 := f64(median_prefix_f32($&med_buf, cnt_p))
+                mask[out_o + b] = f32(h2 / (h2 + p2 + 1e-12))
+            }
+            // Fast interior: exact 11-element compare-swap network (zero inner loops!)
+            rf_m5 := (lf - 5) * bins
+            rf_m4 := (lf - 4) * bins
+            rf_m3 := (lf - 3) * bins
+            rf_m2 := (lf - 2) * bins
+            rf_m1 := (lf - 1) * bins
+            rf_p1 := (lf + 1) * bins
+            rf_p2 := (lf + 2) * bins
+            rf_p3 := (lf + 3) * bins
+            rf_p4 := (lf + 4) * bins
+            rf_p5 := (lf + 5) * bins
+            for b in 5:(bins - 5) {
+                h2 := f64(median11_f32(
+                    lm[rf_m5 + b], lm[rf_m4 + b], lm[rf_m3 + b], lm[rf_m2 + b], lm[rf_m1 + b],
+                    lm[row_o + b],
+                    lm[rf_p1 + b], lm[rf_p2 + b], lm[rf_p3 + b], lm[rf_p4 + b], lm[rf_p5 + b]
+                ))
+                p2 := f64(median11_f32(
+                    lm[row_o + b - 5], lm[row_o + b - 4], lm[row_o + b - 3], lm[row_o + b - 2], lm[row_o + b - 1],
+                    lm[row_o + b],
+                    lm[row_o + b + 1], lm[row_o + b + 2], lm[row_o + b + 3], lm[row_o + b + 4], lm[row_o + b + 5]
+                ))
+                mask[out_o + b] = f32(h2 / (h2 + p2 + 1e-12))
+            }
+            // Border high b: (bins - 5)..bins
+            for b in (bins - 5):bins {
+                $cnt_h := 0
+                for dt in -5:6 {
+                    med_buf[cnt_h] = lm[(lf + dt) * bins + b]
+                    cnt_h += 1
+                }
+                h2 := f64(median_prefix_f32($&med_buf, cnt_h))
+                $cnt_p := 0
+                for df in -5:6 {
+                    bf := b + df
+                    if bf >= 0 && bf < bins {
+                        med_buf[cnt_p] = lm[row_o + bf]
+                        cnt_p += 1
+                    }
+                }
+                p2 := f64(median_prefix_f32($&med_buf, cnt_p))
+                mask[out_o + b] = f32(h2 / (h2 + p2 + 1e-12))
+            }
+        } else {
+            for b in 0:bins {
+                $cnt_h := 0
+                for dt in -5:6 {
+                    tf := f_i + dt
+                    if tf >= 0 && tf < n_frames {
+                        med_buf[cnt_h] = lm[(tf - r0) * bins + b]
+                        cnt_h += 1
+                    }
+                }
+                h2 := f64(median_prefix_f32($&med_buf, cnt_h))
+                $cnt_p := 0
+                for df in -5:6 {
+                    bf := b + df
+                    if bf >= 0 && bf < bins {
+                        med_buf[cnt_p] = lm[row_o + bf]
+                        cnt_p += 1
+                    }
+                }
+                p2 := f64(median_prefix_f32($&med_buf, cnt_p))
+                mask[out_o + b] = f32(h2 / (h2 + p2 + 1e-12))
+            }
+        }
+    }
+    << mask
+}
+
+fn hpss_mask_worker(f0 int, f1 int, mag2_ptr c_ptr, n_frames int, bins int, done chan HpssMaskStrip) {
+    mk := hpss_compute_mask_range(f0, f1, mag2_ptr, n_frames, bins)
+    done <- HpssMaskStrip{f0: f0, f1: f1, mask: mk}
+}
+
+fn hpss_ola_range(f0 int, f1 int, pcm_ptr c_ptr, n_f int, ch int, mask_ptr c_ptr, bins int) HpssOlaStrip {
+    fft_n := 1024
+    hop := 256
+    half := fft_n / 2
+    rows := f1 - f0
+    if rows <= 0 {
+        << HpssOlaStrip{out_start: 0, acc_l: []f64{}, acc_r: []f64{}}
+    }
+    norm_ola := 1.0 / 1.5
+    $win := []f64{}
+    $win_ola := []f64{}
+    win.resize_zero(fft_n)
+    win_ola.resize_zero(fft_n)
+    for k in 0:fft_n {
+        w := 0.5 * (1.0 - math.cos(2.0 * 3.141592653589793 * f64(k) / f64(fft_n)))
+        win[k] = w
+        win_ola[k] = w * norm_ola
+    }
+    plan := enhance.make_fft_plan(fft_n)
+
+    out_start := f0 * hop
+    $out_end := (f1 - 1) * hop + fft_n
+    if out_end > n_f { out_end = n_f }
+    out_len := out_end - out_start
+    $local_pcm := []f32{}
+    if out_len > 0 {
+        local_pcm.resize_zero(out_len * ch)
+        unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&local_pcm), ffi.offset(pcm_ptr, out_start * ch * 4), out_len * ch * 4)
+        }
+    }
+    $local_mask := []f32{}
+    local_mask.resize_zero(rows * bins)
+    unsafe {
+        ffi.memcpy(ffi.f32_mut_ptr($&local_mask), ffi.offset(mask_ptr, f0 * bins * 4), rows * bins * 4)
+    }
+
+    $acc_l := []f64{}
+    $acc_r := []f64{}
+    acc_l.resize_zero(out_len)
+    acc_r.resize_zero(out_len)
+    $re := []f64{} $im := []f64{}
+    re.resize_zero(fft_n) im.resize_zero(fft_n)
+
+    for f_i in f0:f1 {
+        l_base := f_i * hop - out_start
+        row_o := (f_i - f0) * bins
+        if l_base + fft_n <= out_len {
+            if ch >= 2 {
+                for k in 0:fft_n {
+                    idx := (l_base + k) * ch
+                    w := win[k]
+                    re[k] = f64(local_pcm[idx]) * w
+                    im[k] = f64(local_pcm[idx + 1]) * w
+                }
+            } else {
+                for k in 0:fft_n {
+                    s := f64(local_pcm[l_base + k]) * win[k]
+                    re[k] = s
+                    im[k] = s
+                }
+            }
+        } else {
+            for k in 0:fft_n {
+                idx := l_base + k
+                $vl := 0.0 $vr := 0.0
+                if idx >= 0 && idx < out_len {
+                    vl = f64(local_pcm[idx * ch])
+                    if ch >= 2 { vr = f64(local_pcm[idx * ch + 1]) } else { vr = vl }
+                }
+                w := win[k]
+                re[k] = vl * w
+                im[k] = vr * w
+            }
+        }
+        enhance.fft_with_plan($&re, $&im, &plan, false)
+
+        mh0 := f64(local_mask[row_o])
+        re[0] = re[0] * mh0
+        im[0] = im[0] * mh0
+        mhh := f64(local_mask[row_o + half])
+        re[half] = re[half] * mhh
+        im[half] = im[half] * mhh
+        for b in 1:half {
+            mh := f64(local_mask[row_o + b])
+            mir := fft_n - b
+            re[b] = re[b] * mh
+            im[b] = im[b] * mh
+            re[mir] = re[mir] * mh
+            im[mir] = im[mir] * mh
+        }
+        enhance.fft_with_plan($&re, $&im, &plan, true)
+
+        if l_base + fft_n <= out_len {
+            for k in 0:fft_n {
+                idx := l_base + k
+                wn := win_ola[k]
+                acc_l[idx] = acc_l[idx] + re[k] * wn
+                acc_r[idx] = acc_r[idx] + im[k] * wn
+            }
+        } else {
+            for k in 0:fft_n {
+                idx := l_base + k
+                if idx >= 0 && idx < out_len {
+                    wn := win_ola[k]
+                    acc_l[idx] = acc_l[idx] + re[k] * wn
+                    acc_r[idx] = acc_r[idx] + im[k] * wn
+                }
+            }
+        }
+    }
+    << HpssOlaStrip{out_start: out_start, acc_l: acc_l, acc_r: acc_r}
+}
+
+fn hpss_ola_worker(f0 int, f1 int, pcm_ptr c_ptr, n_f int, ch int, mask_ptr c_ptr, bins int, done chan HpssOlaStrip) {
+    st := hpss_ola_range(f0, f1, pcm_ptr, n_f, ch, mask_ptr, bins)
+    done <- st
+}
+
 // Fitzgerald (2010) STFT Median-Filter Harmonic-Percussive Source Separation (HPSS)
 pub fn split_hpss_pcm(pcm &[]f32, sr int, ch int) HpssSplitPcm {
     if ch <= 0 || sr <= 0 || pcm.len == 0 {
@@ -368,151 +666,99 @@ pub fn split_hpss_pcm(pcm &[]f32, sr int, ch int) HpssSplitPcm {
     $n_frames := (n_f + hop - 1) / hop
     if n_frames < 1 { n_frames = 1 }
 
-    $win := []f64{}
-    win.resize_zero(fft_n)
-    for k in 0:fft_n {
-        win[k] = 0.5 * (1.0 - math.cos(2.0 * 3.141592653589793 * f64(k) / f64(fft_n)))
-    }
-    rev := build_bitrev_s(fft_n)
-    $tw_re := []f64{}
-    $tw_im := []f64{}
-    build_twiddles_s(fft_n, $&tw_re, $&tw_im)
-    norm_ola := 1.0 / 1.5
+    $mag2 := []f32{}
+    $mask_h := []f32{}
+    $h_acc_l := []f64{} $h_acc_r := []f64{}
 
-    // Compute mono magnitude spectrogram (packing frame pairs into single complex FFT!)
-    $mag := []f64{}
-    mag.resize_zero(n_frames * bins)
-    $re := []f64{} $im := []f64{}
-    re.resize_zero(fft_n) im.resize_zero(fft_n)
+    if n_frames >= 64 {
+        $workers := pool.cpu_count()
+        if workers < 2 { workers = 2 }
+        if workers > 8 { workers = 8 }
+        actual := pool.set_max_procs(workers)
 
-    $fi := 0
-    while fi < n_frames {
-        base0 := fi * hop
-        has_pair := (fi + 1 < n_frames)
-        base1 := (fi + 1) * hop
-        for k in 0:fft_n {
-            idx0 := base0 + k
-            $v0 := 0.0
-            if idx0 < n_f {
-                v0 = f64(pcm[idx0 * ch])
-                if ch >= 2 { v0 = (v0 + f64(pcm[idx0 * ch + 1])) * 0.5 }
+        // Pass 1: Parallel STFT squared-magnitude spectrogram
+        mag2.resize_zero(n_frames * bins)
+        mag_ch := chan HpssMagStrip{cap: workers}
+        pair_cnt := (n_frames + 1) / 2
+        unsafe {
+            pptr := ffi.f32_ptr(pcm)
+            for w in 0:workers {
+                $f0 := ((w * pair_cnt) / workers) * 2
+                $f1 := (((w + 1) * pair_cnt) / workers) * 2
+                if f1 > n_frames { f1 = n_frames }
+                if f0 > n_frames { f0 = n_frames }
+                xu hpss_mag_worker(f0, f1, pptr, n_f, ch, mag_ch)
             }
-            re[k] = v0 * win[k]
-            if has_pair {
-                idx1 := base1 + k
-                $v1 := 0.0
-                if idx1 < n_f {
-                    v1 = f64(pcm[idx1 * ch])
-                    if ch >= 2 { v1 = (v1 + f64(pcm[idx1 * ch + 1])) * 0.5 }
+            m2_ptr := ffi.f32_mut_ptr($&mag2)
+            for _ in 0:workers {
+                st := <-mag_ch
+                if st.mag2.len > 0 {
+                    ffi.memcpy(ffi.offset(m2_ptr, st.f0 * bins * 4), ffi.f32_ptr(&st.mag2), st.mag2.len * 4)
                 }
-                im[k] = v1 * win[k]
-            } else {
-                im[k] = 0.0
             }
         }
-        fft_lut_s($&re, $&im, &rev, &tw_re, &tw_im, false)
-        off0 := fi * bins
-        if has_pair {
-            off1 := (fi + 1) * bins
-            mag[off0] = math.abs(re[0])
-            mag[off1] = math.abs(im[0])
-            mag[off0 + half] = math.abs(re[half])
-            mag[off1 + half] = math.abs(im[half])
-            for b in 1:half {
-                nb := fft_n - b
-                zr := re[b] zi := im[b]
-                cr := re[nb] ci := im[nb]
-                r0 := 0.5 * (zr + cr) i0 := 0.5 * (zi - ci)
-                r1 := 0.5 * (zi + ci) i1 := 0.5 * (cr - zr)
-                mag[off0 + b] = math.sqrt(r0 * r0 + i0 * i0)
-                mag[off1 + b] = math.sqrt(r1 * r1 + i1 * i1)
-            }
-            fi += 2
-        } else {
-            for b in 0:bins {
-                mag[off0 + b] = math.sqrt(re[b] * re[b] + im[b] * im[b])
-            }
-            fi += 1
-        }
-    }
 
-    // Horizontal (temporal, +-5 frames) & Vertical (freq, +-5 bins) median with ZERO heap allocs per bin!
-    $mask_h := []f64{}
-    mask_h.resize_zero(n_frames * bins)
-    $med_buf := []f64{}
-    med_buf.resize_zero(11)
-    for f_i in 0:n_frames {
-        row_o := f_i * bins
-        for b in 0:bins {
-            $cnt_h := 0
-            for dt in -5:6 {
-                tf := f_i + dt
-                if tf >= 0 && tf < n_frames {
-                    med_buf[cnt_h] = mag[tf * bins + b]
-                    cnt_h += 1
+        // Pass 2: Parallel 2D median filter -> harmonic soft mask
+        mask_h.resize_zero(n_frames * bins)
+        mask_ch := chan HpssMaskStrip{cap: workers}
+        unsafe {
+            m2_ptr := ffi.f32_ptr(&mag2)
+            for w in 0:workers {
+                f0 := (w * n_frames) / workers
+                f1 := ((w + 1) * n_frames) / workers
+                xu hpss_mask_worker(f0, f1, m2_ptr, n_frames, bins, mask_ch)
+            }
+            mk_ptr := ffi.f32_mut_ptr($&mask_h)
+            for _ in 0:workers {
+                st := <-mask_ch
+                if st.mask.len > 0 {
+                    ffi.memcpy(ffi.offset(mk_ptr, st.f0 * bins * 4), ffi.f32_ptr(&st.mask), st.mask.len * 4)
                 }
             }
-            h_med := median_prefix_s($&med_buf, cnt_h)
-            $cnt_p := 0
-            for df in -5:6 {
-                bf := b + df
-                if bf >= 0 && bf < bins {
-                    med_buf[cnt_p] = mag[row_o + bf]
-                    cnt_p += 1
-                }
+        }
+
+        // Pass 3: Parallel STFT masking + IFFT + OLA
+        h_acc_l.resize_zero(n_f)
+        h_acc_r.resize_zero(n_f)
+        ola_ch := chan HpssOlaStrip{cap: workers}
+        unsafe {
+            pptr := ffi.f32_ptr(pcm)
+            mk_ptr := ffi.f32_ptr(&mask_h)
+            for w in 0:workers {
+                f0 := (w * n_frames) / workers
+                f1 := ((w + 1) * n_frames) / workers
+                xu hpss_ola_worker(f0, f1, pptr, n_f, ch, mk_ptr, bins, ola_ch)
             }
-            p_med := median_prefix_s($&med_buf, cnt_p)
-            h2 := h_med * h_med
-            p2 := p_med * p_med
-            mask_h[row_o + b] = h2 / (h2 + p2 + 1e-12)
+        }
+        for _ in 0:workers {
+            st := <-ola_ch
+            for k in 0:st.acc_l.len {
+                idx := st.out_start + k
+                h_acc_l[idx] = h_acc_l[idx] + st.acc_l[k]
+                h_acc_r[idx] = h_acc_r[idx] + st.acc_r[k]
+            }
+        }
+        if actual > 1 { pool.stop_scheduler() }
+    } else {
+        unsafe {
+            pptr := ffi.f32_ptr(pcm)
+            mag2 = hpss_compute_mag2_range(0, n_frames, pptr, n_f, ch)
+            mask_h = hpss_compute_mask_range(0, n_frames, ffi.f32_ptr(&mag2), n_frames, bins)
+            ola := hpss_ola_range(0, n_frames, pptr, n_f, ch, ffi.f32_ptr(&mask_h), bins)
+            h_acc_l.resize_zero(n_f)
+            h_acc_r.resize_zero(n_f)
+            for k in 0:ola.acc_l.len {
+                h_acc_l[k] = ola.acc_l[k]
+                h_acc_r[k] = ola.acc_r[k]
+            }
         }
     }
 
-    // Reconstruct stereo harmonic & percussive by packing L + j*R into a single forward + inverse FFT per hop!
+    // Reconstruct stereo harmonic & percussive with exact algebraic conservation!
     $harm_out := []f32{}
     $perc_out := []f32{}
     harm_out.resize_zero(n_f * 2)
     perc_out.resize_zero(n_f * 2)
-    $h_acc_l := []f64{} $h_acc_r := []f64{}
-    h_acc_l.resize_zero(n_f) h_acc_r.resize_zero(n_f)
-
-    for f_i in 0:n_frames {
-        base := f_i * hop
-        row_o := f_i * bins
-        for k in 0:fft_n {
-            idx := base + k
-            $vl := 0.0
-            $vr := 0.0
-            if idx < n_f {
-                vl = f64(pcm[idx * ch])
-                if ch >= 2 { vr = f64(pcm[idx * ch + 1]) } else { vr = vl }
-            }
-            w := win[k]
-            re[k] = vl * w
-            im[k] = vr * w
-        }
-        fft_lut_s($&re, $&im, &rev, &tw_re, &tw_im, false)
-        // Since mask_h is real & conjugate-symmetric (mh[b] == mh[fft_n - b]), scaling Z = L + j*R by mh scales BOTH L and R identically!
-        for b in 0:bins {
-            mh := mask_h[row_o + b]
-            re[b] = re[b] * mh
-            im[b] = im[b] * mh
-            if b > 0 && b < bins - 1 {
-                mir := fft_n - b
-                re[mir] = re[mir] * mh
-                im[mir] = im[mir] * mh
-            }
-        }
-        fft_lut_s($&re, $&im, &rev, &tw_re, &tw_im, true)
-        for k in 0:fft_n {
-            idx := base + k
-            if idx < n_f {
-                wn := win[k] * norm_ola
-                h_acc_l[idx] = h_acc_l[idx] + re[k] * wn
-                h_acc_r[idx] = h_acc_r[idx] + im[k] * wn
-            }
-        }
-    }
 
     $err_sq := 0.0
     $sig_sq := 1e-12

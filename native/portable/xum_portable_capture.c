@@ -80,10 +80,26 @@ static int linux_capture_x11_rgba(const char *display_spec,
     unsigned long root = p_root(dpy, scr);
     int sw = p_w(dpy, scr);
     int sh = p_h(dpy, scr);
-    int sx = (crop_x > 0) ? (int)crop_x : 0;
-    int sy = (crop_y > 0) ? (int)crop_y : 0;
-    int cw = (crop_w > 0 && sx + (int)crop_w <= sw) ? (int)crop_w : (sw - sx);
-    int ch = (crop_h > 0 && sy + (int)crop_h <= sh) ? (int)crop_h : (sh - sy);
+    if (sw <= 0 || sh <= 0) {
+        p_close(dpy);
+        dlclose(x11);
+        return -1;
+    }
+    int64_t sx64 = (crop_x > 0) ? crop_x : 0;
+    int64_t sy64 = (crop_y > 0) ? crop_y : 0;
+    if (sx64 >= (int64_t)sw || sy64 >= (int64_t)sh) {
+        p_close(dpy);
+        dlclose(x11);
+        return -1;
+    }
+    int64_t max_w = (int64_t)sw - sx64;
+    int64_t max_h = (int64_t)sh - sy64;
+    int64_t cw64 = (crop_w > 0 && crop_w <= max_w) ? crop_w : max_w;
+    int64_t ch64 = (crop_h > 0 && crop_h <= max_h) ? crop_h : max_h;
+    int sx = (int)sx64;
+    int sy = (int)sy64;
+    int cw = (int)cw64;
+    int ch = (int)ch64;
     if (cw <= 0 || ch <= 0) {
         p_close(dpy);
         dlclose(x11);
@@ -91,7 +107,9 @@ static int linux_capture_x11_rgba(const char *display_spec,
     }
 
     XumXImageHeader *img = p_get(dpy, root, sx, sy, (unsigned int)cw, (unsigned int)ch, ~0UL, 2);
-    if (!img || !img->data) {
+    if (!img || !img->data || img->width <= 0 || img->height <= 0 ||
+        img->bytes_per_line <= 0 || img->bits_per_pixel < 24 || (img->bits_per_pixel % 8) != 0 ||
+        (int64_t)img->width * (int64_t)(img->bits_per_pixel / 8) > (int64_t)img->bytes_per_line) {
         if (img) p_free_img(img);
         p_close(dpy);
         dlclose(x11);
@@ -209,16 +227,32 @@ static int win_capture_gdi_rgba(int64_t crop_x, int64_t crop_y,
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     if (sw <= 0 || sh <= 0) return -1;
-    int sx = (crop_x > 0) ? (int)crop_x : 0;
-    int sy = (crop_y > 0) ? (int)crop_y : 0;
-    int cw = (crop_w > 0 && sx + (int)crop_w <= sw) ? (int)crop_w : (sw - sx);
-    int ch = (crop_h > 0 && sy + (int)crop_h <= sh) ? (int)crop_h : (sh - sy);
+    int64_t sx64 = (crop_x > 0) ? crop_x : 0;
+    int64_t sy64 = (crop_y > 0) ? crop_y : 0;
+    if (sx64 >= (int64_t)sw || sy64 >= (int64_t)sh) return -1;
+    int64_t max_w = (int64_t)sw - sx64;
+    int64_t max_h = (int64_t)sh - sy64;
+    int64_t cw64 = (crop_w > 0 && crop_w <= max_w) ? crop_w : max_w;
+    int64_t ch64 = (crop_h > 0 && crop_h <= max_h) ? crop_h : max_h;
+    int sx = (int)sx64;
+    int sy = (int)sy64;
+    int cw = (int)cw64;
+    int ch = (int)ch64;
     if (cw <= 0 || ch <= 0) return -1;
 
     HDC hdcScreen = GetDC(NULL);
     if (!hdcScreen) return -2;
     HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    if (!hdcMem) {
+        ReleaseDC(NULL, hdcScreen);
+        return -2;
+    }
     HBITMAP hBmp = CreateCompatibleBitmap(hdcScreen, cw, ch);
+    if (!hBmp) {
+        DeleteDC(hdcMem);
+        ReleaseDC(NULL, hdcScreen);
+        return -2;
+    }
     HGDIOBJ old = SelectObject(hdcMem, hBmp);
     StretchBlt(hdcMem, 0, 0, cw, ch, hdcScreen, sx, sy, cw, ch, SRCCOPY);
 

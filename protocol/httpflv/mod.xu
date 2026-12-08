@@ -8,6 +8,7 @@
 #math
 #net
 #os
+#os/mmap
 #strconv
 #strings
 #sync/pool
@@ -59,6 +60,9 @@ fn split_host_only(hp &string) string {
 }
 
 pub fn parse_httpflv_url(raw string) HttpFlvUrl {
+    if live.has_crlf_or_nul(&raw) {
+        >> errors.new("httpflv: unsafe control character in URL")
+    }
     $is_tls := false
     $rest := ""
     $def_port := "80"
@@ -165,15 +169,20 @@ fn (c $&HttpFlvPullClient) read_raw_exact(n int) []u8 {
 }
 
 fn (c $&HttpFlvPullClient) read_raw_line() string {
-    $line := ""
+    $buf := []u8{}
     while true {
         c.fill_rx(1) >>>
         b := int(c.rx[c.rx_pos])
         c.rx_pos += 1
         if b == 10 { <- }
-        if b != 13 { line = line + string_from_byte(b) }
+        if b != 13 {
+            if buf.len >= 8192 {
+                >> errors.new("httpflv: HTTP header line too long")
+            }
+            buf.push(u8(b & 255))
+        }
     }
-    << line
+    << live.live_bytes_to_str(&buf)
 }
 
 fn parse_hex_int(s &string) int {
@@ -209,6 +218,10 @@ fn (c $&HttpFlvPullClient) read_body_exact(n int) []u8 {
                 c.eof = true
                 >> errors.new("httpflv: chunked EOF")
             }
+            if sz > 64 * 1024 * 1024 {
+                c.eof = true
+                >> errors.new("httpflv: chunk size exceeds limit")
+            }
             c.chunk_rem = sz
         }
         need := n - out.len
@@ -227,8 +240,19 @@ fn (c $&HttpFlvPullClient) read_body_exact(n int) []u8 {
     << out
 }
 
+fn close_tls_chan_quiet(tch chan tls.Conn) {
+    $tc := <- tch
+    _ := tc.close() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
 pub fn open_httpflv_pull(url_str string, timeout_ms int) HttpFlvPullClient {
     u := parse_httpflv_url(url_str + "") >>>
+    if live.has_crlf_or_nul(&u.host_port) || live.has_crlf_or_nul(&u.path) {
+        >> errors.new("httpflv: unsafe control character in request target")
+    }
     tch := chan tls.Conn{cap: 1}
     $fd := -1
     if u.use_tls {
@@ -245,6 +269,11 @@ pub fn open_httpflv_pull(url_str string, timeout_ms int) HttpFlvPullClient {
         $t_ns := timeout_ms * 1000000
         if t_ns <= 0 { t_ns = 10000 * 1000000 }
         fd = net.dial_ns(u.host_port + "", t_ns) >>>
+        _ := os.set_sock_timeout(fd, t_ns) >>> (e) {
+            _ := e.msg()
+            close_fd_quiet(fd)
+            >> errors.new("httpflv: failed setting socket timeout")
+        }
     }
 
     req := "GET " + u.path + " HTTP/1.1\r\n" +
@@ -253,7 +282,8 @@ pub fn open_httpflv_pull(url_str string, timeout_ms int) HttpFlvPullClient {
            "Accept: */*\r\n" +
            "Connection: close\r\n\r\n"
     _ := write_all_raw(fd, u.use_tls, tch, &req) >>> (err) {
-        if !u.use_tls { close_fd_quiet(fd) }
+        if u.use_tls { close_tls_chan_quiet(tch) }
+        else { close_fd_quiet(fd) }
         >> errors.new(err.msg())
     }
 
@@ -595,7 +625,7 @@ fn http_auth_ok_action(hub &live.LiveHub, auth_token &string, query &string, act
     tok := extract_http_query_param(query, "token")
     sec := hub.get_sign_secret()
     if sec.len > 0 {
-        if auth_token.len > 0 && tok == *auth_token {
+        if auth_token.len > 0 && live.ct_eq(&tok, auth_token) {
             << hub.check_auth_action(action + "", key + "", tok + "")
         }
         exp_s := extract_http_query_param(query, "exp")
@@ -605,7 +635,7 @@ fn http_auth_ok_action(hub &live.LiveHub, auth_token &string, query &string, act
         }
         << true
     }
-    if auth_token.len > 0 && tok != *auth_token { << false }
+    if auth_token.len > 0 && !live.ct_eq(&tok, auth_token) { << false }
     << hub.check_auth_action(action + "", key + "", tok + "")
 }
 
@@ -992,26 +1022,35 @@ fn list_recordings_json(root &string) string {
             ->
         }
         if cnt > 0 { out = out + "," }
-        out = out + "{\"name\":\"" + nm + "\",\"size\":" + strconv.itoa(st.size) +
-              ",\"url\":\"/recordings/" + nm + "\"}"
+        out = out + "{\"name\":\"" + live.json_escape(&nm) + "\",\"size\":" + strconv.itoa(st.size) +
+              ",\"url\":\"/recordings/" + live.json_escape(&nm) + "\"}"
         cnt += 1
     }
     out = out + "]"
     << out
 }
 
+fn close_mmap_quiet(m $&mmap.Mapping) {
+    _ := m.close() >>> (e) {
+        _ := e.msg()
+        <<
+    }
+}
+
 fn send_file_with_range(hc &HttpConn, fpath string, mime string, range_hdr &string) int {
-    raw_s := os.read(fpath + "") >>> (e) {
+    $mp := mmap.open(fpath + "") >>> (e) {
         _ := e.msg()
         << send_http_simple(hc, "404 Not Found", "text/plain", "", &"recording not found")
     }
-    total := raw_s.len
+    total := mp.len()
     if total == 0 {
+        close_mmap_quiet($&mp)
         << send_http_simple(hc, "200 OK", mime, "Accept-Ranges: bytes\r\n", &"")
     }
     $r0 := 0
     $r1 := total - 1
     $is_partial := false
+    $bad_range := false
     rlow := strings.to_lower(range_hdr)
     if strings.has_prefix(&rlow, "bytes=") {
         spec := rlow[6:rlow.len] + ""
@@ -1021,31 +1060,88 @@ fn send_file_with_range(hc &HttpConn, fpath string, mime string, range_hdr &stri
             $s1 := ""
             if dash + 1 < spec.len { s1 = strings.trim_space(&(spec[(dash + 1):spec.len] + "")) }
             if s0.len > 0 {
-                r0 = parse_http_int(&s0, 0)
+                r0 = parse_http_int(&s0, -1)
                 if s1.len > 0 { r1 = parse_http_int(&s1, total - 1) }
-                if r0 < 0 { r0 = 0 }
-                if r1 >= total { r1 = total - 1 }
-                if r0 <= r1 { is_partial = true }
+                if r0 < 0 || r0 >= total {
+                    bad_range = true
+                } else {
+                    if r1 >= total { r1 = total - 1 }
+                    if r0 > r1 { bad_range = true }
+                    else { is_partial = true }
+                }
+            } else if s1.len > 0 {
+                suf := parse_http_int(&s1, 0)
+                if suf <= 0 {
+                    bad_range = true
+                } else {
+                    if suf >= total { r0 = 0 } else { r0 = total - suf }
+                    r1 = total - 1
+                    is_partial = true
+                }
             }
         }
     }
-    $slice := []u8{}
-    slice.reserve(r1 - r0 + 1)
-    for i in r0:(r1 + 1) { slice.push(u8(raw_s[i] & 255)) }
+    if bad_range {
+        close_mmap_quiet($&mp)
+        cr416 := "Accept-Ranges: bytes\r\nContent-Range: bytes */" + strconv.itoa(total) + "\r\n"
+        << send_http_simple(hc, "416 Range Not Satisfiable", "text/plain", cr416, &"range not satisfiable")
+    }
+    clen := r1 - r0 + 1
+    $hdr := ""
     if is_partial {
         cr := "Accept-Ranges: bytes\r\nContent-Range: bytes " +
               strconv.itoa(r0) + "-" + strconv.itoa(r1) + "/" + strconv.itoa(total) + "\r\n"
-        << send_http_bytes(hc, "206 Partial Content", mime, cr, &slice)
+        hdr = "HTTP/1.1 206 Partial Content\r\n" +
+              "Content-Type: " + mime + "\r\n" +
+              "Access-Control-Allow-Origin: *\r\n" +
+              cr +
+              "Content-Length: " + strconv.itoa(clen) + "\r\n" +
+              "Connection: close\r\n\r\n"
+    } else {
+        hdr = "HTTP/1.1 200 OK\r\n" +
+              "Content-Type: " + mime + "\r\n" +
+              "Access-Control-Allow-Origin: *\r\n" +
+              "Accept-Ranges: bytes\r\n" +
+              "Content-Length: " + strconv.itoa(clen) + "\r\n" +
+              "Connection: close\r\n\r\n"
     }
-    << send_http_bytes(hc, "200 OK", mime, "Accept-Ranges: bytes\r\n", &slice)
+    _ := hconn_write_text(hc, hdr) >>> (e) {
+        _ := e.msg()
+        close_mmap_quiet($&mp)
+        hconn_close_quiet(hc)
+        << 0
+    }
+    $pos := r0
+    $left := clen
+    while left > 0 {
+        $take := left
+        if take > 262144 { take = 262144 }
+        chunk := mp.read_bytes(pos, take) >>> (e) {
+            _ := e.msg()
+            close_mmap_quiet($&mp)
+            hconn_close_quiet(hc)
+            << 0
+        }
+        _ := hconn_write_bytes(hc, &chunk) >>> (e) {
+            _ := e.msg()
+            close_mmap_quiet($&mp)
+            hconn_close_quiet(hc)
+            << 0
+        }
+        pos += take
+        left -= take
+    }
+    close_mmap_quiet($&mp)
+    hconn_close_quiet(hc)
+    << 1
 }
 
 fn inspect_stream_qc_json(hub &live.LiveHub, key string) string {
     kf := hub.get_stream_latest_keyframe(key + "")
-    if kf.len < 2 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    if kf.len < 2 { << "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}" }
     vseq := &kf[0]
     idr := &kf[1]
-    if idr.data.len == 0 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    if idr.data.len == 0 { << "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}" }
     $cid := 1
     if idr.codec == live.CODEC_HEVC { cid = 2 }
     else if idr.codec == live.CODEC_AV1 { cid = 3 }
@@ -1092,7 +1188,7 @@ fn inspect_stream_qc_json(hub &live.LiveHub, key string) string {
         sum_dev += d
     }
     luma_dev := sum_dev / n_px
-    freeze_cnt := hub.update_qc_hash(key + "", fhash)
+    freeze_cnt := hub.update_qc_hash_kf(key + "", fhash, idr.dts_ms)
     black_f := luma_mean < 16 && luma_dev < 8
     freeze_f := freeze_cnt >= 2
     $status := "ok"
@@ -1102,7 +1198,7 @@ fn inspect_stream_qc_json(hub &live.LiveHub, key string) string {
     if black_f { bs = "true" }
     $fs := "false"
     if freeze_f { fs = "true" }
-    << "{\"ok\":true,\"stream\":\"" + key + "\",\"width\":" + strconv.itoa(sw) +
+    << "{\"ok\":true,\"stream\":\"" + live.json_escape(&key) + "\",\"width\":" + strconv.itoa(sw) +
        ",\"height\":" + strconv.itoa(sh) +
        ",\"luma_mean\":" + strconv.itoa(luma_mean) +
        ",\"luma_dev\":" + strconv.itoa(luma_dev) +
@@ -1153,14 +1249,14 @@ fn fmt_f64_1d(v f64) string {
 
 fn inspect_stream_audio_qc_json(hub &live.LiveHub, key string) string {
     ap := hub.get_stream_recent_audio_packets(key + "", 48)
-    if ap.len < 2 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    if ap.len < 2 { << "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}" }
     aseq := &ap[0]
     $sr := 48000
     $ch := 2
     http_parse_aac_asc(&aseq.data, $&sr, $&ch)
     $adec := audio.open_decoder(media.CODEC_AAC, sr, ch, &aseq.data) >>> (e) {
         _ := e.msg()
-        << "{\"ok\":false,\"stream\":\"" + key + "\"}"
+        << "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}"
     }
     dch := adec.channels
     $sum_sq := 0.0
@@ -1188,7 +1284,7 @@ fn inspect_stream_audio_qc_json(hub &live.LiveHub, key string) string {
         ffi.free(out_f32)
     }
     adec.close()
-    if tot_samples <= 0 { << "{\"ok\":false,\"stream\":\"" + key + "\"}" }
+    if tot_samples <= 0 { << "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}" }
 
     mean_sq := sum_sq / f64(tot_samples)
     $rms := 0.0
@@ -1321,8 +1417,12 @@ fn render_audio_waveform_png(hub &live.LiveHub, key string) []u8 {
 }
 
 pub fn http_api_request(host_port string, method string, path_query string) string {
+    if live.has_crlf_or_nul(&host_port) || live.has_crlf_or_nul(&method) {
+        << "{\"ok\":false,\"error\":\"unsafe control character\"}"
+    }
     fd := net.dial_ns(host_port + "", 5000000000) >>> (e) {
-        << "{\"ok\":false,\"error\":\"connect failed: " + e.msg() + "\"}"
+        em := e.msg()
+        << "{\"ok\":false,\"error\":\"connect failed: " + live.json_escape(&em) + "\"}"
     }
     _ := os.set_sock_timeout(fd, 5000000000) >>> (e) {
         _ := e.msg()
@@ -1331,6 +1431,10 @@ pub fn http_api_request(host_port string, method string, path_query string) stri
     }
     $pq := path_query + ""
     if pq.len == 0 { pq = "/api/live/stats" }
+    if live.has_crlf_or_nul(&pq) {
+        close_fd_quiet(fd)
+        << "{\"ok\":false,\"error\":\"unsafe control character in path\"}"
+    }
     req_s := method + " " + pq + " HTTP/1.1\r\n" +
              "Host: " + host_port + "\r\n" +
              "Connection: close\r\n\r\n"
@@ -1339,13 +1443,15 @@ pub fn http_api_request(host_port string, method string, path_query string) stri
         sub := req_s[off:req_s.len] + ""
         n := net.conn_write(fd, &sub) >>> (e) {
             close_fd_quiet(fd)
-            << "{\"ok\":false,\"error\":\"write failed: " + e.msg() + "\"}"
+            em := e.msg()
+            << "{\"ok\":false,\"error\":\"write failed: " + live.json_escape(&em) + "\"}"
         }
         if n <= 0 { <- }
         off += n
     }
     $raw := ""
     for _ in 0:256 {
+        if raw.len >= 4194304 { <- }
         chunk := net.conn_read(fd, 65536) >>> (e) {
             _ := e.msg()
             <-
@@ -1361,40 +1467,77 @@ pub fn http_api_request(host_port string, method string, path_query string) stri
     << raw
 }
 
+fn html_escape_flv(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := int(s[i]) & 255
+        if c == 38 { out = out + "&amp;" }
+        else if c == 60 { out = out + "&lt;" }
+        else if c == 62 { out = out + "&gt;" }
+        else if c == 34 { out = out + "&quot;" }
+        else if c == 39 { out = out + "&#39;" }
+        else { out = out + string_from_byte(c) }
+    }
+    << out
+}
+
+fn js_escape_flv(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := int(s[i]) & 255
+        if c == 92 { out = out + "\\\\" }
+        else if c == 39 { out = out + "\\'" }
+        else if c == 34 { out = out + "\\\"" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c == 60 { out = out + "\\u003c" }
+        else if c == 62 { out = out + "\\u003e" }
+        else if c == 38 { out = out + "\\u0026" }
+        else if c < 32 { out = out + " " }
+        else { out = out + string_from_byte(c) }
+    }
+    << out
+}
+
 fn live_player_html(key string, query string) string {
     $qt := ""
     if query.len > 0 { qt = "?" + query }
     $qa := ""
     if query.len > 0 { qa = "&" + query }
+    hk := html_escape_flv(&key)
+    hqt := html_escape_flv(&qt)
+    jk := js_escape_flv(&key)
+    jqt := js_escape_flv(&qt)
+    jqa := js_escape_flv(&qa)
     << "<!doctype html><html lang='en'><head><meta charset='utf-8'>" +
        "<meta name='viewport' content='width=device-width,initial-scale=1'>" +
-       "<title>xum Player - " + key + "</title>" +
+       "<title>xum Player - " + hk + "</title>" +
        "<style>body{font-family:-apple-system,BlinkMacSystemFont,sans-serif;background:#090d1a;color:#e6edf7;margin:0;padding:20px}" +
        ".wrap{max-width:900px;margin:0 auto}.box{background:#121a2f;border:1px solid #263252;border-radius:12px;padding:16px;margin-bottom:14px}" +
        ".row{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap}" +
        "video,img{width:100%;border-radius:8px;background:#000}" +
        "button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px;margin-right:6px}</style></head><body>" +
-       "<div class='wrap'><div class='box'><div class='row'><h2 style='margin:0'>" + key + " — xum Broadcast Player</h2>" +
+       "<div class='wrap'><div class='box'><div class='row'><h2 style='margin:0'>" + hk + " — xum Broadcast Player</h2>" +
        "<div><button onclick='mode(\"mp4\")'>HTTP-fMP4</button><button onclick='mode(\"ws\")'>WS-fMP4 MSE</button>" +
-       "<button onclick='mode(\"mjpeg\")'>MJPEG</button><a href='/" + qt + "' style='color:#93c5fd;font-size:12px'>Dashboard</a></div></div>" +
+       "<button onclick='mode(\"mjpeg\")'>MJPEG</button><a href='/" + hqt + "' style='color:#93c5fd;font-size:12px'>Dashboard</a></div></div>" +
        "<div id='epg' style='color:#facc15;font-size:13px;margin:8px 0'>EPG: Loading program...</div>" +
-       "<video id='vid' autoplay muted playsinline controls src='/live/" + key + ".mp4" + qt + "'></video>" +
+       "<video id='vid' autoplay muted playsinline controls src='/live/" + hk + ".mp4" + hqt + "'></video>" +
        "<img id='mj' style='display:none' alt='MJPEG preview'>" +
        "<div id='cc' style='margin-top:8px;padding:8px 12px;background:#050811;border-radius:6px;font-size:14px;color:#fde047;text-align:center'>Live Closed Captions Ready</div></div>" +
        "<div class='box'><div class='row'><strong>Live Telemetry & Audio Waveform</strong><span id='tel' style='font-size:12px;color:#93c5fd'>Loading...</span></div>" +
-       "<img id='wv' src='/live/" + key + "_wave.png" + qt + "' style='margin-top:8px;max-height:80px;object-fit:contain'></div></div>" +
-       "<script>const k='" + key + "',qt='" + qt + "',qa='" + qa + "';let ms=null;" +
+       "<img id='wv' src='/live/" + hk + "_wave.png" + hqt + "' style='margin-top:8px;max-height:80px;object-fit:contain'></div></div>" +
+       "<script>const k='" + jk + "',ek=encodeURIComponent(k),qt='" + jqt + "',qa='" + jqa + "';let ms=null;" +
        "function mode(m){const v=document.getElementById('vid'),j=document.getElementById('mj');" +
-       "if(m==='mjpeg'){v.style.display='none';v.pause();j.style.display='block';j.src='/live/'+k+'.mjpeg?fps=4'+qa;}" +
+       "if(m==='mjpeg'){v.style.display='none';v.pause();j.style.display='block';j.src='/live/'+ek+'.mjpeg?fps=4'+qa;}" +
        "else if(m==='ws'){j.style.display='none';v.style.display='block';startWs();}" +
-       "else{j.style.display='none';v.style.display='block';v.src='/live/'+k+'.mp4'+qt;v.play().catch(()=>{});}}" +
+       "else{j.style.display='none';v.style.display='block';v.src='/live/'+ek+'.mp4'+qt;v.play().catch(()=>{});}}" +
        "function startWs(){const v=document.getElementById('vid');const proto=location.protocol==='https:'?'wss://':'ws://';" +
-       "const u=proto+location.host+'/ws/live/'+k+'.mp4'+qt;if(!window.MediaSource){v.src='/live/'+k+'.mp4'+qt;return;}" +
+       "const u=proto+location.host+'/ws/live/'+ek+'.mp4'+qt;if(!window.MediaSource){v.src='/live/'+ek+'.mp4'+qt;return;}" +
        "ms=new MediaSource();v.src=URL.createObjectURL(ms);ms.addEventListener('sourceopen',()=>{const sb=ms.addSourceBuffer('video/mp4; codecs=\"avc1.640028,mp4a.40.2\"');const q=[];" +
        "const ws=new WebSocket(u);ws.binaryType='arraybuffer';sb.addEventListener('updateend',()=>{if(q.length&&!sb.updating)sb.appendBuffer(q.shift());});" +
        "ws.onmessage=e=>{if(!sb.updating&&q.length===0)sb.appendBuffer(e.data);else q.push(e.data);};});}" +
-       "async function poll(){const ts=Date.now();document.getElementById('wv').src='/live/'+k+'_wave.png'+(qt?(qt+'&t='+ts):('?t='+ts));" +
-       "try{const [re,rp,rc]=await Promise.all([fetch('/api/live/epg?channel='+encodeURIComponent(k)+qa),fetch('/api/live/report?key='+encodeURIComponent(k)+qa),fetch('/api/live/captions?key='+encodeURIComponent(k)+qa)]);" +
+       "async function poll(){const ts=Date.now();document.getElementById('wv').src='/live/'+ek+'_wave.png'+(qt?(qt+'&t='+ts):('?t='+ts));" +
+       "try{const [re,rp,rc]=await Promise.all([fetch('/api/live/epg?channel='+ek+qa),fetch('/api/live/report?key='+ek+qa),fetch('/api/live/captions?key='+ek+qa)]);" +
        "const ej=await re.json(),rj=await rp.json(),cj=await rc.json();" +
        "if(ej&&ej.length){const p=ej[0];document.getElementById('epg').textContent='NOW PLAYING: '+p.title+' ['+p.category+'] — '+p.description;}" +
        "if(rj&&rj.ok){document.getElementById('tel').textContent=rj.fps+' fps · '+rj.kbps+' kbps · VQC='+(rj.qc?rj.qc.status:'-')+' · AQC='+(rj.audio_qc?rj.audio_qc.rms_dbfs+'dBFS':'-')+' · GOP='+(rj.gop?rj.gop.jitter_ms+'ms':'-');}" +
@@ -1598,6 +1741,7 @@ fn live_dashboard_html() string {
        "<div id='evlog' style='margin-top:8px;font-family:monospace;font-size:11px;color:#86efac;background:#0b1020;padding:8px;border-radius:6px;max-height:90px;overflow:auto'>SSE Event Log connected...</div></div>" +
        "<div id='list' class='grid'>Loading streams...</div>" +
        "<script>const qs=location.search||'';" +
+       "function escH(x){return String(x==null?'':x).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');}" +
        "function qtail(){return qs?'&'+qs.slice(1):'';}" +
        "async function kick(k){await fetch('/api/live/kick?key='+encodeURIComponent(k)+qtail(),{method:'POST'});refresh();}" +
        "async function cue(k){const r=await fetch('/api/live/cue?key='+encodeURIComponent(k)+'&type=ad&dur=15&data=ad_break'+qtail(),{method:'POST'});const j=await r.json();alert(j.ok?('Cue '+j.id+' injected @ '+j.pts_ms+'ms'):'Cue failed');}" +
@@ -1639,17 +1783,17 @@ fn live_dashboard_html() string {
        "const ts=Date.now();document.getElementById('mv').src='/live/multiview.png'+(qs?(qs+'&t='+ts):('?t='+ts));" +
        "document.getElementById('chinfo').textContent=chs.length?('Channels: '+chs.map(c=>c.channel+'='+c.active_source+(c.fallback_source?'(fb:'+c.fallback_source+')':'')).join(', ')):'';" +
        "document.getElementById('plinfo').textContent=pls.length?('Playout: '+pls.map(p=>p.key+'['+p.current_idx+'/'+p.total_items+']').join(', ')):'';" +
-       "document.getElementById('reclist').innerHTML='Recordings ('+recs.length+'): '+recs.slice(0,5).map(x=>'<a style=\"color:#93c5fd\" href=\"'+x.url+qs+'\">'+x.name+'</a>').join(' · ');" +
-       "el.innerHTML=d.map(function(s){const cls=(!s.active?'off':(s.health==='stalled'?'warn':'on'));const lbl=(s.active?(s.health?s.health.toUpperCase():'LIVE'):'STOPPED');return '<div class=\"card\"><div class=\"row\"><strong>'+s.stream+'</strong>'+" +
-       "'<span class=\"badge '+cls+'\">'+lbl+'</span></div>'+" +
-       "(s.active?'<img src=\"/live/'+s.stream+'.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:4px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
-       "(s.active?'<img src=\"/live/'+s.stream+'_strip.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:4px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
-       "(s.active?'<img src=\"/live/'+s.stream+'_wave.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:8px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
-       "'<div class=\"row\"><span>'+s.vcodec+'/'+s.acodec+' · '+s.fps+' fps · '+s.kbps+' kbps</span><span>viewers: '+s.viewers+' · gop: '+(s.gop_interval_ms||0)+'ms</span></div>'+" +
-       "'<code>HTTP-FLV: /live/'+s.stream+'.flv'+qs+' · MJPEG: /live/'+s.stream+'.mjpeg'+qs+'</code>'+" +
-       "'<code>HTTP-fMP4: /live/'+s.stream+'.mp4'+qs+' · WS-fMP4: /ws/live/'+s.stream+'.mp4'+qs+'</code>'+" +
-       "'<code>LL-HLS: /hls/'+s.stream+'/live.m3u8'+qs+' · DASH: /dash/'+s.stream+'/live.mpd'+qs+'</code>'+" +
-       "(s.active?'<div style=\"display:flex;gap:6px;margin-top:8px;flex-wrap:wrap\"><a href=\"/player/'+s.stream+qs+'\" style=\"background:#059669;color:#fff;padding:6px 10px;border-radius:6px;text-decoration:none;font-size:12px\">Player</a><button onclick=\"qc(\\''+s.stream+'\\')\" style=\"background:#0f766e\">QC</button><button onclick=\"aqc(\\''+s.stream+'\\')\" style=\"background:#0d9488\">AudioQC</button><button onclick=\"gopInfo(\\''+s.stream+'\\')\" style=\"background:#6366f1\">GOP</button><button onclick=\"rpt(\\''+s.stream+'\\')\" style=\"background:#4f46e5\">Report</button><button onclick=\"recStart(\\''+s.stream+'\\')\" style=\"background:#15803d\">Rec</button><button onclick=\"recStop(\\''+s.stream+'\\')\" style=\"background:#991b1b\">StopRec</button><button onclick=\"signUrl(\\''+s.stream+'\\')\" style=\"background:#0284c7\">SignURL</button><button onclick=\"clip(\\''+s.stream+'\\')\" style=\"background:#2563eb\">Clip</button><button onclick=\"cue(\\''+s.stream+'\\')\" style=\"background:#d97706\">Cue</button><button onclick=\"kick(\\''+s.stream+'\\')\">Kick</button></div>':'')+'</div>';}).join('');" +
+       "document.getElementById('reclist').innerHTML='Recordings ('+recs.length+'): '+recs.slice(0,5).map(x=>'<a style=\"color:#93c5fd\" href=\"'+escH(x.url+qs)+'\">'+escH(x.name)+'</a>').join(' · ');" +
+       "el.innerHTML=d.map(function(s){const cls=(!s.active?'off':(s.health==='stalled'?'warn':'on'));const lbl=(s.active?(s.health?s.health.toUpperCase():'LIVE'):'STOPPED');const sk=escH(s.stream),ek=encodeURIComponent(s.stream),dh=' data-k=\"'+sk+'\"';return '<div class=\"card\"><div class=\"row\"><strong>'+sk+'</strong>'+" +
+       "'<span class=\"badge '+cls+'\">'+escH(lbl)+'</span></div>'+" +
+       "(s.active?'<img src=\"/live/'+ek+'.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:4px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
+       "(s.active?'<img src=\"/live/'+ek+'_strip.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:4px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
+       "(s.active?'<img src=\"/live/'+ek+'_wave.png'+(qs?(qs+'&t='+ts):('?t='+ts))+'\" style=\"width:100%;border-radius:6px;margin-bottom:8px;background:#0b1020\" onerror=\"this.style.display=\\'none\\'\">' : '')+" +
+       "'<div class=\"row\"><span>'+escH(s.vcodec)+'/'+escH(s.acodec)+' · '+escH(s.fps)+' fps · '+escH(s.kbps)+' kbps</span><span>viewers: '+escH(s.viewers)+' · gop: '+escH(s.gop_interval_ms||0)+'ms</span></div>'+" +
+       "'<code>HTTP-FLV: /live/'+ek+'.flv'+escH(qs)+' · MJPEG: /live/'+ek+'.mjpeg'+escH(qs)+'</code>'+" +
+       "'<code>HTTP-fMP4: /live/'+ek+'.mp4'+escH(qs)+' · WS-fMP4: /ws/live/'+ek+'.mp4'+escH(qs)+'</code>'+" +
+       "'<code>LL-HLS: /hls/'+ek+'/live.m3u8'+escH(qs)+' · DASH: /dash/'+ek+'/live.mpd'+escH(qs)+'</code>'+" +
+       "(s.active?'<div style=\"display:flex;gap:6px;margin-top:8px;flex-wrap:wrap\"><a href=\"/player/'+ek+escH(qs)+'\" style=\"background:#059669;color:#fff;padding:6px 10px;border-radius:6px;text-decoration:none;font-size:12px\">Player</a><button'+dh+' onclick=\"qc(this.dataset.k)\" style=\"background:#0f766e\">QC</button><button'+dh+' onclick=\"aqc(this.dataset.k)\" style=\"background:#0d9488\">AudioQC</button><button'+dh+' onclick=\"gopInfo(this.dataset.k)\" style=\"background:#6366f1\">GOP</button><button'+dh+' onclick=\"rpt(this.dataset.k)\" style=\"background:#4f46e5\">Report</button><button'+dh+' onclick=\"recStart(this.dataset.k)\" style=\"background:#15803d\">Rec</button><button'+dh+' onclick=\"recStop(this.dataset.k)\" style=\"background:#991b1b\">StopRec</button><button'+dh+' onclick=\"signUrl(this.dataset.k)\" style=\"background:#0284c7\">SignURL</button><button'+dh+' onclick=\"clip(this.dataset.k)\" style=\"background:#2563eb\">Clip</button><button'+dh+' onclick=\"cue(this.dataset.k)\" style=\"background:#d97706\">Cue</button><button'+dh+' onclick=\"kick(this.dataset.k)\">Kick</button></div>':'')+'</div>';}).join('');" +
        "}catch(e){document.getElementById('list').textContent='Error: '+e;}}" +
        "refresh();setInterval(refresh,1500);</script></body></html>"
 }
@@ -1665,17 +1809,33 @@ fn hls_mime_type(fname &string) string {
 
 fn read_hls_file_quiet(hls_root &string, key &string, fname &string) string {
     if hls_root.len == 0 { << "" }
-    p1 := *hls_root + "/" + *key + "_hls/" + *fname
-    d1 := os.read(p1 + "") >>> (e1) {
-        _ := e1.msg()
-        p2 := *hls_root + "/" + *key + "/" + *fname
-        d2 := os.read(p2 + "") >>> (e2) {
-            _ := e2.msg()
+    skey := live.sanitize_stream_key(key)
+    d1_base := *hls_root + "/" + skey + "_hls"
+    p1 := live.resolve_confined_path(&d1_base, fname)
+    if p1.len > 0 {
+        d1 := os.read(p1 + "") >>> (e1) {
+            _ := e1.msg()
             << ""
         }
-        << d2
+        if d1.len > 0 { << d1 }
     }
-    << d1
+    d2_base := *hls_root + "/" + skey
+    p2 := live.resolve_confined_path(&d2_base, fname)
+    if p2.len == 0 { << "" }
+    d2 := os.read(p2 + "") >>> (e2) {
+        _ := e2.msg()
+        << ""
+    }
+    << d2
+}
+
+fn peer_ip_from_conn(hc &HttpConn) string {
+    if hc.use_tls || hc.fd < 0 { << "" }
+    raw := os.getpeername(hc.fd) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+    << live.strip_host_port(&raw)
 }
 
 fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_token string, verbose bool, done_ch chan int) {
@@ -1694,15 +1854,21 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
     target := pq[0] + ""
     query := pq[1] + ""
     req_ref := extract_http_header(&req, "referer")
-    $req_ip := extract_http_header(&req, "x-forwarded-for")
-    if req_ip.len > 0 {
-        cpos := strings.index_of(&req_ip, ",")
-        if cpos > 0 { req_ip = strings.trim_space(&(req_ip[0:cpos] + "")) }
-        else { req_ip = strings.trim_space(&req_ip) }
-    } else {
-        req_ip = strings.trim_space(&extract_http_header(&req, "x-real-ip"))
+    peer_ip := peer_ip_from_conn(&hc)
+    $req_ip := peer_ip + ""
+    if (peer_ip == "127.0.0.1" || peer_ip == "::1") && os.getenv("XUM_TRUST_PROXY") == "1" {
+        xff := extract_http_header(&req, "x-forwarded-for")
+        if xff.len > 0 {
+            cpos := strings.index_of(&xff, ",")
+            if cpos > 0 { req_ip = strings.trim_space(&(xff[0:cpos] + "")) }
+            else { req_ip = strings.trim_space(&xff) }
+        } else {
+            xri := strings.trim_space(&extract_http_header(&req, "x-real-ip"))
+            if xri.len > 0 { req_ip = xri }
+        }
     }
-    if req_ip.len == 0 { req_ip = "127.0.0.1" }
+    $media_root := hls_root + ""
+    if media_root.len == 0 { media_root = "." }
 
     if target == "/" || target == "/dashboard" {
         body := live_dashboard_html()
@@ -1723,6 +1889,10 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         <<
     }
     if target == "/epg.xml" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
         body := hub.epg_xmltv()
         done_ch <- send_http_simple(&hc, "200 OK", "application/xml; charset=utf-8", "Cache-Control: no-cache\r\n", &body)
         <<
@@ -1733,12 +1903,20 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         <<
     }
     if target == "/metrics" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
         body := hub.prometheus_metrics()
         ok := send_http_simple(&hc, "200 OK", "text/plain; version=0.0.4; charset=utf-8", "", &body)
         done_ch <- ok
         <<
     }
     if target == "/api/live/stats" || target == "/api/live/streams" {
+        if !http_auth_ok_action(&hub, &auth_token, &query, "play", "") {
+            done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+            <<
+        }
         body := hub.stats_json()
         ok := send_http_simple(&hc, "200 OK", "application/json", "", &body)
         done_ch <- ok
@@ -1776,10 +1954,10 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             <<
         }
         if hub.kick_stream(key + "") {
-            body := "{\"kicked\":true,\"stream\":\"" + key + "\"}"
+            body := "{\"kicked\":true,\"stream\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         } else {
-            body := "{\"kicked\":false,\"stream\":\"" + key + "\"}"
+            body := "{\"kicked\":false,\"stream\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
         }
         <<
@@ -1808,13 +1986,13 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         data_q := url_decode_simple(&extract_http_query_param(&query, "data"))
         ev := hub.inject_cue(key + "", ctype_q + "", cid_q + "", dur_q, data_q + "")
         if ev.id.len == 0 {
-            body := "{\"ok\":false,\"stream\":\"" + key + "\"}"
+            body := "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
             <<
         }
-        body := "{\"ok\":true,\"id\":\"" + ev.id + "\",\"type\":\"" + ev.cue_type +
-                "\",\"start_iso\":\"" + ev.start_iso + "\",\"pts_ms\":" + strconv.itoa(ev.pts_ms) +
-                ",\"data\":\"" + ev.data + "\"}"
+        body := "{\"ok\":true,\"id\":\"" + live.json_escape(&ev.id) + "\",\"type\":\"" + live.json_escape(&ev.cue_type) +
+                "\",\"start_iso\":\"" + live.json_escape(&ev.start_iso) + "\",\"pts_ms\":" + strconv.itoa(ev.pts_ms) +
+                ",\"data\":\"" + live.json_escape(&ev.data) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -1841,7 +2019,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok := hub.close_channel(ch + "")
             $os := "false"
             if ok { os = "true" }
-            body := "{\"ok\":" + os + ",\"closed\":\"" + ch + "\"}"
+            body := "{\"ok\":" + os + ",\"closed\":\"" + live.json_escape(&ch) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -1854,7 +2032,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         ok := hub.switch_channel(ch + "", src + "", fb + "")
         $os := "false"
         if ok { os = "true" }
-        body := "{\"ok\":" + os + ",\"channel\":\"" + ch + "\",\"source\":\"" + src + "\",\"fallback\":\"" + fb + "\"}"
+        body := "{\"ok\":" + os + ",\"channel\":\"" + live.json_escape(&ch) + "\",\"source\":\"" + live.json_escape(&src) + "\",\"fallback\":\"" + live.json_escape(&fb) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -1871,7 +2049,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         if target == "/api/live/unpull" {
             _ := hub.stop_pull_stream(key + "")
             _ := hub.kick_stream(key + "")
-            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -1882,7 +2060,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             <<
         }
         pid := hub.add_pull_stream(key + "", src + "")
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(pid) + ",\"stream\":\"" + key + "\",\"source\":\"" + src + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(pid) + ",\"stream\":\"" + live.json_escape(&key) + "\",\"source\":\"" + live.json_escape(&src) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -1913,15 +2091,20 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
             <<
         }
-        fname := target[12:target.len] + ""
-        if fname.len == 0 || strings.contains(&fname, "..") || strings.contains(&fname, "/") || strings.contains(&fname, "\\") {
+        if hls_root.len == 0 {
+            done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"recordings root not configured")
+            <<
+        }
+        fname := url_decode_simple(&(target[12:target.len] + ""))
+        conf := live.resolve_confined_path(&hls_root, &fname)
+        if conf.len == 0 || strings.contains(&fname, "/") {
             done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"invalid filename")
             <<
         }
         $mime := "video/mp4"
         if strings.has_suffix(&fname, ".ts") { mime = "video/mp2t" }
         range_h := extract_http_header(&req, "range")
-        done_ch <- send_file_with_range(&hc, hls_root + "/" + fname, mime, &range_h)
+        done_ch <- send_file_with_range(&hc, conf + "", mime, &range_h)
         <<
     }
     if target == "/api/live/caption" || target == "/api/live/captions" || strings.has_suffix(&target, ".vtt") {
@@ -1959,12 +2142,12 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         cap := hub.inject_caption(key + "", txt_q + "", dur_q, lang_q + "")
         if cap.id.len == 0 {
-            body := "{\"ok\":false,\"stream\":\"" + key + "\"}"
+            body := "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
             <<
         }
-        body := "{\"ok\":true,\"id\":\"" + cap.id + "\",\"start_ms\":" + strconv.itoa(cap.start_ms) +
-                ",\"end_ms\":" + strconv.itoa(cap.end_ms) + ",\"lang\":\"" + cap.lang + "\"}"
+        body := "{\"ok\":true,\"id\":\"" + live.json_escape(&cap.id) + "\",\"start_ms\":" + strconv.itoa(cap.start_ms) +
+                ",\"end_ms\":" + strconv.itoa(cap.end_ms) + ",\"lang\":\"" + live.json_escape(&cap.lang) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -1980,7 +2163,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/untranscode" {
             _ := hub.stop_transcode(key + "")
-            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -1988,7 +2171,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         $sp := raw_sp + ""
         if sp.len == 0 { sp = "360p:600,180p:250" }
         tid := hub.add_transcode(key + "", sp + "")
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(tid) + ",\"stream\":\"" + key + "\",\"specs\":\"" + sp + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(tid) + ",\"stream\":\"" + live.json_escape(&key) + "\",\"specs\":\"" + live.json_escape(&sp) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2005,7 +2188,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/undelay" {
             _ := hub.stop_delay_channel(ch + "")
-            body := "{\"ok\":true,\"stopped\":\"" + ch + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&ch) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2013,7 +2196,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok := hub.trigger_delay_dump(ch + "")
             $os := "false"
             if ok { os = "true" }
-            body := "{\"ok\":" + os + ",\"dumped\":\"" + ch + "\"}"
+            body := "{\"ok\":" + os + ",\"dumped\":\"" + live.json_escape(&ch) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2025,7 +2208,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         sec_s := extract_http_query_param(&query, "sec")
         sec_n := parse_http_int(&sec_s, 3)
         did := hub.add_delay_channel(ch + "", src + "", sec_n * 1000)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(did) + ",\"channel\":\"" + ch + "\",\"source\":\"" + src + "\",\"sec\":" + strconv.itoa(sec_n) + "}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(did) + ",\"channel\":\"" + live.json_escape(&ch) + "\",\"source\":\"" + live.json_escape(&src) + "\",\"sec\":" + strconv.itoa(sec_n) + "}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2059,7 +2242,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/uncompose" {
             _ := hub.stop_compose(out_k + "")
-            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&out_k) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2084,8 +2267,8 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         kb_s := extract_http_query_param(&query, "kbps")
         kbps := parse_http_int(&kb_s, 450)
         cid := hub.add_compose(out_k + "", m_src + "", s_src + "", lay + "", cw, ch_n, kbps)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(cid) + ",\"output\":\"" + out_k +
-                "\",\"main\":\"" + m_src + "\",\"sub\":\"" + s_src + "\",\"layout\":\"" + lay + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(cid) + ",\"output\":\"" + live.json_escape(&out_k) +
+                "\",\"main\":\"" + live.json_escape(&m_src) + "\",\"sub\":\"" + live.json_escape(&s_src) + "\",\"layout\":\"" + live.json_escape(&lay) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2101,7 +2284,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unslate" {
             _ := hub.stop_slate(key + "")
-            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2122,7 +2305,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         kb_s := extract_http_query_param(&query, "kbps")
         kbps := parse_http_int(&kb_s, 350)
         sid := hub.add_slate(key + "", txt_s + "", sw, sh, fps, kbps)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(sid) + ",\"stream\":\"" + key + "\",\"text\":\"" + txt_s + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(sid) + ",\"stream\":\"" + live.json_escape(&key) + "\",\"text\":\"" + live.json_escape(&txt_s) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2152,10 +2335,12 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             for ei in 0:evs.len {
                 ev := &evs[ei]
                 last_id = ev.id
+                ev_name := live.sanitize_stream_key(&ev.event)
                 msg := "id: " + strconv.itoa(ev.id) + "\n" +
-                       "event: " + ev.event + "\n" +
+                       "event: " + ev_name + "\n" +
                        "data: {\"id\":" + strconv.itoa(ev.id) + ",\"ts_ms\":" + strconv.itoa(ev.ts_ms) +
-                       ",\"event\":\"" + ev.event + "\",\"stream\":\"" + ev.stream + "\",\"detail\":\"" + ev.detail + "\"}\n\n"
+                       ",\"event\":\"" + live.json_escape(&ev.event) + "\",\"stream\":\"" + live.json_escape(&ev.stream) +
+                       "\",\"detail\":\"" + live.json_escape(&ev.detail) + "\"}\n\n"
                 _ := hconn_write_text(&hc, msg) >>> (e) {
                     _ := e.msg()
                     write_ok = false
@@ -2178,7 +2363,14 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
     }
     if target == "/api/live/sign" {
         tok := extract_http_query_param(&query, "token")
-        if auth_token.len > 0 && tok != auth_token {
+        $expected := auth_token + ""
+        if expected.len == 0 { expected = hub.get_auth_token() }
+        if expected.len > 0 {
+            if !live.ct_eq(&tok, &expected) || !hub.check_auth_action("publish", "", tok + "") {
+                done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
+                <<
+            }
+        } else if !hub.has_auth_gate() || !hub.check_auth_action("publish", "", tok + "") {
             done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
             <<
         }
@@ -2200,13 +2392,13 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         exp_sec := (live.now_ms() / 1000) + ttl
         sig := hub.sign_live_url(act + "", key + "", exp_sec)
         qstr := "exp=" + strconv.itoa(exp_sec) + "&sig=" + sig
-        body := "{\"ok\":true,\"action\":\"" + act + "\",\"key\":\"" + key +
-                "\",\"exp\":" + strconv.itoa(exp_sec) + ",\"sig\":\"" + sig +
-                "\",\"query\":\"" + qstr +
-                "\",\"flv\":\"/live/" + key + ".flv?" + qstr +
-                "\",\"mp4\":\"/live/" + key + ".mp4?" + qstr +
-                "\",\"ts\":\"/live/" + key + ".ts?" + qstr +
-                "\",\"hls\":\"/hls/" + key + "/live.m3u8?" + qstr + "\"}"
+        body := "{\"ok\":true,\"action\":\"" + live.json_escape(&act) + "\",\"key\":\"" + live.json_escape(&key) +
+                "\",\"exp\":" + strconv.itoa(exp_sec) + ",\"sig\":\"" + live.json_escape(&sig) +
+                "\",\"query\":\"" + live.json_escape(&qstr) +
+                "\",\"flv\":\"/live/" + live.json_escape(&key) + ".flv?" + live.json_escape(&qstr) +
+                "\",\"mp4\":\"/live/" + live.json_escape(&key) + ".mp4?" + live.json_escape(&qstr) +
+                "\",\"ts\":\"/live/" + live.json_escape(&key) + ".ts?" + live.json_escape(&qstr) +
+                "\",\"hls\":\"/hls/" + live.json_escape(&key) + "/live.m3u8?" + live.json_escape(&qstr) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "Cache-Control: no-cache\r\n", &body)
         <<
     }
@@ -2271,7 +2463,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         ok_epg := hub.set_epg_program(ch_k + "", title_q + "", cat_q + "", desc_q + "", dur_m)
         $bs := "false"
         if ok_epg { bs = "true" }
-        body := "{\"ok\":" + bs + ",\"channel\":\"" + ch_k + "\",\"title\":\"" + title_q + "\"}"
+        body := "{\"ok\":" + bs + ",\"channel\":\"" + live.json_escape(&ch_k) + "\",\"title\":\"" + live.json_escape(&title_q) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2313,7 +2505,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         rp_s := extract_http_query_param(&query, "repeat")
         rep := parse_http_int(&rp_s, 1)
         sid := hub.add_schedule(nm + "", act_q + "", dl, iv, rep)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(sid) + ",\"name\":\"" + nm + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(sid) + ",\"name\":\"" + live.json_escape(&nm) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2401,15 +2593,26 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/record_stop" {
             _ := hub.stop_record(key + "")
-            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
-        rec_p := url_decode_simple(&extract_http_query_param(&query, "path"))
+        rec_raw := url_decode_simple(&extract_http_query_param(&query, "path"))
+        $rec_p := ""
+        if rec_raw.len > 0 {
+            rec_p = live.resolve_confined_path(&media_root, &rec_raw)
+            if rec_p.len == 0 {
+                done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"invalid recording path\"}")
+                <<
+            }
+        } else {
+            def_name := live.sanitize_stream_key(&key) + "_rec_" + strconv.itoa(live.now_ms()) + ".mp4"
+            rec_p = live.resolve_confined_path(&media_root, &def_name)
+        }
         seg_s := extract_http_query_param(&query, "segment_sec")
         seg_sec := parse_http_int(&seg_s, 0)
         rid := hub.add_record(key + "", rec_p + "", seg_sec)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(rid) + ",\"stream\":\"" + key + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(rid) + ",\"stream\":\"" + live.json_escape(&key) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2428,16 +2631,21 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
             <<
         }
-        ad_f := url_decode_simple(&extract_http_query_param(&query, "ad_file"))
-        if ch_k.len == 0 || ad_f.len == 0 {
+        ad_raw := url_decode_simple(&extract_http_query_param(&query, "ad_file"))
+        if ch_k.len == 0 || ad_raw.len == 0 {
             done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing channel or ad_file\"}")
+            <<
+        }
+        ad_f := live.resolve_confined_path(&media_root, &ad_raw)
+        if ad_f.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"invalid ad_file path\"}")
             <<
         }
         ret_s := extract_http_query_param(&query, "return_source")
         dur_s := extract_http_query_param(&query, "dur")
         dur_ms := parse_http_int(&dur_s, 5)
         aid := hub.add_ad_break(ch_k + "", ad_f + "", ret_s + "", f64(dur_ms))
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(aid) + ",\"channel\":\"" + ch_k + "\",\"ad_file\":\"" + ad_f + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(aid) + ",\"channel\":\"" + live.json_escape(&ch_k) + "\",\"ad_file\":\"" + live.json_escape(&ad_f) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2453,7 +2661,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/undub" {
             _ := hub.stop_dub(out_k + "")
-            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&out_k) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2463,7 +2671,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok_sw := hub.switch_dub_track(out_k + "", tr_s + "")
             $bs := "false"
             if ok_sw { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"track\":\"" + tr_s + "\"}"
+            body := "{\"ok\":" + bs + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"track\":\"" + live.json_escape(&tr_s) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2476,7 +2684,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if aud_a.len == 0 { aud_a = vid_k + "" }
         did := hub.add_dub(out_k + "", vid_k + "", aud_a + "", aud_b + "", tr_s + "")
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(did) + ",\"output\":\"" + out_k + "\",\"track\":\"" + tr_s + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(did) + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"track\":\"" + live.json_escape(&tr_s) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2520,7 +2728,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unplayout" {
             _ := hub.stop_playout(key + "")
-            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2528,20 +2736,21 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok_sk := hub.skip_playout(key + "")
             $bs := "false"
             if ok_sk { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"stream\":\"" + key + "\"}"
+            body := "{\"ok\":" + bs + ",\"stream\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
         if target == "/api/live/playout_append" {
-            fpath := url_decode_simple(&extract_http_query_param(&query, "file"))
+            fraw := url_decode_simple(&extract_http_query_param(&query, "file"))
+            fpath := live.resolve_confined_path(&media_root, &fraw)
             if fpath.len == 0 {
-                done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing file\"}")
+                done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"invalid file path\"}")
                 <<
             }
             ok_ap := hub.append_playout(key + "", fpath + "")
             $bs := "false"
             if ok_ap { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"stream\":\"" + key + "\",\"file\":\"" + fpath + "\"}"
+            body := "{\"ok\":" + bs + ",\"stream\":\"" + live.json_escape(&key) + "\",\"file\":\"" + live.json_escape(&fpath) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2549,7 +2758,14 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         $files := []string{}
         for i in 0:parts.len {
             fp := strings.trim_space(&parts[i])
-            if fp.len > 0 { files.push(fp + "") }
+            if fp.len > 0 {
+                conf_p := live.resolve_confined_path(&media_root, &fp)
+                if conf_p.len == 0 {
+                    done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"invalid file path\"}")
+                    <<
+                }
+                files.push(conf_p + "")
+            }
         }
         if files.len == 0 {
             done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"no files\"}")
@@ -2559,7 +2775,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         lp := parse_http_int(&lp_s, 1) != 0
         n_items := files.len
         pid := hub.add_playout(key + "", files, lp)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(pid) + ",\"stream\":\"" + key + "\",\"items\":" + strconv.itoa(n_items) + "}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(pid) + ",\"stream\":\"" + live.json_escape(&key) + "\",\"items\":" + strconv.itoa(n_items) + "}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2575,7 +2791,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unoverlay" {
             _ := hub.stop_overlay(out_k + "")
-            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&out_k) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2589,7 +2805,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok_u := hub.update_overlay(out_k + "", txt_s + "", tkr_s + "", show_tc, vis)
             $bs := "false"
             if ok_u { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"text\":\"" + txt_s + "\"}"
+            body := "{\"ok\":" + bs + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"text\":\"" + live.json_escape(&txt_s) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2598,7 +2814,15 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
             <<
         }
-        logo_p := url_decode_simple(&extract_http_query_param(&query, "logo"))
+        logo_raw := url_decode_simple(&extract_http_query_param(&query, "logo"))
+        $logo_p := ""
+        if logo_raw.len > 0 {
+            logo_p = live.resolve_confined_path(&media_root, &logo_raw)
+            if logo_p.len == 0 {
+                done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"invalid logo path\"}")
+                <<
+            }
+        }
         $logo_pos := extract_http_query_param(&query, "logo_pos")
         if logo_pos.len == 0 { logo_pos = "tr" }
         sz_s := extract_http_query_param(&query, "size")
@@ -2614,7 +2838,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         kb_s := extract_http_query_param(&query, "kbps")
         kbps := parse_http_int(&kb_s, 450)
         oid := hub.add_overlay(out_k + "", src_k + "", txt_s + "", tkr_s + "", logo_p + "", logo_pos + "", show_tc, vis, ow, oh, kbps)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(oid) + ",\"output\":\"" + out_k + "\",\"source\":\"" + src_k + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(oid) + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"source\":\"" + live.json_escape(&src_k) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2630,7 +2854,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unaudio_fx" {
             _ := hub.stop_audio_fx(out_k + "")
-            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&out_k) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2644,7 +2868,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok_c := hub.update_audio_fx(out_k + "", gdb, is_mute, bgm_pct)
             $bs := "false"
             if ok_c { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"gain_db\":" + strconv.itoa(gdb) + "}"
+            body := "{\"ok\":" + bs + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"gain_db\":" + strconv.itoa(gdb) + "}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2653,11 +2877,19 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"missing source\"}")
             <<
         }
-        bgm_p := url_decode_simple(&extract_http_query_param(&query, "bgm"))
+        bgm_raw := url_decode_simple(&extract_http_query_param(&query, "bgm"))
+        $bgm_p := ""
+        if bgm_raw.len > 0 {
+            bgm_p = live.resolve_confined_path(&media_root, &bgm_raw)
+            if bgm_p.len == 0 {
+                done_ch <- send_http_simple(&hc, "400 Bad Request", "application/json", "", &"{\"error\":\"invalid bgm path\"}")
+                <<
+            }
+        }
         kb_s := extract_http_query_param(&query, "kbps")
         kbps := parse_http_int(&kb_s, 128)
         aid := hub.add_audio_fx(out_k + "", src_k + "", gdb, is_mute, bgm_p + "", bgm_pct, kbps)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(aid) + ",\"output\":\"" + out_k + "\",\"source\":\"" + src_k + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(aid) + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"source\":\"" + live.json_escape(&src_k) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2673,7 +2905,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unvfx" {
             _ := hub.stop_vfx(out_k + "")
-            body := "{\"ok\":true,\"stopped\":\"" + out_k + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&out_k) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2689,7 +2921,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok_v := hub.update_vfx(out_k + "", eff_s + "", br, ct, mb)
             $bs := "false"
             if ok_v { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"output\":\"" + out_k + "\",\"effect\":\"" + eff_s + "\"}"
+            body := "{\"ok\":" + bs + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"effect\":\"" + live.json_escape(&eff_s) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2711,7 +2943,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         kb_s := extract_http_query_param(&query, "kbps")
         kbps := parse_http_int(&kb_s, 450)
         vid := hub.add_vfx(out_k + "", src_k + "", eff_s + "", br, ct, mb, vw, vh, kbps)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(vid) + ",\"output\":\"" + out_k + "\",\"effect\":\"" + eff_s + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(vid) + ",\"output\":\"" + live.json_escape(&out_k) + "\",\"effect\":\"" + live.json_escape(&eff_s) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2738,7 +2970,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             ok_d := hub.delete_scene(nm + "")
             $bs := "false"
             if ok_d { bs = "true" }
-            body := "{\"ok\":" + bs + ",\"name\":\"" + nm + "\"}"
+            body := "{\"ok\":" + bs + ",\"name\":\"" + live.json_escape(&nm) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2752,7 +2984,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             for ai in 0:acts.len {
                 if hub.execute_live_action(&acts[ai]) { exec_cnt += 1 }
             }
-            body := "{\"ok\":true,\"name\":\"" + nm + "\",\"total\":" + strconv.itoa(acts.len) + ",\"executed\":" + strconv.itoa(exec_cnt) + "}"
+            body := "{\"ok\":true,\"name\":\"" + live.json_escape(&nm) + "\",\"total\":" + strconv.itoa(acts.len) + ",\"executed\":" + strconv.itoa(exec_cnt) + "}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2769,7 +3001,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         n_acts := acts.len
         _ := hub.save_scene(nm + "", acts)
-        body := "{\"ok\":true,\"name\":\"" + nm + "\",\"steps\":" + strconv.itoa(n_acts) + "}"
+        body := "{\"ok\":true,\"name\":\"" + live.json_escape(&nm) + "\",\"steps\":" + strconv.itoa(n_acts) + "}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2794,7 +3026,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unwatchdog" {
             _ := hub.stop_watchdog(ch_k + "")
-            body := "{\"ok\":true,\"stopped\":\"" + ch_k + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&ch_k) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -2815,7 +3047,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         ar_s := extract_http_query_param(&query, "auto_recover")
         ar := parse_http_int(&ar_s, 1) != 0
         wid := hub.add_watchdog(ch_k + "", pri + "", fb + "", cb, cf, cs, thr, ar)
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(wid) + ",\"channel\":\"" + ch_k + "\",\"primary\":\"" + pri + "\",\"fallback\":\"" + fb + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(wid) + ",\"channel\":\"" + live.json_escape(&ch_k) + "\",\"primary\":\"" + live.json_escape(&pri) + "\",\"fallback\":\"" + live.json_escape(&fb) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -2971,17 +3203,16 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         sec_s := extract_http_query_param(&query, "sec")
         sec := parse_http_int(&sec_s, 10)
-        $base_d := hls_root + ""
-        if base_d.len == 0 { base_d = "." }
-        httpflv_mkdir_quiet(base_d + "")
-        out_p := base_d + "/" + key + "_clip_" + strconv.itoa(live.now_ms()) + ".mp4"
+        httpflv_mkdir_quiet(media_root + "")
+        clip_name := live.sanitize_stream_key(&key) + "_clip_" + strconv.itoa(live.now_ms()) + ".mp4"
+        out_p := live.resolve_confined_path(&media_root, &clip_name)
         res := hub.export_live_clip(key + "", out_p + "", sec)
         if !res.ok {
-            body := "{\"ok\":false,\"stream\":\"" + key + "\"}"
+            body := "{\"ok\":false,\"stream\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "404 Not Found", "application/json", "", &body)
             <<
         }
-        body := "{\"ok\":true,\"stream\":\"" + key + "\",\"path\":\"" + res.path +
+        body := "{\"ok\":true,\"stream\":\"" + live.json_escape(&key) + "\",\"path\":\"" + live.json_escape(&res.path) +
                 "\",\"video_frames\":" + strconv.itoa(res.video_frames) +
                 ",\"audio_frames\":" + strconv.itoa(res.audio_frames) +
                 ",\"bytes\":" + strconv.itoa(res.bytes) + "}"
@@ -3000,7 +3231,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         }
         if target == "/api/live/unforward" {
             _ := hub.stop_dynamic_forward(key + "")
-            body := "{\"ok\":true,\"stopped\":\"" + key + "\"}"
+            body := "{\"ok\":true,\"stopped\":\"" + live.json_escape(&key) + "\"}"
             done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
             <<
         }
@@ -3011,7 +3242,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             <<
         }
         fid := hub.add_dynamic_forward(key + "", tgt + "")
-        body := "{\"ok\":true,\"id\":" + strconv.itoa(fid) + ",\"stream\":\"" + key + "\",\"target\":\"" + tgt + "\"}"
+        body := "{\"ok\":true,\"id\":" + strconv.itoa(fid) + ",\"stream\":\"" + live.json_escape(&key) + "\",\"target\":\"" + live.json_escape(&tgt) + "\"}"
         done_ch <- send_http_simple(&hc, "200 OK", "application/json", "", &body)
         <<
     }
@@ -3025,8 +3256,8 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"bad path")
             <<
         }
-        key := rest[0:slash] + ""
-        fname := rest[(slash + 1):rest.len] + ""
+        key := url_decode_simple(&(rest[0:slash] + ""))
+        fname := url_decode_simple(&(rest[(slash + 1):rest.len] + ""))
         if !http_auth_ok_action(&hub, &auth_token, &query, "play", key + "") {
             done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"forbidden")
             <<
@@ -3035,7 +3266,9 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "403 Forbidden", "text/plain", "", &"blocked by access policy")
             <<
         }
-        if strings.contains(&key, "..") || strings.contains(&fname, "..") || strings.contains(&fname, "/") || strings.contains(&fname, "\\") {
+        if key.len == 0 || fname.len == 0 || live.has_crlf_or_nul(&key) || live.has_crlf_or_nul(&fname) ||
+           strings.contains(&key, "..") || strings.contains(&key, "/") || strings.contains(&key, "\\") ||
+           strings.contains(&fname, "..") || strings.contains(&fname, "/") || strings.contains(&fname, "\\") {
             done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"invalid path")
             <<
         }
@@ -3083,7 +3316,8 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
             <<
         }
-        if !hub.can_accept_viewer(key + "") {
+        sub := hub.try_subscribe_viewer(key + "", 128)
+        if sub.id < 0 {
             done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
             <<
         }
@@ -3094,6 +3328,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
                "Connection: close\r\n\r\n"
         _ := hconn_write_text(&hc, hdr) >>> (e) {
             _ := e.msg()
+            hub.unsubscribe(key + "", sub.id)
             hconn_close_quiet(&hc)
             done_ch <- 0
             <<
@@ -3102,7 +3337,6 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             println("xum serve --http-ts: streaming /live/" + key + ".ts")
         }
         $tmux := mpegts.new_live_ts_muxer()
-        sub := hub.subscribe(key + "", 128)
         while true {
             pkt := sub.recv()
             if pkt.kind == live.PKT_EOF { <- }
@@ -3158,19 +3392,20 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
             <<
         }
-        if !hub.can_accept_viewer(key + "") {
-            done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
-            <<
-        }
         upg_m := extract_http_header(&req, "upgrade")
         upg_ml := strings.to_lower(&upg_m)
         ws_k_m := extract_http_header(&req, "sec-websocket-key")
         is_ws_m := strings.has_prefix(&target, "/ws/") || (upg_ml == "websocket" && ws_k_m.len > 0)
+        if is_ws_m && ws_k_m.len == 0 {
+            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing sec-websocket-key")
+            <<
+        }
+        sub := hub.try_subscribe_viewer(key + "", 128)
+        if sub.id < 0 {
+            done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
+            <<
+        }
         if is_ws_m {
-            if ws_k_m.len == 0 {
-                done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing sec-websocket-key")
-                <<
-            }
             accept_m := ws_accept_key(&ws_k_m)
             ws_hdr_m := "HTTP/1.1 101 Switching Protocols\r\n" +
                         "Upgrade: websocket\r\n" +
@@ -3179,6 +3414,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
                         "Access-Control-Allow-Origin: *\r\n\r\n"
             _ := hconn_write_text(&hc, ws_hdr_m) >>> (e) {
                 _ := e.msg()
+                hub.unsubscribe(key + "", sub.id)
                 hconn_close_quiet(&hc)
                 done_ch <- 0
                 <<
@@ -3194,6 +3430,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
                      "Connection: close\r\n\r\n"
             _ := hconn_write_text(&hc, hdr_m) >>> (e) {
                 _ := e.msg()
+                hub.unsubscribe(key + "", sub.id)
                 hconn_close_quiet(&hc)
                 done_ch <- 0
                 <<
@@ -3203,7 +3440,6 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
             }
         }
         $fmux := live.new_live_fmp4_muxer()
-        sub := hub.subscribe(key + "", 128)
         while true {
             pkt := sub.recv()
             if pkt.kind == live.PKT_EOF { <- }
@@ -3245,20 +3481,20 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         done_ch <- send_http_simple(&hc, "404 Not Found", "text/plain", "", &"stream not found")
         <<
     }
-    if !hub.can_accept_viewer(key + "") {
-        done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
-        <<
-    }
-
     upg_raw := extract_http_header(&req, "upgrade")
     upg := strings.to_lower(&upg_raw)
     ws_key := extract_http_header(&req, "sec-websocket-key")
     is_ws := strings.has_prefix(&target, "/ws/") || (upg == "websocket" && ws_key.len > 0)
+    if is_ws && ws_key.len == 0 {
+        done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing sec-websocket-key")
+        <<
+    }
+    sub := hub.try_subscribe_viewer(key + "", 128)
+    if sub.id < 0 {
+        done_ch <- send_http_simple(&hc, "429 Too Many Requests", "text/plain", "", &"viewer limit reached")
+        <<
+    }
     if is_ws {
-        if ws_key.len == 0 {
-            done_ch <- send_http_simple(&hc, "400 Bad Request", "text/plain", "", &"missing sec-websocket-key")
-            <<
-        }
         accept := ws_accept_key(&ws_key)
         ws_hdr := "HTTP/1.1 101 Switching Protocols\r\n" +
                   "Upgrade: websocket\r\n" +
@@ -3267,6 +3503,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
                   "Access-Control-Allow-Origin: *\r\n\r\n"
         _ := hconn_write_text(&hc, ws_hdr) >>> (e) {
             _ := e.msg()
+            hub.unsubscribe(key + "", sub.id)
             hconn_close_quiet(&hc)
             done_ch <- 0
             <<
@@ -3275,6 +3512,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         ws_init := build_ws_binary_frame(&flv_hdr)
         _ := hconn_write_bytes(&hc, &ws_init) >>> (e) {
             _ := e.msg()
+            hub.unsubscribe(key + "", sub.id)
             hconn_close_quiet(&hc)
             done_ch <- 0
             <<
@@ -3282,7 +3520,6 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
         if verbose {
             println("xum serve --ws-flv: streaming /ws/live/" + key + ".flv")
         }
-        sub := hub.subscribe(key + "", 128)
         while true {
             pkt := sub.recv()
             if pkt.kind == live.PKT_EOF { <- }
@@ -3318,6 +3555,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
            "Connection: close\r\n\r\n"
     _ := hconn_write_text(&hc, hdr) >>> (e) {
         _ := e.msg()
+        hub.unsubscribe(key + "", sub.id)
         hconn_close_quiet(&hc)
         done_ch <- 0
         <<
@@ -3325,6 +3563,7 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
     flv_hdr := live.build_flv_header(true, true)
     _ := hconn_write_bytes(&hc, &flv_hdr) >>> (e) {
         _ := e.msg()
+        hub.unsubscribe(key + "", sub.id)
         hconn_close_quiet(&hc)
         done_ch <- 0
         <<
@@ -3333,7 +3572,6 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
     if verbose {
         println("xum serve --http-flv: streaming /live/" + key + ".flv")
     }
-    sub := hub.subscribe(key + "", 128)
     while true {
         pkt := sub.recv()
         if pkt.kind == live.PKT_EOF { <- }
@@ -3359,6 +3597,15 @@ fn httpflv_conn_worker(hc HttpConn, hub live.LiveHub, hls_root string, auth_toke
     done_ch <- 1
 }
 
+fn httpflv_conn_worker_tracked(hc HttpConn, hub live.LiveHub, hls_root string, auth_token string, verbose bool, done_ch chan int, track_done bool) {
+    if track_done {
+        httpflv_conn_worker(hc, hub, hls_root, auth_token, verbose, done_ch)
+        <<
+    }
+    local_done := chan int{cap: 1}
+    httpflv_conn_worker(hc, hub, hls_root, auth_token, verbose, local_done)
+}
+
 pub fn serve_live_http(listen_addr string, hub live.LiveHub, hls_root_dir string, auth_token string, max_conns int, verbose bool) int {
     live.ignore_sigpipe()
     _ := pool.set_max_procs(8)
@@ -3367,6 +3614,7 @@ pub fn serve_live_http(listen_addr string, hub live.LiveHub, hls_root_dir string
     }
     lfd := net.listen(listen_addr + "") >>>
     println("xum serve --http-flv: listening on http://" + listen_addr + "/live/<stream>.flv (+ /hls/<stream>/live.m3u8, /api/live/stats, /metrics)")
+    track_done := max_conns > 0
     done_ch := chan int{cap: 64}
     $accepted := 0
     while true {
@@ -3375,8 +3623,13 @@ pub fn serve_live_http(listen_addr string, hub live.LiveHub, hls_root_dir string
             close_fd_quiet(lfd)
             >> errors.new("httpflv server accept failed: " + err.msg())
         }
+        _ := os.set_sock_timeout(cfd, 15000000000) >>> (e) {
+            _ := e.msg()
+            close_fd_quiet(cfd)
+            ->
+        }
         accepted += 1
-        xu httpflv_conn_worker(new_tcp_http_conn(cfd), hub, hls_root_dir + "", auth_token + "", verbose, done_ch)
+        xu httpflv_conn_worker_tracked(new_tcp_http_conn(cfd), hub, hls_root_dir + "", auth_token + "", verbose, done_ch, track_done)
     }
     for _ in 0:accepted {
         _ := <- done_ch
@@ -3403,6 +3656,7 @@ pub fn serve_live_https(listen_addr string, cert_path string, key_path string, h
 
     $ln := tls.listen("tcp", listen_addr + "", &cfg) >>>
     println("xum serve --https-flv: listening on https://" + listen_addr + "/live/<stream>.flv (+ wss://, /hls, /dash, /api/live/*)")
+    track_done := max_conns > 0
     done_ch := chan int{cap: 64}
     $accepted := 0
     while true {
@@ -3414,7 +3668,7 @@ pub fn serve_live_https(listen_addr string, cert_path string, key_path string, h
             ->
         }
         accepted += 1
-        xu httpflv_conn_worker(new_tls_http_conn(tc), hub, hls_root_dir + "", auth_token + "", verbose, done_ch)
+        xu httpflv_conn_worker_tracked(new_tls_http_conn(tc), hub, hls_root_dir + "", auth_token + "", verbose, done_ch, track_done)
     }
     for _ in 0:accepted {
         _ := <- done_ch

@@ -135,15 +135,19 @@ fn push_packet_to_rtmp_sinks(rs $&[]RtmpSinkState, pkt &live.LivePacket, stats $
             if s.has_vseq {
                 _ := cptr.send_packet(&s.vseq) >>> (e) {
                     _ := e.msg()
+                    cptr.close()
                     s.open = false
-                    << 0
+                    s.need_key = true
+                    ->
                 }
             }
             if s.open && s.has_aseq {
                 _ := cptr.send_packet(&s.aseq) >>> (e) {
                     _ := e.msg()
+                    cptr.close()
                     s.open = false
-                    << 0
+                    s.need_key = true
+                    ->
                 }
             }
         }
@@ -372,22 +376,34 @@ fn open_sink_bundle(sinks &[]LiveSinkSpec, meta &live.LiveStreamMeta, timeout_ms
 
     for i in 0:rtmp_targets.len {
         turl := rtmp_targets[i] + ""
-        st := open_rtmp_sink_state(turl + "", meta, timeout_ms, allow_retry) >>>
+        st := open_rtmp_sink_state(turl + "", meta, timeout_ms, allow_retry) >>> (err) {
+            close_partial_sinks($&rtmp_sinks, $&srt_sinks, $&rtsp_sinks, $&udp_sinks)
+            >> err
+        }
         rtmp_sinks.push(st)
     }
     for i in 0:srt_targets.len {
         turl := srt_targets[i] + ""
-        st := open_srt_sink_state(turl + "", allow_retry) >>>
+        st := open_srt_sink_state(turl + "", allow_retry) >>> (err) {
+            close_partial_sinks($&rtmp_sinks, $&srt_sinks, $&rtsp_sinks, $&udp_sinks)
+            >> err
+        }
         srt_sinks.push(st)
     }
     for i in 0:rtsp_targets.len {
         turl := rtsp_targets[i] + ""
-        st := open_rtsp_sink_state(turl + "", timeout_ms, allow_retry) >>>
+        st := open_rtsp_sink_state(turl + "", timeout_ms, allow_retry) >>> (err) {
+            close_partial_sinks($&rtmp_sinks, $&srt_sinks, $&rtsp_sinks, $&udp_sinks)
+            >> err
+        }
         rtsp_sinks.push(st)
     }
     for i in 0:udp_targets.len {
         turl := udp_targets[i] + ""
-        st := open_udp_sink_state(turl + "", allow_retry) >>>
+        st := open_udp_sink_state(turl + "", allow_retry) >>> (err) {
+            close_partial_sinks($&rtmp_sinks, $&srt_sinks, $&rtsp_sinks, $&udp_sinks)
+            >> err
+        }
         udp_sinks.push(st)
     }
     << RelaySinkBundle{
@@ -423,6 +439,26 @@ fn push_packet_bundle(b $&RelaySinkBundle, pkt &live.LivePacket, stats $&live.Li
         _ := hw.feed_packet(pkt)
     }
     << 0
+}
+
+fn close_partial_sinks(rtmp_s $&[]RtmpSinkState, srt_s $&[]SrtSinkState,
+                       rtsp_s $&[]RtspSinkState, udp_s $&[]UdpSinkState) {
+    for i in 0:rtmp_s.len {
+        cs := $&rtmp_s[i].client
+        cs.close()
+    }
+    for i in 0:srt_s.len {
+        cs := $&srt_s[i].client
+        cs.close()
+    }
+    for i in 0:rtsp_s.len {
+        cs := $&rtsp_s[i].client
+        cs.close()
+    }
+    for i in 0:udp_s.len {
+        cs := $&udp_s[i].client
+        cs.close()
+    }
 }
 
 fn close_sink_bundle(b $&RelaySinkBundle) {
@@ -495,7 +531,10 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
     while !done {
         if src_is_rtmp {
             $rcli := rtmp.open_rtmp_pull(cfg.source_url + "", tout) >>> (err) {
-                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries {
+                    close_sink_bundle($&bundle)
+                    >> err
+                }
                 dms := live.retry_delay_ms(&cfg.retry, attempt)
                 attempt += 1
                 stats.reconnects += 1
@@ -506,7 +545,7 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             while true {
                 pkt := rcli.read_packet()
                 if pkt.kind == live.PKT_EOF {
-                    done = true
+                    if !cfg.retry.enabled { done = true }
                     <-
                 }
                 relay_track_packet(&pkt, $&stats, $&first_dts)
@@ -532,7 +571,10 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             rcli.close()
         } else if src_is_srt {
             $scli := srt.open_srt_pull(cfg.source_url + "", tout) >>> (err) {
-                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries {
+                    close_sink_bundle($&bundle)
+                    >> err
+                }
                 dms := live.retry_delay_ms(&cfg.retry, attempt)
                 attempt += 1
                 stats.reconnects += 1
@@ -543,7 +585,7 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             while true {
                 pkt := scli.read_packet()
                 if pkt.kind == live.PKT_EOF {
-                    done = true
+                    if !cfg.retry.enabled { done = true }
                     <-
                 }
                 relay_track_packet(&pkt, $&stats, $&first_dts)
@@ -569,7 +611,10 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             scli.close()
         } else if src_is_rtsp {
             $r2cli := rtsp.open_rtsp_pull(cfg.source_url + "", tout) >>> (err) {
-                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries {
+                    close_sink_bundle($&bundle)
+                    >> err
+                }
                 dms := live.retry_delay_ms(&cfg.retry, attempt)
                 attempt += 1
                 stats.reconnects += 1
@@ -580,7 +625,7 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             while true {
                 pkt := r2cli.read_packet()
                 if pkt.kind == live.PKT_EOF {
-                    done = true
+                    if !cfg.retry.enabled { done = true }
                     <-
                 }
                 relay_track_packet(&pkt, $&stats, $&first_dts)
@@ -606,7 +651,10 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             r2cli.close()
         } else {
             $hcli := httpflv.open_httpflv_pull(cfg.source_url + "", tout) >>> (err) {
-                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries { >> err }
+                if !cfg.retry.enabled || attempt >= cfg.retry.max_retries {
+                    close_sink_bundle($&bundle)
+                    >> err
+                }
                 dms := live.retry_delay_ms(&cfg.retry, attempt)
                 attempt += 1
                 stats.reconnects += 1
@@ -617,7 +665,7 @@ pub fn run_live_relay(cfg &LiveRelayConfig) live.LiveStats {
             while true {
                 pkt := hcli.read_packet()
                 if pkt.kind == live.PKT_EOF {
-                    done = true
+                    if !cfg.retry.enabled { done = true }
                     <-
                 }
                 relay_track_packet(&pkt, $&stats, $&first_dts)
@@ -907,14 +955,18 @@ fn gateway_pull_stream_worker(hub live.LiveHub, key string, source_url string,
     $eff_out := out_dir + ""
     if eff_out.len == 0 { eff_out = "." }
     pull_mkdir_quiet(eff_out + "")
+    safe_key := live.sanitize_stream_key(&key)
     do_rec := record_path.len > 0 || !write_hls
-    $rp := eff_out + "/" + key + ".mp4"
-    if record_path.len > 0 && record_path != "auto" { rp = record_path + "" }
+    $rp := eff_out + "/" + safe_key + ".mp4"
+    if record_path.len > 0 && record_path != "auto" {
+        conf_rp := live.resolve_confined_path(&eff_out, &record_path)
+        if conf_rp.len > 0 { rp = conf_rp + "" }
+    }
     $fmp4_rec := live.new_fmp4_recorder(rp + "")
     if record_seg_sec > 0 { fmp4_rec.set_segment_sec(record_seg_sec) }
-    $hls_w := live.new_rolling_hls(eff_out + "/" + key + "_hls", hls_win, !dvr, false)
+    $hls_w := live.new_rolling_hls(eff_out + "/" + safe_key + "_hls", hls_win, !dvr, false)
     if write_hls {
-        hls_dir := eff_out + "/" + key + "_hls"
+        hls_dir := eff_out + "/" + safe_key + "_hls"
         pull_mkdir_quiet(hls_dir + "")
         hls_w = pull_make_hls_writer(hls_dir + "", hls_win, llhls, part_ms, dvr, dash, hls_enc, hls_key + "")
     }

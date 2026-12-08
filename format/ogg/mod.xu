@@ -96,14 +96,53 @@ fn build_vorbis_xiph_extradata(id_pkt &[]u8, cmt_pkt &[]u8, setup_pkt &[]u8) []u
     << out
 }
 
+pub fn has_continued_packets(m &mmap.Mapping) bool {
+    sz := m.len()
+    if sz < 27 || rd_str(m, 0, 4) != "OggS" { << false }
+    $target_serial := -1
+    $pos := 0
+    while pos + 27 <= sz {
+        if rd_str(m, pos, 4) != "OggS" { <- }
+        htype := rd_u8(m, pos + 5)
+        serial := rd_u32_le(m, pos + 14)
+        nseg := rd_u8(m, pos + 26)
+        seg_table_off := pos + 27
+        pay_off := seg_table_off + nseg
+        if pay_off > sz { <- }
+        $pay_len := 0
+        for i in 0:nseg { pay_len += rd_u8(m, seg_table_off + i) }
+        page_end := pay_off + pay_len
+        if page_end > sz { <- }
+        if target_serial < 0 { target_serial = serial }
+        if serial == target_serial && (htype & 0x01) != 0 { << true }
+        pos = page_end
+    }
+    << false
+}
+
 // Parse an open mmap'd Ogg (.ogg / .opus) file into a ContainerInfo.
 pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
+    << parse_impl(m, path, false, "") >>>
+}
+
+pub fn extract_to_elementary(m &mmap.Mapping, path string, es_out_path string) media.ContainerInfo {
+    << parse_impl(m, path, true, es_out_path) >>>
+}
+
+fn parse_impl(m &mmap.Mapping, path string, collect_es bool, es_out_path string) media.ContainerInfo {
     sz := m.len()
     if sz < 27 { >> errors.new("ogg: file too small") }
     magic := rd_str(m, 0, 4)
     if magic != "OggS" {
         >> errors.new("ogg: invalid OggS magic")
     }
+
+    $fout_list := []os.File{}
+    if collect_es {
+        f_out := os.create(es_out_path + "") >>>
+        fout_list.push(f_out)
+    }
+    $es_file_off := 0
 
     $info := media.empty_container(path + "", "ogg", sz)
     info.box_tree.push("OggS stream (" + strconv.itoa(sz) + "B)")
@@ -185,6 +224,8 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
 
             if lacing < 255 {
                 // Packet completed!
+                was_cont := cont_active
+                saved_cont_off := cont_start_off
                 $pkt_bytes := []u8{}
                 if cont_active {
                     pkt_bytes = clone_u8(&cont_buf)
@@ -196,10 +237,21 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                     if !has_header || s.codec == media.CODEC_UNKNOWN || pkt_len <= 64 {
                         pkt_bytes = read_bytes_or_empty(m, pkt_start, pkt_len)
                     } else {
-                        // Peek first 8 bytes for header detection (OpusTags / vorbis headers)
+                        // Peek first 8 bytes for header detection; if header matches, read full packet
                         $peek := 8
                         if pkt_len < peek { peek = pkt_len }
                         pkt_bytes = read_bytes_or_empty(m, pkt_start, peek)
+                        if is_vorbis_pkt(&pkt_bytes, 3) || is_vorbis_pkt(&pkt_bytes, 5) ||
+                           bytes_match_str(&pkt_bytes, 0, "OpusHead") || bytes_match_str(&pkt_bytes, 0, "OpusTags") {
+                            pkt_bytes = read_bytes_or_empty(m, pkt_start, pkt_len)
+                        }
+                    }
+                } else if pkt_len > 65536 {
+                    // Peek 8 bytes in case of giant header
+                    hdr8 := read_bytes_or_empty(m, pkt_start, 8)
+                    if is_vorbis_pkt(&hdr8, 3) || is_vorbis_pkt(&hdr8, 5) ||
+                       bytes_match_str(&hdr8, 0, "OpusHead") || bytes_match_str(&hdr8, 0, "OpusTags") {
+                        pkt_bytes = read_bytes_or_empty(m, pkt_start, pkt_len)
                     }
                 }
 
@@ -244,10 +296,38 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                     }
                 }
 
-                if !is_hdr && pkt_len > 0 && pkt_start >= pay_off {
-                    pkt_offs.push(pkt_start)
-                    pkt_lens.push(pkt_len)
-                    pkt_is_hdr.push(false)
+                if !is_hdr && pkt_len > 0 {
+                    if collect_es {
+                        if was_cont && pkt_bytes.len > 0 {
+                            _ := write_all_u8(&fout_list[0], &pkt_bytes) >>> (err) {
+                                close_file_quiet($&fout_list[0])
+                                >> errors.new(err.msg())
+                            }
+                            pkt_offs.push(es_file_off)
+                            pkt_lens.push(pkt_bytes.len)
+                            pkt_is_hdr.push(false)
+                            es_file_off += pkt_bytes.len
+                        } else if !was_cont && pkt_start >= pay_off {
+                            _ := m.write_to_file(&fout_list[0], pkt_start, pkt_len) >>> (err) {
+                                close_file_quiet($&fout_list[0])
+                                >> errors.new(err.msg())
+                            }
+                            pkt_offs.push(es_file_off)
+                            pkt_lens.push(pkt_len)
+                            pkt_is_hdr.push(false)
+                            es_file_off += pkt_len
+                        }
+                    } else if was_cont && pkt_bytes.len > 0 {
+                        $eff_off := saved_cont_off
+                        if eff_off < 0 { eff_off = 0 }
+                        pkt_offs.push(eff_off)
+                        pkt_lens.push(pkt_bytes.len)
+                        pkt_is_hdr.push(false)
+                    } else if !was_cont && pkt_start >= pay_off {
+                        pkt_offs.push(pkt_start)
+                        pkt_lens.push(pkt_len)
+                        pkt_is_hdr.push(false)
+                    }
                 }
 
                 pkt_start = cur_off
@@ -291,8 +371,12 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
         pos = page_end
     }
 
+    if fout_list.len > 0 {
+        close_file_quiet($&fout_list[0])
+    }
     info.box_tree.push("  Pages: " + strconv.itoa(page_count) + " total")
     if s.codec == media.CODEC_UNKNOWN && s.samples.len == 0 {
+        if collect_es { os.remove(es_out_path + "") >>> (e) { >> errors.new("ogg: no supported Opus or Vorbis stream found") } }
         >> errors.new("ogg: no supported Opus or Vorbis stream found")
     }
     if s.channels <= 0 { s.channels = 2 }

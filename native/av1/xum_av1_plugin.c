@@ -342,9 +342,12 @@ static void av1_record_pkt(XumAv1Encoder *e, const uint8_t *data, size_t size, i
         size -= 2;
     }
     if (size == 0) return;
+    if (!e->out_fp || fwrite(data, 1, size, e->out_fp) != size) {
+        if (e->last_err == 0) e->last_err = -5;
+        return;
+    }
 
     int64_t off = e->out_offset;
-    fwrite(data, 1, size, e->out_fp);
     e->out_offset += (int64_t)size;
 
     int64_t pts = frame_idx * e->default_dur;
@@ -375,14 +378,12 @@ static void av1_drain_packets(XumAv1Encoder *e, uint8_t done) {
     while (1) {
         EbBufferHeaderType *pkt = NULL;
         EbErrorType st = g_svt.get_pkt(e->handle, &pkt, done);
-        if (st == EB_NoErrorEmptyQueue || !pkt) {
-            if (!done) break;
-            if (st == EB_NoErrorEmptyQueue) break;
-        }
+        if (st == EB_NoErrorEmptyQueue) break;
         if (st != EB_ErrorNone) {
             if (pkt) g_svt.rel_out(&pkt);
             break;
         }
+        if (!pkt) break;
         uint32_t flags = pkt->flags;
         if (pkt->n_filled_len > 0 && pkt->p_buffer) {
             int is_key = (pkt->pic_type == EB_AV1_KEY_PICTURE) ? 1 : 0;
@@ -399,6 +400,10 @@ XUM_EXPORT void *xum_av1_enc_create(int64_t width, int64_t height, int64_t bit_d
                                     int64_t lp, int64_t gop,
                                     int64_t primaries, int64_t transfer, int64_t matrix, int64_t full_range,
                                     const char *vdat_path, char *err_buf, int64_t err_cap) {
+    if (!vdat_path || !vdat_path[0] || width <= 0 || height <= 0) {
+        if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "invalid AV1 encoder args");
+        return NULL;
+    }
     xum_call_once(&g_svt_once, load_svt_once);
     if (!g_svt.loaded) {
         if (err_buf && err_cap > 0) snprintf(err_buf, (size_t)err_cap, "libSvtAv1Enc not available via dlopen");
@@ -517,9 +522,16 @@ static void record_in_timing(XumAv1Encoder *e, int64_t pts, int64_t dur) {
     if (e->in_count >= e->in_cap) {
         int64_t ncap = (e->in_cap == 0) ? 512 : (e->in_cap * 2);
         int64_t *np = (int64_t *)realloc(e->in_pts, (size_t)ncap * sizeof(int64_t));
-        int64_t *nd = (int64_t *)realloc(e->in_dur, (size_t)ncap * sizeof(int64_t));
-        if (!np || !nd) return;
+        if (!np) {
+            if (e->last_err == 0) e->last_err = -2;
+            return;
+        }
         e->in_pts = np;
+        int64_t *nd = (int64_t *)realloc(e->in_dur, (size_t)ncap * sizeof(int64_t));
+        if (!nd) {
+            if (e->last_err == 0) e->last_err = -2;
+            return;
+        }
         e->in_dur = nd;
         e->in_cap = ncap;
     }
@@ -689,8 +701,8 @@ XUM_EXPORT int64_t xum_av1_enc_flush(void *handle) {
     g_svt.send_pic(e->handle, &eos);
     av1_drain_packets(e, 1);
     if (e->out_fp) {
-        fflush(e->out_fp);
-        fclose(e->out_fp);
+        if (fflush(e->out_fp) != 0 && e->last_err == 0) e->last_err = -5;
+        if (fclose(e->out_fp) != 0 && e->last_err == 0) e->last_err = -5;
         e->out_fp = NULL;
     }
     return (int64_t)e->last_err;
@@ -715,7 +727,7 @@ XUM_EXPORT int64_t xum_av1_enc_sample_count(void *handle) {
 
 XUM_EXPORT int64_t xum_av1_enc_sample_field(void *handle, int64_t idx, int64_t field) {
     XumAv1Encoder *e = (XumAv1Encoder *)handle;
-    if (!e || idx < 0 || idx >= e->sample_count) return 0;
+    if (!e || !e->samples || idx < 0 || idx >= e->sample_count) return 0;
     Av1EncodedSample s = e->samples[idx];
     if (field == 0) return s.offset;
     if (field == 1) return s.size;
@@ -749,6 +761,7 @@ typedef struct {
     uint8_t *y_buf;
     int32_t w;
     int32_t h;
+    size_t alloc_cap;
 } Dav1dYFrame;
 
 typedef struct {
@@ -769,14 +782,22 @@ static void d1_push_pic(XumAv1Decoder *d, Dav1dPicture *pic) {
     int bpc = pic->p.bpc;
     ptrdiff_t stride = pic->stride[0];
     const uint8_t *src = (const uint8_t *)pic->data[0];
+    if (w <= 0 || h <= 0 || !src) return;
     size_t need = (size_t)w * (size_t)h;
-    if (need > d->buf_cap) d->buf_cap = need;
+    if (need > d->buf_cap) {
+        for (int i = 0; i < d->free_cnt; i++) free(d->free_bufs[i]);
+        d->free_cnt = 0;
+        d->buf_cap = need;
+    }
 
     uint8_t *copy = NULL;
-    if (d->free_cnt > 0 && d->buf_cap >= need) {
+    size_t alloc_sz = 0;
+    if (d->free_cnt > 0) {
         copy = d->free_bufs[--d->free_cnt];
+        alloc_sz = d->buf_cap;
     } else {
         copy = (uint8_t *)malloc(need);
+        alloc_sz = need;
     }
     if (copy && src) {
         if (bpc <= 8) {
@@ -813,7 +834,7 @@ static void d1_push_pic(XumAv1Decoder *d, Dav1dPicture *pic) {
             d->q_cap = ncap;
         }
     }
-    d->queue[d->q_tail++] = (Dav1dYFrame){ .y_buf = copy, .w = w, .h = h };
+    d->queue[d->q_tail++] = (Dav1dYFrame){ .y_buf = copy, .w = w, .h = h, .alloc_cap = alloc_sz };
 }
 
 static void d1_drain(XumAv1Decoder *d) {
@@ -895,7 +916,7 @@ XUM_EXPORT int64_t xum_av1_dec_pop_y(void *handle, uint8_t *dst, int64_t cap) {
     int64_t n = (int64_t)f.w * (int64_t)f.h;
     if (n > cap) n = cap;
     memcpy(dst, f.y_buf, (size_t)n);
-    if (d->free_cnt < 32 && (size_t)n <= d->buf_cap) {
+    if (d->free_cnt < 32 && f.alloc_cap == d->buf_cap) {
         d->free_bufs[d->free_cnt++] = f.y_buf;
     } else {
         free(f.y_buf);

@@ -18,6 +18,7 @@
 // Verified libturbojpeg enum/flag constants (turbojpeg.h)
 #define XUM_TJPF_RGB       0
 #define XUM_TJPF_RGBA      7
+#define XUM_TJSAMP_422     1
 #define XUM_TJSAMP_420     2
 #define XUM_TJFLAG_FASTDCT 2048
 
@@ -1021,4 +1022,79 @@ XUM_EXPORT int64_t xum_port_img_save_jpeg_file(const char *path, const uint8_t *
     if (jbuf) g_tj.tjFree(jbuf);
     g_tj.tjDestroy(hc);
     return ret;
+}
+
+typedef struct {
+    void *tj;
+} XumTjEncCtx;
+
+XUM_EXPORT void *xum_port_jpeg_enc_create(void) {
+    ensure_tj_loaded();
+    if (!g_tj.loaded) return NULL;
+    void *hc = g_tj.tjInitCompress();
+    if (!hc) return NULL;
+    XumTjEncCtx *ctx = (XumTjEncCtx *)calloc(1, sizeof(XumTjEncCtx));
+    if (!ctx) {
+        g_tj.tjDestroy(hc);
+        return NULL;
+    }
+    ctx->tj = hc;
+    return ctx;
+}
+
+static int64_t tj_encode_mem_common(void *handle, const uint8_t *pix, int pixel_fmt, int subsamp,
+                                    int64_t w, int64_t h, int64_t quality,
+                                    uint8_t *dst, int64_t dst_cap) {
+    if (!handle || !pix || !dst || dst_cap <= 0) return -1;
+    if (w <= 0 || h <= 0 || w > XUM_IMG_MAX_DIM || h > XUM_IMG_MAX_DIM) return -1;
+    ensure_tj_loaded();
+    if (!g_tj.loaded) return -99;
+    XumTjEncCtx *ctx = (XumTjEncCtx *)handle;
+    if (!ctx->tj) return -10;
+
+    int q = (quality <= 0) ? 75 : (quality > 100 ? 100 : (int)quality);
+    unsigned char *jbuf = NULL;
+    unsigned long jsz = 0;
+    int rc = g_tj.tjCompress2(ctx->tj, (const unsigned char *)pix, (int)w, 0, (int)h,
+                              pixel_fmt, &jbuf, &jsz, subsamp, q, XUM_TJFLAG_FASTDCT);
+
+    int64_t ret = -11;
+    if (rc == 0 && jbuf && jsz > 0) {
+        if ((int64_t)jsz <= dst_cap) {
+            memcpy(dst, jbuf, (size_t)jsz);
+            ret = (int64_t)jsz;
+        } else {
+            ret = -12;
+        }
+    }
+    if (jbuf) g_tj.tjFree(jbuf);
+    return ret;
+}
+
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgba(void *handle, const uint8_t *rgba,
+                                            int64_t w, int64_t h, int64_t quality,
+                                            uint8_t *dst, int64_t dst_cap) {
+    return tj_encode_mem_common(handle, rgba, XUM_TJPF_RGBA, XUM_TJSAMP_420, w, h, quality, dst, dst_cap);
+}
+
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgba_422(void *handle, const uint8_t *rgba,
+                                                int64_t w, int64_t h, int64_t quality,
+                                                uint8_t *dst, int64_t dst_cap) {
+    return tj_encode_mem_common(handle, rgba, XUM_TJPF_RGBA, XUM_TJSAMP_422, w, h, quality, dst, dst_cap);
+}
+
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgb24(void *handle, const uint8_t *rgb,
+                                             int64_t w, int64_t h, int64_t quality,
+                                             uint8_t *dst, int64_t dst_cap) {
+    return tj_encode_mem_common(handle, rgb, XUM_TJPF_RGB, XUM_TJSAMP_420, w, h, quality, dst, dst_cap);
+}
+
+XUM_EXPORT void xum_port_jpeg_enc_destroy(void *handle) {
+    if (!handle) return;
+    XumTjEncCtx *ctx = (XumTjEncCtx *)handle;
+    if (ctx->tj && g_tj.loaded) {
+        g_tj.tjDestroy(ctx->tj);
+    }
+    ctx->tj = NULL;
+    free(ctx);
 }

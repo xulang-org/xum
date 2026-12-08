@@ -26,11 +26,33 @@ pub struct HlsPartEntry {
 }
 
 fn fmt_f3(v f64) string {
-    scaled := int(v * 1000.0 + 0.5)
+    $neg := ""
+    $av := v
+    if av < 0.0 {
+        neg = "-"
+        av = 0.0 - av
+    }
+    scaled := int(av * 1000.0 + 0.5)
     rem := scaled % 1000
     $fr := strconv.itoa(rem)
     while fr.len < 3 { fr = "0" + fr }
-    << strconv.itoa(scaled / 1000) + "." + fr
+    if scaled == 0 { << "0.000" }
+    << neg + strconv.itoa(scaled / 1000) + "." + fr
+}
+
+fn xml_attr_escape(s string) string {
+    $out := ""
+    for i in 0:s.len {
+        ch := int(s[i]) & 255
+        if ch == 38 { out = out + "&amp;" }
+        else if ch == 60 { out = out + "&lt;" }
+        else if ch == 62 { out = out + "&gt;" }
+        else if ch == 34 { out = out + "&quot;" }
+        else if ch == 39 { out = out + "&apos;" }
+        else if ch == 10 || ch == 13 || ch == 0 { out = out + " " }
+        else { out = out + s[i:(i + 1)] }
+    }
+    << out
 }
 
 fn ceil_int(v f64) int {
@@ -68,7 +90,9 @@ pub fn write_media_playlist_opts(path string, init_uri string, seg_uris &[]strin
         start_i = seg_uris.len - list_size
     }
     $max_dur := 1.0
-    for i in start_i:seg_durs.len {
+    $dur_end := seg_durs.len
+    if seg_uris.len < dur_end { dur_end = seg_uris.len }
+    for i in start_i:dur_end {
         if seg_durs[i] > max_dur { max_dur = seg_durs[i] }
     }
     td := ceil_int(max_dur)
@@ -86,7 +110,9 @@ pub fn write_media_playlist_opts(path string, init_uri string, seg_uris &[]strin
     m3u = m3u + "#EXT-X-INDEPENDENT-SEGMENTS\n"
     m3u = m3u + "#EXT-X-MAP:URI=\"" + init_uri + "\"\n"
     for i in start_i:seg_uris.len {
-        m3u = m3u + "#EXTINF:" + fmt_f3(seg_durs[i]) + ",\n"
+        $sd := 1.0
+        if i < seg_durs.len && seg_durs[i] > 0.001 { sd = seg_durs[i] }
+        m3u = m3u + "#EXTINF:" + fmt_f3(sd) + ",\n"
         m3u = m3u + seg_uris[i] + "\n"
     }
     if pt_low == "vod" || (pt_low.len == 0 && list_size <= 0) {
@@ -182,15 +208,20 @@ pub fn write_llhls_media_playlist_v2(path string, init_uri string, media_seq int
                                        extra_tags &[]string) int {
     $pt := part_target_sec
     if pt <= 0.05 { pt = 0.333 }
+    for j in 0:parts.len {
+        if parts[j].duration > pt { pt = parts[j].duration }
+    }
     $max_dur := 1.0
-    for i in 0:seg_durs.len {
+    $dur_end := seg_durs.len
+    if seg_uris.len < dur_end { dur_end = seg_uris.len }
+    for i in 0:dur_end {
         if seg_durs[i] > max_dur { max_dur = seg_durs[i] }
     }
     td := ceil_int(max_dur)
     hold_back := pt * 3.0
 
     $m3u := "#EXTM3U\n"
-    m3u = m3u + "#EXT-X-VERSION:7\n"
+    m3u = m3u + "#EXT-X-VERSION:9\n"
     m3u = m3u + "#EXT-X-TARGETDURATION:" + strconv.itoa(td) + "\n"
     m3u = m3u + "#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=" + fmt_f3(hold_back) + "\n"
     m3u = m3u + "#EXT-X-PART-INF:PART-TARGET=" + fmt_f3(pt) + "\n"
@@ -270,6 +301,66 @@ pub fn write_llhls_media_playlist(path string, init_uri string, media_seq int,
 }
 
 // Atomically write an ISO/IEC 23009-1 MPEG-DASH MPD (dynamic while live, static on finish).
+pub fn write_live_dash_mpd_v2(path string, init_uri string, media_seq int,
+                              seg_nums &[]int, seg_durs &[]f64,
+                              width int, height int, vcodec_str string,
+                              has_audio bool, omit_endlist bool,
+                              availability_start_iso string, timeline_base_ms int) int {
+    $vc := vcodec_str + ""
+    if vc.len == 0 { vc = "avc1.64001f" }
+    $codecs := vc
+    if has_audio { codecs = codecs + ",mp4a.40.2" }
+    $w := width
+    $h := height
+    if w <= 0 { w = 640 }
+    if h <= 0 { h = 360 }
+
+    $start_num := media_seq + 1
+    if seg_nums.len > 0 && seg_nums[0] > 0 { start_num = seg_nums[0] }
+
+    $tot_ms := 0
+    $timeline := ""
+    $t_cur := timeline_base_ms
+    if t_cur < 0 { t_cur = 0 }
+    for i in 0:seg_durs.len {
+        $d_ms := int(seg_durs[i] * 1000.0 + 0.5)
+        if d_ms <= 0 { d_ms = 1000 }
+        timeline = timeline + "<S t=\"" + strconv.itoa(t_cur) + "\" d=\"" + strconv.itoa(d_ms) + "\"/>"
+        t_cur += d_ms
+        tot_ms += d_ms
+    }
+    tot_sec := f64(tot_ms) / 1000.0
+    $avail := availability_start_iso + ""
+    if avail.len == 0 { avail = "1970-01-01T00:00:00Z" }
+
+    $mpd_hdr := "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
+                "<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" "
+    if omit_endlist {
+        mpd_hdr = mpd_hdr + "type=\"dynamic\" minimumUpdatePeriod=\"PT1.000S\" availabilityStartTime=\"" + xml_attr_escape(avail) + "\" minBufferTime=\"PT1.500S\">\n"
+    } else {
+        mpd_hdr = mpd_hdr + "type=\"static\" mediaPresentationDuration=\"PT" + fmt_f3(tot_sec) + "S\" minBufferTime=\"PT1.500S\">\n"
+    }
+    $body := mpd_hdr +
+             "  <Period id=\"0\" start=\"PT0S\">\n" +
+             "    <AdaptationSet id=\"0\" mimeType=\"video/mp4\" codecs=\"" + xml_attr_escape(codecs) + "\" startWithSAP=\"1\">\n" +
+             "      <SegmentTemplate timescale=\"1000\" initialization=\"" + xml_attr_escape(init_uri) + "\" media=\"seg_\$Number\$.m4s\" startNumber=\"" + strconv.itoa(start_num) + "\">\n" +
+             "        <SegmentTimeline>" + timeline + "</SegmentTimeline>\n" +
+             "      </SegmentTemplate>\n" +
+             "      <Representation id=\"v0\" bandwidth=\"800000\" width=\"" + strconv.itoa(w) + "\" height=\"" + strconv.itoa(h) + "\"/>\n" +
+             "    </AdaptationSet>\n" +
+             "  </Period>\n" +
+             "</MPD>\n"
+
+    tmp_path := path + ".tmp"
+    os.write(tmp_path + "", body + "") >>>
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        _ := err.msg()
+        os.write(path + "", body + "") >>>
+        << body.len
+    }
+    << body.len
+}
+
 pub fn write_live_dash_mpd(path string, init_uri string, media_seq int,
                                seg_nums &[]int, seg_durs &[]f64,
                                width int, height int, vcodec_str string,

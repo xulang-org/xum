@@ -1,6 +1,7 @@
 @"github.com/xulang-org/xum/preview/visual"
 
 #errors
+#ffi
 #image
 imgcol #image/color
 #image/png
@@ -59,11 +60,31 @@ pub fn generate_waveform_png(input_path string, out_png string, width int, heigh
     lrep := meter.finalize(input_path + "", 0.0)
 
     $img := image.new_rgba8(image.rect(0, 0, w, h))
-    // Deep studio slate gradient background (#090E1A -> #0F172A)
-    for y in 0:h {
-        t := (y * 12) / h
-        bg := imgcol.rgba8(9 + t / 2, 14 + t, 26 + t * 2, 255)
-        for x in 0:w { img.set_rgba(x, y, bg) }
+    stride := img.stride
+    // Deep studio slate gradient background (#090E1A -> #0F172A) directly in img.pix
+    $prev_t := -1
+    unsafe {
+        pix_base := ffi.bytes_mut_ptr($&img.pix)
+        for y in 0:h {
+            t := (y * 12) / h
+            row_off := y * stride
+            if t == prev_t && y > 0 {
+                ffi.memcpy(ffi.offset(pix_base, row_off), ffi.offset(pix_base, (y - 1) * stride), stride)
+            } else {
+                r := u8(9 + t / 2)
+                g := u8(14 + t)
+                b := u8(26 + t * 2)
+                $p := row_off
+                for x in 0:w {
+                    img.pix[p] = r
+                    img.pix[p + 1] = g
+                    img.pix[p + 2] = b
+                    img.pix[p + 3] = u8(255)
+                    p += 4
+                }
+                prev_t = t
+            }
+        }
     }
 
     pad_x := 20
@@ -109,6 +130,7 @@ pub fn generate_waveform_png(input_path string, out_png string, width int, heigh
     }
 
     // Compute per-column Peak & RMS for Left (ch 0) and Right (ch 1 or ch 0 if mono)
+    zero_f := f32(0.0)
     for col in 0:plot_w {
         f0 := (col * n_frames) / plot_w
         $f1 := ((col + 1) * n_frames) / plot_w
@@ -116,57 +138,117 @@ pub fn generate_waveform_png(input_path string, out_png string, width int, heigh
         if f1 > n_frames { f1 = n_frames }
         cnt := f1 - f0
 
-        $pk_l := 0.0
-        $pk_r := 0.0
-        $sq_l := 0.0
-        $sq_r := 0.0
-        for fi in f0:f1 {
-            lv := abs_wf(f64(da.pcm[fi * ch]))
-            $rv := lv
-            if ch >= 2 { rv = abs_wf(f64(da.pcm[fi * ch + 1])) }
-            if lv > pk_l { pk_l = lv }
-            if rv > pk_r { pk_r = rv }
-            sq_l = sq_l + lv * lv
-            sq_r = sq_r + rv * rv
+        $pk_l := zero_f
+        $pk_r := zero_f
+        $sq_l := zero_f
+        $sq_r := zero_f
+        if ch == 2 {
+            for fi in f0:f1 {
+                idx := fi * 2
+                s0 := da.pcm[idx]
+                s1 := da.pcm[idx + 1]
+                $lv := s0
+                if lv < zero_f { lv = zero_f - lv }
+                $rv := s1
+                if rv < zero_f { rv = zero_f - rv }
+                if lv > pk_l { pk_l = lv }
+                if rv > pk_r { pk_r = rv }
+                sq_l = sq_l + s0 * s0
+                sq_r = sq_r + s1 * s1
+            }
+        } else if ch == 1 {
+            for fi in f0:f1 {
+                s0 := da.pcm[fi]
+                $lv := s0
+                if lv < zero_f { lv = zero_f - lv }
+                if lv > pk_l { pk_l = lv }
+                sq_l = sq_l + s0 * s0
+            }
+            pk_r = pk_l
+            sq_r = sq_l
+        } else {
+            for fi in f0:f1 {
+                s0 := da.pcm[fi * ch]
+                s1 := da.pcm[fi * ch + 1]
+                $lv := s0
+                if lv < zero_f { lv = zero_f - lv }
+                $rv := s1
+                if rv < zero_f { rv = zero_f - rv }
+                if lv > pk_l { pk_l = lv }
+                if rv > pk_r { pk_r = rv }
+                sq_l = sq_l + s0 * s0
+                sq_r = sq_r + s1 * s1
+            }
         }
-        $rms_l := math.sqrt(sq_l / f64(cnt))
-        $rms_r := math.sqrt(sq_r / f64(cnt))
-        if pk_l > 1.0 { pk_l = 1.0 }
-        if pk_r > 1.0 { pk_r = 1.0 }
+        $pk_l64 := f64(pk_l)
+        $pk_r64 := f64(pk_r)
+        $rms_l := math.sqrt(f64(sq_l) / f64(cnt))
+        $rms_r := math.sqrt(f64(sq_r) / f64(cnt))
+        if pk_l64 > 1.0 { pk_l64 = 1.0 }
+        if pk_r64 > 1.0 { pk_r64 = 1.0 }
         if rms_l > 1.0 { rms_l = 1.0 }
         if rms_r > 1.0 { rms_r = 1.0 }
 
         x := pad_x + col
+        x_off := x * 4
         // Left channel (Cyan #06B6D4 outer peak + Bright Sky #38BDF8 RMS core)
-        h_pk_l := int(pk_l * f64(half_amp) + 0.5)
+        h_pk_l := int(pk_l64 * f64(half_amp) + 0.5)
         h_rm_l := int(rms_l * f64(half_amp) + 0.5)
         y_l0 := clamp_i(mid_l - h_pk_l, pad_y, sep_y - 1)
         y_l1 := clamp_i(mid_l + h_pk_l, pad_y, sep_y - 1)
-        for y in y_l0:(y_l1 + 1) {
-            dist := y - mid_l
-            $ad := dist
-            if ad < 0 { ad = 0 - ad }
-            if ad <= h_rm_l {
-                img.set_rgba_u8(x, y, u8(56), u8(189), u8(248), u8(255))
-            } else {
-                img.set_rgba_u8(x, y, u8(14), u8(116), u8(144), u8(255))
-            }
+        ry_l0 := clamp_i(mid_l - h_rm_l, y_l0, y_l1 + 1)
+        ry_l1 := clamp_i(mid_l + h_rm_l, y_l0 - 1, y_l1)
+        $poff := y_l0 * stride + x_off
+        for _ in y_l0:ry_l0 {
+            img.pix[poff] = u8(14)
+            img.pix[poff + 1] = u8(116)
+            img.pix[poff + 2] = u8(144)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in ry_l0:(ry_l1 + 1) {
+            img.pix[poff] = u8(56)
+            img.pix[poff + 1] = u8(189)
+            img.pix[poff + 2] = u8(248)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in (ry_l1 + 1):(y_l1 + 1) {
+            img.pix[poff] = u8(14)
+            img.pix[poff + 1] = u8(116)
+            img.pix[poff + 2] = u8(144)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
         }
 
         // Right channel (Emerald #10B981 outer peak + Mint #34D399 RMS core)
-        h_pk_r := int(pk_r * f64(half_amp) + 0.5)
+        h_pk_r := int(pk_r64 * f64(half_amp) + 0.5)
         h_rm_r := int(rms_r * f64(half_amp) + 0.5)
         y_r0 := clamp_i(mid_r - h_pk_r, sep_y + 1, h - pad_y - 1)
         y_r1 := clamp_i(mid_r + h_pk_r, sep_y + 1, h - pad_y - 1)
-        for y in y_r0:(y_r1 + 1) {
-            dist := y - mid_r
-            $ad := dist
-            if ad < 0 { ad = 0 - ad }
-            if ad <= h_rm_r {
-                img.set_rgba_u8(x, y, u8(52), u8(211), u8(153), u8(255))
-            } else {
-                img.set_rgba_u8(x, y, u8(4), u8(120), u8(87), u8(255))
-            }
+        ry_r0 := clamp_i(mid_r - h_rm_r, y_r0, y_r1 + 1)
+        ry_r1 := clamp_i(mid_r + h_rm_r, y_r0 - 1, y_r1)
+        poff = y_r0 * stride + x_off
+        for _ in y_r0:ry_r0 {
+            img.pix[poff] = u8(4)
+            img.pix[poff + 1] = u8(120)
+            img.pix[poff + 2] = u8(87)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in ry_r0:(ry_r1 + 1) {
+            img.pix[poff] = u8(52)
+            img.pix[poff + 1] = u8(211)
+            img.pix[poff + 2] = u8(153)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in (ry_r1 + 1):(y_r1 + 1) {
+            img.pix[poff] = u8(4)
+            img.pix[poff + 1] = u8(120)
+            img.pix[poff + 2] = u8(87)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
         }
     }
 

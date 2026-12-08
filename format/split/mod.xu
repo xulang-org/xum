@@ -60,6 +60,7 @@ pub fn default_split_options() SplitOptions {
 }
 
 fn close_m_sp2(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_sp(p string) { os.remove(p) >>> (err) { << } }
 
 fn pad3_sp(n int) string {
     if n < 10 { << "00" + strconv.itoa(n) }
@@ -96,6 +97,7 @@ fn time_to_sample_idx(s &media.StreamInfo, target_sec f64) int {
 fn slice_stream_zero_copy(src &media.StreamInfo, i0 int, i1 int, out_id int) media.StreamInfo {
     $st := media.clone_stream(src)
     st.id = out_id
+    st.edts_raw = []u8{}
     $samps := []media.SampleEntry{}
     if i0 < i1 && i0 >= 0 && i1 <= src.samples.len {
         samps.reserve(i1 - i0)
@@ -132,10 +134,28 @@ pub fn run_split(opts &SplitOptions) SplitReport {
     }
     os.mkdir_all(opts.out_dir + "") >>>
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+    $eff_in := opts.input_path + ""
+    $m := mmap.open(eff_in + "") >>>
+    $info := detect.probe_mapping(&m, eff_in + "") >>> (err) {
         close_m_sp2($&m)
         >> errors.new(err.msg())
+    }
+    $tmp_ts_mp4 := detect.remux_ts_to_temp_mp4(eff_in + "", &info, opts.out_dir + "/.xum_sp") >>> (err) {
+        close_m_sp2($&m)
+        >> errors.new(err.msg())
+    }
+    if tmp_ts_mp4.len > 0 {
+        close_m_sp2($&m)
+        eff_in = tmp_ts_mp4 + ""
+        m = mmap.open(eff_in + "") >>> (err) {
+            os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        info = detect.probe_mapping(&m, eff_in + "") >>> (err) {
+            close_m_sp2($&m)
+            os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
     }
     $vidx := -1
     for i in 0:info.streams.len {
@@ -146,17 +166,20 @@ pub fn run_split(opts &SplitOptions) SplitReport {
     }
     if vidx < 0 {
         close_m_sp2($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum split: input has no video stream") } }
         >> errors.new("xum split: input has no video stream")
     }
     vs := &info.streams[vidx]
     tb_v := vs.timebase.to_f64()
     if tb_v <= 0.0 {
         close_m_sp2($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum split: invalid video timebase") } }
         >> errors.new("xum split: invalid video timebase")
     }
     total_dur := f64(info.duration_ms) / 1000.0
     if total_dur <= 0.05 {
         close_m_sp2($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum split: input duration too short") } }
         >> errors.new("xum split: input duration too short")
     }
 
@@ -165,7 +188,10 @@ pub fn run_split(opts &SplitOptions) SplitReport {
 
     if mode == "scenes" {
         close_m_sp2($&m)
-        srep := metrics.detect_scenes(opts.input_path + "", opts.scene_threshold, opts.scene_min_sec, 0, "") >>>
+        srep := metrics.detect_scenes(eff_in + "", opts.scene_threshold, opts.scene_min_sec, 0, "") >>> (err) {
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) } }
+            >> errors.new(err.msg())
+        }
         for i in 0:srep.scenes.len {
             sc := &srep.scenes[i]
             spans.push(SplitSpan{
@@ -175,10 +201,14 @@ pub fn run_split(opts &SplitOptions) SplitReport {
             })
         }
         // Reopen mmap for zero-copy slicing
-        m = mmap.open(opts.input_path + "") >>>
+        m = mmap.open(eff_in + "") >>> (err) {
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) } }
+            >> errors.new(err.msg())
+        }
     } else if mode == "chapters" {
         if info.chapters.len == 0 {
             close_m_sp2($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum split --by-chapters: no embedded chapters found in " + opts.input_path) } }
             >> errors.new("xum split --by-chapters: no embedded chapters found in " + opts.input_path)
         }
         for i in 0:info.chapters.len {
@@ -208,6 +238,7 @@ pub fn run_split(opts &SplitOptions) SplitReport {
 
     if spans.len == 0 {
         close_m_sp2($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum split: computed 0 output clips") } }
         >> errors.new("xum split: computed 0 output clips")
     }
 
@@ -268,6 +299,7 @@ pub fn run_split(opts &SplitOptions) SplitReport {
         out_p := opts.out_dir + "/" + pref + "_" + pad3_sp(clip_num) + ".mp4"
         wb := mp4.write_faststart(&m, &out_streams, out_p + "") >>> (err) {
             close_m_sp2($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum split: write " + out_p + ": " + err.msg()) } }
             >> errors.new("xum split: write " + out_p + ": " + err.msg())
         }
         tot_bytes += wb
@@ -283,6 +315,7 @@ pub fn run_split(opts &SplitOptions) SplitReport {
     }
 
     close_m_sp2($&m)
+    if tmp_ts_mp4.len > 0 { rm_q_sp(tmp_ts_mp4 + "") }
     << SplitReport{
         input_path: opts.input_path + "",
         out_dir: opts.out_dir + "",

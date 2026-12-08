@@ -254,11 +254,8 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
         >> errors.new("xum anomalies: no video decoder available")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_map_quiet($&m)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(opts.input_path + "", opts.input_path + ".xum_anom") >>>
+    info := &src.info
     $vidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
@@ -267,26 +264,26 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
         }
     }
     if vidx < 0 {
-        close_map_quiet($&m)
+        src.close()
         >> errors.new("xum anomalies: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_quiet($&m)
+        src.close()
         >> errors.new("xum anomalies: invalid video dimensions")
     }
     $fps := vs.fps.to_f64()
     if fps <= 0.5 { fps = 30.0 }
-    $ts := vs.timebase.den
-    if ts <= 0 { ts = 90000 }
+    ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $b_thr := opts.black_thresh
     if b_thr <= 0 { b_thr = 20 }
 
     $dec := hw.open_apple_decoder(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_quiet($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -309,7 +306,7 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
     $frames := 0
     unsafe {
         ybuf := ffi.malloc(y_sz)
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
 
@@ -318,8 +315,11 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
             if fed < n_samps {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) {
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -335,8 +335,11 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
             if fed < n_samps {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) {
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
                         loop_err = err.msg()
                         <-
                     }
@@ -347,8 +350,12 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
                 if loop_err.len > 0 { <- }
             }
 
+            if !dec.ready() && !flushed && fed < n_samps { -> }
             got := dec.pop_y_into(ybuf, y_sz)
-            if got < y_sz { <- }
+            if got < y_sz {
+                if flushed { <- }
+                ->
+            }
 
             // Single-pass 64x36 Y-plane scan: computes mean luma, dark pixel ratio & MAD vs previous frame!
             $sum_y := 0
@@ -387,7 +394,7 @@ pub fn detect_anomalies(opts &AnomalyOptions) AnomalyReport {
     }
 
     dec.close()
-    close_map_quiet($&m)
+    src.close()
     if loop_err.len > 0 {
         >> errors.new("xum anomalies: " + loop_err)
     }

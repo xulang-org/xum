@@ -267,17 +267,12 @@ pub fn run_transcode(spec &ir.TranscodeSpec) TranscodeReport {
         << portable_to_transcode_report(&prep, spec.input_path + "")
     }
     t_start := now_ns()
-    $in_map := mmap.open(spec.input_path + "") >>>
-    if !platform.is_windows() {
-        in_map.advise_sequential() >>> (err) {
-            _ := err.msg()
-            r := run_transcode_inner(&in_map, spec, t_start) >>>
-            in_map.close() >>> (e2) { << r }
-            << r
-        }
+    $src := detect.open_muxable_source(spec.input_path + "", spec.output_path + "") >>>
+    rep := run_transcode_inner(&src.m, &src.info, spec, t_start) >>> (err) {
+        src.close()
+        >> errors.new(err.msg())
     }
-    rep := run_transcode_inner(&in_map, spec, t_start) >>>
-    in_map.close() >>> (err) { << rep }
+    src.close()
     << rep
 }
 
@@ -337,9 +332,8 @@ fn slice_pcm_ms(pcm &[]f32, sr int, ch int, start_ms int, dur_ms int) []f32 {
     << out
 }
 
-fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int) TranscodeReport {
-    info := detect.probe_mapping(in_map, spec.input_path + "") >>>
-    plan := compiler.compile(&info, spec) >>>
+fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir.TranscodeSpec, t_start int) TranscodeReport {
+    plan := compiler.compile(info, spec) >>>
     vidx := plan.src_stream_idx
     vs := &info.streams[vidx]
 
@@ -366,32 +360,67 @@ fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int
         }
     }
 
-    $pipe := hw.open_apple_pipe(plan.pipe_cfg, uni, &vs.extradata, &plan.msl_source, vdat_path + "") >>>
+    $pipe := hw.open_apple_pipe(plan.pipe_cfg, uni, &vs.extradata, &plan.msl_source, vdat_path + "") >>> (err) {
+        remove_file_best_effort(vdat_path + "")
+        >> errors.new(err.msg())
+    }
     if plan.has_overlay && ov_rgba.len > 0 {
-        pipe.set_overlay_rgba(&ov_rgba, ov_w, ov_h) >>>
+        pipe.set_overlay_rgba(&ov_rgba, ov_w, ov_h) >>> (err) {
+            pipe.close()
+            remove_file_best_effort(vdat_path + "")
+            >> errors.new(err.msg())
+        }
     }
     if plan.has_lut3d {
         if spec.lut_size >= 2 && spec.lut_rgba32f.len >= spec.lut_size * spec.lut_size * spec.lut_size * 4 {
-            pipe.set_lut3d_rgba32f(&spec.lut_rgba32f, spec.lut_size) >>>
+            pipe.set_lut3d_rgba32f(&spec.lut_rgba32f, spec.lut_size) >>> (err) {
+                pipe.close()
+                remove_file_best_effort(vdat_path + "")
+                >> errors.new(err.msg())
+            }
         } else {
-            cube := lut.load_cube_file(spec.lut_path + "") >>>
-            pipe.set_lut3d_rgba32f(&cube.rgba32f, cube.size) >>>
+            cube := lut.load_cube_file(spec.lut_path + "") >>> (err) {
+                pipe.close()
+                remove_file_best_effort(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            pipe.set_lut3d_rgba32f(&cube.rgba32f, cube.size) >>> (err) {
+                pipe.close()
+                remove_file_best_effort(vdat_path + "")
+                >> errors.new(err.msg())
+            }
         }
     }
     if spec.audio_energy.len > 0 && spec.audio_bass.len >= spec.audio_energy.len {
-        pipe.set_audio_curve(&spec.audio_energy, &spec.audio_bass) >>>
+        pipe.set_audio_curve(&spec.audio_energy, &spec.audio_bass) >>> (err) {
+            pipe.close()
+            remove_file_best_effort(vdat_path + "")
+            >> errors.new(err.msg())
+        }
     }
     if plan.has_sub {
         pipe.set_sub_style(spec.sub_font_size, spec.sub_margin_bottom)
         if spec.sub_cues_text.len > 0 && spec.sub_cues_start.len == spec.sub_cues_text.len && spec.sub_cues_end.len == spec.sub_cues_text.len {
             for ci in 0:spec.sub_cues_text.len {
-                pipe.add_sub_cue(spec.sub_cues_start[ci], spec.sub_cues_end[ci], &spec.sub_cues_text[ci]) >>>
+                pipe.add_sub_cue(spec.sub_cues_start[ci], spec.sub_cues_end[ci], &spec.sub_cues_text[ci]) >>> (err) {
+                    pipe.close()
+                    remove_file_best_effort(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
             }
         } else {
-            cues := subtitle.load_subtitle_file(spec.subtitle_path + "") >>>
+            cues := subtitle.load_subtitle_file(spec.subtitle_path + "") >>> (err) {
+                pipe.close()
+                remove_file_best_effort(vdat_path + "")
+                >> errors.new(err.msg())
+            }
             for ci in 0:cues.len {
                 c := &cues[ci]
-                pipe.add_sub_cue(c.start_ms, c.end_ms, &c.text) >>>
+                pipe.add_sub_cue(c.start_ms, c.end_ms, &c.text) >>> (err) {
+                    pipe.close()
+                    remove_file_best_effort(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
             }
         }
     }
@@ -411,7 +440,11 @@ fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int
         if spec.trim_duration_ms > 0 {
             e_pts = s_pts + int((f64(spec.trim_duration_ms) / 1000.0) * ts_f + 0.5)
         }
-        pipe.add_keep_range(s_pts, e_pts, 0) >>>
+        pipe.add_keep_range(s_pts, e_pts, 0) >>> (err) {
+            pipe.close()
+            remove_file_best_effort(vdat_path + "")
+            >> errors.new(err.msg())
+        }
 
         $si := 0
         while si < vs.samples.len && vs.samples[si].pts < s_pts { si += 1 }
@@ -426,15 +459,29 @@ fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int
     }
 
     // Stream compressed input video packets directly from mmap pointer -> VideoToolbox (0 copies!)
+    $feed_err := ""
+    mlen := in_map.len()
     unsafe {
         base_ptr := in_map.raw_ptr()
         for i in g_start:feed_end {
             ent := vs.samples[i]
-            if ent.size <= 0 { -> }
-            pipe.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>>
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
+            pipe.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
+                feed_err = err.msg()
+                <-
+            }
         }
     }
-    pipe.flush() >>>
+    if feed_err.len > 0 {
+        pipe.close()
+        remove_file_best_effort(vdat_path + "")
+        >> errors.new(feed_err)
+    }
+    pipe.flush() >>> (err) {
+        pipe.close()
+        remove_file_best_effort(vdat_path + "")
+        >> errors.new(err.msg())
+    }
 
     stats := pipe.stats()
     enc_extra := pipe.extradata()
@@ -491,7 +538,7 @@ fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int
             <-
         }
     }
-    need_audio_enc := spec.copy_audio && spec.acodec != "none" && has_audio_in &&
+    $need_audio_enc := spec.copy_audio && spec.acodec != "none" && has_audio_in &&
                       (is_audio_reencode_codec(&spec.acodec) || spec.loudnorm_lufs < 0.0)
     if need_audio_enc {
         adat_path = spec.output_path + ".xum_adat_" + strconv.itoa(os.getpid()) + ".tmp"
@@ -515,6 +562,9 @@ fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int
                 audio_copied = 1
                 audio_codec_out = aenc.codec_name + ""
                 loudnorm_gain = aenc.applied_gain_db
+            } else {
+                need_audio_enc = false
+                adat_path = ""
             }
         } else {
             aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
@@ -611,7 +661,7 @@ fn run_transcode_inner(in_map &mmap.Mapping, spec &ir.TranscodeSpec, t_start int
         remove_file_best_effort(mux_target + "")
         out_bytes = ts_rep.output_bytes
     }
-    << make_report(spec, &plan, &stats, &info, out_fmt, out_bytes, audio_copied, audio_codec_out, loudnorm_gain, t_start)
+    << make_report(spec, &plan, &stats, info, out_fmt, out_bytes, audio_copied, audio_codec_out, loudnorm_gain, t_start)
 }
 
 fn make_report(spec &ir.TranscodeSpec, plan &compiler.CompiledPlan, stats &hw.PipeStats, info &media.ContainerInfo,

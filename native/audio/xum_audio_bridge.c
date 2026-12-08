@@ -9,6 +9,7 @@
 #endif
 
 #include <errno.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -342,6 +343,19 @@ static void load_av_aud_once(void) {
     }
 }
 
+#ifdef __APPLE__
+static xum_once_t g_at_fp_once = XUM_ONCE_INIT;
+static int g_at_force_portable = 0;
+static void init_at_force_portable(void) {
+    const char *fp = getenv("XUM_FORCE_PORTABLE");
+    g_at_force_portable = (fp && fp[0] == '1') ? 1 : 0;
+}
+static int at_is_forced_portable(void) {
+    xum_call_once(&g_at_fp_once, init_at_force_portable);
+    return g_at_force_portable;
+}
+#endif
+
 static void fmt_ch_layout_str(int ch, char *buf, size_t cap) {
     if (ch == 1) snprintf(buf, cap, "mono");
     else if (ch == 2) snprintf(buf, cap, "stereo");
@@ -369,8 +383,15 @@ typedef struct {
     void *av_frame;
     int32_t src_sr;
     int32_t actual_sr;
+    int av_flushing;
     float *resample_tmp;
     int32_t resample_cap;
+    float *dec_scratch;
+    int64_t dec_scratch_cap;
+    float *pcm_pend;
+    int64_t pcm_pend_len;
+    int64_t pcm_pend_off;
+    int64_t pcm_pend_cap;
 
     // libopus decoder
     OpusDecoder *opus_dec;
@@ -422,16 +443,9 @@ XUM_EXPORT void *xum_adec_create(int64_t codec, int64_t src_sr, int64_t channels
         return (void *)d;
     }
 
-#ifdef __APPLE__
-    static int g_at_dec_unavailable = -1;
-    if (g_at_dec_unavailable < 0) {
-        const char *fp = getenv("XUM_FORCE_PORTABLE");
-        g_at_dec_unavailable = (fp && fp[0] == '1') ? 1 : 0;
-    }
-#endif
     if (codec == XUM_ACODEC_AAC) {
 #ifdef __APPLE__
-        if (!g_at_dec_unavailable) {
+        if (!at_is_forced_portable()) {
         XumAudioDecoder *d = (XumAudioDecoder *)calloc(1, sizeof(XumAudioDecoder));
         if (!d) return NULL;
         d->codec = XUM_ACODEC_AAC;
@@ -487,8 +501,7 @@ XUM_EXPORT void *xum_adec_create(int64_t codec, int64_t src_sr, int64_t channels
             return (void *)d;
         }
         free(d);
-        g_at_dec_unavailable = 1;
-        /* AudioToolbox unavailable (e.g. headless/CI/sandboxed XPC): fall through to libavcodec */
+        /* AudioToolbox unavailable for this stream: fall through to libavcodec without poisoning global state */
         }
 #endif
     }
@@ -603,10 +616,52 @@ XUM_EXPORT void *xum_adec_create(int64_t codec, int64_t src_sr, int64_t channels
     }
 }
 
+static int64_t adec_pend_pop(XumAudioDecoder *d, float *dst_inter, int64_t max_frames) {
+    if (!d || !dst_inter || max_frames <= 0 || d->pcm_pend_off >= d->pcm_pend_len) return 0;
+    int64_t avail = d->pcm_pend_len - d->pcm_pend_off;
+    int64_t take = (avail < max_frames) ? avail : max_frames;
+    memcpy(dst_inter,
+           d->pcm_pend + (size_t)(d->pcm_pend_off * d->channels),
+           (size_t)(take * d->channels) * sizeof(float));
+    d->pcm_pend_off += take;
+    if (d->pcm_pend_off >= d->pcm_pend_len) {
+        d->pcm_pend_off = 0;
+        d->pcm_pend_len = 0;
+    }
+    return take;
+}
+
+static void adec_pend_push(XumAudioDecoder *d, const float *src_inter, int64_t n_frames) {
+    if (!d || !src_inter || n_frames <= 0) return;
+    if (d->pcm_pend_off > 0) {
+        int64_t rem = d->pcm_pend_len - d->pcm_pend_off;
+        if (rem > 0) {
+            memmove(d->pcm_pend,
+                    d->pcm_pend + (size_t)(d->pcm_pend_off * d->channels),
+                    (size_t)(rem * d->channels) * sizeof(float));
+        }
+        d->pcm_pend_len = rem;
+        d->pcm_pend_off = 0;
+    }
+    int64_t need_floats = (d->pcm_pend_len + n_frames) * d->channels;
+    if (need_floats > d->pcm_pend_cap) {
+        int64_t ncap = (d->pcm_pend_cap == 0) ? 8192 : d->pcm_pend_cap;
+        while (ncap < need_floats) ncap *= 2;
+        float *np = (float *)realloc(d->pcm_pend, (size_t)ncap * sizeof(float));
+        if (!np) return;
+        d->pcm_pend = np;
+        d->pcm_pend_cap = ncap;
+    }
+    memcpy(d->pcm_pend + (size_t)(d->pcm_pend_len * d->channels),
+           src_inter,
+           (size_t)(n_frames * d->channels) * sizeof(float));
+    d->pcm_pend_len += n_frames;
+}
+
 static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_inter, int64_t cap_frames) {
     int32_t nb = av_rd_i32(frame, OFF_AV_FRM_NB_SAMPLES);
     int32_t fmt = av_rd_i32(frame, OFF_AV_FRM_FORMAT);
-    if (nb <= 0 || cap_frames <= 0) return 0;
+    if (nb <= 0) return 0;
 
     int64_t actual_sr = d->actual_sr;
     if (actual_sr <= 0) {
@@ -617,13 +672,15 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
         d->actual_sr = (int32_t)actual_sr;
     }
 
+    int32_t actual_ch = av_rd_i32(frame, (size_t)g_av_aud.ch_off + 4u);
+    if (actual_ch <= 0 || actual_ch > 64) actual_ch = d->channels;
+
     int need_resample = (actual_sr != d->out_sr);
     int32_t ch = d->channels;
-    int64_t src_take = nb;
-    if (!need_resample && src_take > cap_frames) src_take = cap_frames;
+    int use_direct = (!need_resample && dst_inter != NULL && cap_frames >= nb);
 
     float *inter = dst_inter;
-    if (need_resample) {
+    if (!use_direct) {
         int32_t need_floats = nb * ch;
         if (need_floats > d->resample_cap) {
             float *nt = (float *)realloc(d->resample_tmp, (size_t)need_floats * sizeof(float));
@@ -635,36 +692,36 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
     }
 
     if (fmt == XUM_AV_SAMPLE_FMT_FLTP) {
-        if (ch == 2) {
-            const float *pl0 = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
-            const float *pl1 = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA + sizeof(void *));
-            if (!pl0) return 0;
-            if (!pl1) pl1 = pl0;
-            for (int64_t i = 0; i < src_take; i++) {
-                inter[i * 2] = pl0[i];
-                inter[i * 2 + 1] = pl1[i];
-            }
-        } else {
-            for (int32_t c = 0; c < ch; c++) {
-                const float *pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
-                if (!pl) pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
-                if (!pl) return 0;
-                for (int64_t i = 0; i < src_take; i++) {
-                    inter[i * ch + c] = pl[i];
-                }
+        for (int32_t c = 0; c < ch; c++) {
+            int32_t pc = (c < actual_ch && c < 8) ? c : 0;
+            const float *pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)pc * sizeof(void *));
+            if (!pl) pl = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
+            if (!pl) return 0;
+            for (int64_t i = 0; i < nb; i++) {
+                inter[i * ch + c] = pl[i];
             }
         }
     } else if (fmt == XUM_AV_SAMPLE_FMT_FLT) {
         const float *src = (const float *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
         if (!src) return 0;
-        memcpy(inter, src, (size_t)(src_take * ch) * sizeof(float));
+        if (actual_ch == ch) {
+            memcpy(inter, src, (size_t)(nb * ch) * sizeof(float));
+        } else {
+            for (int64_t i = 0; i < nb; i++) {
+                for (int32_t c = 0; c < ch; c++) {
+                    int32_t sc = (c < actual_ch) ? c : (actual_ch - 1);
+                    inter[i * ch + c] = src[i * actual_ch + sc];
+                }
+            }
+        }
     } else if (fmt == XUM_AV_SAMPLE_FMT_S16P) {
         const float scale = 1.0f / 32768.0f;
         for (int32_t c = 0; c < ch; c++) {
-            const int16_t *pl = (const int16_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
+            int32_t pc = (c < actual_ch && c < 8) ? c : 0;
+            const int16_t *pl = (const int16_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)pc * sizeof(void *));
             if (!pl) pl = (const int16_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
             if (!pl) return 0;
-            for (int64_t i = 0; i < src_take; i++) {
+            for (int64_t i = 0; i < nb; i++) {
                 inter[i * ch + c] = (float)pl[i] * scale;
             }
         }
@@ -672,16 +729,26 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
         const int16_t *src = (const int16_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
         if (!src) return 0;
         const float scale = 1.0f / 32768.0f;
-        for (int64_t i = 0; i < src_take * ch; i++) {
-            inter[i] = (float)src[i] * scale;
+        if (actual_ch == ch) {
+            for (int64_t i = 0; i < (int64_t)nb * ch; i++) {
+                inter[i] = (float)src[i] * scale;
+            }
+        } else {
+            for (int64_t i = 0; i < nb; i++) {
+                for (int32_t c = 0; c < ch; c++) {
+                    int32_t sc = (c < actual_ch) ? c : (actual_ch - 1);
+                    inter[i * ch + c] = (float)src[i * actual_ch + sc] * scale;
+                }
+            }
         }
     } else if (fmt == XUM_AV_SAMPLE_FMT_S32P) {
         const float scale = 1.0f / 2147483648.0f;
         for (int32_t c = 0; c < ch; c++) {
-            const int32_t *pl = (const int32_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)c * sizeof(void *));
+            int32_t pc = (c < actual_ch && c < 8) ? c : 0;
+            const int32_t *pl = (const int32_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA + (size_t)pc * sizeof(void *));
             if (!pl) pl = (const int32_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
             if (!pl) return 0;
-            for (int64_t i = 0; i < src_take; i++) {
+            for (int64_t i = 0; i < nb; i++) {
                 inter[i * ch + c] = (float)pl[i] * scale;
             }
         }
@@ -689,18 +756,47 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
         const int32_t *src = (const int32_t *)av_rd_ptr(frame, OFF_AV_FRM_DATA);
         if (!src) return 0;
         const float scale = 1.0f / 2147483648.0f;
-        for (int64_t i = 0; i < src_take * ch; i++) {
-            inter[i] = (float)src[i] * scale;
+        if (actual_ch == ch) {
+            for (int64_t i = 0; i < (int64_t)nb * ch; i++) {
+                inter[i] = (float)src[i] * scale;
+            }
+        } else {
+            for (int64_t i = 0; i < nb; i++) {
+                for (int32_t c = 0; c < ch; c++) {
+                    int32_t sc = (c < actual_ch) ? c : (actual_ch - 1);
+                    inter[i * ch + c] = (float)src[i * actual_ch + sc] * scale;
+                }
+            }
         }
     } else {
         return 0;
     }
 
-    if (!need_resample) return src_take;
+    if (!need_resample) {
+        if (use_direct) return nb;
+        int64_t take = (dst_inter && cap_frames > 0) ? ((nb < cap_frames) ? nb : cap_frames) : 0;
+        if (take > 0) {
+            memcpy(dst_inter, inter, (size_t)(take * ch) * sizeof(float));
+        }
+        if (nb > take) {
+            adec_pend_push(d, inter + (size_t)(take * ch), nb - take);
+        }
+        return take;
+    }
 
     int64_t out_n = (int64_t)((double)nb * (double)d->out_sr / (double)actual_sr + 0.5);
-    if (out_n > cap_frames) out_n = cap_frames;
     if (out_n <= 0) return 0;
+    float *rs_dst = (dst_inter && cap_frames >= out_n) ? dst_inter : NULL;
+    if (!rs_dst) {
+        int64_t need_rs = out_n * ch;
+        if (need_rs > d->dec_scratch_cap) {
+            float *ns = (float *)realloc(d->dec_scratch, (size_t)need_rs * sizeof(float));
+            if (!ns) return 0;
+            d->dec_scratch = ns;
+            d->dec_scratch_cap = need_rs;
+        }
+        rs_dst = d->dec_scratch;
+    }
     double step = (double)actual_sr / (double)d->out_sr;
     for (int64_t i = 0; i < out_n; i++) {
         double pos = (double)i * step;
@@ -711,24 +807,34 @@ static int64_t adec_copy_frame_f32(XumAudioDecoder *d, void *frame, float *dst_i
         for (int32_t c = 0; c < ch; c++) {
             float v0 = inter[i0 * ch + c];
             float v1 = inter[i1 * ch + c];
-            dst_inter[i * ch + c] = v0 + (v1 - v0) * frac;
+            rs_dst[i * ch + c] = v0 + (v1 - v0) * frac;
         }
     }
-    return out_n;
+    if (rs_dst == dst_inter) return out_n;
+    int64_t take = (dst_inter && cap_frames > 0) ? ((out_n < cap_frames) ? out_n : cap_frames) : 0;
+    if (take > 0) {
+        memcpy(dst_inter, rs_dst, (size_t)(take * ch) * sizeof(float));
+    }
+    if (out_n > take) {
+        adec_pend_push(d, rs_dst + (size_t)(take * ch), out_n - take);
+    }
+    return take;
 }
 
 XUM_EXPORT int64_t xum_adec_decode(void *handle, const uint8_t *pkt, int64_t pkt_len,
                                    float *out_f32, int64_t max_frames) {
     XumAudioDecoder *d = (XumAudioDecoder *)handle;
-    if (!d || !pkt || pkt_len <= 0 || !out_f32 || max_frames <= 0) return 0;
+    if (!d || !out_f32 || max_frames <= 0) return 0;
 
     if (d->codec == XUM_ACODEC_OPUS) {
+        if (!pkt || pkt_len <= 0 || pkt_len > (int64_t)INT32_MAX) return 0;
         int n = g_opus.decode_float(d->opus_dec, pkt, (opus_int32)pkt_len, out_f32, (int)max_frames, 0);
         return (n > 0) ? (int64_t)n : 0;
     }
 
 #ifdef __APPLE__
     if (d->codec == XUM_ACODEC_AAC && d->conv) {
+        if (!pkt || pkt_len <= 0 || pkt_len > (int64_t)UINT32_MAX) return 0;
         d->cur_pkt = pkt;
         d->cur_pkt_len = (UInt32)pkt_len;
         d->pkt_consumed = 0;
@@ -749,29 +855,39 @@ XUM_EXPORT int64_t xum_adec_decode(void *handle, const uint8_t *pkt, int64_t pkt
     }
 #endif
     if (d->av_ctx) {
-        if (g_av_aud.new_packet(d->av_pkt, (int)pkt_len) < 0) return 0;
-        uint8_t *pdata = (uint8_t *)av_rd_ptr(d->av_pkt, OFF_AV_PKT_DATA);
-        if (!pdata) {
-            g_av_aud.packet_unref(d->av_pkt);
-            return 0;
-        }
-        memcpy(pdata, pkt, (size_t)pkt_len);
-
-        int r = g_av_aud.send_packet(d->av_ctx, d->av_pkt);
-        int64_t total_frames = 0;
-        if (r == XUM_AVERROR_EAGAIN) {
-            while (total_frames < max_frames && g_av_aud.receive_frame(d->av_ctx, d->av_frame) == 0) {
-                total_frames += adec_copy_frame_f32(
-                    d, d->av_frame, out_f32 + total_frames * d->channels, max_frames - total_frames);
-                g_av_aud.av_frame_unref(d->av_frame);
+        int64_t total_frames = adec_pend_pop(d, out_f32, max_frames);
+        if (pkt && pkt_len > 0) {
+            if (pkt_len > (int64_t)INT32_MAX) return total_frames;
+            if (g_av_aud.new_packet(d->av_pkt, (int)pkt_len) < 0) return total_frames;
+            uint8_t *pdata = (uint8_t *)av_rd_ptr(d->av_pkt, OFF_AV_PKT_DATA);
+            if (!pdata) {
+                g_av_aud.packet_unref(d->av_pkt);
+                return total_frames;
             }
-            (void)g_av_aud.send_packet(d->av_ctx, d->av_pkt);
-        }
-        g_av_aud.packet_unref(d->av_pkt);
+            memcpy(pdata, pkt, (size_t)pkt_len);
 
-        while (total_frames < max_frames && g_av_aud.receive_frame(d->av_ctx, d->av_frame) == 0) {
+            int r = g_av_aud.send_packet(d->av_ctx, d->av_pkt);
+            if (r == XUM_AVERROR_EAGAIN) {
+                while (g_av_aud.receive_frame(d->av_ctx, d->av_frame) == 0) {
+                    int64_t rem = (total_frames < max_frames) ? (max_frames - total_frames) : 0;
+                    total_frames += adec_copy_frame_f32(
+                        d, d->av_frame, (rem > 0) ? (out_f32 + total_frames * d->channels) : NULL, rem);
+                    g_av_aud.av_frame_unref(d->av_frame);
+                }
+                (void)g_av_aud.send_packet(d->av_ctx, d->av_pkt);
+            }
+            g_av_aud.packet_unref(d->av_pkt);
+        } else {
+            if (!d->av_flushing) {
+                (void)g_av_aud.send_packet(d->av_ctx, NULL);
+                d->av_flushing = 1;
+            }
+        }
+
+        while (g_av_aud.receive_frame(d->av_ctx, d->av_frame) == 0) {
+            int64_t rem = (total_frames < max_frames) ? (max_frames - total_frames) : 0;
             total_frames += adec_copy_frame_f32(
-                d, d->av_frame, out_f32 + total_frames * d->channels, max_frames - total_frames);
+                d, d->av_frame, (rem > 0) ? (out_f32 + total_frames * d->channels) : NULL, rem);
             g_av_aud.av_frame_unref(d->av_frame);
         }
         return total_frames;
@@ -790,6 +906,8 @@ XUM_EXPORT void xum_adec_destroy(void *handle) {
     if (d->av_frame) g_av_aud.av_frame_free(&d->av_frame);
     if (d->av_ctx) g_av_aud.free_context(&d->av_ctx);
     free(d->resample_tmp);
+    free(d->dec_scratch);
+    free(d->pcm_pend);
     if (d->opus_dec) g_opus.dec_destroy(d->opus_dec);
     free(d);
 }
@@ -874,6 +992,12 @@ typedef struct {
     const float *cur_pcm;
     UInt32 cur_frames;
     int consumed;
+    float *in_buf;
+    int64_t in_len;
+    int64_t in_off;
+    int64_t in_cap;
+    int64_t total_fed_frames;
+    int flushed_tail;
     uint8_t asc[16];
     int32_t asc_len;
 } XumAacEncoder;
@@ -961,16 +1085,10 @@ XUM_EXPORT void *xum_aac_enc_create(int64_t sample_rate, int64_t channels, int64
     outDesc.mChannelsPerFrame = (UInt32)ch;
     outDesc.mFramesPerPacket = 1024;
 
-    static int g_at_enc_unavailable = -1;
-    if (g_at_enc_unavailable < 0) {
-        const char *fp = getenv("XUM_FORCE_PORTABLE");
-        g_at_enc_unavailable = (fp && fp[0] == '1') ? 1 : 0;
-    }
     AudioConverterRef conv = NULL;
-    OSStatus st = g_at_enc_unavailable ? -1 : AudioConverterNew(&inDesc, &outDesc, &conv);
+    OSStatus st = at_is_forced_portable() ? -1 : AudioConverterNew(&inDesc, &outDesc, &conv);
     if (st != noErr || !conv) {
-        g_at_enc_unavailable = 1;
-        /* AudioToolbox unavailable (headless/CI/sandboxed XPC): fallback to dynamic libavcodec AAC */
+        /* AudioToolbox unavailable (headless/CI/sandboxed XPC or unsupported config): fallback to dynamic libavcodec AAC */
         int64_t fb_br = (bitrate_bps > 0) ? bitrate_bps : (ch == 1 ? 96000 : 128000);
         if (ch == 1) {
             if (fb_br < 32000) fb_br = 32000;
@@ -1001,11 +1119,39 @@ XUM_EXPORT void *xum_aac_enc_create(int64_t sample_rate, int64_t channels, int64
 
     UInt32 br = (bitrate_bps > 0) ? (UInt32)bitrate_bps : (ch == 1 ? 96000u : 128000u);
     if (ch == 1) {
-        if (br < 32000u) br = 32000u;
+        if (br < 16000u) br = 16000u;
         if (br > 192000u) br = 192000u;
     } else {
-        if (br < 64000u) br = 64000u;
+        if (br < 32000u) br = 32000u;
         if (br > 320000u) br = 320000u;
+    }
+    UInt32 br_info_sz = 0;
+    if (AudioConverterGetPropertyInfo(conv, kAudioConverterApplicableEncodeBitRates, &br_info_sz, NULL) == noErr &&
+        br_info_sz >= sizeof(AudioValueRange)) {
+        AudioValueRange *ranges = (AudioValueRange *)malloc(br_info_sz);
+        if (ranges) {
+            if (AudioConverterGetProperty(conv, kAudioConverterApplicableEncodeBitRates, &br_info_sz, ranges) == noErr) {
+                size_t n_ranges = br_info_sz / sizeof(AudioValueRange);
+                double target = (double)br;
+                double best_dist = -1.0;
+                UInt32 best_br = 0;
+                for (size_t i = 0; i < n_ranges; i++) {
+                    double lo = ranges[i].mMinimum;
+                    double hi = ranges[i].mMaximum < lo ? lo : ranges[i].mMaximum;
+                    if (hi <= 0.0) continue;
+                    double cand = target;
+                    if (cand < lo) cand = lo;
+                    if (cand > hi) cand = hi;
+                    double dist = (cand > target) ? (cand - target) : (target - cand);
+                    if (best_dist < 0.0 || dist < best_dist) {
+                        best_dist = dist;
+                        best_br = (UInt32)(cand + 0.5);
+                    }
+                }
+                if (best_dist >= 0.0 && best_br > 0) br = best_br;
+            }
+            free(ranges);
+        }
     }
     AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate, sizeof(br), &br);
 
@@ -1044,6 +1190,34 @@ XUM_EXPORT int64_t xum_aac_enc_asc_copy(void *handle, uint8_t *dst, int64_t cap)
     return (int64_t)e->asc_len;
 }
 
+static int aac_enc_append_pcm(XumAacEncoder *e, const float *pcm, int64_t n_frames, int zero_pad) {
+    if (e->in_off > 0) {
+        int64_t rem = e->in_len - e->in_off;
+        if (rem > 0) {
+            memmove(e->in_buf, e->in_buf + (size_t)(e->in_off * e->channels), (size_t)(rem * e->channels) * sizeof(float));
+        }
+        e->in_len = rem;
+        e->in_off = 0;
+    }
+    if (n_frames <= 0) return 0;
+    int64_t need_floats = (e->in_len + n_frames) * (int64_t)e->channels;
+    if (need_floats > e->in_cap) {
+        int64_t ncap = (e->in_cap == 0) ? (4096 * e->channels) : e->in_cap;
+        while (ncap < need_floats) ncap *= 2;
+        float *nb = (float *)realloc(e->in_buf, (size_t)ncap * sizeof(float));
+        if (!nb) return -1;
+        e->in_buf = nb;
+        e->in_cap = ncap;
+    }
+    if (zero_pad || !pcm) {
+        memset(e->in_buf + (size_t)(e->in_len * e->channels), 0, (size_t)(n_frames * e->channels) * sizeof(float));
+    } else {
+        memcpy(e->in_buf + (size_t)(e->in_len * e->channels), pcm, (size_t)(n_frames * e->channels) * sizeof(float));
+    }
+    e->in_len += n_frames;
+    return 0;
+}
+
 XUM_EXPORT int64_t xum_aac_enc_encode_f32(void *handle, const float *pcm_f32, int64_t n_frames,
                                           uint8_t *out_pkt, int64_t max_bytes) {
     XumAacEncoder *e = (XumAacEncoder *)handle;
@@ -1051,9 +1225,27 @@ XUM_EXPORT int64_t xum_aac_enc_encode_f32(void *handle, const float *pcm_f32, in
     if (e->av_fb) {
         return xum_aenc_encode_f32(e->av_fb, pcm_f32, n_frames, out_pkt, max_bytes);
     }
-    if (!pcm_f32 || n_frames <= 0) return -1;
-    e->cur_pcm = pcm_f32;
-    e->cur_frames = (UInt32)n_frames;
+    if (pcm_f32 && n_frames > 0) {
+        if (aac_enc_append_pcm(e, pcm_f32, n_frames, 0) != 0) return -2;
+        e->total_fed_frames += n_frames;
+        e->flushed_tail = 0;
+    } else {
+        int64_t rem = e->in_len - e->in_off;
+        if (rem <= 0) {
+            if (e->flushed_tail || e->total_fed_frames <= 0) return 0;
+            int64_t pad = 1024 - (e->total_fed_frames % 1024);
+            if (pad <= 0) pad = 1024;
+            if (aac_enc_append_pcm(e, NULL, pad + 1024, 1) != 0) return -2;
+        } else if (rem < 1024) {
+            if (aac_enc_append_pcm(e, NULL, 1024 - rem, 1) != 0) return -2;
+        }
+        e->flushed_tail = 1;
+    }
+    int64_t avail = e->in_len - e->in_off;
+    if (avail <= 0) return 0;
+
+    e->cur_pcm = e->in_buf + (size_t)(e->in_off * e->channels);
+    e->cur_frames = (UInt32)avail;
     e->consumed = 0;
 
     UInt32 num_pkts = 1;
@@ -1066,6 +1258,12 @@ XUM_EXPORT int64_t xum_aac_enc_encode_f32(void *handle, const float *pcm_f32, in
     abl.mBuffers[0].mData = out_pkt;
 
     OSStatus st = AudioConverterFillComplexBuffer(e->conv, aac_enc_input_proc, e, &num_pkts, &abl, &pkt_desc);
+    int64_t fed = avail - (int64_t)e->cur_frames;
+    if (fed > 0) e->in_off += fed;
+    if (e->in_off >= e->in_len) {
+        e->in_off = 0;
+        e->in_len = 0;
+    }
     if (num_pkts == 0 || abl.mBuffers[0].mDataByteSize == 0) {
         if (st == noErr || st == 1) return 0; // encoder priming/buffering
         return -2;
@@ -1078,6 +1276,7 @@ XUM_EXPORT void xum_aac_enc_destroy(void *handle) {
     if (!e) return;
     if (e->av_fb) xum_aenc_destroy(e->av_fb);
     if (e->conv) AudioConverterDispose(e->conv);
+    free(e->in_buf);
     free(e);
 }
 
@@ -1251,7 +1450,26 @@ XUM_EXPORT int64_t xum_aac_enc_encode_f32(void *handle, const float *pcm_f32, in
         e->next_pts += n_frames;
 
         int sr = g_av_aud.send_frame(e->ctx, e->frame);
-        if (sr < 0 && sr != XUM_AVERROR_EAGAIN) return -2;
+        if (sr == XUM_AVERROR_EAGAIN) {
+            int64_t pre_got = -999;
+            int rr0 = g_av_aud.receive_packet(e->ctx, e->pkt);
+            if (rr0 == 0) {
+                const uint8_t *pdata0 = (const uint8_t *)av_rd_ptr(e->pkt, OFF_AV_PKT_DATA);
+                int32_t psz0 = av_rd_i32(e->pkt, OFF_AV_PKT_SIZE);
+                if (psz0 > max_bytes) {
+                    g_av_aud.packet_unref(e->pkt);
+                    return -1;
+                }
+                if (psz0 > 0 && pdata0) memcpy(out_pkt, pdata0, (size_t)psz0);
+                g_av_aud.packet_unref(e->pkt);
+                pre_got = (int64_t)psz0;
+            }
+            int sr2 = g_av_aud.send_frame(e->ctx, e->frame);
+            if (sr2 < 0 && sr2 != XUM_AVERROR_EAGAIN) return -2;
+            if (pre_got >= 0) return pre_got;
+        } else if (sr < 0) {
+            return -2;
+        }
     }
 
     int rr = g_av_aud.receive_packet(e->ctx, e->pkt);
@@ -1532,7 +1750,26 @@ XUM_EXPORT int64_t xum_aenc_encode_f32(void *handle, const float *pcm_f32, int64
         e->next_pts += n_frames;
 
         int sr = g_av_aud.send_frame(e->ctx, e->frame);
-        if (sr < 0 && sr != XUM_AVERROR_EAGAIN) return -2;
+        if (sr == XUM_AVERROR_EAGAIN) {
+            int64_t pre_got = -999;
+            int rr0 = g_av_aud.receive_packet(e->ctx, e->pkt);
+            if (rr0 == 0) {
+                const uint8_t *pdata0 = (const uint8_t *)av_rd_ptr(e->pkt, OFF_AV_PKT_DATA);
+                int32_t psz0 = av_rd_i32(e->pkt, OFF_AV_PKT_SIZE);
+                if (psz0 > max_bytes) {
+                    g_av_aud.packet_unref(e->pkt);
+                    return -1;
+                }
+                if (psz0 > 0 && pdata0) memcpy(out_pkt, pdata0, (size_t)psz0);
+                g_av_aud.packet_unref(e->pkt);
+                pre_got = (int64_t)psz0;
+            }
+            int sr2 = g_av_aud.send_frame(e->ctx, e->frame);
+            if (sr2 < 0 && sr2 != XUM_AVERROR_EAGAIN) return -2;
+            if (pre_got >= 0) return pre_got;
+        } else if (sr < 0) {
+            return -2;
+        }
     }
 
     int rr = g_av_aud.receive_packet(e->ctx, e->pkt);

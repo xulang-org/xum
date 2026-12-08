@@ -88,20 +88,13 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
     $mode := strings.to_lower(&opts.mode)
     if mode != "split" && mode != "sbs" { mode = "wipe" }
 
-    $ma := mmap.open(opts.input_a + "") >>>
-    ia := detect.probe_mapping(&ma, opts.input_a + "") >>> (err) {
-        close_m_cp($&ma)
-        >> errors.new("xum compare (A): " + err.msg())
-    }
-    $mb := mmap.open(opts.input_b + "") >>> (err) {
-        close_m_cp($&ma)
+    $src_a := detect.open_muxable_source(opts.input_a + "", opts.output_path + ".xum_cmpa") >>>
+    ia := &src_a.info
+    $src_b := detect.open_muxable_source(opts.input_b + "", opts.output_path + ".xum_cmpb") >>> (err) {
+        src_a.close()
         >> errors.new("xum compare (B): " + err.msg())
     }
-    ib := detect.probe_mapping(&mb, opts.input_b + "") >>> (err) {
-        close_m_cp($&mb)
-        close_m_cp($&ma)
-        >> errors.new("xum compare (B): " + err.msg())
-    }
+    ib := &src_b.info
 
     $va_i := -1 $aa_i := -1
     for i in 0:ia.streams.len {
@@ -113,13 +106,18 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
         if ib.streams[i].kind == media.TRACK_VIDEO && ib.streams[i].samples.len > 0 && vb_i < 0 { vb_i = i }
     }
     if va_i < 0 || vb_i < 0 {
-        close_m_cp($&mb)
-        close_m_cp($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compare: both inputs must contain video streams")
     }
 
     vsa := &ia.streams[va_i]
     vsb := &ib.streams[vb_i]
+    if vsa.width <= 0 || vsa.height <= 0 || vsb.width <= 0 || vsb.height <= 0 {
+        src_b.close()
+        src_a.close()
+        >> errors.new("xum compare: invalid video stream dimensions")
+    }
     $out_w := opts.width
     $out_h := opts.height
     if out_w <= 0 { out_w = vsa.width }
@@ -129,20 +127,30 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
     if (out_w & 1) == 1 { out_w += 1 }
     if (out_h & 1) == 1 { out_h += 1 }
 
-    $src_fps := vsa.fps.to_f64()
-    if src_fps <= 0.5 || src_fps > 240.0 { src_fps = 30.0 }
-    ts := 60000
-    frame_dur := int((f64(ts) / src_fps) + 0.5)
-    $tsa := 1000
-    if vsa.timebase.is_valid() && vsa.timebase.num == 1 && vsa.timebase.den > 0 { tsa = vsa.timebase.den }
-    $tsb := 1000
-    if vsb.timebase.is_valid() && vsb.timebase.num == 1 && vsb.timebase.den > 0 { tsb = vsb.timebase.den }
+    $fps_num := 30
+    $fps_den := 1
+    if vsa.fps.is_valid() && vsa.fps.num > 0 && vsa.fps.den > 0 {
+        rf := f64(vsa.fps.num) / f64(vsa.fps.den)
+        if rf > 0.5 && rf <= 240.0 {
+            fps_num = vsa.fps.num
+            fps_den = vsa.fps.den
+        }
+    }
+    src_fps := f64(fps_num) / f64(fps_den)
+    $ts := fps_num
+    $frame_dur := fps_den
+    if ts < 1000 {
+        ts = fps_num * 1000
+        frame_dur = fps_den * 1000
+    }
+    tsa := detect.timebase_scale_den(vsa.timebase, 1000)
+    tsb := detect.timebase_scale_den(vsb.timebase, 1000)
 
     $total_frames := vsa.samples.len
     if vsb.samples.len < total_frames { total_frames = vsb.samples.len }
     if total_frames <= 0 {
-        close_m_cp($&mb)
-        close_m_cp($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compare: zero overlapping frames")
     }
 
@@ -197,8 +205,8 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
 
         msl := codegen.emit_dual_compose_msl()
         $dp := hw.open_dual_pipe(&dcfg, &vsa.extradata, &vsb.extradata, &msl, vdat_path + "") >>> (err) {
-            close_m_cp($&mb)
-            close_m_cp($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
         empty_t := ""
@@ -213,27 +221,44 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
         prefetch := 8
         $out_pts := 0
         denom_f := f64(total_frames)
+        mla := src_a.m.len()
+        mlb := src_b.m.len()
+        $apple_err := ""
 
         unsafe {
-            base_a := ma.raw_ptr()
-            base_b := mb.raw_ptr()
+            base_a := src_a.m.raw_ptr()
+            base_b := src_b.m.raw_ptr()
             for fi in 0:total_frames {
                 while fa < na && fa < fi + prefetch {
                     ea := vsa.samples[fa]
-                    if ea.size > 0 {
-                        _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts, ea.duration, tsa) >>> (err) { <- }
+                    if detect.sample_in_bounds(&ea, mla) {
+                        epts := detect.scale_ticks_for_den(ea.pts, vsa.timebase)
+                        edts := detect.scale_ticks_for_den(ea.dts, vsa.timebase)
+                        edur := detect.scale_ticks_for_den(ea.duration, vsa.timebase)
+                        _ := dp.feed_ptr(0, ffi.offset(base_a, ea.offset), ea.size, epts, edts, edur, tsa) >>> (err) {
+                            apple_err = err.msg()
+                            <-
+                        }
                     }
                     fa += 1
                 }
+                if apple_err.len > 0 { <- }
                 if fa >= na && !flushed_a { _ := dp.flush_dec(0) flushed_a = true }
 
                 while fb < nb && fb < fi + prefetch {
                     eb := vsb.samples[fb]
-                    if eb.size > 0 {
-                        _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts, eb.duration, tsb) >>> (err) { <- }
+                    if detect.sample_in_bounds(&eb, mlb) {
+                        epts := detect.scale_ticks_for_den(eb.pts, vsb.timebase)
+                        edts := detect.scale_ticks_for_den(eb.dts, vsb.timebase)
+                        edur := detect.scale_ticks_for_den(eb.duration, vsb.timebase)
+                        _ := dp.feed_ptr(1, ffi.offset(base_b, eb.offset), eb.size, epts, edts, edur, tsb) >>> (err) {
+                            apple_err = err.msg()
+                            <-
+                        }
                     }
                     fb += 1
                 }
+                if apple_err.len > 0 { <- }
                 if fb >= nb && !flushed_b { _ := dp.flush_dec(1) flushed_b = true }
 
                 $bt := f32(sp)
@@ -247,11 +272,19 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
             }
         }
 
+        if apple_err.len > 0 {
+            dp.close()
+            rm_q_cp(vdat_path + "")
+            src_b.close()
+            src_a.close()
+            >> errors.new("xum compare: " + apple_err)
+        }
+
         dp.finish() >>> (err) {
             dp.close()
             rm_q_cp(vdat_path + "")
-            close_m_cp($&mb)
-            close_m_cp($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
 
@@ -280,25 +313,25 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
             dec_wb = out_w - dec_wa
         }
         $dec_a := hw.open_portable_video_decoder(vsa.codec, vsa.width, vsa.height, &vsa.extradata, dec_wa, out_h) >>> (err) {
-            close_m_cp($&mb)
-            close_m_cp($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
         $dec_b := hw.open_portable_video_decoder(vsb.codec, vsb.width, vsb.height, &vsb.extradata, dec_wb, out_h) >>> (err) {
             dec_a.close()
-            close_m_cp($&mb)
-            close_m_cp($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 4000000 }
         $fps_i := int(src_fps + 0.5)
         if fps_i <= 0 { fps_i = 30 }
-        $pvenc := hw.open_portable_video_encoder(dst_codec, out_w, out_h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+        $pvenc := hw.open_portable_video_encoder(dst_codec, out_w, out_h, fps_num, fps_den, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
             dec_b.close()
             dec_a.close()
-            close_m_cp($&mb)
-            close_m_cp($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new(err.msg())
         }
 
@@ -319,10 +352,12 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
         row_a := dec_wa * 3
         row_b := dec_wb * 3
         $enc_err := ""
+        mla := src_a.m.len()
+        mlb := src_b.m.len()
 
         unsafe {
-            base_a := ma.raw_ptr()
-            base_b := mb.raw_ptr()
+            base_a := src_a.m.raw_ptr()
+            base_b := src_b.m.raw_ptr()
             pa := ffi.bytes_ptr(&buf_a)
             pb := ffi.bytes_ptr(&buf_b)
             pc := ffi.bytes_mut_ptr($&comp)
@@ -331,7 +366,7 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
                     if fa < na {
                         ea := vsa.samples[fa]
                         fa += 1
-                        if ea.size > 0 { _ := dec_a.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
+                        if detect.sample_in_bounds(&ea, mla) { _ := dec_a.feed_ptr(ffi.offset(base_a, ea.offset), ea.size, ea.pts, ea.dts) }
                     } else {
                         flushed_a = true
                         _ := dec_a.flush()
@@ -341,7 +376,7 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
                     if fb < nb {
                         eb := vsb.samples[fb]
                         fb += 1
-                        if eb.size > 0 { _ := dec_b.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
+                        if detect.sample_in_bounds(&eb, mlb) { _ := dec_b.feed_ptr(ffi.offset(base_b, eb.offset), eb.size, eb.pts, eb.dts) }
                     } else {
                         flushed_b = true
                         _ := dec_b.flush()
@@ -408,8 +443,8 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
             dec_b.close()
             dec_a.close()
             rm_q_cp(vdat_path + "")
-            close_m_cp($&mb)
-            close_m_cp($&ma)
+            src_b.close()
+            src_a.close()
             >> errors.new("xum compare: " + enc_err)
         }
         _ := pvenc.flush()
@@ -434,8 +469,8 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
 
     if samples.len == 0 {
         rm_q_cp(vdat_path + "")
-        close_m_cp($&mb)
-        close_m_cp($&ma)
+        src_b.close()
+        src_a.close()
         >> errors.new("xum compare: hardware encoder produced 0 frames")
     }
 
@@ -474,25 +509,25 @@ pub fn run_compare(opts &CompareOptions) CompareReport {
     }
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
-        rm_q_cp(vdat_path + "") close_m_cp($&mb) close_m_cp($&ma)
+        rm_q_cp(vdat_path + "") src_b.close() src_a.close()
         >> errors.new(err.msg())
     }
     $out_bytes := 0
     if aud_copied {
-        out_bytes = mp4.write_faststart_dual(&vmap, &ma, &out_streams, &srcs, opts.output_path + "") >>> (err) {
-            close_m_cp($&vmap) rm_q_cp(vdat_path + "") close_m_cp($&mb) close_m_cp($&ma)
+        out_bytes = mp4.write_faststart_dual(&vmap, &src_a.m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+            close_m_cp($&vmap) rm_q_cp(vdat_path + "") src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
     } else {
         out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
-            close_m_cp($&vmap) rm_q_cp(vdat_path + "") close_m_cp($&mb) close_m_cp($&ma)
+            close_m_cp($&vmap) rm_q_cp(vdat_path + "") src_b.close() src_a.close()
             >> errors.new(err.msg())
         }
     }
     close_m_cp($&vmap)
     rm_q_cp(vdat_path + "")
-    close_m_cp($&mb)
-    close_m_cp($&ma)
+    src_b.close()
+    src_a.close()
 
     elapsed_ms := f64(now_ns() - t0) / 1000000.0
     $efps := 0.0

@@ -128,11 +128,8 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
     }
     os.mkdir_all(pspec.output_dir + "") >>>
 
-    $in_map := mmap.open(pspec.input_path + "") >>>
-    info := detect.probe_mapping(&in_map, pspec.input_path + "") >>> (err) {
-        close_map_best_effort($&in_map)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(pspec.input_path + "", pspec.output_dir + "/_src") >>>
+    info := &src.info
 
     // Locate primary video stream
     $vidx := -1
@@ -143,7 +140,7 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
         }
     }
     if vidx < 0 {
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new("xum package: input has no video stream")
     }
     vs := &info.streams[vidx]
@@ -172,8 +169,8 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
         sp.hdr_mode = pspec.hdr_mode
         sp.tonemap_method = pspec.tonemap_method
         sp.scale_filter = pspec.scale_filter
-        pl := compiler.compile(&info, &sp) >>> (err) {
-            close_map_best_effort($&in_map)
+        pl := compiler.compile(info, &sp) >>> (err) {
+            src.close()
             >> errors.new(err.msg())
         }
         plans.push(pl)
@@ -194,28 +191,31 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
     if hw.apple_available() {
         $abr := hw.open_abr_pipe(vs.codec, vs.width, vs.height, p0.src_pix_fmt, vs.color.full_range,
                                  ts, vs.has_bframes, &vs.extradata, n_rend) >>> (err) {
-            close_map_best_effort($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
         for r in 0:n_rend {
             pl := &plans[r]
             abr.add_rendition(r, pl.pipe_cfg, pl.uniforms, &pl.msl_source, vdat_paths[r] + "") >>> (err) {
                 abr.close()
-                close_map_best_effort($&in_map)
+                for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+                src.close()
                 >> errors.new(err.msg())
             }
         }
         abr.start() >>> (err) {
             abr.close()
-            close_map_best_effort($&in_map)
+            for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+            src.close()
             >> errors.new(err.msg())
         }
         $feed_err := ""
+        mlen := src.m.len()
         unsafe {
-            base_ptr := in_map.raw_ptr()
+            base_ptr := src.m.raw_ptr()
             for i in 0:vs.samples.len {
                 ent := vs.samples[i]
-                if ent.size <= 0 { -> }
+                if !detect.sample_in_bounds(&ent, mlen) { -> }
                 abr.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
                     feed_err = err.msg()
                     <-
@@ -224,12 +224,14 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
         }
         if feed_err.len > 0 {
             abr.close()
-            close_map_best_effort($&in_map)
+            for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+            src.close()
             >> errors.new(feed_err)
         }
         abr.flush() >>> (err) {
             abr.close()
-            close_map_best_effort($&in_map)
+            for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+            src.close()
             >> errors.new(err.msg())
         }
         f_dec = abr.stat(0)
@@ -262,17 +264,17 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
             sp.copy_audio = false
             sp.acodec = "none"
             rep := run_transcode(&sp) >>> (err) {
-                close_map_best_effort($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
             if r == 0 { f_dec = rep.frames_decoded f_flt = rep.frames_filtered }
             vdat_paths[r] = sp.output_path + ""
             $rmap := mmap.open(vdat_paths[r] + "") >>> (err) {
-                close_map_best_effort($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
             rinfo := detect.probe_mapping(&rmap, vdat_paths[r] + "") >>> (err) {
-                close_map_best_effort($&rmap) close_map_best_effort($&in_map)
+                close_map_best_effort($&rmap) src.close()
                 >> errors.new(err.msg())
             }
             close_map_best_effort($&rmap)
@@ -301,13 +303,16 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
         if out_v.codec == media.CODEC_HEVC {
             out_v.codec_tag = "hvc1"
             out_v.extradata_box = "hvcC"
+        } else if out_v.codec == media.CODEC_AV1 {
+            out_v.codec_tag = "av01"
+            out_v.extradata_box = "av1C"
         } else {
             out_v.codec_tag = "avc1"
             out_v.extradata_box = "avcC"
         }
-        $rts := ts
-        if out_v.timebase.is_valid() && out_v.timebase.num == 1 && out_v.timebase.den > 0 { rts = out_v.timebase.den }
-        r_target_ticks := int(seg_sec * f64(rts))
+        $tb_sec := out_v.timebase.to_f64()
+        if tb_sec <= 0.0 { tb_sec = 1.0 / f64(ts) }
+        r_target_ticks := int(seg_sec / tb_sec + 0.5)
         out_v.width = pl.dst_width
         out_v.height = pl.dst_height
         out_v.color = color.clone(&pl.dst_color)
@@ -332,7 +337,7 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
             if i > seg_start && e.is_key && seg_ticks >= (r_target_ticks * 4) / 5 {
                 sname := "seg_" + pad4(seq - 1) + ".m4s"
                 sb := cmaf.write_cmaf_segment(&vmap, &out_v.samples, seg_start, i, 1, seq, base_dts, rdir + "/" + sname) >>>
-                dsec := f64(seg_ticks) / f64(rts)
+                dsec := detect.sample_time_sec(seg_ticks, out_v.timebase)
                 seg_uris.push(sname)
                 seg_durs.push(dsec)
                 total_bytes += sb
@@ -352,7 +357,7 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
         if seg_start < out_v.samples.len {
             sname := "seg_" + pad4(seq - 1) + ".m4s"
             sb := cmaf.write_cmaf_segment(&vmap, &out_v.samples, seg_start, out_v.samples.len, 1, seq, base_dts, rdir + "/" + sname) >>>
-            dsec := f64(seg_ticks) / f64(rts)
+            dsec := detect.sample_time_sec(seg_ticks, out_v.timebase)
             seg_uris.push(sname)
             seg_durs.push(dsec)
             total_bytes += sb
@@ -419,9 +424,9 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
             adir := pspec.output_dir + "/audio"
             os.mkdir_all(adir + "") >>>
             total_bytes += cmaf.write_cmaf_init(au, 2, adir + "/init.mp4") >>>
-            $ats := 48000
-            if au.timebase.is_valid() && au.timebase.num == 1 && au.timebase.den > 0 { ats = au.timebase.den }
-            atarget := int(seg_sec * f64(ats))
+            $atb_sec := au.timebase.to_f64()
+            if atb_sec <= 0.0 { atb_sec = 1.0 / 48000.0 }
+            atarget := int(seg_sec / atb_sec + 0.5)
             $aseg_uris := []string{}
             $aseg_durs := []f64{}
             $as0 := 0
@@ -432,9 +437,12 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
                 e := au.samples[i]
                 if i > as0 && aticks >= atarget {
                     sname := "seg_" + pad4(aseq - 1) + ".m4s"
-                    sb := cmaf.write_cmaf_segment(&in_map, &au.samples, as0, i, 2, aseq, abase, adir + "/" + sname) >>>
+                    sb := cmaf.write_cmaf_segment(&src.m, &au.samples, as0, i, 2, aseq, abase, adir + "/" + sname) >>> (err) {
+                        src.close()
+                        >> errors.new(err.msg())
+                    }
                     aseg_uris.push(sname)
-                    aseg_durs.push(f64(aticks) / f64(ats))
+                    aseg_durs.push(detect.sample_time_sec(aticks, au.timebase))
                     total_bytes += sb
                     abase += aticks
                     as0 = i
@@ -445,9 +453,12 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
             }
             if as0 < au.samples.len {
                 sname := "seg_" + pad4(aseq - 1) + ".m4s"
-                sb := cmaf.write_cmaf_segment(&in_map, &au.samples, as0, au.samples.len, 2, aseq, abase, adir + "/" + sname) >>>
+                sb := cmaf.write_cmaf_segment(&src.m, &au.samples, as0, au.samples.len, 2, aseq, abase, adir + "/" + sname) >>> (err) {
+                    src.close()
+                    >> errors.new(err.msg())
+                }
                 aseg_uris.push(sname)
-                aseg_durs.push(f64(aticks) / f64(ats))
+                aseg_durs.push(detect.sample_time_sec(aticks, au.timebase))
                 total_bytes += sb
             }
             total_bytes += hls.write_media_playlist_opts(adir + "/media.m3u8", "init.mp4", &aseg_uris, &aseg_durs,
@@ -457,7 +468,7 @@ pub fn run_abr_package(pspec &AbrPackageSpec) AbrPackageReport {
             audio_durs = aseg_durs
         }
     }
-    close_map_best_effort($&in_map)
+    src.close()
 
     master_path := pspec.output_dir + "/master.m3u8"
     total_bytes += hls.write_master_playlist(master_path + "", &variants, audio_uri + "", audio_codec + "") >>>
@@ -508,11 +519,8 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
         << reps
     }
 
-    $in_map := mmap.open(input_path + "") >>>
-    info := detect.probe_mapping(&in_map, input_path + "") >>> (err) {
-        close_map_best_effort($&in_map)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(input_path + "", specs[0].output_path + "_fan") >>>
+    info := &src.info
 
     $vidx := -1
     for i in 0:info.streams.len {
@@ -522,7 +530,7 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
         }
     }
     if vidx < 0 {
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new("xum fanout: input has no video stream")
     }
     vs := &info.streams[vidx]
@@ -532,8 +540,8 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
     $vdat_paths := []string{}
     pid_s := strconv.itoa(os.getpid())
     for r in 0:n_out {
-        pl := compiler.compile(&info, &specs[r]) >>> (err) {
-            close_map_best_effort($&in_map)
+        pl := compiler.compile(info, &specs[r]) >>> (err) {
+            src.close()
             >> errors.new(err.msg())
         }
         plans.push(pl)
@@ -545,7 +553,7 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
     if ts <= 0 { ts = 60000 }
     $abr := hw.open_abr_pipe(vs.codec, vs.width, vs.height, p0.src_pix_fmt, vs.color.full_range,
                              ts, vs.has_bframes, &vs.extradata, n_out) >>> (err) {
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new(err.msg())
     }
     for r in 0:n_out {
@@ -553,23 +561,24 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
         abr.add_rendition(r, pl.pipe_cfg, pl.uniforms, &pl.msl_source, vdat_paths[r] + "") >>> (err) {
             abr.close()
             for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-            close_map_best_effort($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
     }
     abr.start() >>> (err) {
         abr.close()
         for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new(err.msg())
     }
 
     $feed_err := ""
+    mlen := src.m.len()
     unsafe {
-        base_ptr := in_map.raw_ptr()
+        base_ptr := src.m.raw_ptr()
         for i in 0:vs.samples.len {
             ent := vs.samples[i]
-            if ent.size <= 0 { -> }
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
             abr.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
                 feed_err = err.msg()
                 <-
@@ -579,13 +588,13 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
     if feed_err.len > 0 {
         abr.close()
         for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new(feed_err)
     }
     abr.flush() >>> (err) {
         abr.close()
         for j in 0:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -608,6 +617,9 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
         if pl.dst_codec == media.CODEC_HEVC {
             out_v.codec_tag = "hvc1"
             out_v.extradata_box = "hvcC"
+        } else if pl.dst_codec == media.CODEC_AV1 {
+            out_v.codec_tag = "av01"
+            out_v.extradata_box = "av1C"
         } else if pl.dst_codec == media.CODEC_PRORES {
             out_v.codec_tag = "apcn"
             out_v.extradata_box = ""
@@ -647,29 +659,54 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
         $vdat_map := mmap.open(vdat_paths[r] + "") >>> (err) {
             abr.close()
             for j in r:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-            close_map_best_effort($&in_map)
+            src.close()
             >> errors.new(err.msg())
+        }
+        $mux_target := sp.output_path + ""
+        if out_fmt == "ts" {
+            mux_target = sp.output_path + ".xum_ts_" + pid_s + "_" + strconv.itoa(r) + ".mp4.tmp"
         }
         $out_bytes := 0
         if out_fmt == "mkv" || out_fmt == "webm" {
-            out_bytes = mkv.write_mkv_dual(&vdat_map, &in_map, &out_streams, &stream_srcs, sp.output_path + "", out_fmt == "webm") >>> (err) {
+            out_bytes = mkv.write_mkv_dual(&vdat_map, &src.m, &out_streams, &stream_srcs, mux_target + "", out_fmt == "webm") >>> (err) {
                 close_map_best_effort($&vdat_map)
                 abr.close()
                 for j in r:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-                close_map_best_effort($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
         } else {
-            out_bytes = mp4.write_faststart_dual(&vdat_map, &in_map, &out_streams, &stream_srcs, sp.output_path + "") >>> (err) {
+            out_bytes = mp4.write_faststart_dual(&vdat_map, &src.m, &out_streams, &stream_srcs, mux_target + "") >>> (err) {
                 close_map_best_effort($&vdat_map)
                 abr.close()
                 for j in r:vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
-                close_map_best_effort($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
         }
         close_map_best_effort($&vdat_map)
         remove_file_best_effort(vdat_paths[r] + "")
+        if out_fmt == "ts" {
+            ts_rep := detect.remux_file(&detect.RemuxOptions{
+                input_path: mux_target + "",
+                output_path: sp.output_path + "",
+                output_format: "ts",
+                no_video: false,
+                no_audio: audio_copied == 0,
+                no_sub: true,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }) >>> (err) {
+                remove_file_best_effort(mux_target + "")
+                abr.close()
+                for j in (r + 1):vdat_paths.len { remove_file_best_effort(vdat_paths[j] + "") }
+                src.close()
+                >> errors.new(err.msg())
+            }
+            remove_file_best_effort(mux_target + "")
+            out_bytes = ts_rep.output_bytes
+        }
 
         elapsed_ns := now_ns() - t0
         total_ms := f64(elapsed_ns) / 1000000.0
@@ -708,6 +745,6 @@ pub fn run_multi_output_fanout(input_path string, specs &[]ir.TranscodeSpec) []T
     }
 
     abr.close()
-    close_map_best_effort($&in_map)
+    src.close()
     << reports
 }

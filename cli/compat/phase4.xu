@@ -1068,6 +1068,85 @@ fn fill_rect_alpha_p4(buf $&[]u8, w int, h int, x0 int, y0 int, rw int, rh int, 
     }
 }
 
+fn format_hms_ms_p4(t_sec f64) string {
+    $tot_ms := int(t_sec * 1000.0 + 0.5)
+    if tot_ms < 0 { tot_ms = 0 }
+    ms := tot_ms % 1000
+    tot_s := tot_ms / 1000
+    sec := tot_s % 60
+    min := (tot_s / 60) % 60
+    hr := tot_s / 3600
+    $hh := strconv.itoa(hr)
+    if hh.len < 2 { hh = "0" + hh }
+    $mm := strconv.itoa(min)
+    if mm.len < 2 { mm = "0" + mm }
+    $ss := strconv.itoa(sec)
+    if ss.len < 2 { ss = "0" + ss }
+    $mss := strconv.itoa(ms)
+    while mss.len < 3 { mss = "0" + mss }
+    << hh + ":" + mm + ":" + ss + "." + mss
+}
+
+fn expand_drawtext_exprs(raw &string, t_cur f64, f_idx int) string {
+    if !strings.contains(raw, "%{") { << raw + "" }
+    $out := ""
+    $i := 0
+    while i < raw.len {
+        if (raw[i] & 255) == 37 && i + 1 < raw.len && (raw[i + 1] & 255) == 123 {
+            $close := -1
+            for j in (i + 2):raw.len {
+                if (raw[j] & 255) == 125 { close = j <- }
+            }
+            if close > i + 2 {
+                tag := strings.to_lower(&(raw[(i + 2):close] + ""))
+                if tag == "n" || tag == "frame_num" {
+                    out = out + strconv.itoa(f_idx)
+                    i = close + 1
+                    ->
+                } else if tag == "pts:hms" || tag == "pts\\:hms" {
+                    out = out + format_hms_ms_p4(t_cur)
+                    i = close + 1
+                    ->
+                } else if tag == "pts" || tag == "pts:flt" || tag == "pts\\:flt" {
+                    out = out + cfmt.format_f2(t_cur)
+                    i = close + 1
+                    ->
+                }
+            }
+        }
+        out.push_byte(raw[i] & 255)
+        i += 1
+    }
+    << out
+}
+
+fn draw_text_lines_pass_p4(buf $&[]u8, w int, h int, lines &[]string, x0 int, y0 int, sc int, adv int, r int, g int, b int, alpha f64) {
+    if alpha <= 0.001 { << }
+    for li in 0:lines.len {
+        line := &lines[li]
+        ly := y0 + li * 8 * sc
+        $cx := x0
+        $ci := 0
+        while ci < line.len {
+            ch := (*line)[ci] & 255
+            if ch != 32 {
+                for ry in 0:7 {
+                    bits := drawtext_glyph_row(ch, ry)
+                    if bits != 0 {
+                        for rx in 0:5 {
+                            if ((bits >> (4 - rx)) & 1) != 0 {
+                                fill_rect_alpha_p4(buf, w, h, cx + rx * sc, ly + ry * sc, sc, sc, r, g, b, alpha)
+                            }
+                        }
+                    }
+                }
+            }
+            if ch >= 240 { ci += 4 } else if ch >= 224 { ci += 3 } else if ch >= 192 { ci += 2 } else { ci += 1 }
+            cx += adv
+        }
+    }
+}
+
 fn apply_drawtext_rgba(buf $&[]u8, w int, h int, items &[]DrawtextSpec, t_cur f64, f_idx int) {
     for ii in 0:items.len {
         it := &items[ii]
@@ -1076,7 +1155,8 @@ fn apply_drawtext_rgba(buf $&[]u8, w int, h int, items &[]DrawtextSpec, t_cur f6
         $sc := (it.fontsize + 3) / 7
         if sc < 1 { sc = 1 }
         adv := 6 * sc
-        lines := strings.split(&it.text, "\n")
+        expanded_txt := expand_drawtext_exprs(&it.text, t_cur, f_idx)
+        lines := strings.split(&expanded_txt, "\n")
         $max_chars := 0
         for li in 0:lines.len {
             if lines[li].len > max_chars { max_chars = lines[li].len }
@@ -1097,33 +1177,36 @@ fn apply_drawtext_rgba(buf $&[]u8, w int, h int, items &[]DrawtextSpec, t_cur f6
             fill_rect_alpha_p4(buf, w, h, x0 - pad, y0 - pad, tw + pad * 2, th + pad * 2, br, bg, bb, it.box_alpha)
         }
 
+        if it.shadowx != 0 || it.shadowy != 0 {
+            $sr := 0 $sg := 0 $sb := 0
+            parse_hex_rgb_p4(&it.shadowcolor, $&sr, $&sg, $&sb)
+            draw_text_lines_pass_p4(buf, w, h, &lines, x0 + it.shadowx, y0 + it.shadowy, sc, adv, sr, sg, sb, it.shadow_alpha)
+        }
+
+        if it.borderw > 0 {
+            $or_c := 0 $og_c := 0 $ob_c := 0
+            parse_hex_rgb_p4(&it.bordercolor, $&or_c, $&og_c, $&ob_c)
+            bw := it.borderw
+            $step := 1
+            if bw > 4 { step = bw / 3 }
+            $dy := 0 - bw
+            while dy <= bw {
+                $dx := 0 - bw
+                while dx <= bw {
+                    if !(dx == 0 && dy == 0) && (dx * dx + dy * dy <= bw * bw + bw) {
+                        draw_text_lines_pass_p4(buf, w, h, &lines, x0 + dx, y0 + dy, sc, adv, or_c, og_c, ob_c, it.border_alpha)
+                    }
+                    dx += step
+                }
+                dy += step
+            }
+        }
+
         $fr := 255
         $fg := 255
         $fb := 255
         parse_hex_rgb_p4(&it.fontcolor, $&fr, $&fg, $&fb)
-        for li in 0:lines.len {
-            line := &lines[li]
-            ly := y0 + li * 8 * sc
-            $cx := x0
-            $ci := 0
-            while ci < line.len {
-                ch := (*line)[ci] & 255
-                if ch != 32 {
-                    for ry in 0:7 {
-                        bits := drawtext_glyph_row(ch, ry)
-                        if bits != 0 {
-                            for rx in 0:5 {
-                                if ((bits >> (4 - rx)) & 1) != 0 {
-                                    fill_rect_alpha_p4(buf, w, h, cx + rx * sc, ly + ry * sc, sc, sc, fr, fg, fb, it.font_alpha)
-                                }
-                            }
-                        }
-                    }
-                }
-                if ch >= 240 { ci += 4 } else if ch >= 224 { ci += 3 } else if ch >= 192 { ci += 2 } else { ci += 1 }
-                cx += adv
-            }
-        }
+        draw_text_lines_pass_p4(buf, w, h, &lines, x0, y0, sc, adv, fr, fg, fb, it.font_alpha)
     }
 }
 
@@ -1680,7 +1763,12 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, prev_rgba &[]u8, sw 
     }
 
     if plan.hqdn3d_spec.len > 0 {
-        apply_hqdn3d_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.hqdn3d_spec)
+        if prev_rgba.len == cw_cur * ch_cur * 4 || prev_rgba.len != sw * sh * 4 || sw <= 0 || sh <= 0 {
+            apply_hqdn3d_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.hqdn3d_spec)
+        } else {
+            prev_sc := rgba_scale_p4(prev_rgba, sw, sh, cw_cur, ch_cur)
+            apply_hqdn3d_rgba($&cur, &prev_sc, cw_cur, ch_cur, &plan.hqdn3d_spec)
+        }
     }
 
     if plan.unsharp_spec.len > 0 {
@@ -1708,8 +1796,13 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, prev_rgba &[]u8, sw 
         cur = apply_wave9_vfilters_rgba(&cur, $&cw_cur, $&ch_cur, f_idx, &plan.wave9_vfilters)
     }
 
-    if plan.tblend_mode.len > 0 && prev_rgba.len == cw_cur * ch_cur * 4 {
-        apply_blend_mode_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.tblend_mode, plan.tblend_opacity)
+    if plan.tblend_mode.len > 0 && prev_rgba.len > 0 {
+        if prev_rgba.len == cw_cur * ch_cur * 4 {
+            apply_blend_mode_rgba($&cur, prev_rgba, cw_cur, ch_cur, &plan.tblend_mode, plan.tblend_opacity)
+        } else if prev_rgba.len == sw * sh * 4 && sw > 0 && sh > 0 {
+            prev_sc := rgba_scale_p4(prev_rgba, sw, sh, cw_cur, ch_cur)
+            apply_blend_mode_rgba($&cur, &prev_sc, cw_cur, ch_cur, &plan.tblend_mode, plan.tblend_opacity)
+        }
     }
 
     if plan.drawbox_specs.len > 0 {
@@ -1775,6 +1868,11 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, prev_rgba &[]u8, sw 
     }
     $rot_dw := cw_cur
     $rot_dh := ch_cur
+    if (plan.spec.rotate_deg == 90 || plan.spec.rotate_deg == 270) && plan.rotate_expr.len == 0 &&
+       plan.rotate_ow_expr.len == 0 && plan.rotate_oh_expr.len == 0 {
+        rot_dw = ch_cur
+        rot_dh = cw_cur
+    }
     if plan.rotate_ow_expr.len > 0 {
         v := even_dim_p2(int(eval_ff_expr_tn(&plan.rotate_ow_expr, f64(cw_cur), f64(ch_cur), f64(cw_cur), f64(ch_cur), t_cur, f64(f_idx)) + 0.5))
         if v >= 2 { rot_dw = v }
@@ -1827,10 +1925,10 @@ fn process_single_rgba_frame(plan &FfPlan, base_rgba &[]u8, prev_rgba &[]u8, sw 
             $ox := 0
             $oy := 0
             if plan.overlay_expr_x.len > 0 {
-                ox = int(eval_ff_expr_tn(&plan.overlay_expr_x, f64(cw_cur), f64(ch_cur), f64(eff_ow), f64(eff_oh), t_cur, f64(f_idx)) + 0.5)
+                ox = int(eval_ff_overlay_expr_tn(&plan.overlay_expr_x, f64(cw_cur), f64(ch_cur), f64(eff_ow), f64(eff_oh), t_cur, f64(f_idx)) + 0.5)
             }
             if plan.overlay_expr_y.len > 0 {
-                oy = int(eval_ff_expr_tn(&plan.overlay_expr_y, f64(cw_cur), f64(ch_cur), f64(eff_ow), f64(eff_oh), t_cur, f64(f_idx)) + 0.5)
+                oy = int(eval_ff_overlay_expr_tn(&plan.overlay_expr_y, f64(cw_cur), f64(ch_cur), f64(eff_ow), f64(eff_oh), t_cur, f64(f_idx)) + 0.5)
             }
             apply_dyn_overlay_rgba($&cur, cw_cur, ch_cur, &eff_ov, eff_ow, eff_oh, ox, oy)
         }
@@ -1886,6 +1984,18 @@ fn clone_rgba_bytes(src &[]u8) []u8 {
     out.reserve(src.len)
     for i in 0:src.len { out.push(src[i]) }
     << out
+}
+
+fn sample_is_keyframe_p4(vs &media.StreamInfo, pts int, raw_idx int, match_pts bool) bool {
+    if vs.samples.len == 0 { << raw_idx == 0 }
+    if match_pts {
+        for i in 0:vs.samples.len {
+            if vs.samples[i].is_key && vs.samples[i].pts == pts { << true }
+        }
+        << false
+    }
+    if raw_idx >= 0 && raw_idx < vs.samples.len { << vs.samples[raw_idx].is_key }
+    << raw_idx == 0
 }
 
 fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
@@ -2049,7 +2159,7 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
         << frames
     }
 
-    // Case 3: Single still image input
+    // Case 3: Single still image input (still or looped to video duration)
     if has_image_ext(&plan.inputs[0].path) {
         im := overlay.load_image_rgba(plan.inputs[0].path + "") >>>
         $tw := 0
@@ -2058,11 +2168,43 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
         $ow_o := 0
         $oh_o := 0
         $no_prev_s := []u8{}
-        fr := process_single_rgba_frame(plan, &im.rgba, &no_prev_s, im.width, im.height,
-                                        ov_ok, &ov_rgba, ov_w, ov_h,
-                                        0.0, 0, 1.0, tw, th, want_alpha, $&ow_o, $&oh_o)
-        if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
-        frames.push(fr)
+        aud_in_s := find_compat_audio_input(plan, 1)
+        if is_video_out && (plan.is_still_loop || plan.inputs[0].img_loop > 0 ||
+                            plan.spec.trim_duration_ms > 0 || aud_in_s.len > 0) {
+            $aud_dur := 0.0
+            if aud_in_s.len > 0 { aud_dur = probe_audio_dur_sec_p2(&aud_in_s) }
+            $dur_sec := 0.0
+            if plan.spec.trim_duration_ms > 0 {
+                t_s := f64(plan.spec.trim_duration_ms) / 1000.0
+                if plan.shortest && aud_dur > 0.0 && aud_dur < t_s { dur_sec = aud_dur }
+                else { dur_sec = t_s }
+            } else if aud_dur > 0.0 {
+                dur_sec = aud_dur
+            } else if plan.inputs[0].img_loop > 0 {
+                dur_sec = 5.0
+            } else {
+                dur_sec = 1.0 / fps
+            }
+            $nframes := int(dur_sec * fps + 0.5)
+            if plan.vframes > 0 && plan.vframes < nframes { nframes = plan.vframes }
+            if nframes > limit { nframes = limit }
+            if nframes < 1 { nframes = 1 }
+            eff_dur := f64(nframes) / fps
+            for fi in 0:nframes {
+                t_cur := f64(fi) / fps
+                fr := process_single_rgba_frame(plan, &im.rgba, &no_prev_s, im.width, im.height,
+                                                ov_ok, &ov_rgba, ov_w, ov_h,
+                                                t_cur, fi, eff_dur, tw, th, want_alpha, $&ow_o, $&oh_o)
+                if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
+                frames.push(fr)
+            }
+        } else {
+            fr := process_single_rgba_frame(plan, &im.rgba, &no_prev_s, im.width, im.height,
+                                            ov_ok, &ov_rgba, ov_w, ov_h,
+                                            0.0, 0, 1.0, tw, th, want_alpha, $&ow_o, $&oh_o)
+            if want_alpha && frame_has_transparency(&fr, ow_o, oh_o) { any_alpha = true }
+            frames.push(fr)
+        }
         *out_w = ow_o
         *out_h = oh_o
         *out_fps = fps
@@ -2110,12 +2252,16 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
     $rgb := []u8{}
     rgb.resize_zero(dec_bytes)
 
-    $start_s := f64(plan.spec.trim_start_ms) / 1000.0
+    $ss_ms := plan.spec.trim_start_ms
+    if ss_ms <= 0 && plan.inputs.len > 0 && plan.inputs[0].ss_ms > 0 { ss_ms = plan.inputs[0].ss_ms }
+    $dur_ms := plan.spec.trim_duration_ms
+    if dur_ms <= 0 && plan.inputs.len > 0 && plan.inputs[0].t_ms > 0 { dur_ms = plan.inputs[0].t_ms }
+    $start_s := f64(ss_ms) / 1000.0
     if start_s < 0.0 { start_s = 0.0 }
-    has_end := plan.spec.trim_duration_ms > 0
-    end_s := start_s + f64(plan.spec.trim_duration_ms) / 1000.0
+    has_end := dur_ms > 0
+    end_s := start_s + f64(dur_ms) / 1000.0
     $tot_vid_dur := 0.0
-    if has_end { tot_vid_dur = f64(plan.spec.trim_duration_ms) / 1000.0 }
+    if has_end { tot_vid_dur = f64(dur_ms) / 1000.0 }
     else if vs.duration_ms > 0 { tot_vid_dur = f64(vs.duration_ms) / 1000.0 - start_s }
     else { tot_vid_dur = f64(vs.samples.len) / src_fps - start_s }
     if tot_vid_dur < 0.05 { tot_vid_dur = 0.05 }
@@ -2139,6 +2285,8 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
         }
     }
 
+    vm := strings.to_lower(&plan.vsync_mode)
+    vsync_cfr := vm == "cfr" || vm == "1"
     $dec_idx := 0
     $prev_rgba := []u8{}
     if use_port {
@@ -2151,11 +2299,12 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
             $si := 0
             $flushed := false
             $got_pts := 0
+            mlen := m.len()
             while frames.len < limit {
                 while pdec.ready() == 0 && si < vs.samples.len {
                     ent := vs.samples[si]
                     si += 1
-                    if ent.size > 0 {
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset <= mlen && ent.size <= mlen - ent.offset {
                         _ := pdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
                     }
                 }
@@ -2181,8 +2330,15 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
                     if fs > 0 && (raw_idx % fs) != 0 { -> }
                 }
                 if plan.select_expr.len > 0 {
-                    sel := eval_ff_expr_tn(&plan.select_expr, f64(sw), f64(sh), f64(tw), f64(th), t_cur, f64(raw_idx))
-                    if sel == 0.0 { -> }
+                    is_key_f := sample_is_keyframe_p4(vs, got_pts, raw_idx, true)
+                    sel := eval_ff_select_expr(&plan.select_expr, f64(sw), f64(sh), f64(tw), f64(th), t_cur, f64(raw_idx), is_key_f)
+                    if sel == 0.0 {
+                        if vsync_cfr && frames.len > 0 && frames.len < limit {
+                            last_i := frames.len - 1
+                            frames.push(clone_rgba_bytes(&frames[last_i]))
+                        }
+                        ->
+                    }
                 }
 
                 base_rgba := rgb24_to_rgba_p4(&rgb, sw, sh)
@@ -2210,11 +2366,13 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
             base_ptr := m.raw_ptr()
             $si := 0
             $flushed := false
-            while frames.len < limit {
+            $hit_end := false
+            mlen := m.len()
+            while frames.len < limit && !hit_end {
                 if si < vs.samples.len {
                     ent := vs.samples[si]
                     si += 1
-                    if ent.size > 0 {
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset <= mlen && ent.size <= mlen - ent.offset {
                         _ := adec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
                     }
                 } else if !flushed {
@@ -2227,7 +2385,7 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
                     t_cur := f64(dec_idx) / src_fps
                     raw_idx := dec_idx
                     dec_idx += 1
-                    if has_end && t_cur >= end_s - 0.0005 { <- }
+                    if has_end && t_cur >= end_s - 0.0005 { hit_end = true <- }
                     if t_cur + 0.0005 < next_t { -> }
                     if dt > 0.0 { next_t = next_t + dt } else { next_t = -1.0 }
                     if plan.frame_step >= 2 {
@@ -2235,8 +2393,15 @@ fn collect_compat_rgba_frames(plan &FfPlan, is_video_out bool,
                     if fs > 0 && (raw_idx % fs) != 0 { -> }
                 }
                     if plan.select_expr.len > 0 {
-                        sel := eval_ff_expr_tn(&plan.select_expr, f64(sw), f64(sh), f64(tw), f64(th), t_cur, f64(raw_idx))
-                        if sel == 0.0 { -> }
+                        is_key_f := sample_is_keyframe_p4(vs, 0, raw_idx, false)
+                        sel := eval_ff_select_expr(&plan.select_expr, f64(sw), f64(sh), f64(tw), f64(th), t_cur, f64(raw_idx), is_key_f)
+                        if sel == 0.0 {
+                            if vsync_cfr && frames.len > 0 && frames.len < limit {
+                                last_i := frames.len - 1
+                                frames.push(clone_rgba_bytes(&frames[last_i]))
+                            }
+                            ->
+                        }
                     }
 
                     base_rgba := rgb24_to_rgba_p4(&rgb, sw, sh)
@@ -2403,9 +2568,87 @@ fn file_has_audio_stream_p4(p string) bool {
     << false
 }
 
+fn save_rgba_frame_image_p4(plan &FfPlan, rgba &[]u8, w int, h int, path string, want_jpeg bool) int {
+    if want_jpeg {
+        rgb := rgba_to_rgb24_p4(rgba, w, h)
+        $jb := hw.portable_img_save_jpeg_rgb24(path + "", &rgb, w, h, compat_jpeg_quality(plan))
+        if jb <= 0 {
+            unsafe {
+                jb = hw.apple_save_rgb24_image_ptr(path + "", ffi.bytes_ptr(&rgb), w, h, true, compat_jpeg_quality(plan))
+            }
+        }
+        if jb <= 0 { >> errors.new("xum --ffmpeg [dyn_expr/image]: JPEG save failed -> " + path) }
+        << jb
+    }
+    pb := hw.portable_img_save_png_rgba32(path + "", rgba, w, h)
+    if pb <= 0 {
+        rgb := rgba_to_rgb24_p4(rgba, w, h)
+        unsafe {
+            ab := hw.apple_save_rgb24_image_ptr(path + "", ffi.bytes_ptr(&rgb), w, h, false, 95)
+            if ab > 0 { << ab }
+        }
+        >> errors.new("xum --ffmpeg [dyn_expr/image]: PNG save failed -> " + path)
+    }
+    << pb
+}
+
+fn execute_dyn_expr_images_p4(plan $&FfPlan, is_seq bool, seq_pre &string, seq_suf &string, seq_pad int) int {
+    $w := 0
+    $h := 0
+    $fps := 25.0
+    $has_alpha := false
+    saved_vf := plan.vframes
+    if !is_seq && plan.vframes <= 0 && plan.thumbnail_n < 2 {
+        plan.vframes = 1
+    }
+    frames := collect_compat_rgba_frames(plan, false, $&w, $&h, $&fps, $&has_alpha) >>> (err) {
+        plan.vframes = saved_vf
+        >> err
+    }
+    plan.vframes = saved_vf
+    if frames.len == 0 {
+        >> errors.new("xum --ffmpeg [dyn_expr/image]: decoded 0 frames")
+    }
+    out := plan.output_path + ""
+    low_fmt := strings.to_lower(&plan.output_format)
+    low_out := strings.to_lower(&out)
+    want_jpeg := (plan.spec.vcodec == "mjpeg" || plan.vcodec_raw == "mjpeg" || low_fmt == "mjpeg" ||
+                  strings.has_suffix(&low_out, ".jpg") || strings.has_suffix(&low_out, ".jpeg") ||
+                  strings.has_suffix(&(strings.to_lower(seq_suf)), ".jpg") ||
+                  strings.has_suffix(&(strings.to_lower(seq_suf)), ".jpeg"))
+    if is_seq {
+        $n_lim := frames.len
+        if plan.vframes > 0 && plan.vframes < n_lim { n_lim = plan.vframes }
+        $base_num := 1
+        if plan.start_number > 0 { base_num = plan.start_number }
+        for fi in 0:n_lim {
+            fp := format_seq_path(seq_pre, seq_suf, seq_pad, fi + base_num)
+            _ := save_rgba_frame_image_p4(plan, &frames[fi], w, h, fp + "", want_jpeg) >>>
+        }
+        compat_log(plan, "xum --ffmpeg [dyn_expr/imgseq]: " + strconv.itoa(n_lim) + " frames " +
+                         strconv.itoa(w) + "x" + strconv.itoa(h) + " -> " + out)
+        << 0
+    }
+    wb := save_rgba_frame_image_p4(plan, &frames[0], w, h, out + "", want_jpeg) >>>
+    compat_log(plan, "xum --ffmpeg [dyn_expr/image]: 1 frame " + strconv.itoa(w) + "x" + strconv.itoa(h) +
+                     " (" + strconv.itoa(wb) + " B) -> " + out)
+    << 0
+}
+
 pub fn execute_dyn_expr_video(plan $&FfPlan) int {
     if plan.is_webp || plan.is_apng {
         << execute_anim_image_out(plan, plan.is_webp) >>>
+    }
+    $seq_pre := "" $seq_suf := "" $seq_pad := 0
+    if parse_seq_pattern(&plan.output_path, $&seq_pre, $&seq_suf, $&seq_pad) && has_image_ext(&seq_suf) {
+        << execute_dyn_expr_images_p4(plan, true, &seq_pre, &seq_suf, seq_pad) >>>
+    }
+    low_out := strings.to_lower(&plan.output_path)
+    low_fmt := strings.to_lower(&plan.output_format)
+    if (has_image_ext(&low_out) && !strings.has_suffix(&low_out, ".gif")) ||
+       low_fmt == "image2" || low_fmt == "png" || low_fmt == "mjpeg" {
+        empty_s := ""
+        << execute_dyn_expr_images_p4(plan, false, &empty_s, &empty_s, 0) >>>
     }
     $dw := 0
     $dh := 0
@@ -2582,7 +2825,13 @@ pub fn execute_avif_out(plan $&FfPlan) int {
         if br < 800000 { br = 800000 }
     }
     $penc := hw.open_portable_video_encoder(media.CODEC_AV1, w, h, 1, 1, br, 1, vdat + "") >>>
-    rgb := rgba_to_rgb24_p4(&frames[0], w, h)
+    $rgb := []u8{}
+    if w != dw || h != dh {
+        src_fr := rgba_scale_p4(&frames[0], dw, dh, w, h)
+        rgb = rgba_to_rgb24_p4(&src_fr, w, h)
+    } else {
+        rgb = rgba_to_rgb24_p4(&frames[0], w, h)
+    }
     _ := penc.feed_rgb24(&rgb, 0, 1)
     _ := penc.flush()
     ed := penc.extradata()
@@ -2764,8 +3013,68 @@ pub fn encode_rgba_frames_to_video_p4(plan $&FfPlan, frames &[][]u8, dw_in int, 
         if cid == media.CODEC_PRORES { vs_enc.codec_tag = "ap4h" }
     }
     dur_sec := f64(frames.len) / f64(fps)
-    $aud_in := find_compat_audio_input(plan, 0)
-    if !file_has_audio_stream_p4(aud_in + "") { aud_in = "" }
+    $aud_in := ""
+    if plan.map_audio_input >= 0 && plan.map_audio_input < plan.inputs.len {
+        mai := plan.map_audio_input
+        mp := &plan.inputs[mai].path
+        if mp.len > 0 && !has_sub_ext(mp) && !is_image_seq_path(mp) && !has_image_ext(mp) && file_has_audio_stream_p4(mp + "") {
+            aud_in = mp + ""
+        }
+    }
+    if aud_in.len == 0 {
+        for k in 0:plan.inputs.len {
+            p := &plan.inputs[k].path
+            if p.len > 0 && !has_sub_ext(p) && !is_image_seq_path(p) && !has_image_ext(p) && file_has_audio_stream_p4(p + "") {
+                aud_in = p + ""
+                <-
+            }
+        }
+    }
+    need_adsp := !plan.no_audio && plan.spec.acodec != "none" && aud_in.len > 0 && has_stage_c(plan)
+    if need_adsp {
+        tmp_v_p4 := compat_tmp_path("xum_p4a_", &out, ".mp4")
+        _ := mux_video_and_optional_audio(plan, vdat_path + "", vs_enc, dur_sec, aud_in + "", tmp_v_p4 + "") >>> (err) {
+            rm_all_q(tmp_v_p4 + "")
+            >> err
+        }
+        $ap := init_stage_plan(&tmp_v_p4, &out, plan, true)
+        copy_audio_dsp_fields(plan, $&ap)
+        if ap.spec.acodec == "copy" || ap.spec.acodec == "none" || ap.spec.acodec.len == 0 {
+            ap.spec.acodec = "aac"
+        }
+        ap.inputs[0].ss_ms = 0
+        ap.inputs[0].t_ms = 0
+        ap.spec.trim_start_ms = 0
+        ap.spec.trim_duration_ms = 0
+        if has_audio_dsp_stage(plan) {
+            ap.is_audio_only = true
+            _ := execute_audio_dsp(&ap, tmp_v_p4 + "", out + "") >>> (err) {
+                rm_all_q(tmp_v_p4 + "")
+                >> err
+            }
+        } else {
+            ap.is_master = plan.is_master
+            ap.is_enhance = plan.is_enhance
+            ap.is_spatial = plan.is_spatial
+            ap.is_pitch = plan.is_pitch
+            ap.pitch_semitones = plan.pitch_semitones
+            if plan.is_enhance { ap.mode = "enhance" }
+            else if plan.is_spatial { ap.mode = "spatial" }
+            else if plan.is_pitch { ap.mode = "pitch" }
+            else { ap.mode = "master" }
+            _ := execute_leaf_plan($&ap) >>> (err) {
+                rm_all_q(tmp_v_p4 + "")
+                >> err
+            }
+        }
+        rm_all_q(tmp_v_p4 + "")
+        if plan.max_file_size_bytes > 0 {
+            _ := enforce_fs_cap_if_exceeded(out + "", plan.max_file_size_bytes, plan) >>>
+        }
+        compat_log(plan, "xum --ffmpeg [dyn_expr/" + vname + "+af]: " + strconv.itoa(frames.len) + "f " +
+                         strconv.itoa(dw) + "x" + strconv.itoa(dh) + " -> " + out)
+        << 0
+    }
     wb := mux_video_and_optional_audio(plan, vdat_path + "", vs_enc, dur_sec, aud_in + "", out + "") >>>
     if plan.max_file_size_bytes > 0 {
         _ := enforce_fs_cap_if_exceeded(out + "", plan.max_file_size_bytes, plan) >>>

@@ -135,19 +135,36 @@ fn try_sound_events_dg(path string, min_conf f64) []sound_ai.SoundEvent {
     << out
 }
 
-fn run_digest_vision(path string, vs &media.StreamInfo, fps_val f64, ocr_fps f64, max_ocr int,
+fn run_digest_vision(path string, vs_in &media.StreamInfo, fps_val f64, ocr_fps f64, max_ocr int,
                      ocr_out $&[]vision.OcrEntry) DigestVisionOut {
     if !hw.vision_available() { << empty_digest_vision() }
-    if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 { << empty_digest_vision() }
+    if vs_in.width <= 0 || vs_in.height <= 0 || vs_in.samples.len == 0 { << empty_digest_vision() }
 
-    $m := mmap.open(path + "") >>> (err) { << empty_digest_vision() }
-    $va := hw.open_vision_analyzer(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_dg($&m)
+    $src := detect.open_muxable_source(path + "", path + ".xum_dgv") >>> (err) { << empty_digest_vision() }
+    $vidx := -1
+    for i in 0:src.info.streams.len {
+        st := &src.info.streams[i]
+        if st.kind == media.TRACK_VIDEO && st.samples.len > 0 && vidx < 0 {
+            vidx = i
+        }
+    }
+    if vidx < 0 {
+        src.close()
+        << empty_digest_vision()
+    }
+    vs := &src.info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 || vs.samples.len == 0 {
+        src.close()
         << empty_digest_vision()
     }
 
-    $src_ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { src_ts = vs.timebase.den }
+    $va := hw.open_vision_analyzer(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
+        src.close()
+        << empty_digest_vision()
+    }
+
+    src_ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $fps := fps_val
     if fps <= 0.5 { fps = 30.0 }
@@ -172,71 +189,86 @@ fn run_digest_vision(path string, vs &media.StreamInfo, fps_val f64, ocr_fps f64
     $best_hero_score := 0.0
     $best_hero_time := 0.0
     $fidx := 0
+    $feed_err := false
 
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
         for p in 0:6 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            }
-        }
-        while samples_taken < max_samples {
-            if fed < vs.samples.len {
-                ent := vs.samples[fed]
-                fed += 1
-                if ent.size > 0 {
-                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, src_ts) >>> (err) { <- }
-                }
-            } else if !flushed {
-                flushed = true
-                _ := va.flush()
-            }
-
-            do_sample := (fidx % step) == 0
-            $fl := hw.VIS_FLAG_SKIP
-            if do_sample { fl = vis_flags }
-            res := va.pop_step(fl)
-            if !res.ok { <- }
-
-            if do_sample {
-                samples_taken += 1
-                t_sec := f64(fidx) / fps
-                if res.num_faces > 0 { face_samples += 1 }
-                if samples_taken == 1 || res.hero_score > best_hero_score {
-                    best_hero_score = res.hero_score
-                    best_hero_time = t_sec
-                }
-                for oi in 0:res.ocr.len {
-                    if ocr_out.len >= ocr_cap { <- }
-                    item := &res.ocr[oi]
-                    txt := strings.trim_space(&item.text)
-                    if txt.len == 0 { -> }
-                    if !digest_has_str(&seen_ocr, &txt) {
-                        seen_ocr.push(txt + "")
-                        ocr_out.push(vision.OcrEntry{
-                            time_sec: t_sec,
-                            text: txt + "",
-                            conf: item.conf,
-                            x: item.x,
-                            y: item.y,
-                            w: item.w,
-                            h: item.h
-                        })
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                        feed_err = true
+                        <-
                     }
                 }
             }
-            fidx += 1
+        }
+        if !feed_err {
+            while samples_taken < max_samples {
+                if fed < vs.samples.len {
+                    ent := vs.samples[fed]
+                    fed += 1
+                    if detect.sample_in_bounds(&ent, mlen) {
+                        epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                        edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                        edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                        _ := va.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, src_ts) >>> (err) {
+                            feed_err = true
+                            <-
+                        }
+                    }
+                } else if !flushed {
+                    flushed = true
+                    _ := va.flush()
+                }
+
+                do_sample := (fidx % step) == 0
+                $fl := hw.VIS_FLAG_SKIP
+                if do_sample { fl = vis_flags }
+                res := va.pop_step(fl)
+                if !res.ok { <- }
+
+                if do_sample {
+                    samples_taken += 1
+                    t_sec := f64(fidx) / fps
+                    if res.num_faces > 0 { face_samples += 1 }
+                    if samples_taken == 1 || res.hero_score > best_hero_score {
+                        best_hero_score = res.hero_score
+                        best_hero_time = t_sec
+                    }
+                    for oi in 0:res.ocr.len {
+                        if ocr_out.len >= ocr_cap { <- }
+                        item := &res.ocr[oi]
+                        txt := strings.trim_space(&item.text)
+                        if txt.len == 0 { -> }
+                        if !digest_has_str(&seen_ocr, &txt) {
+                            seen_ocr.push(txt + "")
+                            ocr_out.push(vision.OcrEntry{
+                                time_sec: t_sec,
+                                text: txt + "",
+                                conf: item.conf,
+                                x: item.x,
+                                y: item.y,
+                                w: item.w,
+                                h: item.h
+                            })
+                        }
+                    }
+                }
+                fidx += 1
+            }
         }
     }
 
     va.close()
-    close_map_dg($&m)
+    src.close()
 
     $faces_pct := 0.0
     if samples_taken > 0 {

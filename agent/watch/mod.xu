@@ -856,10 +856,11 @@ fn run_find_ref_image(input_path string, ref_img_path string, thresh f64, hits $
         <<
     }
     vs := &info.streams[vidx]
-    if vs.width <= 0 || vs.height <= 0 {
+    if vs.width <= 0 || vs.height <= 0 || vs.width > 16384 || vs.height > 16384 || vs.samples.len == 0 {
         close_map_w($&m)
         <<
     }
+    fsize := m.len()
 
     $fps_val := vs.fps.to_f64()
     if fps_val <= 0.5 { fps_val = 30.0 }
@@ -889,6 +890,7 @@ fn run_find_ref_image(input_path string, ref_img_path string, thresh f64, hits $
     $dh := (dw * vs.height) / vs.width
     if (dh & 1) == 1 { dh += 1 }
     if dh < 16 { dh = 16 }
+    if dh > 4096 { dh = 4096 }
 
     apple_ok := hw.apple_available()
     port_ok := hw.portable_video_available()
@@ -898,85 +900,97 @@ fn run_find_ref_image(input_path string, ref_img_path string, thresh f64, hits $
         unsafe {
             base_ptr := m.raw_ptr()
             rgb_buf := ffi.malloc(dw * dh * 3)
-            $ki := 0
-            while ki < keys.len {
-                sidx := keys[ki]
-                ent := vs.samples[sidx]
-                rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
-                                                   ffi.offset(base_ptr, ent.offset), ent.size,
-                                                   dw, dh, rgb_buf)
-                if rc == 0 {
-                    fgrid := compute_rgb24_8x8_luma_ptr(rgb_buf, dw, dh)
-                    sc := luma_grid_score(&ref_grid, &fgrid)
-                    if sc >= thresh {
-                        t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
-                        $en := t_sec + 1.0
-                        if ki + step < keys.len {
-                            en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
-                        } else if frame_span > 0.0 {
-                            en = t_sec + 0.5
-                        }
-                        if en <= t_sec { en = t_sec + 0.5 }
-                        hits.push(FindHit{
-                            start_sec: t_sec,
-                            end_sec: en,
-                            score: sc,
-                            source: "image",
-                            label: "visual_match"
-                        })
+            if !ffi.is_null(rgb_buf) {
+                $ki := 0
+                while ki < keys.len {
+                    sidx := keys[ki]
+                    ent := vs.samples[sidx]
+                    if ent.offset < 0 || ent.size <= 0 || ent.offset > fsize || ent.size > fsize - ent.offset {
+                        ki += step
+                        ->
                     }
+                    rc := hw.decode_keyframe_rgb24_ptr(vs.codec, vs.width, vs.height, &vs.extradata,
+                                                       ffi.offset(base_ptr, ent.offset), ent.size,
+                                                       dw, dh, rgb_buf)
+                    if rc == 0 {
+                        fgrid := compute_rgb24_8x8_luma_ptr(rgb_buf, dw, dh)
+                        sc := luma_grid_score(&ref_grid, &fgrid)
+                        if sc >= thresh {
+                            t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
+                            $en := t_sec + 1.0
+                            if ki + step < keys.len {
+                                en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
+                            } else if frame_span > 0.0 {
+                                en = t_sec + 0.5
+                            }
+                            if en <= t_sec { en = t_sec + 0.5 }
+                            hits.push(FindHit{
+                                start_sec: t_sec,
+                                end_sec: en,
+                                score: sc,
+                                source: "image",
+                                label: "visual_match"
+                            })
+                        }
+                    }
+                    ki += step
                 }
-                ki += step
+                ffi.free(rgb_buf)
             }
-            ffi.free(rgb_buf)
         }
     } else if apple_ok && vs.codec == media.CODEC_AV1 {
         y_sz := vs.width * vs.height
         unsafe {
             base_ptr := m.raw_ptr()
             tmp_y := ffi.malloc(y_sz)
-            $ki := 0
-            while ki < keys.len {
-                sidx := keys[ki]
-                ent := vs.samples[sidx]
-                $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
-                    _ := err.msg()
-                    <-
-                }
-                _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, 0, 0, 1, 60) >>> (err) {
-                    _ := err.msg()
-                    dec.close()
-                    <-
-                }
-                _ := dec.flush() >>> (err) {
-                    _ := err.msg()
-                    dec.close()
-                    <-
-                }
-                got := dec.pop_y_into(tmp_y, y_sz)
-                dec.close()
-                if got == y_sz {
-                    fgrid := compute_y_8x8_luma_ptr(tmp_y, vs.width, vs.height)
-                    sc := luma_grid_score(&ref_grid, &fgrid)
-                    if sc >= thresh {
-                        t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
-                        $en := t_sec + 0.5
-                        if ki + step < keys.len {
-                            en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
-                        }
-                        if en <= t_sec { en = t_sec + 0.5 }
-                        hits.push(FindHit{
-                            start_sec: t_sec,
-                            end_sec: en,
-                            score: sc,
-                            source: "image",
-                            label: "visual_match"
-                        })
+            if !ffi.is_null(tmp_y) {
+                $ki := 0
+                while ki < keys.len {
+                    sidx := keys[ki]
+                    ent := vs.samples[sidx]
+                    if ent.offset < 0 || ent.size <= 0 || ent.offset > fsize || ent.size > fsize - ent.offset {
+                        ki += step
+                        ->
                     }
+                    $dec := hw.open_apple_decoder(media.CODEC_AV1, vs.width, vs.height, &vs.extradata, false) >>> (err) {
+                        _ := err.msg()
+                        <-
+                    }
+                    _ := dec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, 0, 0, 1, 60) >>> (err) {
+                        _ := err.msg()
+                        dec.close()
+                        <-
+                    }
+                    _ := dec.flush() >>> (err) {
+                        _ := err.msg()
+                        dec.close()
+                        <-
+                    }
+                    got := dec.pop_y_into(tmp_y, y_sz)
+                    dec.close()
+                    if got == y_sz {
+                        fgrid := compute_y_8x8_luma_ptr(tmp_y, vs.width, vs.height)
+                        sc := luma_grid_score(&ref_grid, &fgrid)
+                        if sc >= thresh {
+                            t_sec := sample_time_sec_find(vs, sidx, min_pts, tb_sec, fps_val)
+                            $en := t_sec + 0.5
+                            if ki + step < keys.len {
+                                en = sample_time_sec_find(vs, keys[ki + step], min_pts, tb_sec, fps_val)
+                            }
+                            if en <= t_sec { en = t_sec + 0.5 }
+                            hits.push(FindHit{
+                                start_sec: t_sec,
+                                end_sec: en,
+                                score: sc,
+                                source: "image",
+                                label: "visual_match"
+                            })
+                        }
+                    }
+                    ki += step
                 }
-                ki += step
+                ffi.free(tmp_y)
             }
-            ffi.free(tmp_y)
         }
     } else if port_ok {
         $rgb := []u8{}
@@ -987,6 +1001,10 @@ fn run_find_ref_image(input_path string, ref_img_path string, thresh f64, hits $
             while ki < keys.len {
                 sidx := keys[ki]
                 ent := vs.samples[sidx]
+                if ent.offset < 0 || ent.size <= 0 || ent.offset > fsize || ent.size > fsize - ent.offset {
+                    ki += step
+                    ->
+                }
                 $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
                     _ := err.msg()
                     <-

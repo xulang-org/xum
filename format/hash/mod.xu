@@ -4,6 +4,7 @@
 #ffi
 #os/mmap
 #strconv
+#sync/pool
 media #"github.com/xulang-org/xum/core/media"
 platform #"github.com/xulang-org/xum/core/platform"
 detect #"github.com/xulang-org/xum/format/detect"
@@ -212,6 +213,18 @@ pub fn sha256_string(s &string) string {
     << ctx.finish_hex()
 }
 
+fn hash_whole_file_worker(ptr c_ptr, fsize int, done chan string) {
+    $pf := hw.open_portable_sha256()
+    if pf.active {
+        unsafe { pf.update_ptr(ptr, 0, fsize) }
+        done <- pf.finish_hex()
+        <<
+    }
+    $fctx := new_sha256()
+    unsafe { fctx.update_ptr(ptr, 0, fsize) }
+    done <- fctx.finish_hex()
+}
+
 pub fn hash_media_file(path string) HashReport {
     t0 := now_ns()
     if path.len == 0 {
@@ -225,21 +238,50 @@ pub fn hash_media_file(path string) HashReport {
     }
     fsize := info.file_size
 
-    // 1. Whole-file SHA-256 directly over zero-copy mmap (ARMv8 Crypto SHA2 / fast C11 when portable bridge loaded)
+    $pm := hw.open_portable_sha256()
+    use_port := pm.active
+
+    $media_streams := 0
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.samples.len > 0 && (s.kind == media.TRACK_VIDEO || s.kind == media.TRACK_AUDIO || s.kind == media.TRACK_SUBTITLE) {
+            media_streams += 1
+        }
+    }
+
+    // 1. Start whole-file SHA-256 concurrently with per-stream elementary SHA-256 when beneficial
     $file_hex := ""
-    $pf := hw.open_portable_sha256()
-    if pf.active {
-        unsafe { pf.update_ptr(m.raw_ptr(), 0, fsize) }
-        file_hex = pf.finish_hex()
-    } else {
-        $fctx := new_sha256()
-        unsafe { fctx.update_ptr(m.raw_ptr(), 0, fsize) }
-        file_hex = fctx.finish_hex()
+    $parallel_file := false
+    $actual_procs := 1
+    file_done := chan string{cap: 1}
+    if use_port && fsize >= 1048576 && media_streams > 0 {
+        actual_procs = pool.set_max_procs(2)
+        if actual_procs >= 2 {
+            parallel_file = true
+            unsafe {
+                xu hash_whole_file_worker(m.raw_ptr(), fsize, file_done)
+            }
+        }
+    }
+    if !parallel_file {
+        if use_port {
+            $pf := hw.open_portable_sha256()
+            if pf.active {
+                unsafe { pf.update_ptr(m.raw_ptr(), 0, fsize) }
+                file_hex = pf.finish_hex()
+            } else {
+                $fctx := new_sha256()
+                unsafe { fctx.update_ptr(m.raw_ptr(), 0, fsize) }
+                file_hex = fctx.finish_hex()
+            }
+        } else {
+            $fctx := new_sha256()
+            unsafe { fctx.update_ptr(m.raw_ptr(), 0, fsize) }
+            file_hex = fctx.finish_hex()
+        }
     }
 
     // 2. Per-stream container-invariant elementary payload SHA-256 + combined media SHA-256
-    $pm := hw.open_portable_sha256()
-    use_port := pm.active
     $mctx := new_sha256()
     $shashes := []StreamHash{}
     for i in 0:info.streams.len {
@@ -315,6 +357,10 @@ pub fn hash_media_file(path string) HashReport {
                 sha256: sh
             })
         }
+    }
+    if parallel_file {
+        file_hex = <-file_done
+        if actual_procs > 1 { pool.stop_scheduler() }
     }
     close_m_hs($&m)
 

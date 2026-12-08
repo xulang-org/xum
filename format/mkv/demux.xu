@@ -3,6 +3,7 @@
 #errors
 #os/mmap
 #strconv
+#strings
 rational #"github.com/xulang-org/xum/core/rational"
 media #"github.com/xulang-org/xum/core/media"
 bitstream #"github.com/xulang-org/xum/format/bitstream"
@@ -22,6 +23,8 @@ const ID_TRACKS = 0x1654AE6B
 const ID_TRACK_ENTRY = 0xAE
 const ID_TRACK_NUMBER = 0xD7
 const ID_TRACK_TYPE = 0x83
+const ID_FLAG_DEFAULT = 0x88
+const ID_FLAG_FORCED = 0x55AA
 const ID_DEFAULT_DURATION = 0x23E383
 const ID_TRACK_NAME = 0x536E
 const ID_LANGUAGE = 0x22B59C
@@ -31,6 +34,9 @@ const ID_CODEC_PRIVATE = 0x63A2
 const ID_VIDEO = 0xE0
 const ID_PIXEL_WIDTH = 0xB0
 const ID_PIXEL_HEIGHT = 0xBA
+const ID_DISPLAY_WIDTH = 0x54B0
+const ID_DISPLAY_HEIGHT = 0x54BA
+const ID_DISPLAY_UNIT = 0x54B2
 const ID_COLOUR = 0x55B0
 const ID_MATRIX_COEFF = 0x55B1
 const ID_BITS_PER_CHANNEL = 0x55B2
@@ -59,6 +65,90 @@ const ID_CHAPTER_ATOM = 0xB6
 const ID_CHAP_TIME_START = 0x91
 const ID_CHAP_DISPLAY = 0x80
 const ID_CHAP_STRING = 0x85
+const ID_INFO_TITLE = 0x7BA9
+const ID_TAGS = 0x1254C367
+const ID_TAG = 0x7373
+const ID_TARGETS = 0x63C0
+const ID_TAG_TRACK_UID = 0x63C5
+const ID_SIMPLE_TAG = 0x67C8
+const ID_TAG_NAME = 0x45A3
+const ID_TAG_STRING = 0x4487
+
+fn mkv_tags_has_key(tags &[]media.TagEntry, key &string) bool {
+    kl := strings.to_lower(key)
+    for i in 0:tags.len {
+        if strings.to_lower(&tags[i].key) == kl { << true }
+    }
+    << false
+}
+
+fn parse_mkv_tags_section(m &mmap.Mapping, sd int, se int, out_tags $&[]media.TagEntry) {
+    $tp := sd
+    while tp < se {
+        tid := read_vint_id(m, tp, se) >>> (err) { <- }
+        tsz := read_vint_size(m, tid.next, se) >>> (err) { <- }
+        td := tsz.next
+        te := td + tsz.val
+        if tsz.unknown || te > se || te < td { <- }
+        if tid.val == ID_TAG {
+            $is_track_scoped := false
+            $cp := td
+            while cp < te {
+                cid := read_vint_id(m, cp, te) >>> (err) { <- }
+                csz := read_vint_size(m, cid.next, te) >>> (err) { <- }
+                cd := csz.next
+                ce := cd + csz.val
+                if csz.unknown || ce > te || ce < cd { <- }
+                if cid.val == ID_TARGETS {
+                    $gp := cd
+                    while gp < ce {
+                        gid := read_vint_id(m, gp, ce) >>> (err) { <- }
+                        gsz := read_vint_size(m, gid.next, ce) >>> (err) { <- }
+                        gd := gsz.next
+                        ge := gd + gsz.val
+                        if gsz.unknown || ge > ce || ge < gd { <- }
+                        if gid.val == ID_TAG_TRACK_UID { is_track_scoped = true }
+                        gp = ge
+                    }
+                }
+                cp = ce
+            }
+            if !is_track_scoped {
+                $sp := td
+                while sp < te {
+                    sid := read_vint_id(m, sp, te) >>> (err) { <- }
+                    ssz := read_vint_size(m, sid.next, te) >>> (err) { <- }
+                    s0 := ssz.next
+                    s1 := s0 + ssz.val
+                    if ssz.unknown || s1 > te || s1 < s0 { <- }
+                    if sid.val == ID_SIMPLE_TAG {
+                        $tname := ""
+                        $tval := ""
+                        $kp := s0
+                        while kp < s1 {
+                            kid := read_vint_id(m, kp, s1) >>> (err) { <- }
+                            ksz := read_vint_size(m, kid.next, s1) >>> (err) { <- }
+                            kd := ksz.next
+                            ke := kd + ksz.val
+                            if ksz.unknown || ke > s1 || ke < kd { <- }
+                            if kid.val == ID_TAG_NAME {
+                                tname = read_ebml_string(m, kd, ksz.val)
+                            } else if kid.val == ID_TAG_STRING {
+                                tval = read_ebml_string(m, kd, ksz.val)
+                            }
+                            kp = ke
+                        }
+                        if tname.len > 0 && tval.len > 0 && !mkv_tags_has_key(out_tags, &tname) {
+                            out_tags.push(media.TagEntry{key: tname, value: tval})
+                        }
+                    }
+                    sp = s1
+                }
+            }
+        }
+        tp = te
+    }
+}
 
 struct VintResult {
     val int
@@ -217,6 +307,20 @@ fn read_bytes_or_empty(m &mmap.Mapping, off int, n int) []u8 {
     << m.read_bytes(off, n) >>> (err) { << []u8{} }
 }
 
+fn mkv_gcd(a int, b int) int {
+    $x := a
+    $y := b
+    if x < 0 { x = 0 - x }
+    if y < 0 { y = 0 - y }
+    while y != 0 {
+        t := x % y
+        x = y
+        y = t
+    }
+    if x <= 0 { << 1 }
+    << x
+}
+
 fn parse_single_track(m &mmap.Mapping, start int, end int, ts_scale_ns int, streams $&[]media.StreamInfo, def_durs_ns $&[]int) {
     $s := media.empty_stream(0)
     // Timebase = ts_scale_ns / 1_000_000_000 (usually 1/1000)
@@ -237,6 +341,10 @@ fn parse_single_track(m &mmap.Mapping, start int, end int, ts_scale_ns int, stre
             else if tt == 2 { s.kind = media.TRACK_AUDIO }
             else if tt == 17 { s.kind = media.TRACK_SUBTITLE }
             else { s.kind = media.TRACK_DATA }
+        } else if id.val == ID_FLAG_DEFAULT {
+            s.is_default = (read_ebml_uint(m, dstart, sz.val) != 0)
+        } else if id.val == ID_FLAG_FORCED {
+            s.is_forced = (read_ebml_uint(m, dstart, sz.val) != 0)
         } else if id.val == ID_DEFAULT_DURATION {
             def_dur_ns = read_ebml_uint(m, dstart, sz.val)
         } else if id.val == ID_TRACK_NAME {
@@ -251,6 +359,8 @@ fn parse_single_track(m &mmap.Mapping, start int, end int, ts_scale_ns int, stre
             s.extradata = read_bytes_or_empty(m, dstart, sz.val)
         } else if id.val == ID_VIDEO {
             $vp := dstart
+            $disp_w := 0
+            $disp_h := 0
             while vp < dend {
                 vid := read_vint_id(m, vp, dend) >>> (err) { <- }
                 vsz := read_vint_size(m, vid.next, dend) >>> (err) { <- }
@@ -259,8 +369,19 @@ fn parse_single_track(m &mmap.Mapping, start int, end int, ts_scale_ns int, stre
                 if vsz.unknown || ve > dend { <- }
                 if vid.val == ID_PIXEL_WIDTH { s.width = read_ebml_uint(m, vd, vsz.val) }
                 else if vid.val == ID_PIXEL_HEIGHT { s.height = read_ebml_uint(m, vd, vsz.val) }
+                else if vid.val == ID_DISPLAY_WIDTH { disp_w = read_ebml_uint(m, vd, vsz.val) }
+                else if vid.val == ID_DISPLAY_HEIGHT { disp_h = read_ebml_uint(m, vd, vsz.val) }
                 else if vid.val == ID_COLOUR { parse_colour(m, vd, ve, $&s) }
                 vp = ve
+            }
+            if disp_w > 0 && disp_h > 0 && s.width > 0 && s.height > 0 && (disp_w != s.width || disp_h != s.height) {
+                sn := disp_w * s.height
+                sd := disp_h * s.width
+                g := mkv_gcd(sn, sd)
+                if g > 0 {
+                    s.sar_num = sn / g
+                    s.sar_den = sd / g
+                }
             }
         } else if id.val == ID_AUDIO {
             $ap := dstart
@@ -487,6 +608,13 @@ fn fill_missing_durations(s $&media.StreamInfo, def_dur_ticks int) {
     }
 }
 
+fn is_mkv_segment_level_id(id int) bool {
+    << id == ID_CLUSTER || id == ID_INFO || id == ID_TRACKS ||
+       id == ID_CHAPTERS || id == ID_TAGS ||
+       id == 0x1C53BB6B || id == 0x114D9B74 || id == 0x1941A469 ||
+       id == ID_EBML || id == ID_SEGMENT
+}
+
 // Parse an open mmap'd Matroska (.mkv) or WebM (.webm) file.
 pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
     size := m.len()
@@ -549,6 +677,11 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                             if v > 0 { ts_scale_ns = v }
                         } else if iid.val == ID_DURATION {
                             seg_dur_ticks = read_ebml_float(m, id0, isz.val)
+                        } else if iid.val == ID_INFO_TITLE {
+                            t := read_ebml_string(m, id0, isz.val)
+                            if t.len > 0 && !mkv_tags_has_key(&info.tags, &"title") {
+                                info.tags.push(media.TagEntry{key: "title", value: t})
+                            }
                         }
                         ip = ie
                     }
@@ -572,6 +705,7 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                     $cp := sd
                     while cp < se {
                         cid := read_vint_id(m, cp, se) >>> (err) { <- }
+                        if ssz.unknown && is_mkv_segment_level_id(cid.val) { <- }
                         csz := read_vint_size(m, cid.next, se) >>> (err) { <- }
                         cd := csz.next
                         $ce := se
@@ -604,8 +738,10 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                                 parse_block_payload(m, blk_start, blk_end, cluster_ts, false, !has_ref, blk_dur, $&info.streams)
                             }
                         }
+                        if ce <= cp { <- }
                         cp = ce
                     }
+                    if ssz.unknown { se = cp }
                 } else if sid.val == ID_CHAPTERS {
                     $edp := sd
                     while edp < se {
@@ -657,8 +793,10 @@ pub fn parse(m &mmap.Mapping, path string) media.ContainerInfo {
                         }
                         edp = ede
                     }
+                } else if sid.val == ID_TAGS {
+                    parse_mkv_tags_section(m, sd, se, $&info.tags)
                 }
-                if ssz.unknown { <- }
+                if (ssz.unknown && sid.val != ID_CLUSTER) || se <= sp { <- }
                 sp = se
             }
         }

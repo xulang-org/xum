@@ -16,6 +16,7 @@ rtsp #"github.com/xulang-org/xum/protocol/rtsp"
 rtp #"github.com/xulang-org/xum/protocol/rtp"
 srt #"github.com/xulang-org/xum/protocol/srt"
 udp #"github.com/xulang-org/xum/protocol/udp"
+contract #"github.com/xulang-org/xum/agent/contract"
 
 pub struct IoStage {
     pub temp_dir string
@@ -108,8 +109,14 @@ fn format_to_ext(fmt &string, fallback string) string {
     if low == "flv" { << ".flv" }
     if low == "avi" { << ".avi" }
     if low == "ogg" { << ".ogg" }
+    if low == "m2ts" { << ".m2ts" }
     if low == "mpegts" || low == "ts" { << ".ts" }
-    if low == "mp4" || low == "mov" || low == "ismv" || low == "fmp4" { << ".mp4" }
+    if low == "mov" { << ".mov" }
+    if low == "3gp" { << ".3gp" }
+    if low == "3g2" { << ".3g2" }
+    if low == "mp4" || low == "ismv" || low == "fmp4" { << ".mp4" }
+    if low == "aiff" { << ".aiff" }
+    if low == "caf" { << ".caf" }
     if low == "mp3" { << ".mp3" }
     if low == "flac" { << ".flac" }
     if low == "wav" { << ".wav" }
@@ -119,6 +126,7 @@ fn format_to_ext(fmt &string, fallback string) string {
     if low == "apng" { << ".apng" }
     if low == "png" || low == "image2" { << ".png" }
     if low == "mjpeg" { << ".jpg" }
+    if low == "yuv4mpegpipe" || low == "y4m" { << ".y4m" }
     if low == "rawvideo" { << ".raw" }
     if low == "image2pipe" { << ".imgpipe" }
     if low == "h264" { << ".h264" }
@@ -163,10 +171,14 @@ fn sniff_media_ext(path string) string {
             if lim > 128 { lim = 128 }
             hdr_s := str_or_empty(&m, 0, lim)
             if strings.contains(&hdr_s, "webm") { ext = ".webm" } else { ext = ".mkv" }
+        } else if n >= 389 && byte_or0(&m, 4) == 0x47 && byte_or0(&m, 196) == 0x47 && byte_or0(&m, 388) == 0x47 {
+            ext = ".m2ts"
         } else if n >= 377 && b0 == 0x47 {
             s1 := byte_or0(&m, 188)
             s2 := byte_or0(&m, 376)
             if s1 == 0x47 && s2 == 0x47 { ext = ".ts" }
+        } else if n >= 9 && str_or_empty(&m, 0, 9) == "YUV4MPEG2" {
+            ext = ".y4m"
         } else {
             h4 := str_or_empty(&m, 0, 4)
             if h4 == "RIFF" && n >= 12 {
@@ -174,6 +186,11 @@ fn sniff_media_ext(path string) string {
                 if w4 == "WAVE" { ext = ".wav" }
                 else if w4 == "AVI " { ext = ".avi" }
                 else if w4 == "WEBP" { ext = ".webp" }
+            } else if h4 == "FORM" && n >= 12 {
+                w4 := str_or_empty(&m, 8, 4)
+                if w4 == "AIFF" || w4 == "AIFC" { ext = ".aiff" }
+            } else if h4 == "caff" {
+                ext = ".caf"
             } else if h4 == "fLaC" {
                 ext = ".flac"
             } else if h4 == "OggS" {
@@ -337,7 +354,8 @@ fn download_http_input(url_str string, temp_dir string, idx int) string {
     is_dash := (url_ext == ".mpd") || strings.contains(&trim_b, "<MPD")
     if is_dash {
         client.close_idle()
-        << stage_dash_mpd_input(url_str + "", true, resp.body + "", temp_dir + "", idx) >>>
+        def_pol := contract.default_guard_policy()
+        << stage_dash_mpd_input(url_str + "", true, resp.body + "", temp_dir + "", idx, &def_pol) >>>
     }
     is_hls := (url_ext == ".m3u8") || strings.has_prefix(&trim_b, "#EXTM3U")
 
@@ -499,7 +517,10 @@ fn parse_byterange_attr(ln &string, out_len $&int, out_off $&int) bool {
     << bl > 0
 }
 
-fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off $&int, fout $&os.File, client $&http.Client) int {
+fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off $&int, fout $&os.File, client $&http.Client, pol &contract.GuardPolicy) int {
+    if pol.sandbox_dir.len > 0 || pol.no_network {
+        _ := contract.check_input_path(pol, uri) >>>
+    }
     u_low := strings.to_lower(uri)
     if strings.has_prefix(&u_low, "http://") || strings.has_prefix(&u_low, "https://") {
         r := client.get(*uri + "") >>>
@@ -540,7 +561,10 @@ fn append_local_or_http_seg(uri &string, range_len int, range_off int, next_off 
     << blen
 }
 
-fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
+fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int, pol &contract.GuardPolicy) string {
+    if pol.sandbox_dir.len > 0 || pol.no_network {
+        _ := contract.check_input_path(pol, &m3u8_path) >>>
+    }
     $pl_path := m3u8_path + ""
     $pl_body := os.read(pl_path + "") >>>
     lines0 := strings.split(&pl_body, "\n")
@@ -566,6 +590,9 @@ fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
     }
     if best_uri.len > 0 {
         resolved := resolve_local_hls_uri(&pl_path, &best_uri)
+        if pol.sandbox_dir.len > 0 || pol.no_network {
+            _ := contract.check_input_path(pol, &resolved) >>>
+        }
         if is_http_url(&resolved) {
             << download_http_input(resolved + "", temp_dir + "", idx) >>>
         }
@@ -612,14 +639,14 @@ fn stage_local_hls_input(m3u8_path string, temp_dir string, idx int) string {
     client.timeout_ns = 60000000000
     $next_off := 0
     if init_uri.len > 0 {
-        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, $&client) >>> (err) {
+        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, $&client, pol) >>> (err) {
             close_fout_q($&fout)
             client.close_idle()
             >> err
         }
     }
     for si in 0:segs.len {
-        _ := append_local_or_http_seg(&segs[si], seg_rlen[si], seg_roff[si], $&next_off, $&fout, $&client) >>> (err) {
+        _ := append_local_or_http_seg(&segs[si], seg_rlen[si], seg_roff[si], $&next_off, $&fout, $&client, pol) >>> (err) {
             close_fout_q($&fout)
             client.close_idle()
             >> err
@@ -801,7 +828,7 @@ fn resolve_dash_uri(mpd_source &string, is_http bool, base_pfx &string, rel &str
 }
 
 fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_dur_ms int,
-                         base_mpd &string, out_mp4 string, client $&http.Client) bool {
+                         base_mpd &string, out_mp4 string, client $&http.Client, pol &contract.GuardPolicy) bool {
     ad_gt := find_ci_sub(ad_xml, &">", 0)
     $ad_open := ad_xml + ""
     if ad_gt > 0 { ad_open = ad_xml[0:ad_gt + 1] + "" }
@@ -887,11 +914,13 @@ fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_d
                         if r_str.len > 0 { r_val = atoi_or_io(r_str, 0) }
                         if r_val < 0 { r_val = 0 }
                         for _ in 0:(r_val + 1) {
+                            if segs.len >= 10000 { <- }
                             m_exp := expand_dash_tmpl(&media_t, &rep_id, cur_n, cur_t)
                             segs.push(resolve_dash_uri(mpd_source, is_http, &base_p, &m_exp))
                             cur_t += d_val
                             cur_n += 1
                         }
+                        if segs.len >= 10000 { <- }
                         spos = gt_s + 1
                     }
                 } else if dur_s.len > 0 && mpd_dur_ms > 0 {
@@ -937,13 +966,13 @@ fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_d
     $fout := os.create(out_mp4 + "") >>>
     $next_off := 0
     if init_uri.len > 0 {
-        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, client) >>> (err) {
+        _ := append_local_or_http_seg(&init_uri, 0, -1, $&next_off, $&fout, client, pol) >>> (err) {
             close_fout_q($&fout)
             >> err
         }
     }
     for si in 0:segs.len {
-        _ := append_local_or_http_seg(&segs[si], 0, -1, $&next_off, $&fout, client) >>> (err) {
+        _ := append_local_or_http_seg(&segs[si], 0, -1, $&next_off, $&fout, client, pol) >>> (err) {
             close_fout_q($&fout)
             >> err
         }
@@ -952,7 +981,7 @@ fn stage_dash_adaptation(ad_xml &string, mpd_source &string, is_http bool, mpd_d
     << true
 }
 
-fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_dir string, idx int) string {
+fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_dir string, idx int, pol &contract.GuardPolicy) string {
     $mpd_dur_ms := 0
     mpd_pos := find_ci_sub(&mpd_xml, &"<mpd", 0)
     if mpd_pos >= 0 {
@@ -991,12 +1020,12 @@ fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_di
             if ai == 0 { is_vid = true } else if !has_a { is_aud = true }
         }
         if is_vid && !has_v {
-            has_v = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, v_path + "", $&client) >>> (err) {
+            has_v = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, v_path + "", $&client, pol) >>> (err) {
                 client.close_idle()
                 >> err
             }
         } else if is_aud && !has_a {
-            has_a = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, a_path + "", $&client) >>> (err) {
+            has_a = stage_dash_adaptation(ad, &mpd_source, is_http, mpd_dur_ms, &mpd_base, a_path + "", $&client, pol) >>> (err) {
                 client.close_idle()
                 >> err
             }
@@ -1025,13 +1054,25 @@ fn stage_dash_mpd_input(mpd_source string, is_http bool, mpd_xml string, temp_di
 
 pub fn stage_probe_manifest(path string, out_tdir $&string) string {
     low_p := strings.to_lower(&path)
-    need := is_http_url(&path) || strings.has_suffix(&low_p, ".m3u8") || strings.has_suffix(&low_p, ".mpd")
+    empty_fmt := ""
+    is_live_net := is_httpflv_url(&path, &empty_fmt) || is_rtmp_url(&path) || is_rtsp_url(&path) ||
+                   is_udp_url(&path) || is_rtp_url(&path) || is_srt_url(&path)
+    need := is_http_url(&path) || is_live_net || strings.has_suffix(&low_p, ".m3u8") || strings.has_suffix(&low_p, ".mpd")
     if !need {
         *out_tdir = ""
         << path + ""
     }
     tdir := os.mkdir_temp(platform.temp_dir(), "xum_ffp_io_") >>>
     *out_tdir = tdir + ""
+    if is_httpflv_url(&path, &empty_fmt) {
+        staged := platform.join_path(tdir + "", "probe_httpflv.mp4")
+        _ := httpflv.pull_httpflv_to_mp4(path + "", staged + "", 1.5, 5000) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+        << staged
+    }
     if is_http_url(&path) {
         << download_http_input(path + "", tdir + "", 0) >>> (err) {
             rm_dir_q(tdir + "")
@@ -1039,8 +1080,54 @@ pub fn stage_probe_manifest(path string, out_tdir $&string) string {
             >> err
         }
     }
+    if is_rtmp_url(&path) {
+        staged := platform.join_path(tdir + "", "probe_rtmp.mp4")
+        _ := rtmp.pull_rtmp_to_mp4(path + "", staged + "", 1.5, 5000) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+        << staged
+    }
+    if is_rtsp_url(&path) {
+        staged := platform.join_path(tdir + "", "probe_rtsp.mp4")
+        _ := rtsp.pull_rtsp_to_mp4(path + "", staged + "", 1.5, 5000) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+        << staged
+    }
+    if is_udp_url(&path) {
+        staged := platform.join_path(tdir + "", "probe_udp.ts")
+        _ := udp.pull_ts_udp(path + "", staged + "", 1.5, 4000) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+        << staged
+    }
+    if is_rtp_url(&path) {
+        staged := platform.join_path(tdir + "", "probe_rtp.mp4")
+        _ := rtp.pull_rtp_to_mp4(path + "", staged + "", 1.5, 5000) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+        << staged
+    }
+    if is_srt_url(&path) {
+        staged := platform.join_path(tdir + "", "probe_srt.ts")
+        _ := srt.pull_ts_srt(path + "", staged + "", 1.5, 5000) >>> (err) {
+            rm_dir_q(tdir + "")
+            *out_tdir = ""
+            >> err
+        }
+        << staged
+    }
     if strings.has_suffix(&low_p, ".m3u8") {
-        << stage_local_hls_input(path + "", tdir + "", 0) >>> (err) {
+        def_pol := contract.default_guard_policy()
+        << stage_local_hls_input(path + "", tdir + "", 0, &def_pol) >>> (err) {
             rm_dir_q(tdir + "")
             *out_tdir = ""
             >> err
@@ -1051,7 +1138,8 @@ pub fn stage_probe_manifest(path string, out_tdir $&string) string {
         *out_tdir = ""
         >> err
     }
-    << stage_dash_mpd_input(path + "", false, body + "", tdir + "", 0) >>> (err) {
+    def_pol := contract.default_guard_policy()
+    << stage_dash_mpd_input(path + "", false, body + "", tdir + "", 0, &def_pol) >>> (err) {
         rm_dir_q(tdir + "")
         *out_tdir = ""
         >> err
@@ -1085,6 +1173,18 @@ fn is_avi_needs_stage(plan &FfPlan, p &string) bool {
 }
 
 pub fn stage_compat_io(plan $&FfPlan) IoStage {
+    mode := resolve_compat_mode(plan)
+    stream_in0 := plan.outputs.len <= 1 && plan.inputs.len > 0 && is_pipe_input(&plan.inputs[0].path) &&
+                  (mode == "rawvideo_in" || mode == "y4m_in" || mode == "image2pipe_in" ||
+                   (plan.is_raw_pcm_in && (mode == "audio_dsp" || mode == "extract")))
+    low_ofmt_s := strings.to_lower(&plan.output_format)
+    is_rpcm_out := (low_ofmt_s == "s16le" || low_ofmt_s == "s16be" || low_ofmt_s == "f32le" ||
+                    low_ofmt_s == "s24le" || low_ofmt_s == "s32le" || low_ofmt_s == "u8")
+    stream_out := !plan.is_null_out && plan.outputs.len <= 1 && is_pipe_output(&plan.output_path) &&
+                  (mode == "rawvideo_out" || mode == "y4m_out" || mode == "image2pipe_out" || mode == "raw_es" ||
+                   (is_rpcm_out && (mode == "audio_dsp" || mode == "extract")))
+    if stream_out { plan.stdout_pipe = true }
+
     $need := false
     for i in 0:plan.inputs.len {
         p := &plan.inputs[i].path
@@ -1092,14 +1192,26 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
         skip_avi := (infmt == "lavfi" || infmt == "rawvideo" || infmt == "image2pipe" || infmt == "hls" || infmt == "dash" || infmt == "sdp" ||
                      is_image_seq_path(p) || has_glob_chars(p) || is_local_hls_input(p, &infmt) || is_local_dash_input(p, &infmt) ||
                      is_udp_url(p) || is_rtp_url(p) || is_srt_url(p) || is_rtmp_url(p))
-        if is_pipe_input(p) || is_http_url(p) || is_rtsp_url(p) || is_rtmp_url(p) || is_udp_url(p) || is_rtp_url(p) || is_srt_url(p) ||
+        need_pipe := is_pipe_input(p) && !(i == 0 && stream_in0)
+        if need_pipe || is_http_url(p) || is_rtsp_url(p) || is_rtmp_url(p) || is_udp_url(p) || is_rtp_url(p) || is_srt_url(p) ||
            is_sdp_input(p, &infmt) || is_local_hls_input(p, &infmt) || is_local_dash_input(p, &infmt) ||
            (!skip_avi && is_avi_needs_stage(plan, p)) {
             need = true
             <-
         }
     }
-    if !plan.is_null_out && is_pipe_output(&plan.output_path) {
+    $has_pipe_out := false
+    if plan.outputs.len > 1 {
+        for k in 0:plan.outputs.len {
+            if !plan.outputs[k].is_null_out && is_pipe_output(&plan.outputs[k].output_path) {
+                has_pipe_out = true
+                <-
+            }
+        }
+    } else if !plan.is_null_out && is_pipe_output(&plan.output_path) && !stream_out {
+        has_pipe_out = true
+    }
+    if has_pipe_out {
         need = true
     }
     if !need {
@@ -1107,9 +1219,14 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
     }
 
     tdir := os.mkdir_temp(platform.temp_dir(), "xum_ff_io_") >>>
+    $st_pol := contract.default_guard_policy()
+    st_pol.sandbox_dir = plan.sandbox_dir + ""
+    st_pol.no_clobber = plan.no_clobber
+    st_pol.no_network = plan.no_network
     for i in 0:plan.inputs.len {
         p := plan.inputs[i].path + ""
         if is_pipe_input(&p) {
+            if i == 0 && stream_in0 { -> }
             raw_in := platform.join_path(tdir + "", "pipe_in_" + strconv.itoa(i) + ".bin")
             nb := hw.stdin_to_file(raw_in + "") >>> (err) {
                 rm_dir_q(tdir + "")
@@ -1186,6 +1303,10 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
             }
             plan.inputs[i].path = staged + ""
         } else if is_rtp_url(&p) || is_sdp_input(&p, &plan.inputs[i].fmt) {
+            if st_pol.no_network {
+                rm_dir_q(tdir + "")
+                >> errors.new("E_NETWORK_DISABLED: SDP/RTP input blocked by --no-network policy: " + p)
+            }
             $pull_sec := 5.0
             if plan.spec.trim_duration_ms > 0 {
                 pull_sec = f64(plan.spec.trim_duration_ms) / 1000.0
@@ -1212,7 +1333,7 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
             }
             plan.inputs[i].path = staged + ""
         } else if is_local_hls_input(&p, &plan.inputs[i].fmt) {
-            staged := stage_local_hls_input(p + "", tdir + "", i) >>> (err) {
+            staged := stage_local_hls_input(p + "", tdir + "", i, &st_pol) >>> (err) {
                 rm_dir_q(tdir + "")
                 >> err
             }
@@ -1222,7 +1343,7 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
                 rm_dir_q(tdir + "")
                 >> err
             }
-            staged := stage_dash_mpd_input(p + "", false, mpd_body + "", tdir + "", i) >>> (err) {
+            staged := stage_dash_mpd_input(p + "", false, mpd_body + "", tdir + "", i, &st_pol) >>> (err) {
                 rm_dir_q(tdir + "")
                 >> err
             }
@@ -1258,7 +1379,27 @@ pub fn stage_compat_io(plan $&FfPlan) IoStage {
 
     $p_out := ""
     $p_act := false
-    if !plan.is_null_out && is_pipe_output(&plan.output_path) {
+    if plan.outputs.len > 1 {
+        for k in 0:plan.outputs.len {
+            if !plan.outputs[k].is_null_out && is_pipe_output(&plan.outputs[k].output_path) && !p_act {
+                $ext_o := ".mp4"
+                if plan.outputs[k].output_format.len > 0 {
+                    ext_o = format_to_ext(&plan.outputs[k].output_format, ".mp4")
+                } else {
+                    ext_o = infer_pipe_output_ext(plan)
+                }
+                p_out = platform.join_path(tdir + "", "pipe_out_" + strconv.itoa(k) + ext_o)
+                p_act = true
+                plan.stdout_pipe = true
+                plan.outputs[k].output_path = p_out + ""
+                plan.outputs[k].spec.output_path = p_out + ""
+                if k == 0 {
+                    plan.output_path = p_out + ""
+                    plan.spec.output_path = p_out + ""
+                }
+            }
+        }
+    } else if !plan.is_null_out && is_pipe_output(&plan.output_path) && !stream_out {
         ext := infer_pipe_output_ext(plan)
         p_out = platform.join_path(tdir + "", "pipe_out" + ext)
         p_act = true

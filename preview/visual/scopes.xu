@@ -349,11 +349,8 @@ pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
         >> errors.new("xum scopes: no hardware or portable video decoder available")
     }
 
-    $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-        close_m_sc($&m)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + ".xum_scp") >>>
+    info := &src.info
     $vidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
@@ -362,12 +359,12 @@ pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
         }
     }
     if vidx < 0 {
-        close_m_sc($&m)
+        src.close()
         >> errors.new("xum scopes: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.width <= 0 || vs.height <= 0 {
-        close_m_sc($&m)
+        src.close()
         >> errors.new("xum scopes: invalid video dimensions")
     }
 
@@ -401,28 +398,36 @@ pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
     if dw < 2 { dw = 2 }
     if dh < 2 { dh = 2 }
 
-    $ts := 90000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+    ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $dec := hw.open_apple_decoder_rgba(vs.codec, vs.width, vs.height, &vs.extradata, vs.has_bframes, dw, dh) >>> (err) {
-        close_m_sc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
     frame_bytes := dw * dh * 4
     $rgba := []u8{}
     $got_frame := false
+    $loop_err := ""
     unsafe {
         tmp_buf := ffi.malloc(frame_bytes)
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $decoded := 0
         $end_s := target_f + 8
         if end_s > vs.samples.len { end_s = vs.samples.len }
         for i in start_s:end_s {
             ent := vs.samples[i]
-            if ent.size > 0 {
-                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+            if detect.sample_in_bounds(&ent, mlen) {
+                epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                    loop_err = err.msg()
+                    <-
+                }
             }
+            if loop_err.len > 0 { <- }
             while dec.ready() {
                 got := dec.pop_y_into(tmp_buf, frame_bytes)
                 if got == frame_bytes {
@@ -435,7 +440,7 @@ pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
             }
             if decoded > rel_target { <- }
         }
-        if decoded <= rel_target {
+        if decoded <= rel_target && loop_err.len == 0 {
             flush_dec_sc($&dec)
             while dec.ready() {
                 got := dec.pop_y_into(tmp_buf, frame_bytes)
@@ -446,7 +451,7 @@ pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
                 } else { <- }
             }
         }
-        if got_frame {
+        if got_frame && loop_err.len == 0 {
             rgba.reserve(frame_bytes)
             for k in 0:frame_bytes {
                 rgba.push(ffi.read_u8(tmp_buf, k))
@@ -455,7 +460,11 @@ pub fn generate_scopes(opts &ScopesOptions) ScopesReport {
         ffi.free(tmp_buf)
     }
     dec.close()
-    close_m_sc($&m)
+    src.close()
+
+    if loop_err.len > 0 {
+        >> errors.new("xum scopes: " + loop_err)
+    }
 
     if !got_frame {
         >> errors.new("xum scopes: failed to decode target frame")

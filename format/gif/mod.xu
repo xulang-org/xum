@@ -119,7 +119,7 @@ fn build_box(indices []int, ur &[]int, ug &[]int, ub &[]int, uc &[]int) ColorBox
 }
 
 // Compute up to 255 optimal palette RGB triplets (indices 0..254; index 255 reserved for transparent frame delta)
-fn build_median_cut_palette(frames &[][]u8, w int, h int, max_colors_in int) []u8 {
+fn build_median_cut_palette(frames &[][]u8, w int, h int, max_colors_in int, out_colors $&int) []u8 {
     // 5-5-5 RGB histogram (32768 buckets) with true 8-bit channel sums
     $hist := []int{}
     $sum_r := []int{}
@@ -180,6 +180,7 @@ fn build_median_cut_palette(frames &[][]u8, w int, h int, max_colors_in int) []u
     pal.reserve(256 * 3)
     if all_idx.len == 0 {
         for i in 0:768 { pal.push(u8(0)) }
+        *out_colors = 1
         << pal
     }
 
@@ -283,6 +284,7 @@ fn build_median_cut_palette(frames &[][]u8, w int, h int, max_colors_in int) []u
         pal.push(u8(clamp_u8(gs / wt)))
         pal.push(u8(clamp_u8(bs / wt)))
     }
+    *out_colors = boxes.len
     while pal.len < 256 * 3 {
         pal.push(u8(0))
     }
@@ -415,6 +417,9 @@ fn lzw_encode_indices(indices &[]u8, tbl_keys $&[]int, tbl_vals $&[]int, tbl_gen
         }
     }
     w.put_code(prefix, code_bits)
+    if next_code == code_limit && code_bits < 12 {
+        code_bits += 1
+    }
     w.put_code(eoi_code, code_bits)
     w.finish()
     for b in 0:w.out.len { dst.push(w.out[b]) }
@@ -432,6 +437,14 @@ fn find_key_before(vs &media.StreamInfo, idx int) int {
     << k
 }
 
+fn rm_tmp_gif(path string) {
+    if path.len == 0 { << }
+    os.remove(path + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
 pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     t0 := now_ns()
     if opts.input_path.len == 0 || opts.output_path.len == 0 {
@@ -439,9 +452,18 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     }
 
     $m := mmap.open(opts.input_path + "") >>>
-    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+    prep := detect.prepare_muxable_source(&m, opts.input_path + "", opts.output_path + "") >>> (err) {
         close_m_quiet($&m)
         >> errors.new(err.msg())
+    }
+    info := &prep.info
+    tmp_es_path := prep.tmp_es_path + ""
+    if tmp_es_path.len > 0 {
+        close_m_quiet($&m)
+        m = mmap.open(tmp_es_path + "") >>> (err) {
+            rm_tmp_gif(tmp_es_path + "")
+            >> errors.new(err.msg())
+        }
     }
     $vidx := -1
     for i in 0:info.streams.len {
@@ -452,15 +474,18 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     }
     if vidx < 0 {
         close_m_quiet($&m)
+        rm_tmp_gif(tmp_es_path + "")
         >> errors.new("xum gif: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC {
         close_m_quiet($&m)
+        rm_tmp_gif(tmp_es_path + "")
         >> errors.new("xum gif: hardware decode supports H.264 and HEVC (got " + media.codec_name(vs.codec) + ")")
     }
     if vs.width <= 0 || vs.height <= 0 {
         close_m_quiet($&m)
+        rm_tmp_gif(tmp_es_path + "")
         >> errors.new("xum gif: invalid source video dimensions")
     }
 
@@ -479,8 +504,18 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     $eff_src_fps := src_fps
     if eff_src_fps <= 0.1 { eff_src_fps = 30.0 }
 
+    $tb := vs.timebase.to_f64()
+    if tb <= 0.0 { tb = 0.001 }
     $ts := 1000
-    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+    if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 {
+        ts = vs.timebase.den
+    } else if vs.timebase.is_valid() && vs.timebase.den > 0 {
+        tb_num := vs.timebase.num
+        if tb_num > 0 {
+            ts = vs.timebase.den / tb_num
+            if ts <= 0 { ts = 1000 }
+        }
+    }
     base_dts := vs.samples[0].dts
     dur_sec := f64(info.duration_ms) / 1000.0
     $s_sec := opts.start_sec
@@ -491,18 +526,26 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     }
     if e_sec <= s_sec { e_sec = dur_sec }
 
-    // Find GOP sample range covering [s_sec, e_sec]
+    // Find GOP sample range covering [s_sec, e_sec] (handling B-frame reorder windows)
     $si := 0
     while si < vs.samples.len {
-        t := f64(vs.samples[si].pts - base_dts) / f64(ts)
+        t := f64(vs.samples[si].pts - base_dts) * tb
         if t >= s_sec { <- }
         si += 1
     }
     $ei := si
-    while ei < vs.samples.len {
-        t := f64(vs.samples[ei].pts - base_dts) / f64(ts)
-        if t > e_sec { <- }
-        ei += 1
+    $scan_i := si
+    $past_cnt := 0
+    while scan_i < vs.samples.len {
+        t := f64(vs.samples[scan_i].pts - base_dts) * tb
+        if t <= e_sec {
+            ei = scan_i + 1
+            past_cnt = 0
+        } else {
+            past_cnt += 1
+            if past_cnt > 16 { <- }
+        }
+        scan_i += 1
     }
     if ei <= si { ei = vs.samples.len }
     g_start := find_key_before(vs, si)
@@ -512,6 +555,7 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     // with pre-conversion FPS decimation (avoids converting dropped frames & 24RGB VT SW fallback).
     $dec := open_gif_decoder(vs, dw, dh) >>> (err) {
         close_m_quiet($&m)
+        rm_tmp_gif(tmp_es_path + "")
         >> errors.new(err.msg())
     }
     _ := dec.set_color_matrix(vs.color.matrix)
@@ -551,6 +595,8 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
                             }
                         }
                         dec_idx += 1
+                    } else {
+                        <-
                     }
                 }
             }
@@ -559,6 +605,7 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
             if !ffi.is_null(tmp_rgb) { ffi.free(tmp_rgb) }
             dec.close()
             close_m_quiet($&m)
+            rm_tmp_gif(tmp_es_path + "")
             >> errors.new(err.msg())
         }
         while dec.ready() {
@@ -589,6 +636,7 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     }
     dec.close()
     close_m_quiet($&m)
+    rm_tmp_gif(tmp_es_path + "")
 
     if frames.len == 0 {
         >> errors.new("xum gif: decoded 0 video frames")
@@ -634,8 +682,9 @@ pub fn encode_video_to_gif(opts &GifOptions) GifReport {
     }
 
     // Pure-Xu fallback: optimal Median-Cut palette (+ index 255 = transparent delta sentinel)
-    pal := build_median_cut_palette(&frames, dw, dh, eff_max_c)
-    n_pal_colors := eff_max_c
+    $n_pal_colors := eff_max_c
+    pal := build_median_cut_palette(&frames, dw, dh, eff_max_c, $&n_pal_colors)
+    if n_pal_colors < 1 { n_pal_colors = 1 }
 
     // Lazy-cached 32K (5-5-5 RGB) nearest-color LUT for O(1) pixel quantization
     $lut32k := []int{}

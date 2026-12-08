@@ -56,10 +56,17 @@ fn jesc(s &string) string {
         c := s[i] & 255
         if c == 34 { out.push_byte(92) out.push_byte(34) }
         else if c == 92 { out.push_byte(92) out.push_byte(92) }
+        else if c == 8 { out.push_byte(92) out.push_byte(98) }
+        else if c == 12 { out.push_byte(92) out.push_byte(102) }
         else if c == 10 { out.push_byte(92) out.push_byte(110) }
         else if c == 13 { out.push_byte(92) out.push_byte(114) }
         else if c == 9 { out.push_byte(92) out.push_byte(116) }
-        else if c < 32 { out.push_byte(32) }
+        else if c < 32 {
+            hex := "0123456789abcdef"
+            out = out + "\\u00"
+            out.push_byte(hex[(c >> 4) & 15] & 255)
+            out.push_byte(hex[c & 15] & 255)
+        }
         else { out.push_byte(c) }
     }
     out.push_byte(34)
@@ -94,8 +101,17 @@ fn f4(v f64) string {
 }
 
 fn mcp_write_line(s &string) {
-    msg := s + "\n"
-    unsafe { _ := c_posix_write(i32(1), ffi.string_ptr(&msg), u64(msg.len)) }
+    msg := *s + "\n"
+    if msg.len == 0 { << }
+    unsafe {
+        base := ffi.string_ptr(&msg)
+        $off := 0
+        while off < msg.len {
+            rc := c_posix_write(i32(1), ffi.offset(base, off), u64(msg.len - off))
+            if rc <= 0 { <- }
+            off += rc
+        }
+    }
 }
 
 struct LineRead {
@@ -123,12 +139,28 @@ fn read_raw_line_bytes() LineRead {
     << LineRead{line: string_from_bytes(bytes), eof: eof}
 }
 
+fn parse_cl_mcp(raw &string) int {
+    val := strings.trim_space(raw)
+    if val.len == 0 { << -1 }
+    for i in 0:val.len {
+        c := val[i] & 255
+        if c < 48 || c > 57 { << -1 }
+    }
+    n := strconv.atoi(val) >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+    if n < 0 || n > 16777216 { << -1 }
+    << n
+}
+
 fn read_exact_stdin(n int) string {
-    if n <= 0 { << "" }
+    if n <= 0 || n > 16777216 { << "" }
     $bytes := []int{}
     bytes.reserve(n)
     unsafe {
         buf := ffi.malloc(n)
+        if ffi.is_null(buf) { << "" }
         $got := 0
         while got < n {
             rc := c_posix_read(i32(0), ffi.offset(buf, got), u64(n - got))
@@ -150,35 +182,34 @@ fn mcp_read_line() LineRead {
     low := strings.to_lower(&trimmed)
     if strings.has_prefix(&low, "content-length:") || strings.has_prefix(&low, "content-type:") {
         $content_len := 0
+        $bad_cl := false
+        $saw_eof := first.eof
         if strings.has_prefix(&low, "content-length:") {
             val_raw := trimmed[15:trimmed.len] + ""
-            val := strings.trim_space(&val_raw)
-            content_len = strconv.atoi(val) >>> (err) {
-                _ := err.msg()
-                << LineRead{line: "", eof: first.eof}
-            }
+            parsed := parse_cl_mcp(&val_raw)
+            if parsed < 0 { bad_cl = true } else { content_len = parsed }
         }
         while true {
             hdr := read_raw_line_bytes()
-            if hdr.eof && hdr.line.len == 0 { <- }
+            if hdr.eof && hdr.line.len == 0 {
+                saw_eof = true
+                <-
+            }
             ht := strings.trim_space(&hdr.line)
             if ht.len == 0 { <- }
             hlow := strings.to_lower(&ht)
             if strings.has_prefix(&hlow, "content-length:") {
                 val_raw := ht[15:ht.len] + ""
-                val := strings.trim_space(&val_raw)
-                content_len = strconv.atoi(val) >>> (err) {
-                    _ := err.msg()
-                    << LineRead{line: "", eof: true}
-                }
+                parsed := parse_cl_mcp(&val_raw)
+                if parsed < 0 { bad_cl = true } else { content_len = parsed }
             }
         }
-        if content_len > 0 {
-            body := read_exact_stdin(content_len)
-            is_eof := (body.len == 0)
-            << LineRead{line: body, eof: is_eof}
+        if bad_cl || content_len <= 0 || content_len > 16777216 {
+            << LineRead{line: "", eof: saw_eof}
         }
-        << LineRead{line: "", eof: first.eof}
+        body := read_exact_stdin(content_len)
+        is_eof := (body.len == 0)
+        << LineRead{line: body, eof: is_eof}
     }
     << first
 }
@@ -300,6 +331,7 @@ fn extract_result_text_and_png(resp &string, doc &json.Doc, args_n int) string {
     res_n := rdoc.get(rroot, "result")
     cont_n := rdoc.get(res_n, "content")
     if cont_n < 0 || !rdoc.is_list(cont_n) || rdoc.count(cont_n) == 0 { << "" }
+    if rdoc.count(cont_n) >= 2 { << "" }
     first_c := rdoc.at(cont_n, 0)
     payload := jstr(&rdoc, rdoc.get(first_c, "text"))
     if payload.len == 0 { << "" }
@@ -1027,10 +1059,15 @@ pub fn mcp_dispatch_request(version &string, profile &string, raw_line &string) 
         << mcp_err("null", -32700, "JSON parse error: " + doc.error())
     }
     root := doc.root()
+    if !doc.is_dict(root) {
+        << mcp_err("null", -32600, "Invalid Request: expected JSON object")
+    }
     id_n := doc.get(root, "id")
     id_j := mcp_id_json(&doc, id_n)
     m_n := doc.get(root, "method")
-    if m_n < 0 { << "" }
+    if m_n < 0 || !doc.is_string(m_n) {
+        << mcp_err(id_j, -32600, "Invalid Request: missing string 'method'")
+    }
     method := jstr(&doc, m_n)
 
     if method == "notifications/cancelled" {
@@ -1048,7 +1085,7 @@ pub fn mcp_dispatch_request(version &string, profile &string, raw_line &string) 
         << ""
     }
 
-    if strings.has_prefix(&method, "notifications/") { << "" }
+    if id_n < 0 || strings.has_prefix(&method, "notifications/") { << "" }
 
     if method == "initialize" {
         v := *version + ""

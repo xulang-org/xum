@@ -187,7 +187,14 @@ pub fn push_mp4_rtp(mp4_path string, rtp_url string, sdp_out_path string, realti
         >> errors.new("rtp push: input '" + mp4_path + "' has no H.264 video or AAC audio track")
     }
 
-    a_port := t.port + 2
+    $a_port := 0
+    if a_idx >= 0 {
+        a_port = t.port + 2
+        if a_port > 65535 {
+            close_map_q($&m)
+            >> errors.new("rtp push: audio RTP port (port+2) exceeds 65535")
+        }
+    }
     sdp := rtsp.build_sdp_for_streams(&info.streams, t.host + "", t.port, a_port, false)
     if sdp_out_path.len > 0 {
         $sf := os.create(sdp_out_path + "") >>> (err) {
@@ -217,25 +224,39 @@ pub fn push_mp4_rtp(mp4_path string, rtp_url string, sdp_out_path string, realti
         >> errors.new("rtp push: dial UDP failed: " + err.msg())
     }
     $has_a_conn := false
-    laddr_a := net.resolve_udp_addr("udp4", bind_host + ":0") >>> (err) {
+    dum_l := net.resolve_udp_addr("udp4", "127.0.0.1:0") >>> (err) {
         close_udp_q($&vconn)
         close_map_q($&m)
         >> err
     }
-    raddr_a := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(a_port)) >>> (err) {
+    dum_r := net.resolve_udp_addr("udp4", "127.0.0.1:9") >>> (err) {
         close_udp_q($&vconn)
         close_map_q($&m)
         >> err
     }
-    $aconn := net.dial_udp("udp4", laddr_a, raddr_a) >>> (err) {
+    $aconn := net.dial_udp("udp4", dum_l, dum_r) >>> (err) {
         close_udp_q($&vconn)
         close_map_q($&m)
         >> err
     }
+    close_udp_q($&aconn)
     if a_idx >= 0 {
+        laddr_a := net.resolve_udp_addr("udp4", bind_host + ":0") >>> (err) {
+            close_udp_q($&vconn)
+            close_map_q($&m)
+            >> err
+        }
+        raddr_a := net.resolve_udp_addr("udp4", t.host + ":" + strconv.itoa(a_port)) >>> (err) {
+            close_udp_q($&vconn)
+            close_map_q($&m)
+            >> err
+        }
+        aconn = net.dial_udp("udp4", laddr_a, raddr_a) >>> (err) {
+            close_udp_q($&vconn)
+            close_map_q($&m)
+            >> err
+        }
         has_a_conn = true
-    } else {
-        close_udp_q($&aconn)
     }
 
     $v_sps := []u8{}
@@ -467,6 +488,7 @@ pub fn pull_rtp_to_mp4(rtp_or_sdp string, out_mp4 string, max_dur_sec f64, timeo
     $cur_v_raw_ts := 0
     $fu_active := false
     $fu_ts := 0
+    $fu_seq := 0
     $fu_buf := []u8{}
     $is_mp2t := false
     $pkt_count := 0
@@ -561,12 +583,21 @@ pub fn pull_rtp_to_mp4(rtp_or_sdp string, out_mp4 string, max_dur_sec f64, timeo
                     for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
                     fu_active = true
                     fu_ts = hdr.timestamp
-                } else if fu_active && fu_ts == hdr.timestamp {
-                    for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
-                    if e_bit == 1 {
-                        rtsp.record_nal_for_au(&fu_buf, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+                    fu_seq = hdr.seq
+                } else if fu_active && fu_ts == hdr.timestamp && hdr.seq == ((fu_seq + 1) & 0xFFFF) {
+                    if fu_buf.len + (hdr.end - hdr.off - 2) > 4 * 1024 * 1024 {
                         fu_active = false
                         fu_buf = []u8{}
+                    } else {
+                        fu_seq = hdr.seq
+                        for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
+                        if e_bit == 1 {
+                            if v_au_nals.len < 256 {
+                                rtsp.record_nal_for_au(&fu_buf, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+                            }
+                            fu_active = false
+                            fu_buf = []u8{}
+                        }
                     }
                 } else {
                     fu_active = false

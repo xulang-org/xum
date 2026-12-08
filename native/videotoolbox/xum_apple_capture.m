@@ -84,24 +84,39 @@ static CGImageRef capture_display_sck(CGDirectDisplayID target_id,
                                       int *out_perm_denied) {
     if (out_perm_denied) *out_perm_denied = 0;
     if (@available(macOS 14.0, *)) {
+        dispatch_queue_t syncQ = dispatch_queue_create("org.xulang.xum.sck.sync", DISPATCH_QUEUE_SERIAL);
         __block SCShareableContent *content = nil;
         __block NSError *content_err = nil;
+        __block BOOL timed_out_1 = NO;
         dispatch_semaphore_t sem1 = dispatch_semaphore_create(0);
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO
                                                  onScreenWindowsOnly:YES
                                                    completionHandler:^(SCShareableContent *sc, NSError *err) {
-            content = sc;
-            content_err = err;
+            dispatch_sync(syncQ, ^{
+                if (!timed_out_1) {
+                    content = sc;
+                    content_err = err;
+                }
+            });
             dispatch_semaphore_signal(sem1);
         }];
-        if (dispatch_semaphore_wait(sem1, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0 ||
-            content_err != nil || content == nil || content.displays.count == 0) {
-            if (out_perm_denied && content_err != nil) *out_perm_denied = 1;
+        if (dispatch_semaphore_wait(sem1, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
+            dispatch_sync(syncQ, ^{ timed_out_1 = YES; });
+            return NULL;
+        }
+        __block SCShareableContent *got_content = nil;
+        __block NSError *got_content_err = nil;
+        dispatch_sync(syncQ, ^{
+            got_content = content;
+            got_content_err = content_err;
+        });
+        if (got_content_err != nil || got_content == nil || got_content.displays.count == 0) {
+            if (out_perm_denied && got_content_err != nil) *out_perm_denied = 1;
             return NULL;
         }
 
-        SCDisplay *picked = content.displays.firstObject;
-        for (SCDisplay *d in content.displays) {
+        SCDisplay *picked = got_content.displays.firstObject;
+        for (SCDisplay *d in got_content.displays) {
             if (d.displayID == target_id) {
                 picked = d;
                 break;
@@ -118,22 +133,39 @@ static CGImageRef capture_display_sck(CGDirectDisplayID target_id,
 
         __block CGImageRef shot = NULL;
         __block NSError *shot_err = nil;
+        __block BOOL timed_out_2 = NO;
         dispatch_semaphore_t sem2 = dispatch_semaphore_create(0);
         [SCScreenshotManager captureImageWithFilter:filter
                                       configuration:cfg
                                   completionHandler:^(CGImageRef image, NSError *err) {
-            if (image) shot = CGImageRetain(image);
-            shot_err = err;
+            dispatch_sync(syncQ, ^{
+                if (!timed_out_2) {
+                    if (image) shot = CGImageRetain(image);
+                    shot_err = err;
+                }
+            });
             dispatch_semaphore_signal(sem2);
         }];
         if (dispatch_semaphore_wait(sem2, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0) {
-            if (shot) CGImageRelease(shot);
+            dispatch_sync(syncQ, ^{
+                timed_out_2 = YES;
+                if (shot) {
+                    CGImageRelease(shot);
+                    shot = NULL;
+                }
+            });
             return NULL;
         }
-        if (!shot && shot_err != nil && out_perm_denied) {
+        __block CGImageRef out_shot = NULL;
+        __block NSError *got_shot_err = nil;
+        dispatch_sync(syncQ, ^{
+            out_shot = shot;
+            got_shot_err = shot_err;
+        });
+        if (!out_shot && got_shot_err != nil && out_perm_denied) {
             *out_perm_denied = 1;
         }
-        return shot;
+        return out_shot;
     }
     return NULL;
 }

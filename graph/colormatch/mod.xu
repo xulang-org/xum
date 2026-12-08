@@ -276,11 +276,8 @@ fn analyze_image_lab(path string) LabStats {
 }
 
 fn analyze_video_lab(path string, max_frames int) LabStats {
-    $m := mmap.open(path + "") >>>
-    info := detect.probe_mapping(&m, path + "") >>> (err) {
-        close_m_cm($&m)
-        >> errors.new(err.msg())
-    }
+    $src := detect.open_muxable_source(path + "", "") >>>
+    info := &src.info
     $vidx := -1
     for i in 0:info.streams.len {
         if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 {
@@ -288,14 +285,14 @@ fn analyze_video_lab(path string, max_frames int) LabStats {
         }
     }
     if vidx < 0 {
-        close_m_cm($&m)
+        src.close()
         >> errors.new("xum colormatch: no video stream found in " + path)
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_m_cm($&m)
+        src.close()
         >> errors.new("xum colormatch: invalid video dimensions in " + path)
     }
 
@@ -319,9 +316,10 @@ fn analyze_video_lab(path string, max_frames int) LabStats {
     $frames_ok := 0
     $cnt := 0
 
+    mlen := src.m.len()
     unsafe {
         rgb_ptr := ffi.malloc(npix * 3)
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         for k in 0:n_pick {
             $pick_i := 0
             if n_pick > 1 {
@@ -331,6 +329,7 @@ fn analyze_video_lab(path string, max_frames int) LabStats {
                 }
             }
             ent := vs.samples[idrs[pick_i]]
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
             rc := hw.decode_keyframe_rgb24_ptr(vs.codec, w, h, &vs.extradata,
                                                ffi.offset(base, ent.offset), ent.size, sw, sh, rgb_ptr)
             if rc >= 0 {
@@ -349,7 +348,7 @@ fn analyze_video_lab(path string, max_frames int) LabStats {
         }
         ffi.free(rgb_ptr)
     }
-    close_m_cm($&m)
+    src.close()
 
     if cnt <= 0 {
         >> errors.new("xum colormatch: failed to hardware-decode reference frames from " + path)
@@ -496,7 +495,22 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
     spec.copy_audio = opts.copy_audio
 
     if opts.output_path.len > 0 {
-        if use_apple {
+        $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + "") >>>
+        info := &src.info
+        $vidx := -1
+        $aidx := -1
+        for i in 0:info.streams.len {
+            if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+            if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
+        }
+        if vidx < 0 {
+            src.close()
+            >> errors.new("xum colormatch: no video stream found in " + opts.input_path)
+        }
+        vs := &info.streams[vidx]
+        can_vt_gpu := use_apple && (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC || vs.codec == media.CODEC_PRORES)
+        if can_vt_gpu {
+            src.close()
             rep := scheduler.run_transcode(&spec) >>> (err) {
                 >> errors.new("xum colormatch: GPU 3D LUT pass failed: " + err.msg())
             }
@@ -506,33 +520,23 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
             out_bytes = rep.output_bytes
             efps = rep.fps
         } else {
-            // Cross-platform Linux / Windows portable trilinear 3D LUT grading + encode
-            $m := mmap.open(opts.input_path + "") >>>
-            info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
-                close_m_cm($&m)
-                >> errors.new(err.msg())
-            }
-            $vidx := -1
-            $aidx := -1
-            for i in 0:info.streams.len {
-                if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
-                if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
-            }
-            if vidx < 0 {
-                close_m_cm($&m)
-                >> errors.new("xum colormatch: no video stream found in " + opts.input_path)
-            }
-            vs := &info.streams[vidx]
+            // Cross-platform or non-VT codec portable trilinear 3D LUT grading + encode
             w := vs.width
             h := vs.height
             if w <= 0 || h <= 0 {
-                close_m_cm($&m)
+                src.close()
                 >> errors.new("xum colormatch: invalid video dimensions")
             }
-            $fps_val := vs.fps.to_f64()
-            if fps_val <= 0.5 || fps_val > 240.0 { fps_val = 30.0 }
-            $fps_i := int(fps_val + 0.5)
-            if fps_i <= 0 { fps_i = 30 }
+            $fps_num := 30
+            $fps_den := 1
+            if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+                fps_num = vs.fps.num
+                fps_den = vs.fps.den
+            }
+            $fps_val := f64(fps_num) / f64(fps_den)
+            if fps_val <= 0.5 || fps_val > 240.0 { fps_num = 30 fps_den = 1 fps_val = 30.0 }
+            $gop := int(fps_val * 2.0 + 0.5)
+            if gop < 2 { gop = 60 }
 
             vc_low := strings.to_lower(&opts.vcodec)
             $dst_codec := media.CODEC_HEVC
@@ -547,17 +551,18 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
 
             $br_bps := opts.bitrate_kbps * 1000
             if br_bps <= 0 { br_bps = 4000000 }
-            out_ts := fps_i * 1000
-            dur_tick := 1000
+            out_ts := fps_num
+            dur_tick := fps_den
             vdat_path := opts.output_path + ".xum_cmv_" + strconv.itoa(os.getpid()) + ".tmp"
 
             $dec := hw.open_portable_video_decoder(vs.codec, w, h, &vs.extradata, w, h) >>> (err) {
-                close_m_cm($&m)
+                src.close()
                 >> errors.new(err.msg())
             }
-            $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_i, 1, br_bps, fps_i * 2, vdat_path + "") >>> (err) {
+            $pvenc := hw.open_portable_video_encoder(dst_codec, w, h, fps_num, fps_den, br_bps, gop, vdat_path + "") >>> (err) {
                 dec.close()
-                close_m_cm($&m)
+                src.close()
+                rm_q_cm(vdat_path + "")
                 >> errors.new(err.msg())
             }
 
@@ -565,8 +570,9 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
             $pop_pts := 0
             $pts := 0
             $loop_err := ""
+            mlen := src.m.len()
             unsafe {
-                base := m.raw_ptr()
+                base := src.m.raw_ptr()
                 $fed := 0
                 $flushed := false
                 while true {
@@ -574,7 +580,7 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
                         if fed < vs.samples.len {
                             ent := vs.samples[fed]
                             fed += 1
-                            if ent.size > 0 {
+                            if detect.sample_in_bounds(&ent, mlen) {
                                 _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                             }
                         } else {
@@ -597,7 +603,7 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
                 pvenc.close()
                 dec.close()
                 rm_q_cm(vdat_path + "")
-                close_m_cm($&m)
+                src.close()
                 >> errors.new("xum colormatch: " + loop_err)
             }
             _ := pvenc.flush()
@@ -644,27 +650,27 @@ pub fn run_colormatch(opts &ColorMatchOptions) ColorMatchReport {
 
             $vmap := mmap.open(vdat_path + "") >>> (err) {
                 rm_q_cm(vdat_path + "")
-                close_m_cm($&m)
+                src.close()
                 >> errors.new(err.msg())
             }
             if aud_copied {
-                out_bytes = mp4.write_faststart_dual(&vmap, &m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+                out_bytes = mp4.write_faststart_dual(&vmap, &src.m, &out_streams, &srcs, opts.output_path + "") >>> (err) {
                     close_m_cm($&vmap)
                     rm_q_cm(vdat_path + "")
-                    close_m_cm($&m)
+                    src.close()
                     >> errors.new(err.msg())
                 }
             } else {
                 out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
                     close_m_cm($&vmap)
                     rm_q_cm(vdat_path + "")
-                    close_m_cm($&m)
+                    src.close()
                     >> errors.new(err.msg())
                 }
             }
             close_m_cm($&vmap)
             rm_q_cm(vdat_path + "")
-            close_m_cm($&m)
+            src.close()
             zc_pct = 0.0
             el_cm := f64(now_ns() - t0) / 1000000.0
             if el_cm > 0.1 { efps = f64(f_enc) / (el_cm / 1000.0) }

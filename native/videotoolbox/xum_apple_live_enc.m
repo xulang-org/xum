@@ -107,8 +107,16 @@ static void live_enc_cb(void *refCon, void *sourceFrameRefCon, OSStatus status,
 
     pthread_mutex_lock(&e->lock);
     capture_live_extradata(e, fmt);
+    if (e->pkt_count >= 64) {
+        free(e->pkts[0].data);
+        for (int64_t k = 1; k < e->pkt_count; k++) {
+            e->pkts[k - 1] = e->pkts[k];
+        }
+        e->pkt_count--;
+    }
     if (e->pkt_count >= e->pkt_cap) {
         int64_t ncap = (e->pkt_cap == 0) ? 32 : (e->pkt_cap * 2);
+        if (ncap > 64) ncap = 64;
         XumAppleLivePkt *nl = (XumAppleLivePkt *)realloc(e->pkts, (size_t)ncap * sizeof(XumAppleLivePkt));
         if (!nl) {
             free(buf);
@@ -164,7 +172,7 @@ void *xum_apple_live_enc_create(int64_t codec_id, int64_t w, int64_t h,
     if (w <= 0 || h <= 0) return NULL;
     XumAppleLiveEnc *e = (XumAppleLiveEnc *)calloc(1, sizeof(XumAppleLiveEnc));
     if (!e) return NULL;
-    e->codec_id = (codec_id == 2) ? 2 : 1;
+    e->codec_id = (codec_id == 2) ? 2 : ((codec_id == 3) ? 3 : 1);
     e->w = (int32_t)w;
     e->h = (int32_t)h;
     e->fps_num = (fps_num > 0) ? (int32_t)fps_num : 30;
@@ -194,8 +202,16 @@ void *xum_apple_live_enc_create(int64_t codec_id, int64_t w, int64_t h,
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_RealTime,
                          e->realtime ? kCFBooleanTrue : kCFBooleanFalse);
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ProfileLevel,
-                         (e->codec_id == 2) ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
+    CFStringRef profLevel = kVTProfileLevel_H264_High_AutoLevel;
+    if (e->codec_id == 2) {
+        profLevel = kVTProfileLevel_HEVC_Main_AutoLevel;
+    } else if (e->codec_id == 3) {
+        profLevel = kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel;
+    }
+    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ProfileLevel, profLevel);
+    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
     if (gop_frames > 0) {
         int32_t gop = (int32_t)gop_frames;
         CFNumberRef gnum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &gop);
@@ -233,6 +249,10 @@ int64_t xum_apple_live_enc_feed_rgba(void *handle, const uint8_t *rgba, int64_t 
     if (empty_d) CFRelease(empty_d);
     if (cr != kCVReturnSuccess || !pb) return -2;
 
+    CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+    CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+
     CVPixelBufferLockBaseAddress(pb, 0);
     uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
     size_t stride = CVPixelBufferGetBytesPerRow(pb);
@@ -261,6 +281,10 @@ int64_t xum_apple_live_enc_feed_rgba(void *handle, const uint8_t *rgba, int64_t 
             kCFAllocatorDefault, okeys, ovals, 1,
             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
+    pthread_mutex_lock(&e->lock);
+    e->last_err = 0;
+    pthread_mutex_unlock(&e->lock);
+
     VTEncodeInfoFlags flags = 0;
     OSStatus st = VTCompressionSessionEncodeFrame(e->session, pb, pts, dur, fopts, NULL, &flags);
     if (fopts) CFRelease(fopts);
@@ -270,14 +294,21 @@ int64_t xum_apple_live_enc_feed_rgba(void *handle, const uint8_t *rgba, int64_t 
     if (e->realtime) {
         (void)VTCompressionSessionCompleteFrames(e->session, pts);
     }
-    return (int64_t)e->last_err;
+    pthread_mutex_lock(&e->lock);
+    int32_t cb_err = e->last_err;
+    e->last_err = 0;
+    pthread_mutex_unlock(&e->lock);
+    return (int64_t)cb_err;
 }
 
 int64_t xum_apple_live_enc_flush(void *handle) {
     XumAppleLiveEnc *e = (XumAppleLiveEnc *)handle;
     if (!e || !e->session) return -1;
     OSStatus st = VTCompressionSessionCompleteFrames(e->session, kCMTimeInvalid);
-    return (st != noErr) ? (int64_t)st : (int64_t)e->last_err;
+    pthread_mutex_lock(&e->lock);
+    int32_t err = e->last_err;
+    pthread_mutex_unlock(&e->lock);
+    return (st != noErr) ? (int64_t)st : (int64_t)err;
 }
 
 int64_t xum_apple_live_enc_pop_packet(void *handle, uint8_t *dst, int64_t dst_cap, int64_t *out_meta) {
@@ -290,6 +321,7 @@ int64_t xum_apple_live_enc_pop_packet(void *handle, uint8_t *dst, int64_t dst_ca
     }
     XumAppleLivePkt pkt = e->pkts[0];
     if (!dst || dst_cap < pkt.size) {
+        if (out_meta) out_meta[0] = pkt.size;
         pthread_mutex_unlock(&e->lock);
         return -2;
     }

@@ -229,6 +229,8 @@ XUM_EXPORT int64_t xum_port_img_save_jpeg_file(const char *path, const uint8_t *
 // Binary stdio streaming helpers (safe across macOS/Linux/Windows including _O_BINARY).
 XUM_EXPORT int64_t xum_port_stdin_to_file(const char *path);
 XUM_EXPORT int64_t xum_port_file_to_stdout(const char *path);
+XUM_EXPORT int64_t xum_port_stdin_read(uint8_t *buf, int64_t len);
+XUM_EXPORT int64_t xum_port_stdout_write(const uint8_t *buf, int64_t len);
 
 // Y-plane-only & single-keyframe helpers for cross-platform metrics and thumbnails.
 XUM_EXPORT void   *xum_pvdec_create_y(int64_t codec_id, int64_t src_w, int64_t src_h,
@@ -258,5 +260,18 @@ XUM_EXPORT int64_t xum_portable_capture_frame_rgba(const char *backend, const ch
                                                    int64_t crop_x, int64_t crop_y,
                                                    int64_t crop_w, int64_t crop_h,
                                                    uint8_t *out_rgba, int64_t dst_w, int64_t dst_h);
+
+// Reusable in-memory Baseline 4:2:0 JPEG encoder (zero disk I/O, reuses tjCompress handle).
+XUM_EXPORT void   *xum_port_jpeg_enc_create(void);
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgba(void *handle, const uint8_t *rgba,
+                                            int64_t w, int64_t h, int64_t quality,
+                                            uint8_t *dst, int64_t dst_cap);
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgba_422(void *handle, const uint8_t *rgba,
+                                                int64_t w, int64_t h, int64_t quality,
+                                                uint8_t *dst, int64_t dst_cap);
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgb24(void *handle, const uint8_t *rgb,
+                                             int64_t w, int64_t h, int64_t quality,
+                                             uint8_t *dst, int64_t dst_cap);
+XUM_EXPORT void    xum_port_jpeg_enc_destroy(void *handle);
 
 #endif

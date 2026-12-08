@@ -143,13 +143,18 @@ fn parse_idx_hm(s string) int {
     }
 }
 
-fn hm_stream_selected(st &media.StreamInfo, st_idx int, plan &FfPlan) bool {
+fn hm_stream_selected(info &media.ContainerInfo, st_idx int, plan &FfPlan) bool {
+    st := &info.streams[st_idx]
     if st.kind == media.TRACK_VIDEO && plan.no_video { << false }
     if st.kind == media.TRACK_AUDIO && plan.no_audio { << false }
     if st.kind == media.TRACK_SUBTITLE && plan.no_sub { << false }
     if st.kind != media.TRACK_VIDEO && st.kind != media.TRACK_AUDIO && st.kind != media.TRACK_SUBTITLE { << false }
     if st.samples.len == 0 { << false }
     if plan.maps.len == 0 { << true }
+    $kind_ord := 0
+    for k in 0:st_idx {
+        if info.streams[k].kind == st.kind { kind_ord += 1 }
+    }
     $has_pos := false
     for k in 0:plan.maps.len {
         mp := strings.trim_space(&plan.maps[k])
@@ -158,12 +163,15 @@ fn hm_stream_selected(st &media.StreamInfo, st_idx int, plan &FfPlan) bool {
     }
     $matched := !has_pos
     for k in 0:plan.maps.len {
-        $mp := strings.trim_space(&plan.maps[k])
+        $mp := strings.to_lower(&strings.trim_space(&plan.maps[k]))
         if mp.len == 0 { -> }
         $is_neg := false
         if (mp[0] & 255) == 45 {
             is_neg = true
             mp = mp[1:mp.len]
+        }
+        if strings.has_suffix(&mp, "?") && mp.len > 1 {
+            mp = mp[0:(mp.len - 1)]
         }
         $want := false
         if mp == "0" || mp == "0:*" {
@@ -174,10 +182,19 @@ fn hm_stream_selected(st &media.StreamInfo, st_idx int, plan &FfPlan) bool {
             want = (st.kind == media.TRACK_AUDIO)
         } else if mp == "0:s" || mp == "s" {
             want = (st.kind == media.TRACK_SUBTITLE)
+        } else if strings.has_prefix(&mp, "0:v:") && mp.len > 4 {
+            ord := parse_idx_hm(mp[4:mp.len] + "")
+            want = (st.kind == media.TRACK_VIDEO && ord == kind_ord)
+        } else if strings.has_prefix(&mp, "0:a:") && mp.len > 4 {
+            ord := parse_idx_hm(mp[4:mp.len] + "")
+            want = (st.kind == media.TRACK_AUDIO && ord == kind_ord)
+        } else if strings.has_prefix(&mp, "0:s:") && mp.len > 4 {
+            ord := parse_idx_hm(mp[4:mp.len] + "")
+            want = (st.kind == media.TRACK_SUBTITLE && ord == kind_ord)
         } else if strings.has_prefix(&mp, "0:") {
             rest := mp[2:mp.len]
             ridx := parse_idx_hm(rest + "")
-            if ridx == st_idx || (rest == "v:0" && st.kind == media.TRACK_VIDEO) || (rest == "a:0" && st.kind == media.TRACK_AUDIO) {
+            if ridx == st_idx {
                 want = true
             }
         }
@@ -266,12 +283,30 @@ pub fn execute_hash_muxer(plan &FfPlan) int {
     fsize := info.file_size
     $streams := []media.StreamInfo{}
     for i in 0:info.streams.len {
-        if hm_stream_selected(&info.streams[i], i, plan) {
+        if hm_stream_selected(&info, i, plan) {
             $st := media.clone_stream(&info.streams[i])
             if inp.itsscale > 0.0001 && (inp.itsscale < 0.999999 || inp.itsscale > 1.000001) {
                 detect.scale_stream_timestamps($&st, inp.itsscale)
             }
             filter_samples_by_trim($&st, plan)
+            $max_n := 0
+            if st.kind == media.TRACK_VIDEO && plan.vframes > 0 { max_n = plan.vframes }
+            else if st.kind == media.TRACK_AUDIO && plan.aframes > 0 { max_n = plan.aframes }
+            if max_n > 0 && st.samples.len > max_n {
+                $lim := []media.SampleEntry{}
+                for si_m in 0:max_n {
+                    ent_m := st.samples[si_m]
+                    lim.push(media.SampleEntry{
+                        offset: ent_m.offset,
+                        size: ent_m.size,
+                        pts: ent_m.pts,
+                        dts: ent_m.dts,
+                        duration: ent_m.duration,
+                        is_key: ent_m.is_key
+                    })
+                }
+                st.samples = lim
+            }
             streams.push(st)
         }
     }
@@ -332,14 +367,46 @@ pub fn execute_hash_muxer(plan &FfPlan) int {
     }
 
     if fmt == "md5" || fmt == "hash" {
-        // Interleave packets across streams in ascending DTS order (matching FFmpeg muxer order)
         $cursors := []int{}
         for _i in 0:streams.len { cursors.push(0) }
-        $use_port := false
-        $ps := hw.open_portable_sha256()
-        if algo == "sha256" && ps.active { use_port = true }
+        $hex_str := ""
+        if algo == "sha256" {
+            $ps := hw.open_portable_sha256()
+            if ps.active {
+                while true {
+                    $best_s := -1
+                    $best_ms := 0.0
+                    for si in 0:streams.len {
+                        c := cursors[si]
+                        if c >= streams[si].samples.len { -> }
+                        $tn := streams[si].timebase.num
+                        $td := streams[si].timebase.den
+                        if tn <= 0 { tn = 1 }
+                        if td <= 0 { td = 1000 }
+                        t_ms := (f64(streams[si].samples[c].dts) * f64(tn) * 1000.0) / f64(td)
+                        if best_s < 0 || t_ms < best_ms {
+                            best_s = si
+                            best_ms = t_ms
+                        }
+                    }
+                    if best_s < 0 { <- }
+                    c := cursors[best_s]
+                    cursors[best_s] = c + 1
+                    ent := streams[best_s].samples[c]
+                    if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
+                        unsafe {
+                            ps.update_ptr(m.raw_ptr(), ent.offset, ent.size)
+                        }
+                    }
+                }
+                hex_str = ps.finish_hex()
+                sb = label + "=" + hex_str + "\n"
+                close_m_hm($&m)
+                _ := write_hash_output(&plan.output_path, &sb) >>>
+                << 0
+            }
+        }
         $acc := new_hash_acc(&algo)
-
         while true {
             $best_s := -1
             $best_ms := 0.0
@@ -361,21 +428,14 @@ pub fn execute_hash_muxer(plan &FfPlan) int {
             cursors[best_s] = c + 1
             ent := streams[best_s].samples[c]
             if ent.size > 0 && ent.offset >= 0 && ent.offset + ent.size <= fsize {
-                if use_port {
-                    unsafe {
-                        ps.update_ptr(m.raw_ptr(), ent.offset, ent.size)
-                    }
-                } else {
-                    pkt := m.string_at(ent.offset, ent.size) >>> (err) {
-                        close_m_hm($&m)
-                        >> err
-                    }
-                    acc.update_str(&pkt)
+                pkt := m.string_at(ent.offset, ent.size) >>> (err) {
+                    close_m_hm($&m)
+                    >> err
                 }
+                acc.update_str(&pkt)
             }
         }
-        $hex_str := ""
-        if use_port { hex_str = ps.finish_hex() } else { hex_str = acc.finish_hex() }
+        hex_str = acc.finish_hex()
         sb = label + "=" + hex_str + "\n"
         close_m_hm($&m)
         _ := write_hash_output(&plan.output_path, &sb) >>>

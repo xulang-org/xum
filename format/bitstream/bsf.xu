@@ -479,7 +479,7 @@ fn eval_ts_expr(expr_in &string, pts int, dts int, n_idx int,
             while pos < e0.len && (e0[pos] & 255) == 32 { pos += 1 }
             if pos >= e0.len { <- }
             $sgn := 1
-            if mul_first && ((e0[pos] & 255) == 43 || (e0[pos] & 255) == 45) {
+            if (e0[pos] & 255) == 43 || (e0[pos] & 255) == 45 {
                 if (e0[pos] & 255) == 45 { sgn = -1 }
                 pos += 1
                 while pos < e0.len && (e0[pos] & 255) == 32 { pos += 1 }
@@ -545,6 +545,195 @@ fn clone_pkt_vec(src &[][]u8) [][]u8 {
         out.push(slice_u8(&src[i], 0, src[i].len))
     }
     << out
+}
+
+fn vp9_frame_is_shown(p &[]u8) bool {
+    if p.len == 0 { << true }
+    b0 := int(p[0])
+    prof := ((b0 >> 5) & 1) | ((b0 >> 3) & 2)
+    if prof < 3 {
+        if (b0 & 0x08) == 0 && (b0 & 0x02) == 0 { << false }
+    } else {
+        if (b0 & 0x04) == 0 && (b0 & 0x01) == 0 { << false }
+    }
+    << true
+}
+
+fn prune_empty_packets(st $&media.StreamInfo, pkts &[][]u8) [][]u8 {
+    $any_empty := false
+    for i in 0:pkts.len {
+        if pkts[i].len == 0 {
+            any_empty = true
+            <-
+        }
+    }
+    if !any_empty { << clone_pkt_vec(pkts) }
+    $out_pkts := [][]u8{}
+    $out_samps := []media.SampleEntry{}
+    has_samples := (st.samples.len == pkts.len)
+    for i in 0:pkts.len {
+        if pkts[i].len > 0 {
+            out_pkts.push(slice_u8(&pkts[i], 0, pkts[i].len))
+            if has_samples { out_samps.push(st.samples[i]) }
+        }
+    }
+    if has_samples {
+        st.samples = []media.SampleEntry{}
+        st.samples.reserve(out_samps.len)
+        for j in 0:out_samps.len {
+            st.samples.push(out_samps[j])
+        }
+    }
+    << out_pkts
+}
+
+fn parse_av1_seq_header_for_av1c(seq_obu &[]u8, out_hdr $&[]u8) int {
+    if seq_obu.len < 2 { << -1 }
+    b0 := int(seq_obu[0])
+    $pos := 1
+    if ((b0 >> 2) & 1) == 1 { pos += 1 }
+    if ((b0 >> 1) & 1) == 1 {
+        for _ in 0:8 {
+            if pos >= seq_obu.len { << -1 }
+            lb := int(seq_obu[pos])
+            pos += 1
+            if (lb & 0x80) == 0 { <- }
+        }
+    }
+    if pos >= seq_obu.len { << -1 }
+    payload := slice_u8(seq_obu, pos, seq_obu.len - pos)
+    $br := reader(&payload)
+    seq_prof := br.read_bits(3) >>>
+    _ := br.read_bit() >>> // still_picture
+    red_hdr := br.read_bit() >>>
+    $lvl0 := 4
+    $tier0 := 0
+    if red_hdr == 1 {
+        lvl0 = br.read_bits(5) >>>
+    } else {
+        tpres := br.read_bit() >>>
+        $buf_del_len := 0
+        $dec_model := 0
+        if tpres == 1 {
+            br.skip_bits(32) >>>
+            br.skip_bits(32) >>>
+            eq_pi := br.read_bit() >>>
+            if eq_pi == 1 { _ := br.read_ue() >>> }
+            dec_model = br.read_bit() >>>
+            if dec_model == 1 {
+                buf_del_len = (br.read_bits(5) >>>) + 1
+                br.skip_bits(42) >>>
+            }
+        }
+        idd_pres := br.read_bit() >>>
+        op_cnt := (br.read_bits(5) >>>) + 1
+        for oi in 0:op_cnt {
+            br.skip_bits(12) >>>
+            lv := br.read_bits(5) >>>
+            $tr := 0
+            if lv > 7 { tr = br.read_bit() >>> }
+            if dec_model == 1 {
+                dp := br.read_bit() >>>
+                if dp == 1 { br.skip_bits(buf_del_len * 2 + 1) >>> }
+            }
+            if idd_pres == 1 {
+                if (br.read_bit() >>>) == 1 { br.skip_bits(4) >>> }
+            }
+            if oi == 0 { lvl0 = lv tier0 = tr }
+        }
+    }
+    wb := (br.read_bits(4) >>>) + 1
+    hb := (br.read_bits(4) >>>) + 1
+    br.skip_bits(wb + hb) >>>
+    if red_hdr == 0 {
+        if (br.read_bit() >>>) == 1 { br.skip_bits(7) >>> }
+    }
+    br.skip_bits(3) >>>
+    if red_hdr == 0 {
+        br.skip_bits(4) >>>
+        oh := br.read_bit() >>>
+        if oh == 1 { br.skip_bits(2) >>> }
+        sc_ch := br.read_bit() >>>
+        $sc_val := 2
+        if sc_ch == 0 { sc_val = br.read_bit() >>> }
+        if sc_val > 0 {
+            if (br.read_bit() >>>) == 0 { _ := br.read_bit() >>> }
+        }
+        if oh == 1 { br.skip_bits(3) >>> }
+    }
+    br.skip_bits(3) >>>
+    high_bd := br.read_bit() >>>
+    $twelve_b := 0
+    if seq_prof == 2 && high_bd == 1 { twelve_b = br.read_bit() >>> }
+    $mono := 0
+    if seq_prof != 1 { mono = br.read_bit() >>> }
+    cd := br.read_bit() >>>
+    $cp := 2
+    $tc := 2
+    $mc := 2
+    if cd == 1 {
+        cp = br.read_bits(8) >>>
+        tc = br.read_bits(8) >>>
+        mc = br.read_bits(8) >>>
+    }
+    $sub_x := 1
+    $sub_y := 1
+    $cpos := 0
+    if mono == 1 {
+        _ := br.read_bit() >>>
+        sub_x = 1
+        sub_y = 1
+    } else if cp == 1 && tc == 13 && mc == 0 {
+        sub_x = 0
+        sub_y = 0
+    } else {
+        _ := br.read_bit() >>>
+        if seq_prof == 0 {
+            sub_x = 1
+            sub_y = 1
+        } else if seq_prof == 1 {
+            sub_x = 0
+            sub_y = 0
+        } else if twelve_b == 1 {
+            sub_x = br.read_bit() >>>
+            if sub_x == 1 { sub_y = br.read_bit() >>> } else { sub_y = 0 }
+        } else {
+            sub_x = 1
+            sub_y = 0
+        }
+        if sub_x == 1 && sub_y == 1 {
+            cpos = br.read_bits(2) >>>
+        }
+    }
+    out_hdr.push(u8(0x81))
+    out_hdr.push(u8(((seq_prof & 7) << 5) | (lvl0 & 0x1f)))
+    out_hdr.push(u8(((tier0 & 1) << 7) | ((high_bd & 1) << 6) | ((twelve_b & 1) << 5) | ((mono & 1) << 4) | ((sub_x & 1) << 3) | ((sub_y & 1) << 2) | (cpos & 3)))
+    out_hdr.push(u8(0x00))
+    << 0
+}
+
+fn try_parse_av1_seq_header_for_av1c(seq_obu &[]u8, out_hdr $&[]u8) int {
+    rc := parse_av1_seq_header_for_av1c(seq_obu, out_hdr) >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+    << rc
+}
+
+fn build_av1c_from_seq_obu(seq_obu &[]u8) []u8 {
+    $ed := []u8{}
+    $hdr := []u8{}
+    rc := try_parse_av1_seq_header_for_av1c(seq_obu, $&hdr)
+    if rc == 0 && hdr.len == 4 {
+        for j in 0:4 { ed.push(hdr[j]) }
+    } else {
+        ed.push(u8(0x81))
+        ed.push(u8(0x04))
+        ed.push(u8(0x0C))
+        ed.push(u8(0x00))
+    }
+    for j in 0:seq_obu.len { ed.push(seq_obu[j]) }
+    << ed
 }
 
 fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_state $&int) [][]u8 {
@@ -646,6 +835,33 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
                 }
                 pkts[i] = out
             }
+        }
+        << prune_empty_packets(st, &pkts)
+    }
+
+    if nm == "h264_mp4toannexb" || nm == "hevc_mp4toannexb" {
+        ls := st.nalu_len_size
+        sets := extract_extradata_nalus(st.codec, &st.extradata)
+        for i in 0:pkts.len {
+            p := &pkts[i]
+            if is_annexb_packet(p) { -> }
+            nalus := split_mp4_nalus(p, ls)
+            if nalus.len == 0 { -> }
+            $out := []u8{}
+            is_k := (i < st.samples.len && st.samples[i].is_key) || i == 0
+            first_nt := nal_unit_type_of(st.codec, p, nalus[0].start)
+            has_inline_params := (st.codec == media.CODEC_H264 && first_nt == 7) ||
+                                 (st.codec == media.CODEC_HEVC && (first_nt == 32 || first_nt == 33))
+            if is_k && !has_inline_params && sets.len > 0 {
+                for si in 0:sets.len {
+                    write_annexb_nal($&out, &sets[si])
+                }
+            }
+            for k in 0:nalus.len {
+                nb := slice_u8(p, nalus[k].start, nalus[k].len)
+                write_annexb_nal($&out, &nb)
+            }
+            pkts[i] = out
         }
         << pkts
     }
@@ -792,13 +1008,13 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
             if ml == "bt709" { mv = 1 } else if ml == "bt2020nc" { mv = 9 } else { mv = atoi_bsf(&mat_s, -1) }
             if mv >= 0 { st.color.matrix = mv st.color.explicit = true }
         }
-        // ProRes frame container: [frame_size:4]['icpf':4][hdr_sz:2][ver:2][creator:4][w:2][h:2][flags:1][pri:1][trc:1][mat:1]
+        // ProRes frame container: [frame_size:4]['icpf':4][hdr_sz:2][ver:2][creator:4][w:2][h:2][flags:1][ar_fps:1][pri:1][trc:1][mat:1]
         for i in 0:pkts.len {
             p := $&pkts[i]
             if p.len >= 28 && p[4] == u8(105) && p[5] == u8(99) && p[6] == u8(112) && p[7] == u8(102) {
-                if pv >= 0 { p[21] = u8(pv & 255) }
-                if tv >= 0 { p[22] = u8(tv & 255) }
-                if mv >= 0 { p[23] = u8(mv & 255) }
+                if pv >= 0 { p[22] = u8(pv & 255) }
+                if tv >= 0 { p[23] = u8(tv & 255) }
+                if mv >= 0 { p[24] = u8(mv & 255) }
             }
         }
         << pkts
@@ -809,17 +1025,36 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
         if pri_s.len == 0 { pri_s = get_bsf_opt(&spec.opts, "color_primaries") }
         trc_s := get_bsf_opt(&spec.opts, "transfer_characteristics")
         mat_s := get_bsf_opt(&spec.opts, "matrix_coefficients")
+        $pv := -1
+        $tv := -1
+        $mv := -1
         if pri_s.len > 0 {
-            pv := atoi_bsf(&pri_s, 0)
+            pv = atoi_bsf(&pri_s, -1)
             if pv > 0 { st.color.primaries = pv st.color.explicit = true }
         }
         if trc_s.len > 0 {
-            tv := atoi_bsf(&trc_s, 0)
+            tv = atoi_bsf(&trc_s, -1)
             if tv > 0 { st.color.transfer = tv st.color.explicit = true }
         }
         if mat_s.len > 0 {
-            mv := atoi_bsf(&mat_s, 0)
+            mv = atoi_bsf(&mat_s, -1)
             if mv >= 0 { st.color.matrix = mv st.color.explicit = true }
+        }
+        if pv > 0 || tv > 0 || mv >= 0 {
+            for i in 0:pkts.len {
+                p := $&pkts[i]
+                $k := 0
+                while k + 8 <= p.len {
+                    if p[k] == u8(0) && p[k + 1] == u8(0) && p[k + 2] == u8(1) &&
+                       p[k + 3] == u8(0xB5) && ((int(p[k + 4]) >> 4) & 0x0F) == 2 &&
+                       (int(p[k + 4]) & 1) == 1 {
+                        if pv > 0 { p[k + 5] = u8(pv & 255) }
+                        if tv > 0 { p[k + 6] = u8(tv & 255) }
+                        if mv >= 0 { p[k + 7] = u8(mv & 255) }
+                    }
+                    k += 1
+                }
+            }
         }
         dar_s := get_bsf_opt(&spec.opts, "display_aspect_ratio")
         sl := strings.index_of(&dar_s, "/")
@@ -868,21 +1103,54 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
                     }
                     if sum_sz == n - idx_len {
                         $foff := 0
-                        base_s := st.samples[i]
-                        $sub_dur := base_s.duration
-                        if cnt > 0 && base_s.duration >= cnt { sub_dur = base_s.duration / cnt }
+                        $subs := [][]u8{}
+                        $shown := []bool{}
+                        $shown_cnt := 0
                         for k in 0:cnt {
                             fsz := sizes[k]
-                            out_pkts.push(slice_u8(p, foff, fsz))
-                            out_samps.push(media.SampleEntry{
-                                offset: base_s.offset,
-                                size: fsz,
-                                pts: base_s.pts + k * sub_dur,
-                                dts: base_s.dts + k * sub_dur,
-                                duration: sub_dur,
-                                is_key: (k == 0 && base_s.is_key)
-                            })
+                            sub := slice_u8(p, foff, fsz)
+                            sh := vp9_frame_is_shown(&sub)
+                            if sh { shown_cnt += 1 }
+                            subs.push(sub)
+                            shown.push(sh)
                             foff += fsz
+                        }
+                        if shown_cnt == 0 && cnt > 0 {
+                            shown[cnt - 1] = true
+                            shown_cnt = 1
+                        }
+                        if i < st.samples.len {
+                            base_s := st.samples[i]
+                            each_dur := base_s.duration / shown_cnt
+                            rem_dur := base_s.duration % shown_cnt
+                            $cur_pts := base_s.pts
+                            $cur_dts := base_s.dts
+                            $seen_shown := 0
+                            for k in 0:cnt {
+                                fsz := sizes[k]
+                                $d := 0
+                                if shown[k] {
+                                    seen_shown += 1
+                                    d = each_dur
+                                    if seen_shown == shown_cnt { d += rem_dur }
+                                }
+                                out_pkts.push(slice_u8(&subs[k], 0, fsz))
+                                out_samps.push(media.SampleEntry{
+                                    offset: base_s.offset,
+                                    size: fsz,
+                                    pts: cur_pts,
+                                    dts: cur_dts,
+                                    duration: d,
+                                    is_key: (k == 0 && base_s.is_key)
+                                })
+                                cur_pts += d
+                                cur_dts += d
+                            }
+                        } else {
+                            for k in 0:cnt {
+                                fsz := sizes[k]
+                                out_pkts.push(slice_u8(&subs[k], 0, fsz))
+                            }
                         }
                         split_ok = true
                     }
@@ -907,16 +1175,7 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
             p := &pkts[i]
             pending_p.push(slice_u8(p, 0, p.len))
             if i < st.samples.len { pending_s.push(st.samples[i]) }
-            $is_shown := true
-            if p.len > 0 {
-                b0 := int(p[0])
-                prof := ((b0 >> 5) & 1) | ((b0 >> 3) & 2)
-                if prof < 3 {
-                    if (b0 & 0x10) == 0 && (b0 & 0x04) == 0 { is_shown = false }
-                } else {
-                    if (b0 & 0x08) == 0 && (b0 & 0x02) == 0 { is_shown = false }
-                }
-            }
+            $is_shown := vp9_frame_is_shown(p)
             if is_shown || i + 1 == pkts.len || pending_p.len >= 8 {
                 if pending_p.len == 1 {
                     out_pkts.push(slice_u8(&pending_p[0], 0, pending_p[0].len))
@@ -1031,15 +1290,11 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
             ed := build_hvcc_from_sets(&vps_l, &sps_l, &pps_l, ls)
             if ed.len > 0 { st.extradata = slice_u8(&ed, 0, ed.len) st.extradata_box = "hvcC" }
         } else if st.codec == media.CODEC_AV1 && av1_seq.len > 0 {
-            $ed := []u8{}
-            ed.push(u8(0x81))
-            ed.push(u8(0x04))
-            ed.push(u8(0x0C))
-            ed.push(u8(0x00))
-            for j in 0:av1_seq.len { ed.push(av1_seq[j]) }
+            ed := build_av1c_from_seq_obu(&av1_seq)
             st.extradata = slice_u8(&ed, 0, ed.len)
             st.extradata_box = "av1C"
         }
+        if do_rem { << prune_empty_packets(st, &pkts) }
         << pkts
     }
 
@@ -1112,7 +1367,7 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
                 pkts[i] = out
             }
         }
-        << pkts
+        << prune_empty_packets(st, &pkts)
     }
 
     if nm == "aac_adtstoasc" {
@@ -1120,24 +1375,34 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
             p := &pkts[i]
             if p.len > 7 && p[0] == u8(0xFF) && (int(p[1]) & 0xF0) == 0xF0 {
                 prot_abs := int(p[1]) & 1
+                num_rdb := int(p[6]) & 3
                 $skip := 7
-                if prot_abs == 0 { skip = 9 }
+                if prot_abs == 0 { skip = 9 + num_rdb * 2 }
                 if st.extradata.len == 0 {
                     prof := ((int(p[2]) >> 6) & 3) + 1
                     sr_idx := (int(p[2]) >> 2) & 0x0F
                     ch := ((int(p[2]) & 1) << 2) | ((int(p[3]) >> 6) & 3)
-                    $asc := []u8{}
-                    asc.push(u8(((prof << 3) | (sr_idx >> 1)) & 0xFF))
-                    asc.push(u8((((sr_idx & 1) << 7) | (ch << 3)) & 0xFF))
-                    st.extradata = asc
-                    st.extradata_box = "esds"
+                    if sr_idx != 15 {
+                        $asc := []u8{}
+                        asc.push(u8(((prof << 3) | (sr_idx >> 1)) & 0xFF))
+                        asc.push(u8((((sr_idx & 1) << 7) | (ch << 3)) & 0xFF))
+                        st.extradata = asc
+                        st.extradata_box = "esds"
+                        parse_aac_config(&st.extradata, st)
+                    }
                 }
                 if skip < p.len {
                     pkts[i] = slice_u8(p, skip, p.len - skip)
+                } else {
+                    pkts[i] = []u8{}
                 }
             }
         }
-        << pkts
+        << prune_empty_packets(st, &pkts)
+    }
+
+    if nm == "truehd_core" {
+        >> errors.new("bitstream: truehd_core packet stripping is not yet supported")
     }
 
     if nm == "dca_core" {
@@ -1213,13 +1478,7 @@ fn apply_single_bsf(spec &BsfSpec, st $&media.StreamInfo, pkts_in &[][]u8, rng_s
 }
 
 fn spec_list_requires_rewrite(specs &[]BsfSpec) bool {
-    for i in 0:specs.len {
-        nm := specs[i].name + ""
-        if nm != "h264_mp4toannexb" && nm != "hevc_mp4toannexb" {
-            << true
-        }
-    }
-    << false
+    << specs.len > 0
 }
 
 fn close_bsf_file_q(f $&os.File) {
@@ -1264,7 +1523,14 @@ pub fn apply_bsf_chain_to_streams(src &mmap.Mapping, streams $&[]media.StreamInf
         if specs.len > 0 {
             any_modified = true
             for bi in 0:specs.len {
-                pkts = apply_single_bsf(&specs[bi], st, &pkts, $&rng)
+                pkts = apply_single_bsf(&specs[bi], st, &pkts, $&rng) >>> (err) {
+                    close_bsf_file_q($&fout)
+                    os.remove(out_es_path + "") >>> (e2) {
+                        _ := e2.msg()
+                        >> errors.new(err.msg())
+                    }
+                    >> errors.new(err.msg())
+                }
             }
         }
 

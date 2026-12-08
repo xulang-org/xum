@@ -533,13 +533,18 @@ fn (c $&RtspConn) read_exact(n int) []u8 {
 }
 
 fn (c $&RtspConn) read_line() string {
-    $out := ""
+    $buf := []u8{}
     while true {
         b := c.read_u8() >>>
         if b == 10 { <- }
-        if b != 13 { out = out + string_from_byte(b) }
+        if b != 13 {
+            if buf.len >= 8192 {
+                >> errors.new("rtsp: line exceeds 8KB limit")
+            }
+            buf.push(u8(b & 255))
+        }
     }
-    << out
+    << live.live_bytes_to_str(&buf)
 }
 
 fn (c $&RtspConn) write_str(data &string) int {
@@ -592,9 +597,12 @@ fn (c $&RtspConn) read_response(method string) RtspResponse {
     code := parse_int_or(&fields[1], 0)
     $clen := 0
     $cbase := ""
+    $hdr_cnt := 0
     while true {
         hl := c.read_line() >>>
         if hl.len == 0 { <- }
+        hdr_cnt += 1
+        if hdr_cnt > 64 { >> errors.new("rtsp: too many response headers") }
         col := strings.index_of(&hl, ":")
         if col > 0 {
             $hk := strings.to_lower(&(hl[0:col] + ""))
@@ -614,6 +622,9 @@ fn (c $&RtspConn) read_response(method string) RtspResponse {
             }
         }
     }
+    if clen < 0 || clen > 65536 {
+        >> errors.new("rtsp: Content-Length exceeds 64KB limit")
+    }
     $body := ""
     if clen > 0 {
         raw := c.read_exact(clen) >>>
@@ -632,6 +643,9 @@ fn (c $&RtspConn) read_response(method string) RtspResponse {
 }
 
 fn (c $&RtspConn) send_request_body(method string, uri string, extra_headers string, body &string) RtspResponse {
+    if live.has_crlf_or_nul(&method) || live.has_crlf_or_nul(&uri) || live.has_crlf_or_nul(&c.session) {
+        >> errors.new("rtsp: unsafe control character in request header")
+    }
     $req := method + " " + uri + " RTSP/1.0\r\n"
     req = req + "CSeq: " + strconv.itoa(c.cseq) + "\r\n"
     c.cseq += 1
@@ -718,8 +732,39 @@ pub fn parse_rtp_header(pkt &[]u8) RtpHeader {
 
 pub fn u32_ts_delta(cur int, prev int) int {
     d := (cur - prev) & 0xFFFFFFFF
-    if d >= 0x80000000 { << 0 }
+    if d >= 0x80000000 { << d - 0x100000000 }
     << d
+}
+
+fn (c $&RtspConn) skip_inline_rtsp_msg() bool {
+    $clen := 0
+    $cnt := 0
+    while true {
+        hl := c.read_line() >>> (err) {
+            _ := err.msg()
+            << false
+        }
+        if hl.len == 0 { <- }
+        cnt += 1
+        if cnt > 64 { << false }
+        col := strings.index_of(&hl, ":")
+        if col > 0 {
+            $hk := strings.to_lower(&(hl[0:col] + ""))
+            hk = strings.trim_space(&hk)
+            if hk == "content-length" {
+                hv := strings.trim_space(&(hl[(col + 1):hl.len] + ""))
+                clen = parse_int_or(&hv, 0)
+            }
+        }
+    }
+    if clen > 0 {
+        if clen > 65536 { << false }
+        _ := c.read_exact(clen) >>> (err) {
+            _ := err.msg()
+            << false
+        }
+    }
+    << true
 }
 
 pub fn write_u8_slice_to_file(f $&os.File, data &[]u8) int {
@@ -939,10 +984,7 @@ pub fn pull_rtsp_to_mp4(url string, out_mp4 string, max_duration_sec f64, timeou
             // Skip unexpected non-interleaved RTSP text line if server sends async notice
             if b0 == 82 {
                 _ := conn.read_line() >>> (err) { <- }
-                while true {
-                    hl := conn.read_line() >>> (err) { <- }
-                    if hl.len == 0 { <- }
-                }
+                if !conn.skip_inline_rtsp_msg() { <- }
             }
             ->
         }
@@ -1016,11 +1058,18 @@ pub fn pull_rtsp_to_mp4(url string, out_mp4 string, max_duration_sec f64, timeou
                         fu_active = true
                         fu_ts = hdr.timestamp
                     } else if fu_active && fu_ts == hdr.timestamp {
-                        for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
-                        if e_bit == 1 {
-                            record_nal_for_au(&fu_buf, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+                        if fu_buf.len + (hdr.end - hdr.off - 2) > 4 * 1024 * 1024 {
                             fu_active = false
                             fu_buf = []u8{}
+                        } else {
+                            for k in (hdr.off + 2):hdr.end { fu_buf.push(pkt[k]) }
+                            if e_bit == 1 {
+                                if v_au_nals.len < 256 {
+                                    record_nal_for_au(&fu_buf, $&v_au_nals, $&v_au_key, $&sps, $&pps)
+                                }
+                                fu_active = false
+                                fu_buf = []u8{}
+                            }
                         }
                     } else {
                         fu_active = false
@@ -1765,7 +1814,8 @@ fn (d $&RtspRtpDepack) flush_video_au(out_pkts $&[]live.LivePacket) {
         }
     }
     if frame.len > 0 {
-        dts_ms := d.cur_au_ticks / 90
+        $dts_ms := d.cur_au_ticks / 90
+        if dts_ms < 0 { dts_ms = 0 }
         out_pkts.push(live.LivePacket{
             kind: live.PKT_VIDEO, codec: live.CODEC_H264,
             is_key: d.v_au_key, is_seq_header: false,
@@ -1835,11 +1885,18 @@ fn (d $&RtspRtpDepack) feed_interleaved_rtp(ch int, pkt &[]u8, out_pkts $&[]live
                 d.fu_active = true
                 d.fu_ts = hdr.timestamp
             } else if d.fu_active && d.fu_ts == hdr.timestamp {
-                for k in (hdr.off + 2):hdr.end { d.fu_buf.push(pkt[k]) }
-                if e_bit == 1 {
-                    record_nal_for_au(&d.fu_buf, $&d.v_au_nals, $&d.v_au_key, $&d.sps, $&d.pps)
+                if d.fu_buf.len + (hdr.end - hdr.off - 2) > 4 * 1024 * 1024 {
                     d.fu_active = false
                     d.fu_buf = []u8{}
+                } else {
+                    for k in (hdr.off + 2):hdr.end { d.fu_buf.push(pkt[k]) }
+                    if e_bit == 1 {
+                        if d.v_au_nals.len < 256 {
+                            record_nal_for_au(&d.fu_buf, $&d.v_au_nals, $&d.v_au_key, $&d.sps, $&d.pps)
+                        }
+                        d.fu_active = false
+                        d.fu_buf = []u8{}
+                    }
                 }
             } else {
                 d.fu_active = false
@@ -1878,7 +1935,8 @@ fn (d $&RtspRtpDepack) feed_interleaved_rtp(ch int, pkt &[]u8, out_pkts $&[]live
                     $au := []u8{}
                     au.reserve(au_sz)
                     for k in data_pos:(data_pos + au_sz) { au.push(pkt[k]) }
-                    dts_ms := (cur_a_ts * 1000) / sr
+                    $dts_ms := (cur_a_ts * 1000) / sr
+                    if dts_ms < 0 { dts_ms = 0 }
                     out_pkts.push(live.LivePacket{
                         kind: live.PKT_AUDIO, codec: live.CODEC_AAC,
                         is_key: true, is_seq_header: false,
@@ -1991,7 +2049,7 @@ pub fn (c $&RtspPullClient) read_packet() live.LivePacket {
     eof.kind = live.PKT_EOF
     cn := $&c.conn
     dp := $&c.depack
-    while !c.closed {
+    while true {
         if c.pending_pos < c.pending.len {
             idx := c.pending_pos
             p := live.clone_packet(&c.pending[idx])
@@ -2002,6 +2060,7 @@ pub fn (c $&RtspPullClient) read_packet() live.LivePacket {
             }
             << p
         }
+        if c.closed { << eof }
         b0 := cn.read_u8() >>> (err) {
             _ := err.msg()
             c.closed = true
@@ -2016,13 +2075,9 @@ pub fn (c $&RtspPullClient) read_packet() live.LivePacket {
                     c.closed = true
                     << eof
                 }
-                while true {
-                    hl := cn.read_line() >>> (err) {
-                        _ := err.msg()
-                        c.closed = true
-                        << eof
-                    }
-                    if hl.len == 0 { <- }
+                if !cn.skip_inline_rtsp_msg() {
+                    c.closed = true
+                    << eof
                 }
             }
             ->
@@ -2058,6 +2113,8 @@ pub fn (c $&RtspPullClient) close() {
     if !c.closed {
         c.closed = true
         teardown_quiet($&c.conn, c.clean_url + "")
+    }
+    if c.conn.fd >= 0 {
         close_fd_quiet(c.conn.fd)
         c.conn.fd = -1
     }
@@ -2387,6 +2444,7 @@ fn parse_interleaved_pair(transport &string) int {
 }
 
 fn rtsp_send_reply(conn $&RtspConn, status string, cseq string, extra_hdrs string, body &string) int {
+    if live.has_crlf_or_nul(&status) || live.has_crlf_or_nul(&cseq) { << 0 }
     $res := "RTSP/1.0 " + status + "\r\n" +
             "CSeq: " + cseq + "\r\n" +
             extra_hdrs
@@ -2403,7 +2461,7 @@ fn rtsp_send_reply(conn $&RtspConn, status string, cseq string, extra_hdrs strin
 }
 
 fn rtsp_auth_ok_action(opts &RtspServerOptions, action string, key &string, tok &string) bool {
-    if opts.auth_token.len > 0 && *tok != opts.auth_token { << false }
+    if opts.auth_token.len > 0 && !live.ct_eq(tok, &opts.auth_token) { << false }
     if opts.has_hub { << opts.hub.check_auth_action(action + "", key + "", tok + "") }
     << true
 }
@@ -2435,12 +2493,15 @@ fn rtsp_read_request(conn $&RtspConn, out_method $&string, out_uri $&string,
     *out_cseq = "1"
     *out_transport = ""
     $clen := 0
+    $hdr_cnt := 0
     while true {
         hl := conn.read_line() >>> (e) {
             _ := e.msg()
             << false
         }
         if hl.len == 0 { <- }
+        hdr_cnt += 1
+        if hdr_cnt > 64 { << false }
         col := strings.index_of(&hl, ":")
         if col > 0 {
             $hk := strings.to_lower(&(hl[0:col] + ""))
@@ -2451,6 +2512,7 @@ fn rtsp_read_request(conn $&RtspConn, out_method $&string, out_uri $&string,
             else if hk == "transport" { *out_transport = hv + "" }
         }
     }
+    if clen < 0 || clen > 65536 { << false }
     *out_body = ""
     if clen > 0 {
         raw := conn.read_exact(clen) >>> (e) {
@@ -2473,7 +2535,7 @@ fn rtsp_emit_packet(pkt &live.LivePacket, key &string, opts &RtspServerOptions,
         }
         fr := hls_w.feed_packet(pkt)
         if fr > 0 && opts.has_hub && opts.llhls_enabled {
-            opts.hub.notify_llhls(key + "", hls_w.seq_num, hls_w.part_index)
+            opts.hub.notify_llhls(key + "", hls_w.current_msn(), hls_w.current_part_idx())
         }
     }
     if do_rec {
@@ -2537,6 +2599,7 @@ fn rtsp_session_worker(cfd int, opts RtspServerOptions, done_ch chan int) {
             }
             sdp := build_live_sdp(&ve, &ae)
             $cbase := base_u + ""
+            if live.has_crlf_or_nul(&cbase) { cbase = "" }
             if !strings.has_suffix(&cbase, "/") { cbase = cbase + "/" }
             _ := rtsp_send_reply($&conn, "200 OK", cseq,
                 "Content-Type: application/sdp\r\nContent-Base: " + cbase + "\r\n", &sdp)
@@ -2702,17 +2765,11 @@ fn rtsp_session_worker(cfd int, opts RtspServerOptions, done_ch chan int) {
                 line_rest := conn.read_line() >>> (e) { <- }
                 first_tok := string_from_byte(b0) + line_rest
                 if strings.has_prefix(&first_tok, "TEARDOWN") {
-                    while true {
-                        hl := conn.read_line() >>> (e) { <- }
-                        if hl.len == 0 { <- }
-                    }
+                    _ := conn.skip_inline_rtsp_msg()
                     _ := rtsp_send_reply($&conn, "200 OK", "1", "Session: 58554D01\r\n", &"")
                     <-
                 }
-                while true {
-                    hl := conn.read_line() >>> (e) { <- }
-                    if hl.len == 0 { <- }
-                }
+                if !conn.skip_inline_rtsp_msg() { <- }
                 ->
             }
             ch := conn.read_u8() >>> (e) { <- }
@@ -2748,11 +2805,21 @@ fn rtsp_session_worker(cfd int, opts RtspServerOptions, done_ch chan int) {
     done_ch <- 1
 }
 
+fn rtsp_session_worker_tracked(cfd int, opts RtspServerOptions, done_ch chan int, track_done bool) {
+    if track_done {
+        rtsp_session_worker(cfd, opts, done_ch)
+        <<
+    }
+    local_done := chan int{cap: 1}
+    rtsp_session_worker(cfd, opts, local_done)
+}
+
 pub fn serve_rtsp(opts &RtspServerOptions) int {
     live.ignore_sigpipe()
     _ := pool.set_max_procs(8)
     lfd := net.listen(opts.listen_addr + "") >>>
     println("xum serve --rtsp: listening on rtsp://" + opts.listen_addr + "/live/<stream> (TCP Interleaved ANNOUNCE/RECORD & DESCRIBE/PLAY)")
+    track_done := opts.max_sessions > 0
     done_ch := chan int{cap: 64}
     $accepted := 0
     while true {
@@ -2761,8 +2828,13 @@ pub fn serve_rtsp(opts &RtspServerOptions) int {
             close_fd_quiet(lfd)
             >> errors.new("rtsp server accept failed: " + err.msg())
         }
+        _ := os.set_sock_timeout(cfd, 30000000000) >>> (e) {
+            _ := e.msg()
+            close_fd_quiet(cfd)
+            ->
+        }
         accepted += 1
-        xu rtsp_session_worker(cfd, clone_rtsp_server_options(opts), done_ch)
+        xu rtsp_session_worker_tracked(cfd, clone_rtsp_server_options(opts), done_ch, track_done)
     }
     for _ in 0:accepted {
         _ := <- done_ch

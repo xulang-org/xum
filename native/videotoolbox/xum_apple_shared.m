@@ -4,6 +4,8 @@
 
 #include "xum_apple_internal.h"
 #include <mach/mach_time.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 uint64_t now_monotonic_ns(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -88,44 +90,66 @@ id<MTLComputePipelineState> xum_compile_cached_pso(
 
     id<MTLComputePipelineState> pso = nil;
     if (@available(macOS 11.0, *)) {
-        char cachePath[256];
-        snprintf(cachePath, sizeof(cachePath), "/tmp/xum_mtl_cache_%016llx.bin", (unsigned long long)key);
-        NSURL *archURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:cachePath]];
-        MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
-        desc.computeFunction = fn;
-
-        BOOL hasArch = [[NSFileManager defaultManager] fileExistsAtPath:archURL.path];
-        if (hasArch) {
-            MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
-            ad.url = archURL;
-            id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:ad error:nil];
-            if (arch) {
-                desc.binaryArchives = @[arch];
-            }
+        NSString *cacheDir = nil;
+        NSArray<NSString *> *cachePaths = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        if (cachePaths.count > 0) {
+            cacheDir = [[cachePaths[0] stringByAppendingPathComponent:@"org.xulang.xum"] stringByAppendingPathComponent:@"metal"];
+        } else {
+            cacheDir = [NSTemporaryDirectory() stringByAppendingPathComponent:@"xum-mtl-cache"];
         }
-        pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&mtlErr];
-        if (pso && !hasArch) {
-            MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
-            id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:ad error:nil];
-            if (arch && [arch addComputePipelineFunctionsWithDescriptor:desc error:nil]) {
-                [arch serializeToURL:archURL error:nil];
-                NSFileManager *fm = [NSFileManager defaultManager];
-                NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:@"/tmp" error:nil];
-                NSMutableArray<NSDictionary *> *bins = [NSMutableArray array];
-                for (NSString *nm in items) {
-                    if ([nm hasPrefix:@"xum_mtl_cache_"] && [nm hasSuffix:@".bin"]) {
-                        NSString *fp = [@"/tmp" stringByAppendingPathComponent:nm];
-                        NSDictionary *at = [fm attributesOfItemAtPath:fp error:nil];
-                        NSDate *mt = at[NSFileModificationDate] ?: [NSDate distantPast];
-                        [bins addObject:@{@"p": fp, @"t": mt}];
-                    }
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDictionary *dirAttrs = @{ NSFilePosixPermissions : @(0700) };
+        [fm createDirectoryAtPath:cacheDir withIntermediateDirectories:YES attributes:dirAttrs error:nil];
+
+        struct stat st;
+        BOOL dir_ok = (lstat([cacheDir fileSystemRepresentation], &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == getuid());
+        if (dir_ok) {
+            (void)chmod([cacheDir fileSystemRepresentation], 0700);
+            NSString *binName = [NSString stringWithFormat:@"xum_mtl_cache_%016llx.bin", (unsigned long long)key];
+            NSString *binPath = [cacheDir stringByAppendingPathComponent:binName];
+            NSURL *archURL = [NSURL fileURLWithPath:binPath];
+            MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
+            desc.computeFunction = fn;
+
+            BOOL hasArch = [fm fileExistsAtPath:binPath];
+            if (hasArch) {
+                MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+                ad.url = archURL;
+                id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:ad error:nil];
+                if (arch) {
+                    desc.binaryArchives = @[arch];
                 }
-                if (bins.count > 32) {
-                    [bins sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                        return [a[@"t"] compare:b[@"t"]];
-                    }];
-                    for (NSUInteger di = 0; di < bins.count - 32; di++) {
-                        [fm removeItemAtPath:bins[di][@"p"] error:nil];
+            }
+            pso = [dev newComputePipelineStateWithDescriptor:desc options:MTLPipelineOptionNone reflection:nil error:&mtlErr];
+            if (pso && !hasArch) {
+                MTLBinaryArchiveDescriptor *ad = [MTLBinaryArchiveDescriptor new];
+                id<MTLBinaryArchive> arch = [dev newBinaryArchiveWithDescriptor:ad error:nil];
+                if (arch && [arch addComputePipelineFunctionsWithDescriptor:desc error:nil]) {
+                    NSString *tmpPath = [cacheDir stringByAppendingPathComponent:
+                                         [NSString stringWithFormat:@"xum_mtl_cache_%016llx.%d.tmp", (unsigned long long)key, (int)getpid()]];
+                    NSURL *tmpURL = [NSURL fileURLWithPath:tmpPath];
+                    if ([arch serializeToURL:tmpURL error:nil]) {
+                        if (rename([tmpPath fileSystemRepresentation], [binPath fileSystemRepresentation]) != 0) {
+                            [fm removeItemAtPath:tmpPath error:nil];
+                        }
+                    }
+                    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:cacheDir error:nil];
+                    NSMutableArray<NSDictionary *> *bins = [NSMutableArray array];
+                    for (NSString *nm in items) {
+                        if ([nm hasPrefix:@"xum_mtl_cache_"] && [nm hasSuffix:@".bin"]) {
+                            NSString *fp = [cacheDir stringByAppendingPathComponent:nm];
+                            NSDictionary *at = [fm attributesOfItemAtPath:fp error:nil];
+                            NSDate *mt = at[NSFileModificationDate] ?: [NSDate distantPast];
+                            [bins addObject:@{@"p": fp, @"t": mt}];
+                        }
+                    }
+                    if (bins.count > 32) {
+                        [bins sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                            return [a[@"t"] compare:b[@"t"]];
+                        }];
+                        for (NSUInteger di = 0; di < bins.count - 32; di++) {
+                            [fm removeItemAtPath:bins[di][@"p"] error:nil];
+                        }
                     }
                 }
             }

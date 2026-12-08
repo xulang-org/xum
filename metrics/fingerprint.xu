@@ -203,30 +203,27 @@ pub fn fingerprint_video(path string, interval_sec f64) FingerprintReport {
     if step_s <= 0.05 { step_s = 0.5 }
     if !hw.apple_vt_available() && !hw.portable_video_available() { >> errors.new("xum fingerprint: no video decoder available") }
 
-    $m := mmap.open(path + "") >>>
-    info := detect.probe_mapping(&m, path + "") >>> (err) {
-        close_map_quiet($&m)
-        >> errors.new(err.msg())
-    }
-    vidx := find_video_idx(&info)
+    $src := detect.open_muxable_source(path + "", path + ".xum_fprint") >>>
+    info := &src.info
+    vidx := find_video_idx(info)
     if vidx < 0 {
-        close_map_quiet($&m)
+        src.close()
         >> errors.new("xum fingerprint: input has no video stream")
     }
     vs := &info.streams[vidx]
     w := vs.width
     h := vs.height
     if w <= 0 || h <= 0 {
-        close_map_quiet($&m)
+        src.close()
         >> errors.new("xum fingerprint: invalid video dimensions")
     }
     $fps := vs.fps.to_f64()
     if fps <= 0.1 { fps = 30.0 }
-    $ts := vs.timebase.den
-    if ts <= 0 { ts = 90000 }
+    ts := detect.timebase_scale_den(vs.timebase, 90000)
+    mlen := src.m.len()
 
     $dec := hw.open_apple_decoder(vs.codec, w, h, &vs.extradata, vs.has_bframes) >>> (err) {
-        close_map_quiet($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -234,10 +231,11 @@ pub fn fingerprint_video(path string, interval_sec f64) FingerprintReport {
     $hashes := []FrameHash{}
     $next_t := step_s * 0.5
     $dec_idx := 0
+    $loop_err := ""
 
     unsafe {
         ybuf := ffi.malloc(y_sz)
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         $fed := 0
         $flushed := false
 
@@ -245,25 +243,46 @@ pub fn fingerprint_video(path string, interval_sec f64) FingerprintReport {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             }
         }
-        while true {
+        if fed >= vs.samples.len && !flushed && loop_err.len == 0 {
+            flushed = true
+            loop_err = flush_dec_err(&dec)
+        }
+        while loop_err.len == 0 {
             if fed < vs.samples.len {
                 ent := vs.samples[fed]
                 fed += 1
-                if ent.size > 0 {
-                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, ts) >>> (err) { <- }
+                if detect.sample_in_bounds(&ent, mlen) {
+                    epts := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                    edts := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                    edur := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                    _ := dec.feed_ptr(ffi.offset(base, ent.offset), ent.size, epts, edts, edur, ts) >>> (err) {
+                        loop_err = err.msg()
+                        <-
+                    }
                 }
             } else if !flushed {
                 flushed = true
-                _ := dec.flush() >>> (err) { <- }
+                loop_err = flush_dec_err(&dec)
+                if loop_err.len > 0 { <- }
             }
+            if loop_err.len > 0 { <- }
             if !dec.ready() && !flushed && fed < vs.samples.len { -> }
             got := dec.pop_y_into(ybuf, y_sz)
-            if got < y_sz { <- }
+            if got < y_sz {
+                if flushed { <- }
+                ->
+            }
             t_cur := f64(dec_idx) / fps
             if t_cur + 0.0005 >= next_t {
                 hv := phash_from_y_plane(ybuf, w, h)
@@ -276,7 +295,10 @@ pub fn fingerprint_video(path string, interval_sec f64) FingerprintReport {
     }
 
     dec.close()
-    close_map_quiet($&m)
+    src.close()
+    if loop_err.len > 0 {
+        >> errors.new("xum fingerprint: " + loop_err)
+    }
 
     << FingerprintReport{
         path: path + "",

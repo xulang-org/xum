@@ -426,26 +426,75 @@ fn compile_sdl_pipeline(dev &gpu.Device, fcfg &codegen.FusionConfig) gpu.Compute
     << dev.compute_pipeline_with_resources(&cs_desc, &msl_bytes) >>>
 }
 
+fn close_pipe_q_gc(p $&gpu.ComputePipeline) {
+    _ := p.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+fn close_samp_q_gc(s $&gpu.Sampler) {
+    _ := s.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+fn close_tex2_q_gc(t $&gpu.Texture) {
+    _ := t.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+fn close_tex3_q_gc(t $&gpu.Texture3D) {
+    _ := t.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+fn close_fence_q_gc(f $&gpu.Fence) {
+    _ := f.close() >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
 fn upload_2d_sync(dev &gpu.Device, tex &gpu.Texture, bytes &[]u8) int {
     $f := dev.upload_texture(tex, 0, bytes) >>>
-    f.wait() >>>
+    f.wait() >>> (err) {
+        close_fence_q_gc($&f)
+        >> errors.new(err.msg())
+    }
     f.close() >>>
     << 0
 }
 
 fn upload_3d_sync(dev &gpu.Device, tex &gpu.Texture3D, bytes &[]u8) int {
     $f := dev.upload_texture_3d(tex, 0, bytes) >>>
-    f.wait() >>>
+    f.wait() >>> (err) {
+        close_fence_q_gc($&f)
+        >> errors.new(err.msg())
+    }
     f.close() >>>
     << 0
 }
 
 fn download_2d_sync(dev &gpu.Device, tex &gpu.Texture, out_len int) []u8 {
     $rb := dev.download_texture(tex, 0) >>>
-    rb.wait() >>>
+    rb.wait() >>> (err) {
+        rb.close() >>> (e2) {
+            _ := e2.msg()
+            >> errors.new(err.msg())
+        }
+        >> errors.new(err.msg())
+    }
     $out := []u8{}
     out.resize_zero(out_len)
-    rb.read($&out) >>>
+    rb.read($&out) >>> (err) {
+        rb.close() >>> (e2) {
+            _ := e2.msg()
+            >> errors.new(err.msg())
+        }
+        >> errors.new(err.msg())
+    }
     rb.close() >>>
     << out
 }
@@ -474,11 +523,23 @@ fn dispatch_and_wait(dev &gpu.Device, pipe &gpu.ComputePipeline,
 
     $fence := enc.submit() >>>
     if ext_kind == video.EXT_IOSURFACE || ext_kind == video.EXT_DMABUF || ext_kind == video.EXT_D3D12_RESOURCE {
-        $ext_fence := dev.export_external_fence($&fence, ext_kind, timeline_val) >>>
-        ext_fence.wait() >>>
+        $ext_fence := dev.export_external_fence($&fence, ext_kind, timeline_val) >>> (err) {
+            close_fence_q_gc($&fence)
+            >> errors.new(err.msg())
+        }
+        ext_fence.wait() >>> (err) {
+            ext_fence.close() >>> (e2) {
+                _ := e2.msg()
+                >> errors.new(err.msg())
+            }
+            >> errors.new(err.msg())
+        }
         ext_fence.close() >>>
     } else {
-        fence.wait() >>>
+        fence.wait() >>> (err) {
+            close_fence_q_gc($&fence)
+            >> errors.new(err.msg())
+        }
         fence.close() >>>
     }
     << 0
@@ -518,31 +579,55 @@ pub fn process_nv12_frame(src_y &[]u8, src_uv &[]u8, params &GpuGradeParams, ov_
 
     $dev := gpu.open_headless(gpu.headless_options(gpu.AUTO, 0)) >>>
     be_name := backend_name(dev.backend())
-    ecaps := dev.external_surface_caps() >>>
+    ecaps := dev.external_surface_caps() >>> (err) {
+        close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
-    $pipe := compile_sdl_pipeline(&dev, &fcfg) >>>
-    $samp := dev.sampler(gpu.sampler_defaults()) >>>
+    $pipe := compile_sdl_pipeline(&dev, &fcfg) >>> (err) {
+        close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    $samp := dev.sampler(gpu.sampler_defaults()) >>> (err) {
+        close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
     $src_y_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R8_UNORM, width: sw, height: sh, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $src_uv_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RG8_UNORM, width: sw / 2, height: sh / 2, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $dst_y_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R8_UNORM, width: dw, height: dh, levels: 1,
         usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $dst_uv_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RG8_UNORM, width: dw / 2, height: dh / 2, levels: 1,
         usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $lut_tex := dev.texture_3d(gpu.Texture3DDesc{
         format: layout.RGBA8_UNORM, width: lut_pack.size, height: lut_pack.size, depth: lut_pack.size, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
     $ov_w_tex := 1
     $ov_h_tex := 1
@@ -558,31 +643,55 @@ pub fn process_nv12_frame(src_y &[]u8, src_uv &[]u8, params &GpuGradeParams, ov_
     $ov_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RGBA8_UNORM, width: ov_w_tex, height: ov_h_tex, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
-    upload_2d_sync(&dev, &src_y_tex, src_y) >>>
-    upload_2d_sync(&dev, &src_uv_tex, src_uv) >>>
-    upload_3d_sync(&dev, &lut_tex, &lut_pack.bytes) >>>
-    upload_2d_sync(&dev, &ov_tex, &ov_bytes) >>>
+    upload_2d_sync(&dev, &src_y_tex, src_y) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    upload_2d_sync(&dev, &src_uv_tex, src_uv) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    upload_3d_sync(&dev, &lut_tex, &lut_pack.bytes) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    upload_2d_sync(&dev, &ov_tex, &ov_bytes) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
     tg0 := now_ns()
     dispatch_and_wait(&dev, &pipe, &src_y_tex, &src_uv_tex, &lut_tex, &ov_tex,
                       &dst_y_tex, &dst_uv_tex, &samp, &unif, dw, dh,
-                      ecaps.native_kind, u64(1)) >>>
+                      ecaps.native_kind, u64(1)) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     dispatch_ms := f64(now_ns() - tg0) / 1000000.0
 
-    dst_y := download_2d_sync(&dev, &dst_y_tex, dw * dh) >>>
-    dst_uv := download_2d_sync(&dev, &dst_uv_tex, dw * (dh / 2)) >>>
+    dst_y := download_2d_sync(&dev, &dst_y_tex, dw * dh) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    dst_uv := download_2d_sync(&dev, &dst_uv_tex, dw * (dh / 2)) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
-    pipe.close() >>>
-    samp.close() >>>
-    ov_tex.close() >>>
-    lut_tex.close() >>>
-    dst_y_tex.close() >>>
-    dst_uv_tex.close() >>>
-    src_y_tex.close() >>>
-    src_uv_tex.close() >>>
-    dev.close() >>>
+    close_pipe_q_gc($&pipe)
+    close_samp_q_gc($&samp)
+    close_tex2_q_gc($&ov_tex)
+    close_tex3_q_gc($&lut_tex)
+    close_tex2_q_gc($&dst_y_tex)
+    close_tex2_q_gc($&dst_uv_tex)
+    close_tex2_q_gc($&src_y_tex)
+    close_tex2_q_gc($&src_uv_tex)
+    close_dev_quiet_gc($&dev)
 
     total_ms := f64(now_ns() - t0) / 1000000.0
     << GpuFrameResult{
@@ -838,62 +947,107 @@ pub fn run_benchmark(width int, height int, frames int, params &GpuGradeParams) 
 
     $dev := gpu.open_headless(gpu.headless_options(gpu.AUTO, 0)) >>>
     be_name := backend_name(dev.backend())
-    ecaps := dev.external_surface_caps() >>>
+    ecaps := dev.external_surface_caps() >>> (err) {
+        close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
-    $pipe := compile_sdl_pipeline(&dev, &fcfg) >>>
-    $samp := dev.sampler(gpu.sampler_defaults()) >>>
+    $pipe := compile_sdl_pipeline(&dev, &fcfg) >>> (err) {
+        close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    $samp := dev.sampler(gpu.sampler_defaults()) >>> (err) {
+        close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
     $src_y_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R8_UNORM, width: w, height: h, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $src_uv_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RG8_UNORM, width: cw, height: ch, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $dst_y_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R8_UNORM, width: w, height: h, levels: 1,
         usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $dst_uv_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RG8_UNORM, width: cw, height: ch, levels: 1,
         usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $lut_tex := dev.texture_3d(gpu.Texture3DDesc{
         format: layout.RGBA8_UNORM, width: lut_pack.size, height: lut_pack.size, depth: lut_pack.size, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     $ov_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RGBA8_UNORM, width: 1, height: 1, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
     ov_dummy := [u8(0), u8(0), u8(0), u8(0)]
 
-    upload_2d_sync(&dev, &src_y_tex, &src_y) >>>
-    upload_2d_sync(&dev, &src_uv_tex, &src_uv) >>>
-    upload_3d_sync(&dev, &lut_tex, &lut_pack.bytes) >>>
-    upload_2d_sync(&dev, &ov_tex, &ov_dummy) >>>
+    upload_2d_sync(&dev, &src_y_tex, &src_y) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    upload_2d_sync(&dev, &src_uv_tex, &src_uv) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    upload_3d_sync(&dev, &lut_tex, &lut_pack.bytes) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
+    upload_2d_sync(&dev, &ov_tex, &ov_dummy) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
     // Warmup + timed persistent loop across `nframes`
     tg0 := now_ns()
     for fi in 0:nframes {
         dispatch_and_wait(&dev, &pipe, &src_y_tex, &src_uv_tex, &lut_tex, &ov_tex,
                           &dst_y_tex, &dst_uv_tex, &samp, &unif, w, h,
-                          ecaps.native_kind, u64(fi + 1)) >>>
+                          ecaps.native_kind, u64(fi + 1)) >>> (err) {
+            close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+            >> errors.new(err.msg())
+        }
     }
     gpu_total_ms := f64(now_ns() - tg0) / 1000000.0
 
-    dst_y := download_2d_sync(&dev, &dst_y_tex, w * h) >>>
+    dst_y := download_2d_sync(&dev, &dst_y_tex, w * h) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        >> errors.new(err.msg())
+    }
 
-    pipe.close() >>>
-    samp.close() >>>
-    ov_tex.close() >>>
-    lut_tex.close() >>>
-    dst_y_tex.close() >>>
-    dst_uv_tex.close() >>>
-    src_y_tex.close() >>>
-    src_uv_tex.close() >>>
-    dev.close() >>>
+    close_pipe_q_gc($&pipe)
+    close_samp_q_gc($&samp)
+    close_tex2_q_gc($&ov_tex)
+    close_tex3_q_gc($&lut_tex)
+    close_tex2_q_gc($&dst_y_tex)
+    close_tex2_q_gc($&dst_uv_tex)
+    close_tex2_q_gc($&src_y_tex)
+    close_tex2_q_gc($&src_uv_tex)
+    close_dev_quiet_gc($&dev)
 
     // Verify output against Pure-Xu reference calculation
     $max_delta := 0
@@ -1065,13 +1219,16 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
         >> errors.new("graph/gpu_compute: headless #gpu device unavailable")
     }
 
-    info := detect.probe_file(input_path + "") >>>
-    vidx := find_video_stream_gc(&info)
+    $src := detect.open_muxable_source(input_path + "", output_path + "") >>>
+    info := &src.info
+    vidx := find_video_stream_gc(info)
     if vidx < 0 {
+        src.close()
         >> errors.new("graph/gpu_compute: input has no video stream")
     }
     vs := &info.streams[vidx]
     if vs.width <= 0 || vs.height <= 0 {
+        src.close()
         >> errors.new("graph/gpu_compute: invalid input video dimensions")
     }
     sw := round_even_gc(vs.width)
@@ -1096,7 +1253,10 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
     if bps <= 0 { bps = 4000000 }
 
     caps := hw.portable_video_codec_caps()
-    target := resolve_codec_target_gc(&vcodec, caps) >>>
+    target := resolve_codec_target_gc(&vcodec, caps) >>> (err) {
+        src.close()
+        >> errors.new(err.msg())
+    }
 
     $vparams := clone_grade_params(params)
     vparams.src_w = sw
@@ -1105,22 +1265,24 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
     vparams.dst_h = dh
     vparams.has_overlay = false
 
-    lut_pack := pack_lut_3d(&vparams) >>>
+    lut_pack := pack_lut_3d(&vparams) >>> (err) {
+        src.close()
+        >> errors.new(err.msg())
+    }
     fcfg := build_fusion_cfg_gc(&vparams, lut_pack.active, false)
     $lut_mix := 0.0
     if lut_pack.active { lut_mix = 1.0 }
     unif := pack_sdl_uniforms(sw, sh, dw, dh, &vparams, lut_mix, 0.0)
 
-    $m := mmap.open(input_path + "") >>>
     vdat_path := output_path + ".xum_gpuc_" + strconv.itoa(os.getpid()) + ".tmp"
 
     $pdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, sw, sh) >>> (err) {
-        close_map_gc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     $penc := hw.open_portable_video_encoder(target.codec, dw, dh, fps_num, fps_den, bps, gop, vdat_path + "") >>> (err) {
         pdec.close()
-        close_map_gc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1128,7 +1290,7 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
         penc.close()
         rm_quiet_gc(vdat_path + "")
         pdec.close()
-        close_map_gc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     be_name := backend_name(dev.backend())
@@ -1137,7 +1299,7 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
         penc.close()
         rm_quiet_gc(vdat_path + "")
         pdec.close()
-        close_map_gc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
 
@@ -1146,32 +1308,68 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
         penc.close()
         rm_quiet_gc(vdat_path + "")
         pdec.close()
-        close_map_gc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
-    $samp := dev.sampler(gpu.sampler_defaults()) >>>
+    $samp := dev.sampler(gpu.sampler_defaults()) >>> (err) {
+        close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     $src_y_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R8_UNORM, width: sw, height: sh, levels: 1, usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     $src_uv_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RG8_UNORM, width: sw / 2, height: sh / 2, levels: 1, usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     $dst_y_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.R8_UNORM, width: dw, height: dh, levels: 1, usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     $dst_uv_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RG8_UNORM, width: dw / 2, height: dh / 2, levels: 1, usage: gpu.TEXTURE_COMPUTE_STORAGE_WRITE
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     $lut_tex := dev.texture_3d(gpu.Texture3DDesc{
         format: layout.RGBA8_UNORM, width: lut_pack.size, height: lut_pack.size, depth: lut_pack.size, levels: 1,
         usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     $ov_tex := dev.texture_2d(gpu.Texture2DDesc{
         format: layout.RGBA8_UNORM, width: 1, height: 1, levels: 1, usage: gpu.TEXTURE_SAMPLED
-    }) >>>
+    }) >>> (err) {
+        close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
     ov_dummy := [u8(0), u8(0), u8(0), u8(0)]
-    upload_3d_sync(&dev, &lut_tex, &lut_pack.bytes) >>>
-    upload_2d_sync(&dev, &ov_tex, &ov_dummy) >>>
+    upload_3d_sync(&dev, &lut_tex, &lut_pack.bytes) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
+    upload_2d_sync(&dev, &ov_tex, &ov_dummy) >>> (err) {
+        close_tex2_q_gc($&ov_tex) close_tex3_q_gc($&lut_tex) close_tex2_q_gc($&dst_uv_tex) close_tex2_q_gc($&dst_y_tex) close_tex2_q_gc($&src_uv_tex) close_tex2_q_gc($&src_y_tex) close_samp_q_gc($&samp) close_pipe_q_gc($&pipe) close_dev_quiet_gc($&dev)
+        penc.close() rm_quiet_gc(vdat_path + "") pdec.close() src.close()
+        >> errors.new(err.msg())
+    }
 
     $in_rgb := []u8{}
     in_rgb.resize_zero(sw * sh * 3)
@@ -1184,11 +1382,12 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
     $gpu_ns := 0
     $loop_err := ""
 
+    mlen := src.m.len()
     unsafe {
-        base := m.raw_ptr()
+        base := src.m.raw_ptr()
         for j in 0:vs.samples.len {
             ent := vs.samples[j]
-            if ent.size > 0 {
+            if detect.sample_in_bounds(&ent, mlen) {
                 frc := pdec.feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                 if frc < 0 {
                     loop_err = "portable decoder feed_ptr failed (rc=" + strconv.itoa(frc) + ")"
@@ -1219,20 +1418,20 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
     }
 
     pdec.close()
-    pipe.close() >>>
-    samp.close() >>>
-    ov_tex.close() >>>
-    lut_tex.close() >>>
-    dst_y_tex.close() >>>
-    dst_uv_tex.close() >>>
-    src_y_tex.close() >>>
-    src_uv_tex.close() >>>
-    dev.close() >>>
+    close_pipe_q_gc($&pipe)
+    close_samp_q_gc($&samp)
+    close_tex2_q_gc($&ov_tex)
+    close_tex3_q_gc($&lut_tex)
+    close_tex2_q_gc($&dst_y_tex)
+    close_tex2_q_gc($&dst_uv_tex)
+    close_tex2_q_gc($&src_y_tex)
+    close_tex2_q_gc($&src_uv_tex)
+    close_dev_quiet_gc($&dev)
 
     if loop_err.len > 0 {
         penc.close()
         rm_quiet_gc(vdat_path + "")
-        close_map_gc($&m)
+        src.close()
         >> errors.new("graph/gpu_compute: " + loop_err)
     }
 
@@ -1240,7 +1439,7 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
     if efl < 0 {
         penc.close()
         rm_quiet_gc(vdat_path + "")
-        close_map_gc($&m)
+        src.close()
         >> errors.new("graph/gpu_compute: portable encoder flush failed (rc=" + strconv.itoa(efl) + ")")
     }
 
@@ -1251,7 +1450,7 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
     scnt := vsamps.len
     if scnt == 0 {
         rm_quiet_gc(vdat_path + "")
-        close_map_gc($&m)
+        src.close()
         >> errors.new("graph/gpu_compute: portable encoder emitted 0 video frames")
     }
 
@@ -1283,15 +1482,15 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
 
     $vmap := mmap.open(vdat_path + "") >>> (err) {
         rm_quiet_gc(vdat_path + "")
-        close_map_gc($&m)
+        src.close()
         >> errors.new(err.msg())
     }
     $out_bytes := 0
     if has_aud {
-        out_bytes = mp4.write_faststart_dual(&m, &vmap, &out_streams, &srcs, output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart_dual(&src.m, &vmap, &out_streams, &srcs, output_path + "") >>> (err) {
             close_map_gc($&vmap)
             rm_quiet_gc(vdat_path + "")
-            close_map_gc($&m)
+            src.close()
             >> errors.new(err.msg())
         }
     } else {
@@ -1300,13 +1499,13 @@ pub fn run_video_gpu_compute(input_path string, output_path string, params &GpuG
         out_bytes = mp4.write_faststart(&vmap, &out_streams, output_path + "") >>> (err) {
             close_map_gc($&vmap)
             rm_quiet_gc(vdat_path + "")
-            close_map_gc($&m)
+            src.close()
             >> errors.new(err.msg())
         }
     }
     close_map_gc($&vmap)
     rm_quiet_gc(vdat_path + "")
-    close_map_gc($&m)
+    src.close()
 
     $enc_frames := frames
     if enc_frames <= 0 { enc_frames = scnt }

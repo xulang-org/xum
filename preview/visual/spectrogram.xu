@@ -71,61 +71,156 @@ struct SpecStripOut {
     strip_id int
     c0 int
     c1 int
-    db_grid []f32 // (c1 - c0) * plot_h normalized [0..1]
+    idx_grid []u8 // (c1 - c0) * plot_h quantized colormap indices [0..255]
+}
+
+fn db_to_idx(p2_scaled f64) u8 {
+    $db := -96.0
+    if p2_scaled > 1e-12 { db = 10.0 * math.log10(p2_scaled) }
+    $norm := (db + 88.0) / 88.0
+    if norm < 0.0 { norm = 0.0 }
+    if norm > 1.0 { norm = 1.0 }
+    $idx := int(norm * 255.0 + 0.5)
+    if idx < 0 { idx = 0 }
+    if idx > 255 { idx = 255 }
+    << u8(idx)
 }
 
 fn compute_spec_strip(strip_id int, mono_ptr c_ptr, c0 int, c1 int, plot_w int, plot_h int,
                       n_frames int, max_bin int, done chan SpecStripOut) {
+    if c1 <= c0 || plot_h <= 0 {
+        done <- SpecStripOut{strip_id: strip_id, c0: c0, c1: c1, idx_grid: []u8{}}
+        <<
+    }
     n_fft := 1024
+    half := n_fft / 2
     pi := 3.141592653589793
     $hann := []f64{}
-    hann.reserve(n_fft)
+    hann.resize_zero(n_fft)
     for i in 0:n_fft {
-        hann.push(0.5 - 0.5 * math.cos((2.0 * pi * f64(i)) / f64(n_fft)))
+        hann[i] = 0.5 - 0.5 * math.cos((2.0 * pi * f64(i)) / f64(n_fft))
     }
+    plan := enhance.make_fft_plan(n_fft)
+
+    $row_bin := []int{}
+    row_bin.resize_zero(plot_h)
+    $ph_m1 := plot_h - 1
+    if ph_m1 < 1 { ph_m1 = 1 }
+    for py in 0:plot_h {
+        frac := f64(plot_h - 1 - py) / f64(ph_m1)
+        $b := int(frac * f64(max_bin) + 0.5)
+        if b < 0 { b = 0 }
+        if b > half { b = half }
+        row_bin[py] = b
+    }
+
     cols := c1 - c0
-    $grid := []f32{}
-    grid.reserve(cols * plot_h)
+    $grid := []u8{}
+    grid.resize_zero(cols * plot_h)
     $re := []f64{}
     $im := []f64{}
-    re.reserve(n_fft)
-    im.reserve(n_fft)
-    for i in 0:n_fft { re.push(0.0) im.push(0.0) }
+    re.resize_zero(n_fft)
+    im.resize_zero(n_fft)
 
     $span := n_frames - n_fft
     if span < 1 { span = 1 }
     inv_norm := 1.0 / (f64(n_fft) * 0.25)
+    inv_norm2 := inv_norm * inv_norm
 
     $pw := plot_w
     if pw < 1 { pw = 1 }
-    for col in c0:c1 {
-        start := (col * span) / pw
+
+    // Copy contiguous slice of mono PCM needed by this worker once
+    start_min := (c0 * span) / pw
+    start_max := ((c1 - 1) * span) / pw
+    $copy_end := start_max + n_fft
+    if copy_end > n_frames { copy_end = n_frames }
+    local_len := copy_end - start_min
+    $local_mono := []f32{}
+    if local_len > 0 {
+        local_mono.resize_zero(local_len)
         unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&local_mono), ffi.offset(mono_ptr, start_min * 4), local_len * 4)
+        }
+    }
+
+    $bin_idx0 := []u8{}
+    $bin_idx1 := []u8{}
+    bin_idx0.resize_zero(max_bin + 1)
+    bin_idx1.resize_zero(max_bin + 1)
+
+    $col := c0
+    while col + 1 < c1 {
+        s0 := (col * span) / pw - start_min
+        s1 := ((col + 1) * span) / pw - start_min
+        if s0 >= 0 && s0 + n_fft <= local_len && s1 >= 0 && s1 + n_fft <= local_len {
             for i in 0:n_fft {
-                idx := start + i
-                $s := 0.0
-                if idx >= 0 && idx < n_frames { s = f64(ffi.read_f32(mono_ptr, idx * 4)) }
-                re[i] = s * hann[i]
+                w := hann[i]
+                re[i] = f64(local_mono[s0 + i]) * w
+                im[i] = f64(local_mono[s1 + i]) * w
+            }
+        } else {
+            for i in 0:n_fft {
+                w := hann[i]
+                i0 := s0 + i
+                i1 := s1 + i
+                if i0 >= 0 && i0 < local_len { re[i] = f64(local_mono[i0]) * w } else { re[i] = 0.0 }
+                if i1 >= 0 && i1 < local_len { im[i] = f64(local_mono[i1]) * w } else { im[i] = 0.0 }
+            }
+        }
+        enhance.fft_with_plan($&re, $&im, &plan, false)
+
+        bin_idx0[0] = db_to_idx((re[0] * re[0]) * inv_norm2)
+        bin_idx1[0] = db_to_idx((im[0] * im[0]) * inv_norm2)
+        $b_end := max_bin
+        if b_end >= half { b_end = half - 1 }
+        for b in 1:(b_end + 1) {
+            nb := n_fft - b
+            zr := re[b] zi := im[b]
+            cr := re[nb] ci := im[nb]
+            r0 := 0.5 * (zr + cr) i0 := 0.5 * (zi - ci)
+            r1 := 0.5 * (zi + ci) i1 := 0.5 * (cr - zr)
+            bin_idx0[b] = db_to_idx((r0 * r0 + i0 * i0) * inv_norm2)
+            bin_idx1[b] = db_to_idx((r1 * r1 + i1 * i1) * inv_norm2)
+        }
+        if max_bin == half {
+            bin_idx0[half] = db_to_idx((re[half] * re[half]) * inv_norm2)
+            bin_idx1[half] = db_to_idx((im[half] * im[half]) * inv_norm2)
+        }
+
+        off0 := (col - c0) * plot_h
+        off1 := off0 + plot_h
+        for py in 0:plot_h {
+            b := row_bin[py]
+            grid[off0 + py] = bin_idx0[b]
+            grid[off1 + py] = bin_idx1[b]
+        }
+        col += 2
+    }
+    if col < c1 {
+        s0 := (col * span) / pw - start_min
+        if s0 >= 0 && s0 + n_fft <= local_len {
+            for i in 0:n_fft {
+                re[i] = f64(local_mono[s0 + i]) * hann[i]
+                im[i] = 0.0
+            }
+        } else {
+            for i in 0:n_fft {
+                i0 := s0 + i
+                if i0 >= 0 && i0 < local_len { re[i] = f64(local_mono[i0]) * hann[i] } else { re[i] = 0.0 }
                 im[i] = 0.0
             }
         }
-        enhance.fft_inplace($&re, $&im, false)
+        enhance.fft_with_plan($&re, $&im, &plan, false)
+        for b in 0:(max_bin + 1) {
+            bin_idx0[b] = db_to_idx((re[b] * re[b] + im[b] * im[b]) * inv_norm2)
+        }
+        off0 := (col - c0) * plot_h
         for py in 0:plot_h {
-            // Bottom = 0 Hz, Top = max_hz
-            frac := f64(plot_h - 1 - py) / f64(plot_h - 1)
-            $b := int(frac * f64(max_bin) + 0.5)
-            if b < 0 { b = 0 }
-            if b > 512 { b = 512 }
-            mag := math.sqrt(re[b] * re[b] + im[b] * im[b]) * inv_norm
-            $db := -96.0
-            if mag > 1e-6 { db = 20.0 * math.log10(mag) }
-            $norm := (db + 88.0) / 88.0
-            if norm < 0.0 { norm = 0.0 }
-            if norm > 1.0 { norm = 1.0 }
-            grid.push(f32(norm))
+            grid[off0 + py] = bin_idx0[row_bin[py]]
         }
     }
-    done <- SpecStripOut{strip_id: strip_id, c0: c0, c1: c1, db_grid: grid}
+    done <- SpecStripOut{strip_id: strip_id, c0: c0, c1: c1, idx_grid: grid}
 }
 
 pub fn generate_spectrogram_png(input_path string, output_path string,
@@ -155,12 +250,20 @@ pub fn generate_spectrogram_png(input_path string, output_path string,
 
     // Mono mixdown once
     $mono := []f32{}
-    mono.reserve(n_frames)
+    mono.resize_zero(n_frames)
     if ch == 1 {
-        for i in 0:n_frames { mono.push(da.pcm[i]) }
-    } else {
+        unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&mono), ffi.f32_ptr(&da.pcm), n_frames * 4)
+        }
+    } else if ch == 2 {
+        half_f := f32(0.5)
         for i in 0:n_frames {
-            mono.push(f32((f64(da.pcm[i * ch]) + f64(da.pcm[i * ch + 1])) * 0.5))
+            mono[i] = (da.pcm[i * 2] + da.pcm[i * 2 + 1]) * half_f
+        }
+    } else {
+        half_f := f32(0.5)
+        for i in 0:n_frames {
+            mono[i] = (da.pcm[i * ch] + da.pcm[i * ch + 1]) * half_f
         }
     }
 
@@ -200,26 +303,32 @@ pub fn generate_spectrogram_png(input_path string, output_path string,
     img.fill_rgba(u8(12), u8(14), u8(20), u8(255))
 
     // Build 256-entry colormap LUT for instant pixel plotting
-    $lut_r := []int{}
-    $lut_g := []int{}
-    $lut_b := []int{}
-    lut_r.reserve(256) lut_g.reserve(256) lut_b.reserve(256)
+    $lut_r := []u8{}
+    $lut_g := []u8{}
+    $lut_b := []u8{}
+    lut_r.resize_zero(256) lut_g.resize_zero(256) lut_b.resize_zero(256)
     for k in 0:256 {
         rgb := map_palette_rgb(f64(k) / 255.0, pal_id)
-        lut_r.push(rgb[0]) lut_g.push(rgb[1]) lut_b.push(rgb[2])
+        lut_r[k] = u8(rgb[0])
+        lut_g[k] = u8(rgb[1])
+        lut_b[k] = u8(rgb[2])
     }
 
+    stride := img.stride
     for s in 0:workers {
         st := <-done
         cols := st.c1 - st.c0
         for ci in 0:cols {
             px := pad_l + st.c0 + ci
             base := ci * plot_h
+            $poff := pad_t * stride + px * 4
             for py in 0:plot_h {
-                $idx := int(f64(st.db_grid[base + py]) * 255.0 + 0.5)
-                if idx < 0 { idx = 0 }
-                if idx > 255 { idx = 255 }
-                img.set_rgba_u8(px, pad_t + py, u8(lut_r[idx]), u8(lut_g[idx]), u8(lut_b[idx]), u8(255))
+                idx := int(st.idx_grid[base + py])
+                img.pix[poff] = lut_r[idx]
+                img.pix[poff + 1] = lut_g[idx]
+                img.pix[poff + 2] = lut_b[idx]
+                img.pix[poff + 3] = u8(255)
+                poff += stride
             }
         }
     }
@@ -242,11 +351,18 @@ pub fn generate_spectrogram_png(input_path string, output_path string,
         $idx := 255 - (py * 255) / ph_m1
         if idx < 0 { idx = 0 }
         if idx > 255 { idx = 255 }
-        cr := u8(lut_r[idx])
-        cg := u8(lut_g[idx])
-        cb := u8(lut_b[idx])
+        cr := lut_r[idx]
+        cg := lut_g[idx]
+        cb := lut_b[idx]
+        $boff := (pad_t + py) * stride + bar_x * 4
         for dx in 0:14 {
-            if bar_x + dx < w { img.set_rgba_u8(bar_x + dx, pad_t + py, cr, cg, cb, u8(255)) }
+            if bar_x + dx < w {
+                img.pix[boff] = cr
+                img.pix[boff + 1] = cg
+                img.pix[boff + 2] = cb
+                img.pix[boff + 3] = u8(255)
+                boff += 4
+            }
         }
     }
 

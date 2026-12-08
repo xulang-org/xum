@@ -85,6 +85,8 @@ struct ChunkJob {
     target_ssim f64
     src_stream_idx int
     fallback_dur int
+    es_path string
+    chunk_samples []media.SampleEntry
 }
 
 fn pad4(v int) string {
@@ -390,15 +392,39 @@ fn search_target_crf(m &mmap.Mapping, vs &media.StreamInfo, job &ChunkJob, src_e
     << best_crf
 }
 
+fn make_err_chunk(id int, msg string) ChunkResult {
+    << ChunkResult{id: id, ok: false, resumed: false, err_msg: msg + "", frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+}
+
 fn execute_one_chunk(job &ChunkJob) ChunkResult {
     $m := mmap.open(job.input_path + "") >>> (err) {
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+        << make_err_chunk(job.id, err.msg())
     }
-    info := detect.probe_mapping(&m, job.input_path + "") >>> (err) {
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+    $samps := []media.SampleEntry{}
+    $start_i := 0
+    $end_i := 0
+    if job.es_path.len > 0 {
+        close_map_best_effort($&m)
+        m = mmap.open(job.es_path + "") >>> (err) {
+            << make_err_chunk(job.id, err.msg())
+        }
+        for k in 0:job.chunk_samples.len {
+            samps.push(job.chunk_samples[k])
+        }
+        end_i = samps.len
+    } else {
+        info := detect.probe_mapping(&m, job.input_path + "") >>> (err) {
+            close_map_best_effort($&m)
+            << make_err_chunk(job.id, err.msg())
+        }
+        sidx := job.src_stream_idx
+        vs_ref := &info.streams[sidx]
+        for k in 0:vs_ref.samples.len {
+            samps.push(vs_ref.samples[k])
+        }
+        start_i = job.start_sample
+        end_i = job.end_sample
     }
-    sidx := job.src_stream_idx
-    vs := &info.streams[sidx]
 
     vdat_tmp := job.vdat_path + ".tmp"
     src_ed := hex_to_bytes(&job.src_extradata_hex)
@@ -410,7 +436,8 @@ fn execute_one_chunk(job &ChunkJob) ChunkResult {
     if job.has_overlay {
         if job.overlay_path.len > 0 {
             oimg := overlay.load_image_rgba(job.overlay_path + "") >>> (err) {
-                << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+                close_map_best_effort($&m)
+                << make_err_chunk(job.id, err.msg())
             }
             if ov_w <= 0 { ov_w = oimg.width }
             if ov_h <= 0 { ov_h = oimg.height }
@@ -430,7 +457,8 @@ fn execute_one_chunk(job &ChunkJob) ChunkResult {
     $cube_sz := 0
     if job.has_lut3d {
         cube := lut.load_cube_file(job.lut_path + "") >>> (err) {
-            << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+            close_map_best_effort($&m)
+            << make_err_chunk(job.id, err.msg())
         }
         cube_sz = cube.size
         cube_rgba.reserve(cube.rgba32f.len)
@@ -438,53 +466,69 @@ fn execute_one_chunk(job &ChunkJob) ChunkResult {
     }
 
     $eff_cfg := job.pipe_cfg
-    if (job.target_psnr > 0.0 || job.target_ssim > 0.0) && eff_cfg.dst_codec == i32(media.CODEC_AV1) {
-        best_crf := search_target_crf(&m, vs, job, &src_ed, &ov_rgba, ov_w, ov_h, &cube_rgba, cube_sz)
+    if (job.target_psnr > 0.0 || job.target_ssim > 0.0) && eff_cfg.dst_codec == i32(media.CODEC_AV1) && job.es_path.len == 0 {
+        $probe_vs := media.empty_stream(1)
+        for k in 0:samps.len { probe_vs.samples.push(samps[k]) }
+        best_crf := search_target_crf(&m, &probe_vs, job, &src_ed, &ov_rgba, ov_w, ov_h, &cube_rgba, cube_sz)
         eff_cfg.av1_crf = i32(best_crf)
     }
 
     $pipe := hw.open_apple_pipe(eff_cfg, uni, &src_ed, &job.msl_source, vdat_tmp + "") >>> (err) {
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+        close_map_best_effort($&m)
+        << make_err_chunk(job.id, err.msg())
     }
 
     if job.has_overlay && ov_rgba.len > 0 {
         pipe.set_overlay_rgba(&ov_rgba, ov_w, ov_h) >>> (err) {
-            << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+            pipe.close()
+            remove_file_best_effort(vdat_tmp + "")
+            close_map_best_effort($&m)
+            << make_err_chunk(job.id, err.msg())
         }
     }
     if job.has_lut3d && cube_sz >= 2 {
         pipe.set_lut3d_rgba32f(&cube_rgba, cube_sz) >>> (err) {
-            << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+            pipe.close()
+            remove_file_best_effort(vdat_tmp + "")
+            close_map_best_effort($&m)
+            << make_err_chunk(job.id, err.msg())
         }
     }
     if job.audio_energy.len > 0 && job.audio_bass.len > 0 {
         pipe.set_audio_curve(&job.audio_energy, &job.audio_bass) >>> (err) {
             pipe.close()
-            << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+            remove_file_best_effort(vdat_tmp + "")
+            close_map_best_effort($&m)
+            << make_err_chunk(job.id, err.msg())
         }
     }
     if job.has_sub {
         cues := subtitle.load_subtitle_file(job.subtitle_path + "") >>> (err) {
             pipe.close()
-            << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+            remove_file_best_effort(vdat_tmp + "")
+            close_map_best_effort($&m)
+            << make_err_chunk(job.id, err.msg())
         }
         pipe.set_sub_style(job.sub_font_size, job.sub_margin_bottom)
         for ci in 0:cues.len {
             c := &cues[ci]
             pipe.add_sub_cue(c.start_ms, c.end_ms, &c.text) >>> (err) {
                 pipe.close()
-                << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+                remove_file_best_effort(vdat_tmp + "")
+                close_map_best_effort($&m)
+                << make_err_chunk(job.id, err.msg())
             }
         }
     }
 
-    // Feed chunk packets [start_sample .. end_sample) zero-copy from mmap
+    // Feed chunk packets [start_i .. end_i) zero-copy from mmap
     $feed_err := ""
+    mlen := m.len()
     unsafe {
         base_ptr := m.raw_ptr()
-        for i in job.start_sample:job.end_sample {
-            ent := vs.samples[i]
-            if ent.size <= 0 { -> }
+        for i in start_i:end_i {
+            ent := samps[i]
+            if !detect.sample_in_bounds(&ent, mlen) { -> }
             pipe.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
                 feed_err = err.msg()
                 <-
@@ -493,27 +537,30 @@ fn execute_one_chunk(job &ChunkJob) ChunkResult {
     }
     if feed_err.len > 0 {
         pipe.close()
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: feed_err, frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+        remove_file_best_effort(vdat_tmp + "")
+        close_map_best_effort($&m)
+        << make_err_chunk(job.id, feed_err)
     }
     pipe.flush() >>> (err) {
         pipe.close()
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+        remove_file_best_effort(vdat_tmp + "")
+        close_map_best_effort($&m)
+        << make_err_chunk(job.id, err.msg())
     }
 
     stats := pipe.stats()
     enc_extra := pipe.extradata()
     enc_samples := normalize_encoded_samples(&pipe, job.fallback_dur)
     pipe.close()
-    m.close() >>> (err) {
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
-    }
+    close_map_best_effort($&m)
 
     // Atomic checkpoint commit: vdat.tmp -> vdat, then meta.tmp -> meta
     os.rename(vdat_tmp + "", job.vdat_path + "") >>> (err) {
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+        remove_file_best_effort(vdat_tmp + "")
+        << make_err_chunk(job.id, err.msg())
     }
     write_chunk_meta(job.meta_path + "", &enc_extra, &enc_samples, &stats) >>> (err) {
-        << ChunkResult{id: job.id, ok: false, resumed: false, err_msg: err.msg(), frames_decoded: 0, frames_filtered: 0, frames_encoded: 0, zero_copy_frames: 0, gpu_ns: 0}
+        << make_err_chunk(job.id, err.msg())
     }
 
     << ChunkResult{
@@ -658,21 +705,27 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         }
     }
 
-    $in_map := mmap.open(spec.input_path + "") >>>
-    info := detect.probe_mapping(&in_map, spec.input_path + "") >>>
-    plan := compiler.compile(&info, spec) >>>
+    $src := detect.open_muxable_source(spec.input_path + "", spec.output_path + "") >>>
+    info := &src.info
+    plan := compiler.compile(info, spec) >>> (err) {
+        src.close()
+        >> errors.new(err.msg())
+    }
     vidx := plan.src_stream_idx
     vs := &info.streams[vidx]
 
     chunks := plan_gop_chunks(vs, workers, spec.chunk_gops)
     if chunks.len <= 1 && !spec.resume && !spec.keep_state && !need_tq {
-        close_map_best_effort($&in_map)
+        src.close()
         base := run_transcode(spec) >>>
         << ParallelReport{base: base, workers: 1, total_chunks: 1, resumed_chunks: 0, encoded_chunks: 1}
     }
 
     state_dir := spec.output_path + ".xum-state"
-    os.mkdir_all(state_dir + "") >>>
+    os.mkdir_all(state_dir + "") >>> (err) {
+        src.close()
+        >> errors.new(err.msg())
+    }
 
     $active_workers := workers
     if active_workers > chunks.len { active_workers = chunks.len }
@@ -733,6 +786,11 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
 
         // Acquire worker slot before spawning next concurrent HW+GPU chunk task
         _ := <-sem
+        $csamps := []media.SampleEntry{}
+        if src.tmp_es_path.len > 0 {
+            csamps.reserve(c.end_sample - c.start_sample)
+            for si in c.start_sample:c.end_sample { csamps.push(vs.samples[si]) }
+        }
         job := ChunkJob{
             id: c.id,
             start_sample: c.start_sample,
@@ -759,7 +817,9 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
             target_psnr: spec.target_psnr,
             target_ssim: spec.target_ssim,
             src_stream_idx: vidx,
-            fallback_dur: fallback_dur
+            fallback_dur: fallback_dur,
+            es_path: src.tmp_es_path + "",
+            chunk_samples: csamps
         }
         xu chunk_worker_task(job, sem, done_ch)
         pending += 1
@@ -776,7 +836,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         pool.stop_scheduler()
     }
     if first_err.len > 0 {
-        in_map.close() >>> (err) { >> errors.new("xum parallel: " + first_err) }
+        src.close()
         >> errors.new("xum parallel: " + first_err)
     }
 
@@ -847,7 +907,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
     }
 
     if all_samples.len == 0 {
-        close_map_best_effort($&in_map)
+        src.close()
         >> errors.new("xum parallel: stitched 0 video frames")
     }
 
@@ -898,7 +958,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         }
         adat_path = state_dir + "/audio_" + target_ac + ".adat"
         aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
-            close_map_best_effort($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
         out_streams.push(media.clone_stream(&aenc.stream))
@@ -916,34 +976,62 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
     }
 
     out_fmt := infer_out_fmt(spec)
+    $mux_target := spec.output_path + ""
+    if out_fmt == "ts" {
+        mux_target = spec.output_path + ".xum_ts_" + strconv.itoa(os.getpid()) + ".mp4.tmp"
+    }
     $out_bytes := 0
     if need_audio_enc {
         $adat_map := mmap.open(adat_path + "") >>> (err) {
-            close_map_best_effort($&in_map)
+            src.close()
             >> errors.new(err.msg())
         }
         if out_fmt == "mkv" || out_fmt == "webm" {
-            out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &adat_map, &out_streams, spec.output_path + "", out_fmt == "webm") >>> (err) {
+            out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &adat_map, &out_streams, mux_target + "", out_fmt == "webm") >>> (err) {
                 close_map_best_effort($&adat_map)
-                close_map_best_effort($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
         } else {
-            out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &adat_map, &out_streams, spec.output_path + "") >>> (err) {
+            out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &adat_map, &out_streams, mux_target + "") >>> (err) {
                 close_map_best_effort($&adat_map)
-                close_map_best_effort($&in_map)
+                src.close()
                 >> errors.new(err.msg())
             }
         }
         close_map_best_effort($&adat_map)
     } else if out_fmt == "mkv" || out_fmt == "webm" {
-        out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &in_map, &out_streams, spec.output_path + "", out_fmt == "webm") >>>
+        out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &src.m, &out_streams, mux_target + "", out_fmt == "webm") >>> (err) {
+            src.close()
+            >> errors.new(err.msg())
+        }
     } else {
-        out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &in_map, &out_streams, spec.output_path + "") >>>
+        out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &src.m, &out_streams, mux_target + "") >>> (err) {
+            src.close()
+            >> errors.new(err.msg())
+        }
     }
-    close_map_best_effort($&in_map)
+    src.close()
     if !spec.keep_state {
         remove_dir_best_effort(state_dir + "")
+    }
+    if out_fmt == "ts" {
+        ts_rep := detect.remux_file(&detect.RemuxOptions{
+            input_path: mux_target + "",
+            output_path: spec.output_path + "",
+            output_format: "ts",
+            no_video: false,
+            no_audio: audio_copied == 0,
+            no_sub: true,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }) >>> (err) {
+            remove_file_best_effort(mux_target + "")
+            >> errors.new(err.msg())
+        }
+        remove_file_best_effort(mux_target + "")
+        out_bytes = ts_rep.output_bytes
     }
 
     stats := hw.PipeStats{
@@ -954,7 +1042,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         gpu_ns: tot_gpu,
         last_err: 0
     }
-    base_rep := make_report(spec, &plan, &stats, &info, out_fmt, out_bytes, audio_copied, audio_codec_out, loudnorm_gain, t_start)
+    base_rep := make_report(spec, &plan, &stats, info, out_fmt, out_bytes, audio_copied, audio_codec_out, loudnorm_gain, t_start)
     << ParallelReport{
         base: base_rep,
         workers: active_workers,

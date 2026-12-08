@@ -98,29 +98,8 @@ fn fmt_ass_ts(ms int) string {
 }
 
 fn strip_ass_and_html(s &string) string {
-    $out := ""
-    $in_angle := false
-    $in_brace := false
-    $i := 0
-    while i < s.len {
-        c := s[i] & 255
-        // Convert ASS hard/soft newline `\N` or `\n` to actual newline
-        if !in_angle && !in_brace && c == 92 && i + 1 < s.len {
-            nx := s[i + 1] & 255
-            if nx == 78 || nx == 110 {
-                out = out + "\n"
-                i += 2
-                ->
-            }
-        }
-        if c == 60 { in_angle = true }
-        else if c == 62 { in_angle = false }
-        else if c == 123 { in_brace = true }
-        else if c == 125 { in_brace = false }
-        else if !in_angle && !in_brace { out.push_byte(c) }
-        i += 1
-    }
-    << out
+    t := clean_ass_text(s)
+    << strip_tags(&t)
 }
 
 fn parse_ass_ts(tok &string) int {
@@ -149,46 +128,7 @@ fn parse_ass_ts(tok &string) int {
 }
 
 pub fn parse_ass_subtitles(raw &string) []SubtitleCue {
-    $src := raw + ""
-    if src.len >= 3 && (src[0] & 255) == 0xEF && (src[1] & 255) == 0xBB && (src[2] & 255) == 0xBF {
-        src = src[3:src.len] + ""
-    }
-    lines := strings.split(&src, "\n")
-    $cues := []SubtitleCue{}
-    for i in 0:lines.len {
-        lr := lines[i] + ""
-        ln := strings.trim_space(&lr)
-        if !strings.has_prefix(&ln, "Dialogue:") { -> }
-        body := ln[9:ln.len] + ""
-        // ASS Dialogue has 9 commas before Text (Layer,Start,End,Style,Name,MarginL,MarginR,MarginV,Effect,Text)
-        $commas := 0
-        $f_start := 0
-        $st_s := ""
-        $et_s := ""
-        $txt_pos := -1
-        for k in 0:body.len {
-            if (body[k] & 255) == 44 {
-                if commas == 1 { st_s = body[f_start:k] + "" }
-                else if commas == 2 { et_s = body[f_start:k] + "" }
-                commas += 1
-                f_start = k + 1
-                if commas == 9 {
-                    txt_pos = f_start
-                    <-
-                }
-            }
-        }
-        if txt_pos < 0 || txt_pos >= body.len { -> }
-        st := parse_ass_ts(&st_s)
-        et := parse_ass_ts(&et_s)
-        raw_txt := body[txt_pos:body.len] + ""
-        clean_txt := strip_ass_and_html(&raw_txt)
-        trimmed := strings.trim_space(&clean_txt)
-        if st >= 0 && et > st && trimmed.len > 0 {
-            cues.push(SubtitleCue{start_ms: st, end_ms: et, text: trimmed})
-        }
-    }
-    << cues
+    << parse_subtitles(raw)
 }
 
 pub fn format_srt(cues &[]SubtitleCue) string {
@@ -213,13 +153,7 @@ pub fn format_vtt(cues &[]SubtitleCue) string {
 }
 
 fn to_ass_text(s &string) string {
-    $out := ""
-    for i in 0:s.len {
-        c := s[i] & 255
-        if c == 10 { out = out + "\\N" }
-        else if c != 13 { out.push_byte(c) }
-    }
-    << out
+    << sub_to_ass_text(s)
 }
 
 pub fn format_ass(cues &[]SubtitleCue) string {
@@ -329,26 +263,38 @@ pub fn run_sub_tool(opts &SubToolOptions) SubToolReport {
         >> errors.new("xum sub: requires <input.srt|vtt|ass>")
     }
     raw := os.read(opts.input_path + "") >>>
+    $src_raw := raw + ""
+    if src_raw.len >= 3 && (src_raw[0] & 255) == 0xEF && (src_raw[1] & 255) == 0xBB && (src_raw[2] & 255) == 0xBF {
+        src_raw = src_raw[3:src_raw.len] + ""
+    }
     low_in := strings.to_lower(&opts.input_path)
+    low_raw := strings.to_lower(&src_raw)
+    hdr_trim := strings.trim_space(&src_raw)
     $in_fmt := "srt"
     $cues := []SubtitleCue{}
-    if strings.has_suffix(&low_in, ".ass") || strings.has_suffix(&low_in, ".ssa") || strings.contains(&raw, "[Events]") {
+    if strings.has_suffix(&low_in, ".ass") || strings.has_suffix(&low_in, ".ssa") || strings.contains(&low_raw, "[events]") {
         in_fmt = "ass"
-        cues = parse_ass_subtitles(&raw)
+        cues = parse_subtitles(&src_raw)
     } else {
-        if strings.has_suffix(&low_in, ".vtt") || strings.has_prefix(&raw, "WEBVTT") { in_fmt = "vtt" }
-        cues = parse_subtitles(&raw)
+        if strings.has_suffix(&low_in, ".vtt") || strings.has_prefix(&hdr_trim, "WEBVTT") { in_fmt = "vtt" }
+        cues = parse_subtitles(&src_raw)
     }
     if cues.len == 0 {
         >> errors.new("xum sub: no valid subtitle cues parsed from " + opts.input_path)
     }
 
-    // Count original overlaps
-    $ov_before := 0
+    // Count original overlaps on sorted cue order
+    $pre_sorted := []SubtitleCue{}
+    pre_sorted.reserve(cues.len)
     for i in 0:cues.len {
-        if i + 1 < cues.len {
+        pre_sorted.push(SubtitleCue{start_ms: cues[i].start_ms, end_ms: cues[i].end_ms, text: cues[i].text + ""})
+    }
+    sort_cues($&pre_sorted)
+    $ov_before := 0
+    for i in 0:pre_sorted.len {
+        if i + 1 < pre_sorted.len {
             ni := i + 1
-            if cues[i].end_ms > cues[ni].start_ms { ov_before += 1 }
+            if pre_sorted[i].end_ms > pre_sorted[ni].start_ms { ov_before += 1 }
         }
     }
 
@@ -366,7 +312,8 @@ pub fn run_sub_tool(opts &SubToolOptions) SubToolReport {
         }
         dur_s := f64(c.end_ms - c.start_ms) / 1000.0
         if dur_s > 0.05 {
-            cps := f64(c.text.len) / dur_s
+            cols := utf8_display_cols(&c.text)
+            cps := f64(cols) / dur_s
             sum_cps = sum_cps + cps
             if cps > max_cps { max_cps = cps }
         }

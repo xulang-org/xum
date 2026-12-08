@@ -79,17 +79,18 @@ fn find_vid_gr(info &media.ContainerInfo) int {
 }
 
 struct GridSrc {
-    m mmap.Mapping
-    info media.ContainerInfo
+    src detect.MuxableSource
     vidx int
     ts int
     spos int
     flushed bool
 }
 
+fn close_ms_gr(s $&detect.MuxableSource) { s.close() }
+
 fn cleanup_srcs_gr(srcs $&[]GridSrc) {
     for i in 0:srcs.len {
-        close_m_gr($&srcs[i].m)
+        close_ms_gr($&srcs[i].src)
     }
 }
 
@@ -229,48 +230,53 @@ pub fn run_grid(opts &GridOptions) GridReport {
 
     $srcs := []GridSrc{}
     $min_frames := 0
-    $fps_val := 30.0
+    $fps_num := 30
+    $fps_den := 1
 
     for i in 0:n_in {
         p := opts.inputs[i] + ""
-        $m := mmap.open(p + "") >>> (err) {
+        $src := detect.open_muxable_source(p + "", opts.output_path + "_g" + strconv.itoa(i)) >>> (err) {
             cleanup_srcs_gr($&srcs)
             >> errors.new("xum grid: open " + p + ": " + err.msg())
         }
-        info := detect.probe_mapping(&m, p + "") >>> (err) {
-            close_m_gr($&m)
-            cleanup_srcs_gr($&srcs)
-            >> errors.new("xum grid: probe " + p + ": " + err.msg())
-        }
-        vidx := find_vid_gr(&info)
+        vidx := find_vid_gr(&src.info)
         if vidx < 0 {
-            close_m_gr($&m)
+            src.close()
             cleanup_srcs_gr($&srcs)
             >> errors.new("xum grid: no video stream in " + p)
         }
-        vs := &info.streams[vidx]
+        vs := &src.info.streams[vidx]
         if use_apple && vs.codec != media.CODEC_H264 && vs.codec != media.CODEC_HEVC {
-            close_m_gr($&m)
+            src.close()
             cleanup_srcs_gr($&srcs)
             >> errors.new("xum grid: hardware decode requires H.264/HEVC (" + p + ")")
         }
-        $ts := 90000
-        if vs.timebase.is_valid() && vs.timebase.num == 1 && vs.timebase.den > 0 { ts = vs.timebase.den }
+        ts := detect.timebase_scale_den(vs.timebase, 90000)
         if i == 0 {
-            f0 := vs.fps.to_f64()
-            if f0 > 0.5 { fps_val = f0 }
+            if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+                rf := f64(vs.fps.num) / f64(vs.fps.den)
+                if rf > 0.5 && rf <= 240.0 {
+                    fps_num = vs.fps.num
+                    fps_den = vs.fps.den
+                }
+            }
             min_frames = vs.samples.len
         } else if vs.samples.len < min_frames {
             min_frames = vs.samples.len
         }
-        srcs.push(GridSrc{m: m, info: info, vidx: vidx, ts: ts, spos: 0, flushed: false})
+        srcs.push(GridSrc{src: src, vidx: vidx, ts: ts, spos: 0, flushed: false})
     }
 
+    fps_val := f64(fps_num) / f64(fps_den)
     fps_i := int(fps_val + 0.5)
     $out_fps := fps_i
     if out_fps <= 0 { out_fps = 30 }
-    out_ts := out_fps * 1000
-    dur_tick := 1000
+    $out_ts := fps_num
+    $dur_tick := fps_den
+    if out_ts < 1000 {
+        out_ts = fps_num * 1000
+        dur_tick = fps_den * 1000
+    }
 
     vc_low := strings.to_lower(&opts.vcodec)
     $dst_codec := media.CODEC_HEVC
@@ -302,7 +308,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
     if use_apple && dst_codec == media.CODEC_HEVC {
         for i in 0:srcs.len {
             vi := srcs[i].vidx
-            vs := &srcs[i].info.streams[vi]
+            vs := &srcs[i].src.info.streams[vi]
             if vs.color.is_hdr() || vs.color.bit_depth >= 10 {
                 if vs.color.transfer == color.TRC_HLG { dst_hdr = 2 } else { dst_hdr = 1 }
                 hdr_ref_idx = i
@@ -325,7 +331,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
         }
         for i in 0:srcs.len {
             vidx := srcs[i].vidx
-            vs := &srcs[i].info.streams[vidx]
+            vs := &srcs[i].src.info.streams[vidx]
             $cam_codec := vs.codec
             if vs.color.is_hdr() || vs.color.bit_depth >= 10 { cam_codec = (1 << 8) | vs.codec }
             gp.add_cam(i, cam_codec, vs.width, vs.height, &vs.extradata, vs.has_bframes) >>> (err) {
@@ -342,14 +348,18 @@ pub fn run_grid(opts &GridOptions) GridReport {
             for fi in 0:min_frames {
                 for ci in 0:srcs.len {
                     vidx := srcs[ci].vidx
-                    vs := &srcs[ci].info.streams[vidx]
-                    base := srcs[ci].m.raw_ptr()
+                    vs := &srcs[ci].src.info.streams[vidx]
+                    base := srcs[ci].src.m.raw_ptr()
+                    mlen := srcs[ci].src.m.len()
                     while srcs[ci].spos < vs.samples.len && srcs[ci].spos < fi + prefetch {
                         sp := srcs[ci].spos
                         ent := vs.samples[sp]
                         srcs[ci].spos += 1
-                        if ent.size > 0 {
-                            gp.feed_ptr(ci, ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts, ent.duration, srcs[ci].ts) >>> (err) {
+                        if detect.sample_in_bounds(&ent, mlen) {
+                            pt := detect.scale_ticks_for_den(ent.pts, vs.timebase)
+                            dt := detect.scale_ticks_for_den(ent.dts, vs.timebase)
+                            durt := detect.scale_ticks_for_den(ent.duration, vs.timebase)
+                            gp.feed_ptr(ci, ffi.offset(base, ent.offset), ent.size, pt, dt, durt, srcs[ci].ts) >>> (err) {
                                 loop_err = err.msg()
                                 <-
                             }
@@ -403,7 +413,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
         $direct_fit := []bool{}
         for i in 0:srcs.len {
             vi := srcs[i].vidx
-            vs := &srcs[i].info.streams[vi]
+            vs := &srcs[i].src.info.streams[vi]
             is_direct := (fit_id == 0 || (fit_id != 2 && vs.width * cell_h == cell_w * vs.height)) && cell_w <= vs.width && cell_h <= vs.height
             $dw := vs.width
             $dh := vs.height
@@ -421,7 +431,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
         }
         $br_bps := opts.bitrate_kbps * 1000
         if br_bps <= 0 { br_bps = 2800000 }
-        $pvenc := hw.open_portable_video_encoder(dst_codec, out_w, out_h, out_fps, 1, br_bps, out_fps * 2, vdat_path + "") >>> (err) {
+        $pvenc := hw.open_portable_video_encoder(dst_codec, out_w, out_h, fps_num, fps_den, br_bps, out_fps * 2, vdat_path + "") >>> (err) {
             close_decs_gr($&decs)
             cleanup_srcs_gr($&srcs)
             >> errors.new(err.msg())
@@ -466,13 +476,14 @@ pub fn run_grid(opts &GridOptions) GridReport {
                 $all_ok := true
                 for ci in 0:srcs.len {
                     vi := srcs[ci].vidx
-                    vs := &srcs[ci].info.streams[vi]
-                    base := srcs[ci].m.raw_ptr()
+                    vs := &srcs[ci].src.info.streams[vi]
+                    base := srcs[ci].src.m.raw_ptr()
+                    mlen := srcs[ci].src.m.len()
                     while decs[ci].ready() == 0 && srcs[ci].spos < vs.samples.len {
                         sp := srcs[ci].spos
                         ent := vs.samples[sp]
                         srcs[ci].spos += 1
-                        if ent.size > 0 {
+                        if detect.sample_in_bounds(&ent, mlen) {
                             _ := decs[ci].feed_ptr(ffi.offset(base, ent.offset), ent.size, ent.pts, ent.dts)
                         }
                     }
@@ -554,7 +565,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
     vstream.height = out_h
     if dst_hdr > 0 && hdr_ref_idx >= 0 {
         hvi := srcs[hdr_ref_idx].vidx
-        vstream.color = color.clone(&srcs[hdr_ref_idx].info.streams[hvi].color)
+        vstream.color = color.clone(&srcs[hdr_ref_idx].src.info.streams[hvi].color)
         vstream.color.primaries = color.PRI_BT2020
         if dst_hdr == 2 { vstream.color.transfer = color.TRC_HLG } else { vstream.color.transfer = color.TRC_PQ }
         vstream.color.matrix = color.MAT_BT2020_NCL
@@ -572,9 +583,9 @@ pub fn run_grid(opts &GridOptions) GridReport {
     stream_srcs.push(0)
 
     $has_aud_zc := false
-    dur_sec := f64(frames_out) / f64(out_fps)
+    dur_sec := f64(frames_out) / fps_val
     if opts.copy_audio && srcs.len > 0 {
-        info0 := &srcs[0].info
+        info0 := &srcs[0].src.info
         for si in 0:info0.streams.len {
             if info0.streams[si].kind == media.TRACK_AUDIO && info0.streams[si].samples.len > 0 {
                 as_copy := clone_audio_trimmed(&info0.streams[si], dur_sec)
@@ -593,7 +604,7 @@ pub fn run_grid(opts &GridOptions) GridReport {
     }
     $out_bytes := 0
     if has_aud_zc {
-        out_bytes = mp4.write_faststart_dual(&vmap, &srcs[0].m, &out_streams, &stream_srcs, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart_dual(&vmap, &srcs[0].src.m, &out_streams, &stream_srcs, opts.output_path + "") >>> (err) {
             close_m_gr($&vmap)
             cleanup_srcs_gr($&srcs)
             rm_q_gr(vdat_path + "")
