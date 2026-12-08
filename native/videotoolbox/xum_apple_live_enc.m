@@ -172,7 +172,7 @@ void *xum_apple_live_enc_create(int64_t codec_id, int64_t w, int64_t h,
     if (w <= 0 || h <= 0) return NULL;
     XumAppleLiveEnc *e = (XumAppleLiveEnc *)calloc(1, sizeof(XumAppleLiveEnc));
     if (!e) return NULL;
-    e->codec_id = (codec_id == 2) ? 2 : 1;
+    e->codec_id = (codec_id == 2) ? 2 : ((codec_id == 3) ? 3 : 1);
     e->w = (int32_t)w;
     e->h = (int32_t)h;
     e->fps_num = (fps_num > 0) ? (int32_t)fps_num : 30;
@@ -202,8 +202,13 @@ void *xum_apple_live_enc_create(int64_t codec_id, int64_t w, int64_t h,
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_RealTime,
                          e->realtime ? kCFBooleanTrue : kCFBooleanFalse);
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ProfileLevel,
-                         (e->codec_id == 2) ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel);
+    CFStringRef profLevel = kVTProfileLevel_H264_High_AutoLevel;
+    if (e->codec_id == 2) {
+        profLevel = kVTProfileLevel_HEVC_Main_AutoLevel;
+    } else if (e->codec_id == 3) {
+        profLevel = kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel;
+    }
+    VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ProfileLevel, profLevel);
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
     VTSessionSetProperty(e->session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);

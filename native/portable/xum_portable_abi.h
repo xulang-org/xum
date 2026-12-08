@@ -266,6 +266,9 @@ XUM_EXPORT void   *xum_port_jpeg_enc_create(void);
 XUM_EXPORT int64_t xum_port_jpeg_enc_rgba(void *handle, const uint8_t *rgba,
                                             int64_t w, int64_t h, int64_t quality,
                                             uint8_t *dst, int64_t dst_cap);
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgba_422(void *handle, const uint8_t *rgba,
+                                                int64_t w, int64_t h, int64_t quality,
+                                                uint8_t *dst, int64_t dst_cap);
 XUM_EXPORT int64_t xum_port_jpeg_enc_rgb24(void *handle, const uint8_t *rgb,
                                              int64_t w, int64_t h, int64_t quality,
                                              uint8_t *dst, int64_t dst_cap);

@@ -18,6 +18,7 @@
 // Verified libturbojpeg enum/flag constants (turbojpeg.h)
 #define XUM_TJPF_RGB       0
 #define XUM_TJPF_RGBA      7
+#define XUM_TJSAMP_422     1
 #define XUM_TJSAMP_420     2
 #define XUM_TJFLAG_FASTDCT 2048
 
@@ -1041,7 +1042,7 @@ XUM_EXPORT void *xum_port_jpeg_enc_create(void) {
     return ctx;
 }
 
-static int64_t tj_encode_mem_common(void *handle, const uint8_t *pix, int pixel_fmt,
+static int64_t tj_encode_mem_common(void *handle, const uint8_t *pix, int pixel_fmt, int subsamp,
                                     int64_t w, int64_t h, int64_t quality,
                                     uint8_t *dst, int64_t dst_cap) {
     if (!handle || !pix || !dst || dst_cap <= 0) return -1;
@@ -1055,7 +1056,7 @@ static int64_t tj_encode_mem_common(void *handle, const uint8_t *pix, int pixel_
     unsigned char *jbuf = NULL;
     unsigned long jsz = 0;
     int rc = g_tj.tjCompress2(ctx->tj, (const unsigned char *)pix, (int)w, 0, (int)h,
-                              pixel_fmt, &jbuf, &jsz, XUM_TJSAMP_420, q, XUM_TJFLAG_FASTDCT);
+                              pixel_fmt, &jbuf, &jsz, subsamp, q, XUM_TJFLAG_FASTDCT);
 
     int64_t ret = -11;
     if (rc == 0 && jbuf && jsz > 0) {
@@ -1073,13 +1074,19 @@ static int64_t tj_encode_mem_common(void *handle, const uint8_t *pix, int pixel_
 XUM_EXPORT int64_t xum_port_jpeg_enc_rgba(void *handle, const uint8_t *rgba,
                                             int64_t w, int64_t h, int64_t quality,
                                             uint8_t *dst, int64_t dst_cap) {
-    return tj_encode_mem_common(handle, rgba, XUM_TJPF_RGBA, w, h, quality, dst, dst_cap);
+    return tj_encode_mem_common(handle, rgba, XUM_TJPF_RGBA, XUM_TJSAMP_420, w, h, quality, dst, dst_cap);
+}
+
+XUM_EXPORT int64_t xum_port_jpeg_enc_rgba_422(void *handle, const uint8_t *rgba,
+                                                int64_t w, int64_t h, int64_t quality,
+                                                uint8_t *dst, int64_t dst_cap) {
+    return tj_encode_mem_common(handle, rgba, XUM_TJPF_RGBA, XUM_TJSAMP_422, w, h, quality, dst, dst_cap);
 }
 
 XUM_EXPORT int64_t xum_port_jpeg_enc_rgb24(void *handle, const uint8_t *rgb,
                                              int64_t w, int64_t h, int64_t quality,
                                              uint8_t *dst, int64_t dst_cap) {
-    return tj_encode_mem_common(handle, rgb, XUM_TJPF_RGB, w, h, quality, dst, dst_cap);
+    return tj_encode_mem_common(handle, rgb, XUM_TJPF_RGB, XUM_TJSAMP_420, w, h, quality, dst, dst_cap);
 }
 
 XUM_EXPORT void xum_port_jpeg_enc_destroy(void *handle) {
