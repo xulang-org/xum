@@ -40,6 +40,7 @@ avsync #"github.com/xulang-org/xum/dsp/sync"
 voice #"github.com/xulang-org/xum/dsp/voice"
 audio_qc #"github.com/xulang-org/xum/dsp/audio_qc"
 podcast #"github.com/xulang-org/xum/dsp/podcast"
+tts #"github.com/xulang-org/xum/dsp/tts"
 chapterize #"github.com/xulang-org/xum/format/chapterize"
 tracks #"github.com/xulang-org/xum/format/tracks"
 hash #"github.com/xulang-org/xum/format/hash"
@@ -6224,6 +6225,85 @@ fn test_wave30_phase_am_cli_agent_mcp_security() {
            strings.contains(&tl_resp, "\"xum_serve\""))
 }
 
+fn test_dsp_tts() {
+    // 1. STFT -> iSTFT round-trip parity
+    sr := 24000
+    n_sig := 4096
+    $sig := []f32{}
+    sig.reserve(n_sig)
+    for i in 0:n_sig {
+        t := f64(i) / f64(sr)
+        sig.push(f32(0.4 * math.sin(2.0 * 3.141592653589793 * 440.0 * t) + 0.2 * math.sin(2.0 * 3.141592653589793 * 1320.0 * t)))
+    }
+    spec := tts.default_stft_spec(1024, 256)
+    st := tts.stft_f32(&sig, &spec)
+    assert(st.n_bins == 513 && st.n_frames > 0)
+    rec := tts.istft_f32(&st, &spec, n_sig)
+    assert(rec.len == n_sig)
+    $err_sq := 0.0
+    $sig_sq := 0.0
+    for i in 0:n_sig {
+        d := f64(sig[i]) - f64(rec[i])
+        err_sq += d * d
+        sig_sq += f64(sig[i]) * f64(sig[i])
+    }
+    snr := 10.0 * math.log10(sig_sq / (err_sq + 1.0e-15))
+    assert(snr > 60.0)
+
+    // 2. Log-Mel spectrogram
+    mspec := tts.default_mel_spec()
+    $n_mframes := 0
+    mel := tts.log_mel_spectrogram(&sig, &mspec, $&n_mframes)
+    assert(n_mframes == st.n_frames && mel.len == mspec.n_mels * n_mframes)
+
+    // 3. Chinese broadcast TN + StreamSentenceChunker
+    raw_txt := "**限时特价**¥199.9，20:30开抢，折扣35%，日期2026-12-08！"
+    norm_txt := tts.normalize_zh_broadcast_text(&raw_txt)
+    assert(!strings.contains(&norm_txt, "**"))
+    assert(strings.contains(&norm_txt, "一百九十九点九元"))
+    assert(strings.contains(&norm_txt, "二十点三十分"))
+    assert(strings.contains(&norm_txt, "百分之三十五"))
+    assert(strings.contains(&norm_txt, "二零二六年十二月八日"))
+
+    $ck := tts.new_sentence_chunker(8, 30)
+    $parts := []string{}
+    for tok_s in ["欢迎来到", "直播间，", "今天全场", "五折起！", "马上抢购"] {
+        em := ck.push(&tok_s)
+        for j in 0:em.len { parts.push(em[j]) }
+    }
+    tail := ck.flush()
+    if tail.len > 0 { parts.push(tail) }
+    assert(parts.len >= 2)
+
+    // 4. VoiceProfile extract + ZBV1 save/load round-trip
+    vp := tts.extract_acoustic_voiceprint(&sig, sr, "host_a", "测试声纹")
+    assert(vp.f0_hz > 100.0 && vp.f0_hz < 500.0 && vp.embedding.len == 16)
+    vp_path := "/tmp/xum_tts_test.zbvoice"
+    _ := tts.save_voice_profile(vp_path + "", &vp) >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    vp2 := tts.load_voice_profile(vp_path + "") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    assert(vp2.name == "host_a" && vp2.sample_rate == sr && vp2.embedding.len == 16)
+
+    // 5. Trim silence & crossfade
+    $padded := []f32{}
+    for _ in 0:500 { padded.push(f32(0.0)) }
+    for i in 0:1000 { padded.push(sig[i]) }
+    for _ in 0:500 { padded.push(f32(0.0)) }
+    trimmed := tts.trim_silence_f32(&padded, sr, -40.0, 5)
+    assert(trimmed.len > 900 && trimmed.len < 1600)
+    $cat := []f32{}
+    tts.append_crossfade_f32($&cat, &trimmed, 64)
+    tts.append_crossfade_f32($&cat, &trimmed, 64)
+    assert(cat.len == trimmed.len * 2 - 64)
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -6308,6 +6388,7 @@ fn main() int {
     test_wave28_phase_ak_gpu_dsp_graph()
     test_wave29_phase_al_protocols_security()
     test_wave30_phase_am_cli_agent_mcp_security()
+    test_dsp_tts()
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..30 + MCP/Catalog parity suite passed!")
     << 0
 }

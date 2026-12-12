@@ -1,0 +1,254 @@
+@"github.com/xulang-org/xum/dsp/tts"
+
+#errors
+#math
+#os
+mmap #os/mmap
+
+pub struct VoiceProfile {
+    pub name string
+    pub sample_rate int
+    pub f0_hz f64
+    pub energy_rms f64
+    pub spectral_tilt f64
+    pub embedding []f32
+    pub ref_tokens []int
+    pub ref_text string
+}
+
+fn estimate_f0_autocorr(pcm &[]f32, sr int) f64 {
+    if pcm.len < sr / 20 || sr <= 0 { << 180.0 }
+    lag_min := sr / 420
+    lag_max := sr / 75
+    if lag_min < 4 || lag_max >= pcm.len / 2 { << 180.0 }
+    win := sr / 25
+    hop := sr / 50
+    $f0s := []f64{}
+    $pos := 0
+    while pos + win + lag_max < pcm.len && f0s.len < 64 {
+        $e0 := 0.0
+        for j in 0:win {
+            v := f64(pcm[pos + j])
+            e0 += v * v
+        }
+        if e0 > 1.0e-5 * f64(win) {
+            $best_lag := -1
+            $best_corr := 0.0
+            for lag in lag_min:(lag_max + 1) {
+                $num := 0.0
+                $e1 := 0.0
+                for j in 0:win {
+                    a := f64(pcm[pos + j])
+                    b := f64(pcm[pos + j + lag])
+                    num += a * b
+                    e1 += b * b
+                }
+                den := math.sqrt(e0 * e1) + 1.0e-12
+                c := num / den
+                if c > best_corr {
+                    best_corr = c
+                    best_lag = lag
+                }
+            }
+            if best_lag > 0 && best_corr > 0.35 {
+                f0s.push(f64(sr) / f64(best_lag))
+            }
+        }
+        pos += hop
+    }
+    if f0s.len == 0 { << 180.0 }
+    // Sort small slice for median
+    for i in 0:f0s.len {
+        for j in (i + 1):f0s.len {
+            if f0s[j] < f0s[i] {
+                t := f0s[i]
+                f0s[i] = f0s[j]
+                f0s[j] = t
+            }
+        }
+    }
+    << f0s[f0s.len / 2]
+}
+
+pub fn extract_acoustic_voiceprint(pcm &[]f32, sr int, name string, ref_text string) VoiceProfile {
+    $sum_sq := 0.0
+    for i in 0:pcm.len {
+        v := f64(pcm[i])
+        sum_sq += v * v
+    }
+    $rms := 0.0
+    if pcm.len > 0 { rms = math.sqrt(sum_sq / f64(pcm.len)) }
+    f0 := estimate_f0_autocorr(pcm, sr)
+
+    $use_sr := 24000
+    if sr > 0 { use_sr = sr }
+    $n_frames := 0
+    mspec := MelSpec{
+        sample_rate: use_sr,
+        n_fft: 512,
+        hop: 256,
+        n_mels: 16,
+        f_min: 60.0,
+        f_max: f64(use_sr) * 0.45,
+        log_floor: 0.00001
+    }
+    mel := log_mel_spectrogram(pcm, &mspec, $&n_frames)
+    $emb := []f32{}
+    emb.resize_zero(16)
+    $lo_sum := 0.0
+    $hi_sum := 0.0
+    if n_frames > 0 {
+        for m in 0:16 {
+            $acc := 0.0
+            for fr in 0:n_frames {
+                acc += f64(mel[m * n_frames + fr])
+            }
+            mean := acc / f64(n_frames)
+            emb[m] = f32(mean)
+            if m < 8 { lo_sum += mean } else { hi_sum += mean }
+        }
+        // L2 normalize fallback acoustic embedding
+        $norm2 := 0.0
+        for m in 0:16 { norm2 += f64(emb[m]) * f64(emb[m]) }
+        inv := 1.0 / (math.sqrt(norm2) + 1.0e-8)
+        for m in 0:16 { emb[m] = f32(f64(emb[m]) * inv) }
+    }
+    tilt := (hi_sum - lo_sum) / 8.0
+    << VoiceProfile{
+        name: name + "",
+        sample_rate: sr,
+        f0_hz: f0,
+        energy_rms: rms,
+        spectral_tilt: tilt,
+        embedding: ~emb,
+        ref_tokens: []int{},
+        ref_text: ref_text + ""
+    }
+}
+
+fn push_u32_le(buf $&[]u8, v int) {
+    buf.push(u8(v & 255))
+    buf.push(u8((v >> 8) & 255))
+    buf.push(u8((v >> 16) & 255))
+    buf.push(u8((v >> 24) & 255))
+}
+
+fn push_u64_le(buf $&[]u8, v int) {
+    for k in 0:8 {
+        buf.push(u8((v >> (k * 8)) & 255))
+    }
+}
+
+fn push_str_bin(buf $&[]u8, s &string) {
+    push_u32_le(buf, s.len)
+    for i in 0:s.len {
+        buf.push(u8((*s)[i] & 255))
+    }
+}
+
+fn read_u32_le_vp(b &[]u8, off $&int) int {
+    if *off + 4 > b.len { >> errors.new("voice_profile: truncated u32") }
+    p := *off
+    *off = p + 4
+    << (int(b[p]) & 255) | ((int(b[p + 1]) & 255) << 8) | ((int(b[p + 2]) & 255) << 16) | ((int(b[p + 3]) & 255) << 24)
+}
+
+fn read_u64_le_vp(b &[]u8, off $&int) int {
+    if *off + 8 > b.len { >> errors.new("voice_profile: truncated u64") }
+    p := *off
+    *off = p + 8
+    $v := 0
+    for k in 0:8 {
+        v = v | ((int(b[p + k]) & 255) << (k * 8))
+    }
+    << v
+}
+
+fn read_str_bin(b &[]u8, off $&int) string {
+    n := read_u32_le_vp(b, off) >>>
+    if n < 0 || *off + n > b.len { >> errors.new("voice_profile: truncated string") }
+    $s := ""
+    for i in 0:n {
+        s.push_byte(int(b[*off + i]) & 255)
+    }
+    *off = *off + n
+    << s
+}
+
+pub fn save_voice_profile(path string, vp &VoiceProfile) int {
+    $buf := []u8{}
+    buf.push(u8(90))
+    buf.push(u8(66))
+    buf.push(u8(86))
+    buf.push(u8(49))
+    push_str_bin($&buf, &vp.name)
+    push_u32_le($&buf, vp.sample_rate)
+    push_u64_le($&buf, math.float64_bits(vp.f0_hz))
+    push_u64_le($&buf, math.float64_bits(vp.energy_rms))
+    push_u64_le($&buf, math.float64_bits(vp.spectral_tilt))
+    push_u32_le($&buf, vp.embedding.len)
+    for i in 0:vp.embedding.len {
+        push_u32_le($&buf, math.float32_bits(f64(vp.embedding[i])))
+    }
+    push_u32_le($&buf, vp.ref_tokens.len)
+    for i in 0:vp.ref_tokens.len {
+        push_u32_le($&buf, vp.ref_tokens[i])
+    }
+    push_str_bin($&buf, &vp.ref_text)
+
+    $s := ""
+    for i in 0:buf.len { s.push_byte(int(buf[i]) & 255) }
+    $f := os.create(path + "") >>>
+    _ := f.write(s) >>> (err) {
+        _ := f.close()
+        >> err
+    }
+    _ := f.close() >>>
+    << 0
+}
+
+pub fn load_voice_profile(path string) VoiceProfile {
+    $mp := mmap.open(path + "") >>>
+    sz := mp.len()
+    if sz < 4 {
+        _ := mp.close()
+        >> errors.new("voice_profile: file too small")
+    }
+    raw := mp.string_at(0, sz) >>> (err) {
+        _ := mp.close()
+        >> err
+    }
+    _ := mp.close()
+    $b := []u8{}
+    b.reserve(raw.len)
+    for i in 0:raw.len { b.push(u8(raw[i] & 255)) }
+    if b.len < 4 || b[0] != u8(90) || b[1] != u8(66) || b[2] != u8(86) || b[3] != u8(49) {
+        >> errors.new("voice_profile: invalid ZBV1 header")
+    }
+    $off := 4
+    name := read_str_bin(&b, $&off) >>>
+    sr := read_u32_le_vp(&b, $&off) >>>
+    f0 := math.float64_from_bits(read_u64_le_vp(&b, $&off) >>>)
+    rms := math.float64_from_bits(read_u64_le_vp(&b, $&off) >>>)
+    tilt := math.float64_from_bits(read_u64_le_vp(&b, $&off) >>>)
+    elen := read_u32_le_vp(&b, $&off) >>>
+    if elen < 0 || elen > 65536 { >> errors.new("voice_profile: invalid embedding len") }
+    $emb := []f32{}
+    emb.reserve(elen)
+    for _ in 0:elen {
+        bits := read_u32_le_vp(&b, $&off) >>>
+        emb.push(f32(math.float32_from_bits(bits)))
+    }
+    tlen := read_u32_le_vp(&b, $&off) >>>
+    if tlen < 0 || tlen > 1048576 { >> errors.new("voice_profile: invalid ref_tokens len") }
+    $toks := []int{}
+    toks.reserve(tlen)
+    for _ in 0:tlen {
+        toks.push(read_u32_le_vp(&b, $&off) >>>)
+    }
+    rtext := read_str_bin(&b, $&off) >>>
+    << VoiceProfile{
+        name: name, sample_rate: sr, f0_hz: f0, energy_rms: rms,
+        spectral_tilt: tilt, embedding: ~emb, ref_tokens: ~toks, ref_text: rtext
+    }
+}
