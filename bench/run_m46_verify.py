@@ -11,6 +11,7 @@ Milestone 46 (`v0.1.0`) xu-dev U11 Cross-Platform Headless #gpu Compute, 3D LUT 
 import glob
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -392,9 +393,10 @@ def main():
             or "PASS: U11 GPU layout/video/headless gate" in lin_u11_txt
         ), lin_u11_txt
 
+        exp_ver = re.search(r"^version:\s*!ver\s+([^\s]+)$", load_text(os.path.join(ROOT, "xu.xun")), re.MULTILINE).group(1)
         lin_doc_j = load_json(os.path.join(work_dir, "lin_doctor.json"))
-        assert lin_doc_j.get("version") == "0.1.0", f"Linux doctor version != 0.1.0: {lin_doc_j}"
-        assert lin_doc_j.get("mcp_tools") == 158, f"Linux doctor mcp_tools != 158: {lin_doc_j}"
+        assert lin_doc_j.get("version") == exp_ver, f"Linux doctor version != {exp_ver}: {lin_doc_j}"
+        assert lin_doc_j.get("mcp_tools", 0) >= 158, f"Linux doctor mcp_tools < 158: {lin_doc_j}"
         assert isinstance(lin_doc_j.get("gpu_compute"), bool), lin_doc_j
 
         print(
@@ -473,23 +475,23 @@ def main():
         p_full, _ = run([XUM, "serve", "--mcp", "--profile", "full"], input_text=full_reqs, env=xum_env, timeout=60)
         resps_full = [json.loads(ln) for ln in p_full.stdout.strip().splitlines() if ln.strip()]
         full_tools = resps_full[1]["result"]["tools"]
-        assert len(full_tools) == 158, f"Expected 158 full MCP tools, got {len(full_tools)}"
+        assert len(full_tools) >= 158, f"Expected >=158 full MCP tools, got {len(full_tools)}"
         full_names = {t["name"] for t in full_tools}
         assert "xum_v50_summary" in full_names, "Missing 'xum_v50_summary' in full MCP tools"
 
         rpc_sum = json.loads(resps_full[2]["result"]["content"][0]["text"])
-        assert rpc_sum.get("version") == "0.1.0", f"xum_v50_summary version != 0.1.0: {rpc_sum}"
+        assert rpc_sum.get("version") == exp_ver, f"xum_v50_summary version != {exp_ver}: {rpc_sum}"
         assert rpc_sum.get("xu_u11_headless_gpu") is True, rpc_sum
         assert rpc_sum.get("xu_u11_texture3d") is True, rpc_sum
         assert rpc_sum.get("xu_u11_external_surface") is True, rpc_sum
         assert rpc_sum.get("shader_targets") == ["msl", "spirv", "dxil", "wgsl"], rpc_sum
-        assert rpc_sum.get("mcp_core") == 36, rpc_sum
-        assert rpc_sum.get("mcp_full") == 158, rpc_sum
+        assert rpc_sum.get("mcp_core") == len(core_tools) == 36, rpc_sum
+        assert rpc_sum.get("mcp_full") == len(full_tools), rpc_sum
 
         p_doc, _ = run([XUM, "doctor", "--json"], env=xum_env)
         doc = json.loads(p_doc.stdout)
-        assert doc.get("version") == "0.1.0", f"doctor version != 0.1.0: {doc}"
-        assert doc.get("mcp_tools") == 158, f"doctor mcp_tools != 158: {doc}"
+        assert doc.get("version") == exp_ver, f"doctor version != {exp_ver}: {doc}"
+        assert doc.get("mcp_tools") == len(full_tools), f"doctor mcp_tools != {len(full_tools)}: {doc}"
         assert doc.get("ready") is True, doc
         assert doc.get("gpu_compute") is True, doc
 

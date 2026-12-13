@@ -2,6 +2,27 @@
 
 All notable changes to `xum` are documented in this file.
 
+## [0.3.4] - 2026-12-13
+
+### Highlights
+- **Xu SDK `v0.18.4` Alignment & Single Version Authority**:
+  - Updated `xu.xun` to `version: !ver 0.3.4` and `xu: !ver 0.18.4`, unified all runtime/CLI/MCP/container version strings under `core/version/mod.xu` (`cfmt.XUM_VERSION`), and added portable SDK auto-discovery (`tools/find_xu_sdk.py` and `Makefile` `sdk-check`), resolving `XU_SDK` without hardcoded local developer paths.
+  - Hardened division-by-zero / zero-denominator guards across DSP, container, bitrate, and metrics modules.
+- **MP4 Presentation Timeline (`elst`), O(N) Concat Sync, Strict fMP4 & VFR `ffprobe` Accuracy**:
+  - Added 128-bit rational precision (`math/rational`) and unified `elst` edit-list presentation timelines with half-open `[start, end)` keyframe/sample trimming across `timeline.xu`, `native/videotoolbox/xum_apple_media.m`, and `xum trim`.
+  - Preserved backwards compatibility of `detect.RemuxReport` while exposing trim boundaries (`actual_start_ms`, `actual_end_ms`) via `detect.RemuxDetailedReport` / `detect.remux_file_detailed`.
+  - Added structural H.264 `avcC` parameter-set and SDR/HDR transfer compatibility preflight plus O(N) drift-free `elst` alignment in `concat`, strict separated `frag_every_frame` fMP4 segmentation, and distinction between `r_frame_rate` and `avg_frame_rate` for VFR streams in `--ffprobe`.
+- **Fail-Closed Redaction, Atomic Commits, Batch/DAG Checkpoints & Single-Threaded Hash Fix**:
+  - Switched `redact` to fail-closed backend capability and geometry validation (supporting `--backend portable` fallback explicitly), enforced atomic temp-file writes before final rename/commit, and eliminated data races in `format/hash/mod.xu`.
+  - Added batch collision detection and `XUM_BATCH_V1` state validation (`graph/batch`), content-addressed `.xum-state/gen_<sig>/` incremental checkpoints, and `XUM_WF_CP_V2` DAG workflow checkpoints.
+- **Cancelable Live Source Switching, TTS `istft`/F0/`zh-TN`, Unified 173-Tool MCP Registry & Hardened Installers**:
+  - Fixed live switch cancellation (`switch_gen`/`pending_gen`/`pending_is_failover`), cleared pending switch state on active-source reselect, and routed watchdog failover/recovery through `failover_channel` (`protocol/live/hub.xu`, `protocol/relay/studio_ops.xu`).
+  - Restored exact `istft_f32` tail reconstruction up to `target_len > 0` (`dsp/tts/mod.xu`), switched F0 estimation (`dsp/tts/voice_profile.xu`) to zero-mean normalized autocorrelation with first-peak selection + parabolic refinement, and expanded Mandarin text normalization (`dsp/tts/text_zh.xu`) and token-aware `StreamSentenceChunker`.
+  - Unified the `McpToolDef` registry driving `agent` (`19`), `core` (`36`), and `full` (`173`) MCP profiles + 31 `agent/catalog` schemas, and hardened `scripts/install.sh` / `scripts/install.ps1` with strict SHA-256 verification and sibling staging rollback.
+- **Verification Hardening & `v0.3.4` Benchmarks (`Apple M4`, `Xu v0.18.4`, `FFmpeg 9.0.1`)**:
+  - Enforced semantic output validators and non-zero exit codes in `bench/run_ffmpeg_benchmark.py`, updated `tools/ci_e2e_smoke.py` with Phase 2–4 correctness/parity guards, and added draft asset size checks to `.github/workflows/release.yml`.
+  - **Benchmark Result (`34/34` PASS, `30/30` `100%` ≥ `1.00×`)**: **`3.26×`** overall geomean vs `FFmpeg 9.0.1` and **`1.18×`** overall geomean faster than `xum v0.3.3` (`Inspection & Hashing`: **`6.93×`**, `Broadcast Audio DSP`: **`5.23×`**, `Quality, Visuals & Agent Runtime`: **`4.41×`**, `Zero-Copy Containers & Remux`: **`2.99×`**, `Cross-Platform Portable CPU`: **`2.05×`**, `GPU / Hardware Video & ABR`: **`1.55×`**).
+
 ## [0.3.3] - 2026-12-08
 
 ### Highlights

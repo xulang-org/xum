@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import hashlib
 import json
 import math
 import os
@@ -234,7 +235,16 @@ def detect_host_env() -> dict[str, Any]:
 
     xu_ver = "unknown"
     xu_exe = "xu.exe" if os.name == "nt" else "xu"
-    xu_bin = shutil.which(xu_exe) or str(Path.home() / ".xu" / "bin" / xu_exe)
+    xu_bin = ""
+    find_sdk = ROOT / "tools" / "find_xu_sdk.py"
+    if find_sdk.is_file():
+        fp, _ = run_cmd([sys.executable, str(find_sdk), "--print-root", "--fallback"], check=False)
+        if fp.returncode == 0 and fp.stdout.strip():
+            cand = Path(fp.stdout.strip()) / "bin" / xu_exe
+            if cand.is_file():
+                xu_bin = str(cand)
+    if not xu_bin:
+        xu_bin = shutil.which(xu_exe) or str(Path.home() / ".xu" / "bin" / xu_exe)
     if Path(xu_bin).is_file():
         xp, _ = run_cmd([xu_bin, "--version"], check=False)
         xm = re.search(r"Xu Compiler Toolchain\s+(v[^\s]+)", xp.stdout + xp.stderr)
@@ -263,12 +273,17 @@ def detect_xum_meta(bin_path: Path, label: str, commit_hint: str = "") -> dict[s
             doc = json.loads(dp.stdout)
         except Exception:
             doc = {}
+    resolved_commit = commit_hint
+    if not resolved_commit:
+        gp, _ = run_cmd(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], check=False)
+        if gp.returncode == 0 and gp.stdout.strip():
+            resolved_commit = gp.stdout.strip()
     return {
         "label": label,
         "binary": str(bin_path),
         "version_line": ver_line,
         "version": doc.get("version", label.lstrip("v")),
-        "commit": commit_hint,
+        "commit": resolved_commit,
         "gpu_device": doc.get("gpu_device", "unknown"),
         "apple_metal_vt": bool(doc.get("apple_metal_vt", False)),
         "portable_video": bool(doc.get("portable_video", False)),
@@ -455,9 +470,10 @@ def build_workloads(
             "title": f"`hash` SHA-256 streams ({src_30m_mib:.1f} MiB)",
             "unit": "ms",
             "runs": 5,
+            "input_file": fx["src_30m"],
             "xum_cmd": [x, "hash", str(fx["src_30m"]), "--json"],
             "ffmpeg_cmd": [FFMPEG, "-v", "error", "-i", str(fx["src_30m"]), "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"],
-            "verify": "json_ok",
+            "verify": "hash_parity",
         },
 
         # --- Category 2: Zero-Copy Container Muxers & Lossless Editing ---
@@ -812,6 +828,8 @@ def build_workloads(
             "runs": 3,
             "out_xum": work_dir / "master_xum.mp4",
             "out_ff": work_dir / "master_ff.mp4",
+            "target_lufs": -14.0,
+            "lufs_tol": 0.5,
             "xum_cmd": [x, "master", str(fx["audio_mp4"]), "-o", str(work_dir / "master_xum.mp4"), "--lufs", "-14"],
             "ffmpeg_cmd": [
                 FFMPEG, "-y", "-v", "error", "-i", str(fx["audio_mp4"]),
@@ -845,7 +863,7 @@ def build_workloads(
             "runs": 5,
             "xum_cmd": [x, "beats", str(fx["audio_mp4"]), "--json"],
             "ffmpeg_cmd": None,
-            "verify": "json_ok",
+            "verify": "beats_ok",
         },
         {
             "id": "key_dsp",
@@ -855,7 +873,7 @@ def build_workloads(
             "runs": 5,
             "xum_cmd": [x, "key", str(fx["audio_mp4"]), "--json"],
             "ffmpeg_cmd": None,
-            "verify": "json_ok",
+            "verify": "key_ok",
         },
         {
             "id": "stems_hpss",
@@ -893,7 +911,7 @@ def build_workloads(
             "runs": 5,
             "xum_cmd": [x, "scenes", str(fx["scenes_mp4"]), "--json"],
             "ffmpeg_cmd": [FFMPEG, "-v", "info", "-i", str(fx["scenes_mp4"]), "-vf", "scdet=t=10", "-f", "null", "-"],
-            "verify": "json_ok",
+            "verify": "scenes_parity",
         },
         {
             "id": "waveform_png",
@@ -994,9 +1012,59 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
             assert x_bytes == ff_bytes, f"Bitrate total_bytes mismatch: {x_bytes} vs {ff_bytes}"
             return f"JSON OK (exact {x_bytes:,} B)"
         return "JSON OK"
+    if kind == "hash_parity":
+        data = json.loads(res["stdout"])
+        assert isinstance(data, dict) and data, "Empty JSON from hash"
+        fsha = str(data.get("file_sha256", "")).lower()
+        msha = str(data.get("media_sha256", "")).lower()
+        assert re.fullmatch(r"[0-9a-f]{64}", fsha), f"Invalid file_sha256: {fsha!r}"
+        assert re.fullmatch(r"[0-9a-f]{64}", msha), f"Invalid media_sha256: {msha!r}"
+        streams = data.get("streams", [])
+        assert isinstance(streams, list) and len(streams) >= 1, f"Missing hashed streams: {data}"
+        for st in streams:
+            ssha = str(st.get("sha256", "")).lower()
+            assert re.fullmatch(r"[0-9a-f]{64}", ssha), f"Invalid stream sha256: {st}"
+            assert int(st.get("payload_bytes", 0)) > 0 and int(st.get("samples", 0)) > 0, f"Empty hashed stream: {st}"
+        in_p = wl.get("input_file")
+        if in_p is not None and Path(in_p).is_file():
+            exp_fsha = hashlib.sha256(Path(in_p).read_bytes()).hexdigest().lower()
+            assert fsha == exp_fsha, f"file_sha256 mismatch: {fsha} != {exp_fsha}"
+        return f"SHA-256 exact ({len(streams)} streams)"
+    if kind == "scenes_parity":
+        data = json.loads(res["stdout"])
+        assert isinstance(data, dict) and data, "Empty JSON from scenes"
+        frames = int(data.get("frames", 0))
+        assert frames >= 175, f"Unexpected scene frame count: {frames}"
+        scenes = data.get("scenes", [])
+        assert isinstance(scenes, list) and len(scenes) == 3, f"Expected 3 scenes (2 cuts), got {scenes}"
+        cuts = sorted(float(sc["start_sec"]) for sc in scenes[1:])
+        for got, exp in zip(cuts, (2.0, 4.0)):
+            assert abs(got - exp) <= 0.05, f"Scene cut {got:.3f}s too far from expected {exp:.2f}s"
+        if ff_res and ff_res.get("status") == "OK":
+            ff_cuts = [float(m) for m in re.findall(r"lavfi\.scd\.time:\s*([0-9.]+)", ff_res.get("stderr", ""))]
+            if ff_cuts:
+                assert len(ff_cuts) == len(cuts), f"Scene cut count mismatch vs FFmpeg scdet: {cuts} vs {ff_cuts}"
+                for xc, fc in zip(cuts, ff_cuts):
+                    assert abs(xc - fc) <= 0.05, f"Scene cut timestamp mismatch: {xc:.3f}s vs FFmpeg {fc:.3f}s"
+        return f"{len(scenes)} scenes (cuts {[round(c, 2) for c in cuts]})"
+    if kind == "beats_ok":
+        data = json.loads(res["stdout"])
+        assert isinstance(data, dict) and data, "Empty JSON from beats"
+        bpm = float(data.get("bpm", 0.0))
+        beats = data.get("beats", [])
+        assert 20.0 <= bpm <= 300.0, f"Implausible BPM: {bpm}"
+        assert isinstance(beats, list) and len(beats) >= 1, f"Empty beats list: {data}"
+        return f"{bpm:.1f} BPM ({len(beats)} beats)"
+    if kind == "key_ok":
+        data = json.loads(res["stdout"])
+        assert isinstance(data, dict) and data, "Empty JSON from key"
+        k_str = str(data.get("key", "")).strip()
+        cam = str(data.get("camelot", "")).strip()
+        assert k_str and cam, f"Missing musical key/camelot fields: {data}"
+        return f"{k_str} ({cam})"
     if kind == "json_ok":
         data = json.loads(res["stdout"])
-        assert isinstance(data, dict)
+        assert isinstance(data, dict) and len(data) > 0, f"Expected non-empty JSON dict, got {data!r}"
         return "JSON OK"
     if kind == "silence_parity":
         data = json.loads(res["stdout"])
@@ -1080,6 +1148,13 @@ def verify_xum_output(wl: dict[str, Any], res: dict[str, Any], ff_res: dict[str,
             )
             lx = measure_lufs(out_p)
             lf = measure_lufs(out_ff)
+            target_lufs = wl.get("target_lufs")
+            if target_lufs is not None:
+                lufs_tol = float(wl.get("lufs_tol", 0.5))
+                assert lx is not None, "Failed to measure LUFS on output"
+                assert abs(lx - float(target_lufs)) <= lufs_tol, (
+                    f"Output LUFS {lx:.2f} outside target {float(target_lufs):.2f} ± {lufs_tol:.2f}"
+                )
             lufs_note = f", {lx:.1f} vs {lf:.1f} LUFS" if (lx is not None and lf is not None) else ""
             return f"V_md5=exact ({len(vp_x)}f){lufs_note}, {msg}"
         return msg
@@ -1307,6 +1382,7 @@ def benchmark_xum_binary(
     geomean_vs_ff = round(math.exp(sum(math.log(v) for v in vs_ff) / len(vs_ff)), 3) if vs_ff else None
     wins_vs_ff = sum(1 for v in vs_ff if v >= 1.0)
     passed = sum(1 for r in records if r.get("status") == "OK")
+    failed = sum(1 for r in records if r.get("status") != "OK")
 
     return {
         "schema_version": 1,
@@ -1315,6 +1391,7 @@ def benchmark_xum_binary(
         "summary": {
             "total_workloads": len(records),
             "passed": passed,
+            "failed": failed,
             "compared_vs_ffmpeg": len(vs_ff),
             "wins_vs_ffmpeg": wins_vs_ff,
             "geomean_speedup_vs_ffmpeg": geomean_vs_ff,
@@ -1626,6 +1703,17 @@ def main() -> int:
         out_md.write_text(md, encoding="utf-8")
         print(f"\nWrote comparison report: {out_md}")
 
+    for snap in snapshots:
+        sm = snap.get("summary", {})
+        lbl = snap.get("xum", {}).get("label", "unknown")
+        if sm.get("total_workloads", 0) <= 0 or sm.get("passed", 0) <= 0 or sm.get("failed", 0) > 0:
+            bad = [f"{r['id']}={r.get('status')}:{r.get('error', '')}" for r in snap.get("workloads", []) if r.get("status") != "OK"]
+            print(
+                f"ERROR: Benchmark verification failed for [{lbl}]: "
+                f"passed={sm.get('passed', 0)}/{sm.get('total_workloads', 0)}, failed={sm.get('failed', 0)} -> {bad}",
+                file=sys.stderr,
+            )
+            return 1
     return 0
 
 

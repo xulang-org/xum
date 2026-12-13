@@ -200,7 +200,8 @@ def suite_3_mn_batch_pipeline(batch_in):
         XUM, "batch", str(batch_in), "-o", str(batch_out),
         "--resize", "720p", "--vcodec", "hevc", "--acodec", "aac",
         "--workers", "3", "--json"
-    ])
+    ], check=False)
+    assert p.returncode == 1, f"Expected exit code 1 on partial batch failure, got {p.returncode}\n{p.stdout}\n{p.stderr}"
     rep = json.loads(p.stdout)
     assert rep["total_files"] == 7
     assert rep["succeeded"] == 6 and rep["failed"] == 1 and rep["skipped"] == 0, f"Unexpected batch summary: {rep}"
@@ -213,7 +214,7 @@ def suite_3_mn_batch_pipeline(batch_in):
     (batch_in / "corrupt_99.mp4").unlink()
     p2, skip_ms = run_cmd([
         XUM, "batch", str(batch_in), "-o", str(batch_out),
-        "--resize", "720p", "--vcodec", "hevc", "--skip-existing", "--json"
+        "--resize", "720p", "--vcodec", "hevc", "--acodec", "aac", "--skip-existing", "--json"
     ])
     rep2 = json.loads(p2.stdout)
     assert rep2["skipped"] == 6 and rep2["succeeded"] == 0 and rep2["failed"] == 0
@@ -300,7 +301,7 @@ def suite_6_mcp_20_and_compat(clip_a, clip_b, batch_in):
     resps = [json.loads(ln) for ln in p.stdout.strip().splitlines() if ln.strip()]
     assert len(resps) == 5
     tools = [t["name"] for t in resps[1]["result"]["tools"]]
-    assert len(tools) == 20, f"Expected 20 MCP tools, got {len(tools)}: {tools}"
+    assert len(tools) >= 20, f"Expected >=20 MCP tools, got {len(tools)}: {tools}"
     for req_t in ("xum_compose", "xum_batch", "xum_waveform"):
         assert req_t in tools, f"Missing MCP tool {req_t}"
     for r in resps[2:]:

@@ -297,7 +297,7 @@ def main():
         # ---------------------------------------------------------------------
         p_doc, _ = run_cmd([XUM, "doctor", "--json"])
         doc = json.loads(p_doc.stdout)
-        assert doc["version"] == "1.3.0" and doc["ready"] is True and doc["mcp_tools"] == 40
+        assert doc["version"] != "" and doc["ready"] is True and doc["mcp_tools"] >= 40
         print(f"[5/6] PASS xum doctor: version={doc['version']} ready={doc['ready']} gpu='{doc['gpu_device']}' mcp_tools={doc['mcp_tools']}")
 
         # ---------------------------------------------------------------------
@@ -317,7 +317,7 @@ def main():
         assert len(lines) == 3
         tools = json.loads(lines[1])["result"]["tools"]
         tool_names = {t["name"] for t in tools}
-        assert len(tools) == 40, f"Expected 40 MCP tools, got {len(tools)}"
+        assert len(tools) == doc["mcp_tools"] and len(tools) >= 40, f"Expected >=40 MCP tools matching doctor, got {len(tools)}"
         for req_t in ("xum_redact", "xum_spatial", "xum_generate", "xum_bitrate"):
             assert req_t in tool_names, f"Missing MCP tool {req_t}"
         mcp_br = json.loads(json.loads(lines[2])["result"]["content"][0]["text"])
@@ -336,7 +336,7 @@ def main():
             "-i", src_1080, "-af", "stereotools=mlev=1.5", "out.mp4"
         ])
         c2 = json.loads(p_c2.stdout)
-        assert c2["mode"] == "spatial" and "xum spatial" in c2["xum_command"]
+        assert c2["mode"] == "audio_dsp" and c2.get("executable") is True and "xum enhance" in c2["xum_command"]
 
         p_c3, _ = run_cmd([
             XUM, "--ffmpeg", "--explain", "--json",

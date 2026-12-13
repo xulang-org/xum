@@ -316,6 +316,98 @@ def main() -> int:
             )
             print(f"  PASS {'live --abr LL-HLS':32s} -> master.m3u8 ({master_m3u8.stat().st_size} B)")
 
+        # 7. Phase 2-4 Correctness & Parity Regression Guards
+        bad_red = td / "bad_redact.mp4"
+        p_red_bad = run_cmd([xum, "run", str(clip_a), "-o", str(bad_red), "--backend", "portable", "--redact", "invalid_zone"], check=False)
+        assert p_red_bad.returncode != 0 and not bad_red.exists(), "Expected invalid --redact spec to fail before writing output"
+        p_red_port = run_cmd([xum, "run", str(clip_a), "-o", str(bad_red), "--backend", "portable", "--redact", "mosaic:10:10:60:60"], check=False)
+        assert p_red_port.returncode != 0 and not bad_red.exists(), "Expected portable backend to reject unsupported --redact"
+        print(f"  PASS {'redact & backend guard':32s} -> rejected invalid/portable redact")
+
+        if has_video:
+            bf2_src = td / "bf2_3s.mp4"
+            bf2_trim = td / "bf2_trim_2s.mp4"
+            run_cmd([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=3",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "30", "-bf", "2", "-pix_fmt", "yuv420p",
+                "-movflags", "+faststart", str(bf2_src),
+            ])
+            run_cmd([xum, "remux", str(bf2_src), str(bf2_trim), "--no-audio", "--start", "1.0", "--duration", "2.0"])
+            pr_trim = json.loads(run_cmd([
+                ffprobe, "-v", "error", "-count_frames",
+                "-show_entries", "stream=nb_read_frames,duration",
+                "-select_streams", "v:0", "-of", "json", str(bf2_trim),
+            ]).stdout)["streams"][0]
+            assert int(pr_trim["nb_read_frames"]) == 60, pr_trim
+            assert abs(float(pr_trim["duration"]) - 2.0) <= 0.05, pr_trim
+            verify_media(ffmpeg, ffprobe, bf2_trim, "T1 B-frame presentation trim")
+
+            c_base = td / "concat_base.mp4"
+            c_high = td / "concat_high.mp4"
+            bad_cat = td / "bad_concat.mp4"
+            run_cmd([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1",
+                "-c:v", "libx264", "-profile:v", "baseline", "-pix_fmt", "yuv420p", str(c_base),
+            ])
+            run_cmd([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=1",
+                "-c:v", "libx264", "-profile:v", "high", "-pix_fmt", "yuv420p", str(c_high),
+            ])
+            p_cat = run_cmd([xum, "concat", str(c_base), str(c_high), "-o", str(bad_cat)], check=False)
+            assert p_cat.returncode != 0 and not bad_cat.exists(), "Expected incompatible profile concat to fail pre-write"
+            print(f"  PASS {'C1 incompatible concat guard':32s} -> rejected Baseline+High")
+
+            src_10f = td / "src_10f.mp4"
+            fmp4_out = td / "frag_10f.mp4"
+            bad_fmp4 = td / "bad_frag.mp4"
+            run_cmd([
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=1",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "10", "-bf", "0", "-pix_fmt", "yuv420p", str(src_10f),
+            ])
+            run_cmd([
+                xum, "--ffmpeg", "--strict", "-i", str(src_10f),
+                "-c", "copy", "-movflags", "frag_every_frame+empty_moov", str(fmp4_out),
+            ])
+            raw_f = fmp4_out.read_bytes()
+            moof_cnt = 0
+            pos = 0
+            while pos + 8 <= len(raw_f):
+                sz = int.from_bytes(raw_f[pos:pos + 4], "big")
+                box = raw_f[pos + 4:pos + 8]
+                if sz < 8:
+                    break
+                if box == b"moof":
+                    moof_cnt += 1
+                pos += sz
+            assert moof_cnt == 10, f"Expected 10 moof boxes, got {moof_cnt}"
+            verify_media(ffmpeg, ffprobe, fmp4_out, "F1 strict frag_every_frame")
+            p_fbad = run_cmd([
+                xum, "--ffmpeg", "--strict", "-i", str(src_10f),
+                "-c", "copy", "-movflags", "frag_custom", str(bad_fmp4),
+            ], check=False)
+            assert p_fbad.returncode != 0 and not bad_fmp4.exists(), "Expected unsupported --movflags in --strict to fail"
+            print(f"  PASS {'F1 strict unsupported movflags':32s} -> rejected pre-write")
+
+        mcp_counts = {}
+        for prof in ("agent", "core", "full"):
+            req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}) + "\n"
+            mp = subprocess.run([xum, "serve", "--mcp", "--profile", prof], input=req, text=True, capture_output=True, check=True)
+            out_s = mp.stdout.strip()
+            if "Content-Length:" in out_s:
+                out_s = out_s.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in out_s else out_s.split("\n\n", 1)[1]
+            tools = json.loads(out_s)["result"]["tools"]
+            names = [t["name"] for t in tools]
+            assert len(names) == len(set(names)), f"Duplicate MCP tools in {prof}"
+            mcp_counts[prof] = len(tools)
+        assert doc.get("mcp_tools") == mcp_counts["full"], (doc.get("mcp_tools"), mcp_counts)
+        assert doc.get("mcp_agent_tools") == mcp_counts["agent"], (doc.get("mcp_agent_tools"), mcp_counts)
+        assert doc.get("mcp_core_tools") == mcp_counts["core"], (doc.get("mcp_core_tools"), mcp_counts)
+        print(f"  PASS {'M1 MCP registry parity':32s} -> agent={mcp_counts['agent']}, core={mcp_counts['core']}, full={mcp_counts['full']}")
+
     print("=== ALL CROSS-PLATFORM E2E MEDIA CHECKS PASSED ===")
     return 0
 
