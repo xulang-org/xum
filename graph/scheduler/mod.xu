@@ -14,6 +14,7 @@ detect #"github.com/xulang-org/xum/format/detect"
 mp4 #"github.com/xulang-org/xum/format/mp4"
 mkv #"github.com/xulang-org/xum/format/mkv"
 ir #"github.com/xulang-org/xum/graph/ir"
+backend #"github.com/xulang-org/xum/graph/backend"
 compiler #"github.com/xulang-org/xum/graph/compiler"
 hw #"github.com/xulang-org/xum/codec/hw"
 lut #"github.com/xulang-org/xum/gpu_filter/lut"
@@ -255,14 +256,9 @@ fn portable_to_transcode_report(p &portable_video.PortableVideoReport, input_pat
 }
 
 pub fn run_transcode(spec &ir.TranscodeSpec) TranscodeReport {
-    be := strings.to_lower(&spec.backend)
-    if should_route_portable(spec) {
-        if !hw.portable_video_available() {
-            if be == "portable" {
-                >> errors.new("xum run: portable video backend unavailable")
-            }
-            >> errors.new("xum run: Apple VideoToolbox/Metal and portable video codec bridge are both unavailable")
-        }
+    info_pre := detect.probe_file(spec.input_path + "") >>>
+    dec := backend.validate_and_select(&info_pre, spec) >>>
+    if dec.selected_backend == "portable" {
         prep := portable_video.run_portable_transcode(spec) >>>
         << portable_to_transcode_report(&prep, spec.input_path + "")
     }
@@ -597,9 +593,11 @@ fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir
         if adat_path.len > 0 { remove_file_best_effort(adat_path + "") }
         >> errors.new(err.msg())
     }
-    $mux_target := spec.output_path + ""
+    pid_s := strconv.itoa(os.getpid())
+    final_tmp := spec.output_path + ".xum_out_" + pid_s + ".tmp"
+    $mux_target := final_tmp + ""
     if out_fmt == "ts" {
-        mux_target = spec.output_path + ".xum_ts_" + strconv.itoa(os.getpid()) + ".mp4.tmp"
+        mux_target = spec.output_path + ".xum_ts_" + pid_s + ".mp4.tmp"
     }
     $out_bytes := 0
     if need_audio_enc {
@@ -615,6 +613,7 @@ fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir
                 close_map_best_effort($&vdat_map)
                 remove_file_best_effort(vdat_path + "")
                 remove_file_best_effort(adat_path + "")
+                remove_file_best_effort(mux_target + "")
                 >> errors.new(err.msg())
             }
         } else {
@@ -623,6 +622,7 @@ fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir
                 close_map_best_effort($&vdat_map)
                 remove_file_best_effort(vdat_path + "")
                 remove_file_best_effort(adat_path + "")
+                remove_file_best_effort(mux_target + "")
                 >> errors.new(err.msg())
             }
         }
@@ -632,12 +632,14 @@ fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir
         out_bytes = mkv.write_mkv_dual(&vdat_map, in_map, &out_streams, &stream_srcs, mux_target + "", out_fmt == "webm") >>> (err) {
             close_map_best_effort($&vdat_map)
             remove_file_best_effort(vdat_path + "")
+            remove_file_best_effort(mux_target + "")
             >> errors.new(err.msg())
         }
     } else {
         out_bytes = mp4.write_faststart_dual(&vdat_map, in_map, &out_streams, &stream_srcs, mux_target + "") >>> (err) {
             close_map_best_effort($&vdat_map)
             remove_file_best_effort(vdat_path + "")
+            remove_file_best_effort(mux_target + "")
             >> errors.new(err.msg())
         }
     }
@@ -646,7 +648,7 @@ fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir
     if out_fmt == "ts" {
         ts_rep := detect.remux_file(&detect.RemuxOptions{
             input_path: mux_target + "",
-            output_path: spec.output_path + "",
+            output_path: final_tmp + "",
             output_format: "ts",
             no_video: false,
             no_audio: audio_copied == 0,
@@ -656,10 +658,15 @@ fn run_transcode_inner(in_map &mmap.Mapping, info &media.ContainerInfo, spec &ir
             duration_ms: 0
         }) >>> (err) {
             remove_file_best_effort(mux_target + "")
+            remove_file_best_effort(final_tmp + "")
             >> errors.new(err.msg())
         }
         remove_file_best_effort(mux_target + "")
         out_bytes = ts_rep.output_bytes
+    }
+    platform.commit_temp_file(final_tmp + "", spec.output_path + "") >>> (err) {
+        remove_file_best_effort(final_tmp + "")
+        >> errors.new(err.msg())
     }
     << make_report(spec, &plan, &stats, info, out_fmt, out_bytes, audio_copied, audio_codec_out, loudnorm_gain, t_start)
 }

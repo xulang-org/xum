@@ -5,7 +5,9 @@
 #os
 #strconv
 #strings
+ver #"github.com/xulang-org/xum/core/version"
 platform #"github.com/xulang-org/xum/core/platform"
+hash #"github.com/xulang-org/xum/format/hash"
 media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
 trim #"github.com/xulang-org/xum/format/trim"
@@ -566,11 +568,15 @@ fn merge_guard_policy(doc &json.Doc, root int, cli_pol &contract.GuardPolicy) co
 }
 
 struct CheckpointEntry {
+    version string
     id string
     op string
     status string
+    step_sig string
     output_path string
+    output_sha256 string
     data_json string
+    data_sha256 string
 }
 
 fn try_encode_json(doc &json.Doc, n int) string {
@@ -600,9 +606,13 @@ fn load_checkpoint(path &string) []CheckpointEntry {
         if !doc.is_dict(el) { -> }
         sid := j_str(&doc, el, "id", "")
         if sid.len == 0 { -> }
+        cver := j_str(&doc, el, "version", "")
         sop := j_str(&doc, el, "op", "")
         sst := j_str(&doc, el, "status", "")
+        ssig := j_str(&doc, el, "step_sig", "")
         sout := j_str(&doc, el, "output_path", "")
+        sosha := j_str(&doc, el, "output_sha256", "")
+        sdsha := j_str(&doc, el, "data_sha256", "")
         sdn := doc.get(el, "data")
         $djson := "{}"
         if sdn >= 0 {
@@ -611,11 +621,15 @@ fn load_checkpoint(path &string) []CheckpointEntry {
             djson = j_str(&doc, el, "data_json", "{}")
         }
         out.push(CheckpointEntry{
+            version: cver,
             id: sid,
             op: sop,
             status: sst,
+            step_sig: ssig,
             output_path: sout,
-            data_json: djson
+            output_sha256: sosha,
+            data_json: djson,
+            data_sha256: sdsha
         })
     }
     << out
@@ -628,39 +642,26 @@ fn find_checkpoint_entry(cps &[]CheckpointEntry, sid &string) int {
     << -1
 }
 
-fn upsert_checkpoint_entry(cps $&[]CheckpointEntry, id string, op string, status string, output_path string, data_json string) {
+fn upsert_checkpoint_entry(cps $&[]CheckpointEntry, id string, op string, status string,
+                           step_sig string, output_path string, output_sha256 string,
+                           data_json string, data_sha256 string) {
     idx := find_checkpoint_entry(cps, &id)
-    if idx >= 0 {
-        cps[idx] = CheckpointEntry{
-            id: id + "",
-            op: op + "",
-            status: status + "",
-            output_path: output_path + "",
-            data_json: data_json + ""
-        }
-        <<
-    }
-    cps.push(CheckpointEntry{
+    entry := CheckpointEntry{
+        version: "XUM_WF_CP_V2",
         id: id + "",
         op: op + "",
         status: status + "",
+        step_sig: step_sig + "",
         output_path: output_path + "",
-        data_json: data_json + ""
-    })
-}
-
-fn mkdir_quiet_wf(dir string) {
-    _ := os.mkdir_all(dir + "") >>> (err) {
-        _ := err.msg()
+        output_sha256: output_sha256 + "",
+        data_json: data_json + "",
+        data_sha256: data_sha256 + ""
+    }
+    if idx >= 0 {
+        cps[idx] = entry
         <<
     }
-}
-
-fn write_quiet_wf(path string, data string) {
-    _ := os.write(path + "", data + "") >>> (err) {
-        _ := err.msg()
-        <<
-    }
+    cps.push(entry)
 }
 
 fn close_file_quiet_wf(f $&os.File) {
@@ -670,26 +671,228 @@ fn close_file_quiet_wf(f $&os.File) {
     }
 }
 
-fn save_checkpoint(path &string, wf_name &string, cps &[]CheckpointEntry) {
-    if path.len == 0 { << }
+fn save_checkpoint(path &string, wf_name &string, cps &[]CheckpointEntry) int {
+    if path.len == 0 { << 0 }
     dir := platform.dir_of(path)
     if dir.len > 0 && dir != "." {
-        mkdir_quiet_wf(dir + "")
+        os.mkdir_all(dir + "") >>>
     }
-    $j := "{\"name\":" + cfmt.json_escape(wf_name) + ",\"steps\":["
+    $j := "{\"version\":\"XUM_WF_CP_V2\",\"name\":" + cfmt.json_escape(wf_name) + ",\"steps\":["
     for i in 0:cps.len {
         c := &cps[i]
         if i > 0 { j = j + "," }
         $dj := strings.trim_space(&c.data_json)
         if dj.len == 0 { dj = "{}" }
-        j = j + "{\"id\":" + cfmt.json_escape(&c.id) +
+        j = j + "{\"version\":" + cfmt.json_escape(&c.version) +
+            ",\"id\":" + cfmt.json_escape(&c.id) +
             ",\"op\":" + cfmt.json_escape(&c.op) +
             ",\"status\":" + cfmt.json_escape(&c.status) +
+            ",\"step_sig\":" + cfmt.json_escape(&c.step_sig) +
             ",\"output_path\":" + cfmt.json_escape(&c.output_path) +
-            ",\"data_json\":" + cfmt.json_escape(&dj) + "}"
+            ",\"output_sha256\":" + cfmt.json_escape(&c.output_sha256) +
+            ",\"data_json\":" + cfmt.json_escape(&dj) +
+            ",\"data_sha256\":" + cfmt.json_escape(&c.data_sha256) + "}"
     }
     j = j + "]}\n"
-    write_quiet_wf(path + "", j + "")
+    tmp := *path + ".tmp." + strconv.itoa(os.getpid())
+    os.write(tmp + "", j + "") >>>
+    platform.commit_temp_file(tmp + "", *path + "") >>> (err) {
+        rm_quiet_wf(tmp + "")
+        >> errors.new(err.msg())
+    }
+    << 0
+}
+
+fn str_gt_wf(a &string, b &string) bool {
+    $lim := a.len
+    if b.len < lim { lim = b.len }
+    for i in 0:lim {
+        ca := a[i] & 255
+        cb := b[i] & 255
+        if ca != cb { << ca > cb }
+    }
+    << a.len > b.len
+}
+
+fn sort_str_arr_wf(arr $&[]string) {
+    n := arr.len
+    $i := 1
+    while i < n {
+        $j := i
+        while j > 0 {
+            jm1 := j - 1
+            if !str_gt_wf(&arr[jm1], &arr[j]) { <- }
+            tmp := arr[j] + ""
+            arr[j] = arr[jm1] + ""
+            arr[jm1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn is_net_url_wf(p &string) bool {
+    low := strings.to_lower(p)
+    << strings.has_prefix(&low, "http://") ||
+       strings.has_prefix(&low, "https://") ||
+       strings.has_prefix(&low, "rtmp://") ||
+       strings.has_prefix(&low, "rtmps://") ||
+       strings.has_prefix(&low, "srt://") ||
+       strings.has_prefix(&low, "rtsp://") ||
+       strings.has_prefix(&low, "rtsps://") ||
+       strings.has_prefix(&low, "udp://")
+}
+
+fn is_wf_input_path_key(key &string) bool {
+    k := strings.to_lower(key)
+    << k == "input" || k == "inputs" || k == "input_a" || k == "input_b" ||
+       k == "after" || k == "before" || k == "overlay" || k == "overlay_path" ||
+       k == "lut" || k == "lut_path" || k == "subtitle" || k == "subtitle_path" ||
+       k == "sub" || k == "sub_path" || k == "cover" || k == "cover_path" ||
+       k == "audio" || k == "bgm" || k == "mask" || k == "watermark" ||
+       k == "edl" || k == "edl_path"
+}
+
+fn hash_wf_path_for_sig(p &string) string {
+    if p.len == 0 { << "" }
+    if is_pipe_or_capture(p) { << "pipe" }
+    if is_net_url_wf(p) { << "net:" + *p }
+    h := hash.sha256_file(*p + "") >>> (err) {
+        _ := err.msg()
+        << "missing"
+    }
+    << h
+}
+
+fn j_bool_val_wf(doc &json.Doc, node int) bool {
+    << doc.as_bool(node) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+}
+
+fn check_input_ok_wf(pol &contract.GuardPolicy, p &string) bool {
+    _ := contract.check_input_path(pol, p) >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn hash_file_or_empty_wf(path string) string {
+    << hash.sha256_file(path + "") >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn canonical_json_expanded(doc &json.Doc, node int, vk &[]string, vv &[]string,
+                           sids &[]string, souts &[]string, ssigs &[]string,
+                           parent_key &string, refs_out $&[]string,
+                           obs_paths $&[]string, has_net_out $&bool) string {
+    if node < 0 { << "null" }
+    if doc.is_null(node) { << "null" }
+    if doc.is_bool(node) {
+        b := j_bool_val_wf(doc, node)
+        if b { << "true" }
+        << "false"
+    }
+    if doc.is_number(node) {
+        << doc.text(node)
+    }
+    if doc.is_string(node) {
+        raw := j_raw_str(doc, node, "")
+        dollar := string_from_byte(36)
+        for si in 0:sids.len {
+            if strings.contains(&raw, dollar + sids[si] + ".output") ||
+               strings.contains(&raw, dollar + "{" + sids[si] + ".output}") {
+                refs_out.push(sids[si] + ":" + ssigs[si])
+            }
+        }
+        exp := substitute_vars(&raw, vk, vv, sids, souts)
+        if *parent_key == "output" && exp.len == 0 {
+            << cfmt.json_escape(&"<auto>")
+        }
+        if *parent_key == "output" && exp.len > 0 && is_net_url_wf(&exp) {
+            *has_net_out = true
+        }
+        if is_wf_input_path_key(parent_key) && exp.len > 0 {
+            obs_paths.push(exp + "")
+            if is_net_url_wf(&exp) { *has_net_out = true }
+            ph := hash_wf_path_for_sig(&exp)
+            combo := "{\"path\":" + cfmt.json_escape(&exp) + ",\"sha256\":" + cfmt.json_escape(&ph) + "}"
+            << combo
+        }
+        << cfmt.json_escape(&exp)
+    }
+    if doc.is_list(node) {
+        cnt := doc.count(node)
+        $out := "["
+        for i in 0:cnt {
+            if i > 0 { out = out + "," }
+            el := doc.at(node, i)
+            out = out + canonical_json_expanded(doc, el, vk, vv, sids, souts, ssigs, parent_key, refs_out, obs_paths, has_net_out)
+        }
+        << out + "]"
+    }
+    if doc.is_dict(node) {
+        keys := doc.dict_keys(node)
+        $sk := []string{}
+        for i in 0:keys.len { sk.push(keys[i] + "") }
+        sort_str_arr_wf($&sk)
+        $out := "{"
+        for i in 0:sk.len {
+            if i > 0 { out = out + "," }
+            k := sk[i] + ""
+            child := doc.get(node, k + "")
+            out = out + cfmt.json_escape(&k) + ":" +
+                canonical_json_expanded(doc, child, vk, vv, sids, souts, ssigs, &k, refs_out, obs_paths, has_net_out)
+        }
+        << out + "}"
+    }
+    << doc.text(node)
+}
+
+fn compute_step_signature(doc &json.Doc, snode int, sid &string, sop &string, raw_out &string,
+                          pol &contract.GuardPolicy, vk &[]string, vv &[]string,
+                          sids &[]string, souts &[]string, ssigs &[]string,
+                          obs_paths_out $&[]string, has_net_out $&bool) string {
+    $refs := []string{}
+    $empty_k := ""
+    canon_step := canonical_json_expanded(doc, snode, vk, vv, sids, souts, ssigs, &empty_k, $&refs, obs_paths_out, has_net_out)
+    $pnode := doc.get(snode, "params")
+    if pnode >= 0 && !doc.is_dict(pnode) { pnode = -1 }
+    dn := step_node_for(doc, snode, pnode, "depends_on")
+    if dn >= 0 {
+        if doc.is_list(dn) {
+            cnt := doc.count(dn)
+            for di in 0:cnt {
+                dv := j_raw_str(doc, doc.at(dn, di), "")
+                idx := lookup_kv(sids, ssigs, &dv)
+                if idx >= 0 { refs.push(dv + ":" + ssigs[idx]) }
+            }
+        } else if doc.is_string(dn) {
+            dv := j_raw_str(doc, dn, "")
+            idx := lookup_kv(sids, ssigs, &dv)
+            if idx >= 0 { refs.push(dv + ":" + ssigs[idx]) }
+        }
+    }
+    sort_str_arr_wf($&refs)
+    $eff_out := raw_out + ""
+    if eff_out.len == 0 { eff_out = "<auto>" }
+    $pol_s := pol.sandbox_dir + "|" +
+        cfmt.bool_str(pol.no_clobber) + "|" +
+        cfmt.bool_str(pol.no_network) + "|" +
+        cfmt.format_f4(pol.max_duration_sec) + "|" +
+        strconv.itoa(pol.max_output_bytes)
+    $ref_s := ""
+    for i in 0:refs.len {
+        if i > 0 { ref_s = ref_s + "," }
+        ref_s = ref_s + refs[i]
+    }
+    payload := "XUM_WF_STEP_V2|" + ver.XUM_VERSION + "|" + *sid + "|" + *sop + "|" +
+        eff_out + "|" + pol_s + "|" + ref_s + "|" + canon_step
+    << hash.sha256_string(&payload)
 }
 
 fn format_probe_json(info &media.ContainerInfo) string {
@@ -1594,6 +1797,11 @@ fn build_wf_exec_order(doc &json.Doc, sn int, n_steps int) []int {
         if pnode >= 0 && !doc.is_dict(pnode) { pnode = -1 }
         $sid := s_str(doc, snode, pnode, "id", "")
         if sid.len == 0 { sid = "step_" + strconv.itoa(si + 1) }
+        for prev_i in 0:sids.len {
+            if sids[prev_i] == sid {
+                >> errors.new("E_INVALID_ARGS: duplicate workflow step id '" + sid + "'")
+            }
+        }
         sids.push(sid + "")
         $dl := []string{}
         dn := step_node_for(doc, snode, pnode, "depends_on")
@@ -1767,6 +1975,7 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
 
     $step_ids := []string{}
     $step_outs := []string{}
+    $step_sigs := []string{}
     $results := []StepResult{}
     $auto_temps := []string{}
     $completed := 0
@@ -1797,6 +2006,12 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
         cont_err := s_sub_bool(&doc, snode, pnode, "continue_on_error", false, &vars_k, &vars_v, &step_ids, &step_outs)
         raw_out := s_sub_str(&doc, snode, pnode, "output", "", &vars_k, &vars_v, &step_ids, &step_outs)
 
+        $obs_paths := []string{}
+        $has_net_io := false
+        cur_sig := compute_step_signature(&doc, snode, &sid, &sop, &raw_out, &pol,
+                                          &vars_k, &vars_v, &step_ids, &step_outs, &step_sigs,
+                                          $&obs_paths, $&has_net_io)
+
         $pct_start := 0.0
         $pct_end := 100.0
         if n_steps > 0 {
@@ -1808,17 +2023,53 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
         st0 := now_ns()
 
         // Checkpoint resume check (not applied in dry_run)
-        if !opts.dry_run && opts.checkpoint_path.len > 0 {
+        if !opts.dry_run && opts.checkpoint_path.len > 0 && !has_net_io {
             cp_idx := find_checkpoint_entry(&cps, &sid)
             if cp_idx >= 0 {
                 cpe := &cps[cp_idx]
-                cp_has_artifact := (cpe.output_path.len == 0) || file_exists_wf(&cpe.output_path)
-                if (cpe.status == "done" || cpe.status == "skipped_checkpoint") && cp_has_artifact {
+                $cp_valid := (cpe.version == "XUM_WF_CP_V2") &&
+                             (cpe.op == sop) &&
+                             (cpe.step_sig == cur_sig) &&
+                             (cpe.status == "done" || cpe.status == "skipped_checkpoint")
+                if cp_valid && raw_out.len > 0 && cpe.output_path != raw_out {
+                    cp_valid = false
+                }
+                if cp_valid {
+                    for pi in 0:obs_paths.len {
+                        if !check_input_ok_wf(&pol, &obs_paths[pi]) {
+                            cp_valid = false
+                            <-
+                        }
+                    }
+                    if cp_valid && cpe.output_path.len > 0 {
+                        if !check_input_ok_wf(&pol, &cpe.output_path) {
+                            cp_valid = false
+                        }
+                    }
+                }
+                if cp_valid && cpe.output_path.len > 0 {
+                    if !file_exists_wf(&cpe.output_path) {
+                        cp_valid = false
+                    } else {
+                        actual_osha := hash_file_or_empty_wf(cpe.output_path + "")
+                        if actual_osha.len == 0 || actual_osha != cpe.output_sha256 {
+                            cp_valid = false
+                        }
+                    }
+                }
+                if cp_valid {
+                    actual_dsha := hash.sha256_string(&cpe.data_json)
+                    if actual_dsha != cpe.data_sha256 {
+                        cp_valid = false
+                    }
+                }
+                if cp_valid {
                     dt_ms := f64(now_ns() - st0) / 1000000.0
                     cp_out := cpe.output_path + ""
                     cp_data := cpe.data_json + ""
                     step_ids.push(sid + "")
                     step_outs.push(cp_out + "")
+                    step_sigs.push(cur_sig + "")
                     if cp_out.len > 0 { final_out = cp_out + "" }
                     skipped += 1
                     results.push(StepResult{
@@ -1879,6 +2130,7 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
         if step_failed {
             step_ids.push(sid + "")
             step_outs.push(raw_out + "")
+            step_sigs.push("failed:" + cur_sig)
             results.push(StepResult{
                 id: sid + "",
                 op: sop + "",
@@ -1898,6 +2150,7 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
 
         step_ids.push(sid + "")
         step_outs.push(outcome.output_path + "")
+        step_sigs.push(cur_sig + "")
         if outcome.output_path.len > 0 {
             final_out = outcome.output_path + ""
         }
@@ -1924,9 +2177,22 @@ pub fn run_workflow(opts &WorkflowOptions) WorkflowReport {
                 error_msg: "",
                 elapsed_ms: dt_ms
             })
-            if opts.checkpoint_path.len > 0 {
-                upsert_checkpoint_entry($&cps, sid + "", sop + "", "done", outcome.output_path + "", outcome.data_json + "")
-                save_checkpoint(&opts.checkpoint_path, &wf_name, &cps)
+            if opts.checkpoint_path.len > 0 && !has_net_io {
+                $out_sha := ""
+                if outcome.output_path.len > 0 && file_exists_wf(&outcome.output_path) {
+                    out_sha = hash.sha256_file(outcome.output_path + "") >>> (err) {
+                        cleanup_wf_temps(opts, &auto_temps, &final_out, auto_created_workdir, &workdir)
+                        >> errors.new("E_IO: failed to hash workflow output for checkpoint: " + err.msg())
+                    }
+                }
+                data_sha := hash.sha256_string(&outcome.data_json)
+                upsert_checkpoint_entry($&cps, sid + "", sop + "", "done", cur_sig + "",
+                                        outcome.output_path + "", out_sha + "",
+                                        outcome.data_json + "", data_sha + "")
+                save_checkpoint(&opts.checkpoint_path, &wf_name, &cps) >>> (err) {
+                    cleanup_wf_temps(opts, &auto_temps, &final_out, auto_created_workdir, &workdir)
+                    >> errors.new("E_IO: failed to persist checkpoint: " + err.msg())
+                }
             }
             prog.emit("step_done", pct_end, sid + ":done")
         }

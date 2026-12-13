@@ -1,6 +1,7 @@
 @"github.com/xulang-org/xum/graph/scheduler"
 
 #encoding/hex
+#encoding/json
 #errors
 #ffi
 #os
@@ -8,12 +9,16 @@
 #strconv
 #strings
 #sync/pool
+ver #"github.com/xulang-org/xum/core/version"
 color #"github.com/xulang-org/xum/core/color"
 media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+hash #"github.com/xulang-org/xum/format/hash"
 detect #"github.com/xulang-org/xum/format/detect"
 mp4 #"github.com/xulang-org/xum/format/mp4"
 mkv #"github.com/xulang-org/xum/format/mkv"
 ir #"github.com/xulang-org/xum/graph/ir"
+backend #"github.com/xulang-org/xum/graph/backend"
 compiler #"github.com/xulang-org/xum/graph/compiler"
 hw #"github.com/xulang-org/xum/codec/hw"
 lut #"github.com/xulang-org/xum/gpu_filter/lut"
@@ -22,6 +27,7 @@ subtitle #"github.com/xulang-org/xum/format/subtitle"
 audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
 metrics #"github.com/xulang-org/xum/metrics"
 portable_video #"github.com/xulang-org/xum/graph/portable_video"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
 
 // Native M:N Multi-Core GOP-Parallel Transcoder + Resumable Checkpoint Engine.
 // Powered directly by xu-dev's `#sync/pool` (`pool.set_max_procs` + `xu` coroutines + typed `chan`).
@@ -62,6 +68,7 @@ struct ChunkJob {
     id int
     start_sample int
     end_sample int
+    job_sig string
     input_path string
     vdat_path string
     meta_path string
@@ -123,8 +130,11 @@ fn remove_dir_best_effort(path string) {
     os.remove_all(path + "") >>> (err) { << }
 }
 
-fn write_chunk_meta(meta_path string, extradata &[]u8, samples &[]media.SampleEntry, stats &hw.PipeStats) int {
-    $sb := "XUM_CHUNK_V1\n"
+fn write_chunk_meta(meta_path string, job_sig &string, chunk_id int, start_sample int, end_sample int,
+                      vdat_size int, vdat_sha &string, extradata &[]u8, samples &[]media.SampleEntry, stats &hw.PipeStats) int {
+    $sb := "XUM_CHUNK_V2\n"
+    sb = sb + *job_sig + " " + strconv.itoa(chunk_id) + " " + strconv.itoa(start_sample) + " " +
+        strconv.itoa(end_sample) + " " + strconv.itoa(vdat_size) + " " + *vdat_sha + "\n"
     sb = sb + bytes_to_hex(extradata) + "\n"
     sb = sb + strconv.itoa(stats.frames_decoded) + " " +
         strconv.itoa(stats.frames_filtered) + " " +
@@ -142,13 +152,23 @@ fn write_chunk_meta(meta_path string, extradata &[]u8, samples &[]media.SampleEn
             strconv.itoa(e.duration) + " " +
             strconv.itoa(k) + "\n"
     }
-    tmp := meta_path + ".tmp"
+    tmp := meta_path + ".tmp." + strconv.itoa(os.getpid())
     os.write(tmp + "", sb + "") >>>
-    os.rename(tmp + "", meta_path + "") >>>
+    platform.commit_temp_file(tmp + "", meta_path + "") >>> (err) {
+        remove_file_best_effort(tmp + "")
+        >> errors.new(err.msg())
+    }
     << 0
 }
 
 struct LoadedChunkMeta {
+    version string
+    job_sig string
+    chunk_id int
+    start_sample int
+    end_sample int
+    vdat_size int
+    vdat_sha256 string
     extradata []u8
     samples []media.SampleEntry
     frames_decoded int
@@ -161,12 +181,26 @@ struct LoadedChunkMeta {
 fn load_chunk_meta(meta_path string) LoadedChunkMeta {
     text := os.read(meta_path + "") >>>
     lines := strings.split(&text, "\n")
-    if lines.len < 3 || lines[0] != "XUM_CHUNK_V1" {
-        >> errors.new("xum: invalid checkpoint meta file")
+    if lines.len < 4 || lines[0] != "XUM_CHUNK_V2" {
+        >> errors.new("xum: invalid or legacy checkpoint meta file")
     }
-    eh := lines[1] + ""
+    hdr_line := lines[1] + ""
+    hdr_parts := strings.split(&hdr_line, " ")
+    if hdr_parts.len < 6 { >> errors.new("xum: corrupt checkpoint v2 header") }
+    jsig := hdr_parts[0] + ""
+    cid_s := hdr_parts[1] + ""
+    ss_s := hdr_parts[2] + ""
+    es_s := hdr_parts[3] + ""
+    vsz_s := hdr_parts[4] + ""
+    vsha := hdr_parts[5] + ""
+    cid := strconv.atoi(cid_s) >>>
+    ss_v := strconv.atoi(ss_s) >>>
+    es_v := strconv.atoi(es_s) >>>
+    vsz := strconv.atoi(vsz_s) >>>
+
+    eh := lines[2] + ""
     ed := hex_to_bytes(&eh)
-    st_line := lines[2] + ""
+    st_line := lines[3] + ""
     st_parts := strings.split(&st_line, " ")
     if st_parts.len < 5 { >> errors.new("xum: corrupt checkpoint stats") }
     p0 := st_parts[0] + ""
@@ -181,7 +215,7 @@ fn load_chunk_meta(meta_path string) LoadedChunkMeta {
     gn := strconv.atoi(p4) >>>
 
     $samples := []media.SampleEntry{}
-    for i in 3:lines.len {
+    for i in 4:lines.len {
         ln := lines[i] + ""
         if ln.len == 0 { -> }
         cols := strings.split(&ln, " ")
@@ -201,6 +235,13 @@ fn load_chunk_meta(meta_path string) LoadedChunkMeta {
         samples.push(media.SampleEntry{offset: off, size: sz, pts: pts, dts: dts, duration: dur, is_key: key})
     }
     << LoadedChunkMeta{
+        version: "XUM_CHUNK_V2",
+        job_sig: jsig,
+        chunk_id: cid,
+        start_sample: ss_v,
+        end_sample: es_v,
+        vdat_size: vsz,
+        vdat_sha256: vsha,
         extradata: ed,
         samples: samples,
         frames_decoded: fd,
@@ -209,6 +250,87 @@ fn load_chunk_meta(meta_path string) LoadedChunkMeta {
         zero_copy_frames: zc,
         gpu_ns: gn
     }
+}
+
+fn chunk_is_valid_for_resume(vp string, mp string, job_sig &string, chunk_id int, start_s int, end_s int) bool {
+    if !file_exists(vp + "") || !file_exists(mp + "") { << false }
+    meta := load_chunk_meta(mp + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if meta.version != "XUM_CHUNK_V2" { << false }
+    if meta.job_sig != *job_sig { << false }
+    if meta.chunk_id != chunk_id || meta.start_sample != start_s || meta.end_sample != end_s { << false }
+    if meta.samples.len == 0 { << false }
+    fi := os.stat(vp + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if fi.is_dir || fi.size <= 0 || fi.size != meta.vdat_size { << false }
+    vsha := hash.sha256_file(vp + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if vsha != meta.vdat_sha256 { << false }
+    << true
+}
+
+fn j_str_p(doc &json.Doc, node int, key string) string {
+    n := doc.get(node, key)
+    if n < 0 { << "" }
+    << doc.as_string(n) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn write_pid_best_effort(path string, text string) {
+    _ := os.write(path + "", text + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn j_int_p(doc &json.Doc, node int, key string) int {
+    n := doc.get(node, key)
+    if n < 0 { << -1 }
+    << doc.as_int(n) >>> (err) {
+        _ := err.msg()
+        << -1
+    }
+}
+
+fn verify_state_manifest(manifest_path &string, job_sig &string, input_sha &string, chunk_count int) bool {
+    raw := os.read(*manifest_path + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if raw.len == 0 { << false }
+    doc := json.parse(&raw)
+    if !doc.ok() { << false }
+    root := doc.root()
+    if !doc.is_dict(root) { << false }
+    if j_str_p(&doc, root, "format") != "XUM_STATE_V2" { << false }
+    if j_str_p(&doc, root, "xum_version") != ver.XUM_VERSION { << false }
+    if j_str_p(&doc, root, "job_sig") != *job_sig { << false }
+    if j_str_p(&doc, root, "input_sha256") != *input_sha { << false }
+    if j_int_p(&doc, root, "chunk_count") != chunk_count { << false }
+    << true
+}
+
+fn write_state_manifest(manifest_path &string, job_sig &string, input_sha &string, chunk_count int) int {
+    tmp := *manifest_path + ".tmp." + strconv.itoa(os.getpid())
+    payload := "{\"format\":\"XUM_STATE_V2\"" +
+        ",\"xum_version\":" + cfmt.json_escape(&ver.XUM_VERSION) +
+        ",\"job_sig\":" + cfmt.json_escape(job_sig) +
+        ",\"input_sha256\":" + cfmt.json_escape(input_sha) +
+        ",\"chunk_count\":" + strconv.itoa(chunk_count) + "}\n"
+    os.write(tmp + "", payload + "") >>>
+    platform.commit_temp_file(tmp + "", *manifest_path + "") >>> (err) {
+        remove_file_best_effort(tmp + "")
+        >> errors.new(err.msg())
+    }
+    << 0
 }
 
 fn remove_file_best_effort(path string) {
@@ -555,11 +677,18 @@ fn execute_one_chunk(job &ChunkJob) ChunkResult {
     close_map_best_effort($&m)
 
     // Atomic checkpoint commit: vdat.tmp -> vdat, then meta.tmp -> meta
-    os.rename(vdat_tmp + "", job.vdat_path + "") >>> (err) {
+    platform.commit_temp_file(vdat_tmp + "", job.vdat_path + "") >>> (err) {
         remove_file_best_effort(vdat_tmp + "")
         << make_err_chunk(job.id, err.msg())
     }
-    write_chunk_meta(job.meta_path + "", &enc_extra, &enc_samples, &stats) >>> (err) {
+    vdat_fi := os.stat(job.vdat_path + "") >>> (err) {
+        << make_err_chunk(job.id, err.msg())
+    }
+    vdat_sha := hash.sha256_file(job.vdat_path + "") >>> (err) {
+        << make_err_chunk(job.id, err.msg())
+    }
+    write_chunk_meta(job.meta_path + "", &job.job_sig, job.id, job.start_sample, job.end_sample,
+                     vdat_fi.size, &vdat_sha, &enc_extra, &enc_samples, &stats) >>> (err) {
         << make_err_chunk(job.id, err.msg())
     }
 
@@ -649,7 +778,9 @@ fn probe_auto_jobs_info(path string) AutoJobsInfo {
 // Run transcode using either single-session fast path (jobs == 1 && !resume)
 // or native xu-dev M:N multi-core GOP-parallel engine + resumable checkpoints.
 pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
-    if should_route_portable(spec) {
+    info_pre := detect.probe_file(spec.input_path + "") >>>
+    dec := backend.validate_and_select(&info_pre, spec) >>>
+    if dec.selected_backend == "portable" {
         prep := portable_video.run_portable_transcode_parallel(spec) >>>
         << ParallelReport{
             base: portable_to_transcode_report(&prep.base, spec.input_path + ""),
@@ -726,6 +857,60 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         src.close()
         >> errors.new(err.msg())
     }
+    lock_dir := state_dir + "/.lock"
+    _ := os.mkdir(lock_dir + "") >>> (err) {
+        _ := err.msg()
+        src.close()
+        >> errors.new("xum parallel: another process holds state lock at " + lock_dir + " for output " + spec.output_path)
+    }
+    write_pid_best_effort(lock_dir + "/pid", strconv.itoa(os.getpid()) + "\n")
+
+    $input_sha := ""
+    $job_sig := ""
+    if spec.resume || spec.keep_state {
+        input_sha = hash.sha256_file(spec.input_path + "") >>> (err) {
+            remove_dir_best_effort(lock_dir + "")
+            src.close()
+            >> errors.new(err.msg())
+        }
+        $chunk_salt := "chunks:" + strconv.itoa(chunks.len) + ";"
+        for i in 0:chunks.len {
+            c := chunks[i]
+            chunk_salt = chunk_salt + strconv.itoa(c.id) + ":" + strconv.itoa(c.start_sample) + ":" + strconv.itoa(c.end_sample) + ";"
+        }
+        job_sig = backend.canonical_spec_sig(spec, &"apple", &input_sha, &chunk_salt) >>> (err) {
+            remove_dir_best_effort(lock_dir + "")
+            src.close()
+            >> errors.new(err.msg())
+        }
+    } else {
+        job_sig = "ephemeral_" + strconv.itoa(os.getpid()) + "_" + strconv.itoa(now_ns() & 2147483647)
+    }
+
+    $gen_dir := ""
+    if spec.resume || spec.keep_state {
+        gen_dir = state_dir + "/gen_" + job_sig[0:16]
+    } else {
+        gen_dir = state_dir + "/run_" + job_sig
+    }
+    os.mkdir_all(gen_dir + "") >>> (err) {
+        remove_dir_best_effort(lock_dir + "")
+        src.close()
+        >> errors.new(err.msg())
+    }
+
+    manifest_path := gen_dir + "/manifest.json"
+    $manifest_ok := false
+    if spec.resume {
+        manifest_ok = verify_state_manifest(&manifest_path, &job_sig, &input_sha, chunks.len)
+    }
+    if (spec.resume || spec.keep_state) && !manifest_ok {
+        write_state_manifest(&manifest_path, &job_sig, &input_sha, chunks.len) >>> (err) {
+            remove_dir_best_effort(lock_dir + "")
+            src.close()
+            >> errors.new(err.msg())
+        }
+    }
 
     $active_workers := workers
     if active_workers > chunks.len { active_workers = chunks.len }
@@ -756,12 +941,12 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
 
     for i in 0:chunks.len {
         c := chunks[i]
-        vp := state_dir + "/chunk_" + pad4(c.id) + ".vdat"
-        mp := state_dir + "/chunk_" + pad4(c.id) + ".meta"
+        vp := gen_dir + "/chunk_" + pad4(c.id) + ".vdat"
+        mp := gen_dir + "/chunk_" + pad4(c.id) + ".meta"
         vdat_paths.push(vp + "")
         meta_paths.push(mp + "")
 
-        if spec.resume && file_exists(vp + "") && file_exists(mp + "") {
+        if spec.resume && manifest_ok && chunk_is_valid_for_resume(vp + "", mp + "", &job_sig, c.id, c.start_sample, c.end_sample) {
             resumed_cnt += 1
             ->
         }
@@ -795,6 +980,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
             id: c.id,
             start_sample: c.start_sample,
             end_sample: c.end_sample,
+            job_sig: job_sig + "",
             input_path: spec.input_path + "",
             vdat_path: vp + "",
             meta_path: mp + "",
@@ -836,6 +1022,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         pool.stop_scheduler()
     }
     if first_err.len > 0 {
+        remove_dir_best_effort(lock_dir + "")
         src.close()
         >> errors.new("xum parallel: " + first_err)
     }
@@ -847,7 +1034,11 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
     $chunk_min_pts := []int{}
     $global_pad := 0
     for ci in 0:chunks.len {
-        meta := load_chunk_meta(meta_paths[ci] + "") >>>
+        meta := load_chunk_meta(meta_paths[ci] + "") >>> (err) {
+            remove_dir_best_effort(lock_dir + "")
+            src.close()
+            >> errors.new(err.msg())
+        }
         $min_p := 0
         if meta.samples.len > 0 {
             min_p = meta.samples[0].pts
@@ -907,6 +1098,7 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
     }
 
     if all_samples.len == 0 {
+        remove_dir_best_effort(lock_dir + "")
         src.close()
         >> errors.new("xum parallel: stitched 0 video frames")
     }
@@ -956,8 +1148,9 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         if target_ac == "copy" || target_ac.len == 0 {
             if infer_out_fmt(spec) == "mp4" { target_ac = "aac" } else { target_ac = "opus" }
         }
-        adat_path = state_dir + "/audio_" + target_ac + ".adat"
+        adat_path = gen_dir + "/audio_" + target_ac + ".adat"
         aenc := audio_enc.transcode_audio(spec.input_path + "", adat_path + "", target_ac, spec.abitrate_kbps, spec.loudnorm_lufs, 2) >>> (err) {
+            remove_dir_best_effort(lock_dir + "")
             src.close()
             >> errors.new(err.msg())
         }
@@ -976,25 +1169,32 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
     }
 
     out_fmt := infer_out_fmt(spec)
-    $mux_target := spec.output_path + ""
+    pid_s := strconv.itoa(os.getpid())
+    final_tmp := spec.output_path + ".xum_out_" + pid_s + ".tmp"
+    $mux_target := final_tmp + ""
     if out_fmt == "ts" {
-        mux_target = spec.output_path + ".xum_ts_" + strconv.itoa(os.getpid()) + ".mp4.tmp"
+        mux_target = spec.output_path + ".xum_ts_" + pid_s + ".mp4.tmp"
     }
     $out_bytes := 0
     if need_audio_enc {
         $adat_map := mmap.open(adat_path + "") >>> (err) {
+            remove_dir_best_effort(lock_dir + "")
             src.close()
             >> errors.new(err.msg())
         }
         if out_fmt == "mkv" || out_fmt == "webm" {
             out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &adat_map, &out_streams, mux_target + "", out_fmt == "webm") >>> (err) {
                 close_map_best_effort($&adat_map)
+                remove_file_best_effort(mux_target + "")
+                remove_dir_best_effort(lock_dir + "")
                 src.close()
                 >> errors.new(err.msg())
             }
         } else {
             out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &adat_map, &out_streams, mux_target + "") >>> (err) {
                 close_map_best_effort($&adat_map)
+                remove_file_best_effort(mux_target + "")
+                remove_dir_best_effort(lock_dir + "")
                 src.close()
                 >> errors.new(err.msg())
             }
@@ -1002,23 +1202,24 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
         close_map_best_effort($&adat_map)
     } else if out_fmt == "mkv" || out_fmt == "webm" {
         out_bytes = mkv.write_mkv_stitched(&vdat_paths, &sample_chunk_ids, &src.m, &out_streams, mux_target + "", out_fmt == "webm") >>> (err) {
+            remove_file_best_effort(mux_target + "")
+            remove_dir_best_effort(lock_dir + "")
             src.close()
             >> errors.new(err.msg())
         }
     } else {
         out_bytes = mp4.write_faststart_stitched(&vdat_paths, &sample_chunk_ids, &src.m, &out_streams, mux_target + "") >>> (err) {
+            remove_file_best_effort(mux_target + "")
+            remove_dir_best_effort(lock_dir + "")
             src.close()
             >> errors.new(err.msg())
         }
     }
     src.close()
-    if !spec.keep_state {
-        remove_dir_best_effort(state_dir + "")
-    }
     if out_fmt == "ts" {
         ts_rep := detect.remux_file(&detect.RemuxOptions{
             input_path: mux_target + "",
-            output_path: spec.output_path + "",
+            output_path: final_tmp + "",
             output_format: "ts",
             no_video: false,
             no_audio: audio_copied == 0,
@@ -1028,10 +1229,35 @@ pub fn run_transcode_parallel(spec &ir.TranscodeSpec) ParallelReport {
             duration_ms: 0
         }) >>> (err) {
             remove_file_best_effort(mux_target + "")
+            remove_file_best_effort(final_tmp + "")
+            remove_dir_best_effort(lock_dir + "")
             >> errors.new(err.msg())
         }
         remove_file_best_effort(mux_target + "")
         out_bytes = ts_rep.output_bytes
+    }
+    if spec.resume || spec.keep_state {
+        post_sha := hash.sha256_file(spec.input_path + "") >>> (err) {
+            remove_file_best_effort(final_tmp + "")
+            remove_file_best_effort(manifest_path + "")
+            remove_dir_best_effort(lock_dir + "")
+            >> errors.new(err.msg())
+        }
+        if post_sha != input_sha {
+            remove_file_best_effort(final_tmp + "")
+            remove_file_best_effort(manifest_path + "")
+            remove_dir_best_effort(lock_dir + "")
+            >> errors.new("xum parallel: source input changed during transcode; aborting commit")
+        }
+    }
+    platform.commit_temp_file(final_tmp + "", spec.output_path + "") >>> (err) {
+        remove_file_best_effort(final_tmp + "")
+        remove_dir_best_effort(lock_dir + "")
+        >> errors.new(err.msg())
+    }
+    remove_dir_best_effort(lock_dir + "")
+    if !spec.keep_state {
+        remove_dir_best_effort(state_dir + "")
     }
 
     stats := hw.PipeStats{

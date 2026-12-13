@@ -1,10 +1,13 @@
 @"github.com/xulang-org/xum/gpu_filter/codegen"
 
+#errors
 #math
 #strconv
 #strings
 color #"github.com/xulang-org/xum/core/color"
 ir #"github.com/xulang-org/xum/graph/ir"
+
+pub const MAX_REDACT_ZONES = 16
 
 pub struct RedactZone {
     pub mode int    // 1=mosaic, 2=blur, 3=solid
@@ -20,10 +23,13 @@ fn try_atoi_msl(s string, fallback int) int {
     << v
 }
 
-pub fn parse_redact_zones(spec &string) []RedactZone {
+pub fn parse_redact_zones_strict(spec &string, frame_w int, frame_h int) []RedactZone {
     $out := []RedactZone{}
+    if spec.len == 0 { << out }
     trimmed := strings.trim_space(spec)
-    if trimmed.len == 0 { << out }
+    if trimmed.len == 0 {
+        >> errors.new("redact: empty redaction zone specification")
+    }
     // Allow ',' or ';' as zone separators
     $norm := ""
     for ci in 0:trimmed.len {
@@ -32,15 +38,20 @@ pub fn parse_redact_zones(spec &string) []RedactZone {
         else { norm = norm + string_from_byte(b) }
     }
     parts := strings.split(&norm, ",")
+    if parts.len > MAX_REDACT_ZONES {
+        >> errors.new("redact: requested " + strconv.itoa(parts.len) + " zones, exceeding maximum supported limit of " + strconv.itoa(MAX_REDACT_ZONES))
+    }
     for i in 0:parts.len {
-        if out.len >= 16 { <- }
+        zone_no := strconv.itoa(i + 1)
         tok := strings.trim_space(&parts[i])
-        if tok.len == 0 { -> }
+        if tok.len == 0 {
+            >> errors.new("redact: zone #" + zone_no + " is empty")
+        }
         fields := strings.split(&tok, ":")
         $mode := 2
         $off := 0
-        if fields.len >= 5 {
-            mlow := strings.to_lower(&fields[0])
+        if fields.len == 5 || fields.len == 6 {
+            mlow := strings.to_lower(&strings.trim_space(&fields[0]))
             if mlow == "mosaic" || mlow == "pixelate" || mlow == "pix" {
                 mode = 1
                 off = 1
@@ -51,13 +62,13 @@ pub fn parse_redact_zones(spec &string) []RedactZone {
                 mode = 3
                 off = 1
             } else {
-                ->
+                >> errors.new("redact: zone #" + zone_no + " has unsupported mode '" + fields[0] + "' (expected mosaic, blur, or solid)")
             }
         } else if fields.len == 4 {
             mode = 2
             off = 0
         } else {
-            ->
+            >> errors.new("redact: zone #" + zone_no + " malformed '" + tok + "' (expected [mode:]x:y:w:h[:strength])")
         }
         o0 := off
         o1 := off + 1
@@ -67,26 +78,71 @@ pub fn parse_redact_zones(spec &string) []RedactZone {
         s1 := strings.trim_space(&fields[o1])
         s2 := strings.trim_space(&fields[o2])
         s3 := strings.trim_space(&fields[o3])
-        rx := strconv.atoi(s0) >>> (err) { -> }
-        ry := strconv.atoi(s1) >>> (err) { -> }
-        rw := strconv.atoi(s2) >>> (err) { -> }
-        rh := strconv.atoi(s3) >>> (err) { -> }
-        if rw <= 0 || rh <= 0 { -> }
-        $rx_c := rx
-        $ry_c := ry
-        if rx_c < 0 { rx_c = 0 }
-        if ry_c < 0 { ry_c = 0 }
+        rx := strconv.atoi(s0) >>> (err) {
+            _ := err.msg()
+            >> errors.new("redact: zone #" + zone_no + " has invalid integer coordinate in '" + tok + "'")
+        }
+        ry := strconv.atoi(s1) >>> (err) {
+            _ := err.msg()
+            >> errors.new("redact: zone #" + zone_no + " has invalid integer coordinate in '" + tok + "'")
+        }
+        rw := strconv.atoi(s2) >>> (err) {
+            _ := err.msg()
+            >> errors.new("redact: zone #" + zone_no + " has invalid integer coordinate in '" + tok + "'")
+        }
+        rh := strconv.atoi(s3) >>> (err) {
+            _ := err.msg()
+            >> errors.new("redact: zone #" + zone_no + " has invalid integer coordinate in '" + tok + "'")
+        }
+        if rx < 0 || ry < 0 {
+            >> errors.new("redact: zone #" + zone_no + " has negative origin (" + strconv.itoa(rx) + "," + strconv.itoa(ry) + ")")
+        }
+        if rw <= 0 || rh <= 0 {
+            >> errors.new("redact: zone #" + zone_no + " must have positive width and height")
+        }
+        if frame_w > 0 && frame_h > 0 {
+            if rx >= frame_w || ry >= frame_h || rx + rw > frame_w || ry + rh > frame_h {
+                >> errors.new("redact: zone #" + zone_no + " (" + strconv.itoa(rx) + "," + strconv.itoa(ry) + "," + strconv.itoa(rw) + "x" + strconv.itoa(rh) + ") is out of bounds for frame " + strconv.itoa(frame_w) + "x" + strconv.itoa(frame_h))
+            }
+        }
         $st := 16
         if mode == 2 { st = 14 }
         o4 := off + 4
         if fields.len > o4 {
             s4 := strings.trim_space(&fields[o4])
-            pv := try_atoi_msl(s4, -1)
-            if pv >= 2 && pv <= 128 { st = pv }
+            pv := strconv.atoi(s4) >>> (err) {
+                _ := err.msg()
+                >> errors.new("redact: zone #" + zone_no + " has invalid strength '" + fields[o4] + "' (expected 2..128)")
+            }
+            if pv < 2 || pv > 128 {
+                >> errors.new("redact: zone #" + zone_no + " has invalid strength '" + fields[o4] + "' (expected 2..128)")
+            }
+            st = pv
         }
-        out.push(RedactZone{mode: mode, x: rx_c, y: ry_c, w: rw, h: rh, strength: st})
+        out.push(RedactZone{mode: mode, x: rx, y: ry, w: rw, h: rh, strength: st})
     }
     << out
+}
+
+pub fn canonicalize_redact_spec(zones &[]RedactZone) string {
+    $out := ""
+    for i in 0:zones.len {
+        z := zones[i]
+        $m := "blur"
+        if z.mode == 1 { m = "mosaic" }
+        else if z.mode == 3 { m = "solid" }
+        if i > 0 { out = out + "," }
+        out = out + m + ":" + strconv.itoa(z.x) + ":" + strconv.itoa(z.y) + ":" +
+            strconv.itoa(z.w) + ":" + strconv.itoa(z.h) + ":" + strconv.itoa(z.strength)
+    }
+    << out
+}
+
+pub fn parse_redact_zones(spec &string) []RedactZone {
+    << parse_redact_zones_strict(spec, 0, 0) >>> (err) {
+        _ := err.msg()
+        << []RedactZone{}
+    }
 }
 
 pub fn count_redact_zones(spec &string) int {

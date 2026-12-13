@@ -12,6 +12,7 @@ Milestone 2 Verification & Benchmark Suite for xum (Apple Silicon M4):
 
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -179,11 +180,13 @@ def main():
         assert r1["total_chunks"] == 5, f"Expected 5 chunks (10 GOPs / 2), got {r1['total_chunks']}"
 
         # Simulate crash / interruption by deleting chunks 2 and 4 (keep 3 of 5 completed)
+        removed = 0
         for cid in (2, 4):
             for ext in (".vdat", ".meta"):
-                p = os.path.join(state_dir, f"chunk_{cid:04d}{ext}")
-                if os.path.exists(p):
-                    os.remove(p)
+                for p in Path(state_dir).rglob(f"chunk_{cid:04d}{ext}"):
+                    p.unlink()
+                    removed += 1
+        assert removed == 4, f"Expected to remove 4 checkpoint files, removed {removed}"
 
         res2, t_resume = run_cmd([
             XUM, "run", hdr_4k, "-o", res_out,

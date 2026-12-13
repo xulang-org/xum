@@ -1,0 +1,375 @@
+@"github.com/xulang-org/xum/graph/backend"
+
+#errors
+#strconv
+#strings
+ver #"github.com/xulang-org/xum/core/version"
+media #"github.com/xulang-org/xum/core/media"
+ir #"github.com/xulang-org/xum/graph/ir"
+codegen #"github.com/xulang-org/xum/gpu_filter/codegen"
+hw #"github.com/xulang-org/xum/codec/hw"
+hash #"github.com/xulang-org/xum/format/hash"
+
+pub struct BackendDecision {
+    pub requested_backend string
+    pub selected_backend string
+    pub src_stream_idx int
+    pub src_width int
+    pub src_height int
+    pub dst_width int
+    pub dst_height int
+    pub redact_zones []codegen.RedactZone
+}
+
+struct ResolvedDims {
+    vidx int
+    sw int
+    sh int
+    dw int
+    dh int
+}
+
+fn round_even_b(v int) int {
+    if v <= 2 { << 2 }
+    if (v & 1) == 1 { << v + 1 }
+    << v
+}
+
+fn join_csv(items &[]string) string {
+    $out := ""
+    for i in 0:items.len {
+        if i > 0 { out = out + ", " }
+        out = out + items[i]
+    }
+    << out
+}
+
+pub fn normalize_backend(raw &string) string {
+    t := strings.trim_space(raw)
+    b := strings.to_lower(&t)
+    if b.len == 0 || b == "auto" { << "auto" }
+    if b == "apple" || b == "metal" { << "apple" }
+    if b == "portable" { << "portable" }
+    >> errors.new("xum: unsupported execution backend '" + *raw + "' (use auto, apple, metal, or portable)")
+}
+
+pub fn collect_portable_unsupported(spec &ir.TranscodeSpec) []string {
+    $unsup := []string{}
+    if strings.trim_space(&spec.redact_spec).len > 0 {
+        unsup.push("redact")
+    }
+    if spec.burn_timecode {
+        unsup.push("timecode")
+    }
+    << unsup
+}
+
+fn resolve_dims(info &media.ContainerInfo, spec &ir.TranscodeSpec) ResolvedDims {
+    $vidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            vidx = i
+            <-
+        }
+    }
+    if vidx < 0 {
+        >> errors.new("xum: input contains no video stream")
+    }
+    vs := &info.streams[vidx]
+    if vs.width <= 0 || vs.height <= 0 {
+        >> errors.new("xum: invalid video dimensions")
+    }
+    $cx := 0
+    $cy := 0
+    $cw := vs.width
+    $ch := vs.height
+    if spec.has_crop {
+        cx = spec.crop_x
+        cy = spec.crop_y
+        cw = spec.crop_w
+        ch = spec.crop_h
+        if cx < 0 || cy < 0 || cw <= 0 || ch <= 0 || cx + cw > vs.width || cy + ch > vs.height {
+            >> errors.new("xum: crop rectangle out of source bounds")
+        }
+    }
+    rot := spec.rotate_deg
+    if rot != 0 && rot != 90 && rot != 180 && rot != 270 {
+        >> errors.new("xum: --rotate must be 0, 90, 180, or 270")
+    }
+    $eff_cw := cw
+    $eff_ch := ch
+    if rot == 90 || rot == 270 {
+        eff_cw = ch
+        eff_ch = cw
+    }
+    if eff_cw <= 0 { eff_cw = 2 }
+    if eff_ch <= 0 { eff_ch = 2 }
+    $dw := spec.dst_width
+    $dh := spec.dst_height
+    if dw <= 0 && dh <= 0 {
+        dw = eff_cw
+        dh = eff_ch
+    } else if dw <= 0 {
+        dw = (eff_cw * dh) / eff_ch
+    } else if dh <= 0 {
+        dh = (eff_ch * dw) / eff_cw
+    }
+    dw = round_even_b(dw)
+    dh = round_even_b(dh)
+    << ResolvedDims{vidx: vidx, sw: vs.width, sh: vs.height, dw: dw, dh: dh}
+}
+
+pub fn validate_and_select(info &media.ContainerInfo, spec &ir.TranscodeSpec) BackendDecision {
+    req := normalize_backend(&spec.backend) >>>
+    dims := resolve_dims(info, spec) >>>
+    zones := codegen.parse_redact_zones_strict(&spec.redact_spec, dims.dw, dims.dh) >>>
+
+    apple_ok := hw.apple_available()
+    port_ok := hw.portable_video_available()
+    vc := strings.to_lower(&spec.vcodec)
+    vidx := dims.vidx
+    vs := &info.streams[vidx]
+    apple_src_ok := (vs.codec == media.CODEC_H264 || vs.codec == media.CODEC_HEVC)
+    apple_dst_ok := !(vc == "vp9" || vc == "libvpx-vp9" || vc == "vp8" || vc == "libvpx" || vc == "mpeg2" || vc == "mpeg2video")
+    apple_codec_ok := apple_src_ok && apple_dst_ok
+    wants_portable_opts := (spec.encoder_opts.len > 0 && vc != "prores")
+    port_unsup := collect_portable_unsupported(spec)
+
+    $selected := ""
+    if req == "apple" {
+        if !apple_ok {
+            >> errors.new("xum: requested backend 'apple' is unavailable on this host")
+        }
+        if !apple_codec_ok {
+            >> errors.new("xum: requested backend 'apple' does not support codec combination (" +
+                media.codec_name(vs.codec) + " -> " + spec.vcodec + ")")
+        }
+        selected = "apple"
+    } else if req == "portable" {
+        if !port_ok {
+            >> errors.new("xum: requested backend 'portable' is unavailable (missing libxum_portable_media / libavcodec)")
+        }
+        if port_unsup.len > 0 {
+            >> errors.new("xum: backend 'portable' does not support requested effect(s): " +
+                join_csv(&port_unsup) + "; use --backend apple on macOS or remove unsupported options")
+        }
+        selected = "portable"
+    } else {
+        if port_unsup.len > 0 {
+            if wants_portable_opts {
+                >> errors.new("xum: encoder_opts requires portable backend, which does not support requested effect(s): " +
+                    join_csv(&port_unsup))
+            }
+            if apple_ok && apple_codec_ok {
+                selected = "apple"
+            } else {
+                >> errors.new("xum: requested effect(s) [" + join_csv(&port_unsup) +
+                    "] require Apple Metal backend, which is unavailable or incompatible with codec (" +
+                    media.codec_name(vs.codec) + " -> " + spec.vcodec + ")")
+            }
+        } else if !apple_ok || !apple_codec_ok || wants_portable_opts {
+            if !port_ok {
+                >> errors.new("xum: neither Apple VideoToolbox/Metal nor portable video backend is available for this job")
+            }
+            selected = "portable"
+        } else {
+            selected = "apple"
+        }
+    }
+
+    << BackendDecision{
+        requested_backend: req,
+        selected_backend: selected,
+        src_stream_idx: dims.vidx,
+        src_width: dims.sw,
+        src_height: dims.sh,
+        dst_width: dims.dw,
+        dst_height: dims.dh,
+        redact_zones: zones
+    }
+}
+
+pub fn validate_portable_direct(info &media.ContainerInfo, spec &ir.TranscodeSpec) BackendDecision {
+    dims := resolve_dims(info, spec) >>>
+    zones := codegen.parse_redact_zones_strict(&spec.redact_spec, dims.dw, dims.dh) >>>
+    port_unsup := collect_portable_unsupported(spec)
+    if port_unsup.len > 0 {
+        >> errors.new("xum portable: unsupported effect(s) requested: " +
+            join_csv(&port_unsup) + "; refusing to produce unredacted output")
+    }
+    << BackendDecision{
+        requested_backend: "portable",
+        selected_backend: "portable",
+        src_stream_idx: dims.vidx,
+        src_width: dims.sw,
+        src_height: dims.sh,
+        dst_width: dims.dw,
+        dst_height: dims.dh,
+        redact_zones: zones
+    }
+}
+
+fn append_field(buf $&string, key string, val string) {
+    *buf = *buf + key + "=" + strconv.itoa(val.len) + ":" + val + ";"
+}
+
+fn append_int_field(buf $&string, key string, val int) {
+    append_field(buf, key, strconv.itoa(val))
+}
+
+fn append_bool_field(buf $&string, key string, val bool) {
+    if val { append_field(buf, key, "1") } else { append_field(buf, key, "0") }
+}
+
+fn fmt_f64_sig(v f64) string {
+    $x := v
+    if x > -1e-9 && x < 1e-9 { x = 0.0 }
+    s := strconv.format_float(x, 102, 6) >>> (err) {
+        _ := err.msg()
+        << "0.000000"
+    }
+    << s
+}
+
+fn norm_vcodec(raw &string) string {
+    t := strings.trim_space(raw)
+    v := strings.to_lower(&t)
+    if v.len == 0 || v == "hevc" || v == "h265" || v == "x265" { << "hevc" }
+    if v == "h264" || v == "avc" || v == "x264" { << "h264" }
+    if v == "av1" || v == "svtav1" || v == "libsvtav1" { << "av1" }
+    if v == "prores" || v == "prores422" || v == "apcn" { << "prores" }
+    << v
+}
+
+fn norm_hw_enc(raw &string) string {
+    t := strings.trim_space(raw)
+    v := strings.to_lower(&t)
+    if v.len == 0 || v == "auto" { << "auto" }
+    if v == "on" || v == "true" || v == "1" { << "on" }
+    if v == "off" || v == "false" || v == "0" { << "off" }
+    << v
+}
+
+fn norm_out_fmt(spec &ir.TranscodeSpec) string {
+    if spec.output_format.len > 0 {
+        t := strings.trim_space(&spec.output_format)
+        f := strings.to_lower(&t)
+        if f == "mpegts" { << "ts" }
+        << f
+    }
+    p := strings.to_lower(&spec.output_path)
+    if strings.has_suffix(&p, ".mkv") { << "mkv" }
+    if strings.has_suffix(&p, ".webm") { << "webm" }
+    if strings.has_suffix(&p, ".ts") || strings.has_suffix(&p, ".m2ts") { << "ts" }
+    << "mp4"
+}
+
+fn hash_optional_resource(path &string) string {
+    if path.len == 0 { << "" }
+    h := hash.sha256_file(*path + "") >>> (err) {
+        << "missing:" + err.msg()
+    }
+    << h
+}
+
+pub fn canonical_spec_sig(spec &ir.TranscodeSpec, selected_backend &string, input_sha256 &string, extra_salt &string) string {
+    $buf := "XUM_SPEC_SIG_V2;"
+    append_field($&buf, "xum_ver", ver.XUM_VERSION)
+    append_field($&buf, "backend", *selected_backend)
+    append_field($&buf, "in_sha", *input_sha256)
+    append_field($&buf, "salt", *extra_salt)
+
+    append_field($&buf, "fmt", norm_out_fmt(spec))
+    append_field($&buf, "vcodec", norm_vcodec(&spec.vcodec))
+    append_field($&buf, "hw_enc", norm_hw_enc(&spec.hw_enc))
+    $gop := spec.gop_size
+    if gop <= 0 { gop = 60 }
+    append_int_field($&buf, "bitrate", spec.bitrate_kbps)
+    append_field($&buf, "quality", fmt_f64_sig(spec.quality))
+    append_int_field($&buf, "bit_depth", spec.bit_depth)
+    append_bool_field($&buf, "bframes", spec.allow_bframes)
+    append_int_field($&buf, "gop", gop)
+    append_int_field($&buf, "hdr", spec.hdr_mode)
+    append_bool_field($&buf, "copy_audio", spec.copy_audio)
+    ac_t := strings.trim_space(&spec.acodec)
+    $ac_n := strings.to_lower(&ac_t)
+    if ac_n.len == 0 { ac_n = "copy" }
+    append_field($&buf, "acodec", ac_n)
+    append_int_field($&buf, "abitrate", spec.abitrate_kbps)
+    append_field($&buf, "loudnorm", fmt_f64_sig(spec.loudnorm_lufs))
+    append_int_field($&buf, "av1_preset", spec.av1_preset)
+    append_int_field($&buf, "crf", spec.crf)
+    append_field($&buf, "tpsnr", fmt_f64_sig(spec.target_psnr))
+    append_field($&buf, "tssim", fmt_f64_sig(spec.target_ssim))
+
+    append_bool_field($&buf, "has_crop", spec.has_crop)
+    append_int_field($&buf, "cx", spec.crop_x)
+    append_int_field($&buf, "cy", spec.crop_y)
+    append_int_field($&buf, "cw", spec.crop_w)
+    append_int_field($&buf, "ch", spec.crop_h)
+    append_int_field($&buf, "dw", spec.dst_width)
+    append_int_field($&buf, "dh", spec.dst_height)
+    append_int_field($&buf, "sf", spec.scale_filter)
+    append_int_field($&buf, "rf", spec.reframe_mode)
+    append_field($&buf, "bg_blur", fmt_f64_sig(spec.bg_blur_sigma))
+
+    append_int_field($&buf, "tm", spec.tonemap_method)
+    append_field($&buf, "pnits", fmt_f64_sig(spec.peak_nits))
+    append_field($&buf, "exp", fmt_f64_sig(spec.exposure))
+    append_field($&buf, "con", fmt_f64_sig(spec.contrast))
+    append_field($&buf, "sat", fmt_f64_sig(spec.saturation))
+    append_field($&buf, "gam", fmt_f64_sig(spec.gamma))
+    append_field($&buf, "shp", fmt_f64_sig(spec.sharpen))
+    append_field($&buf, "blr", fmt_f64_sig(spec.blur))
+    append_field($&buf, "dns", fmt_f64_sig(spec.denoise))
+    append_field($&buf, "grn", fmt_f64_sig(spec.grain))
+    append_field($&buf, "wbt", fmt_f64_sig(spec.wb_temp))
+    append_field($&buf, "wbi", fmt_f64_sig(spec.wb_tint))
+    append_field($&buf, "vig", fmt_f64_sig(spec.vignette))
+    append_bool_field($&buf, "ffeq", spec.ff_eq_mode)
+    append_field($&buf, "hue", fmt_f64_sig(spec.hue_deg))
+
+    append_int_field($&buf, "rot_d", spec.rotate_deg)
+    append_field($&buf, "rot_r", fmt_f64_sig(spec.rotate_rad))
+    append_bool_field($&buf, "fliph", spec.flip_h)
+    append_bool_field($&buf, "flipv", spec.flip_v)
+    append_bool_field($&buf, "tc", spec.burn_timecode)
+
+    $canon_redact := ""
+    if strings.trim_space(&spec.redact_spec).len > 0 {
+        rz := codegen.parse_redact_zones_strict(&spec.redact_spec, 0, 0) >>>
+        canon_redact = codegen.canonicalize_redact_spec(&rz)
+    }
+    append_field($&buf, "redact", canon_redact)
+    append_field($&buf, "fx", spec.fx_spec)
+    append_field($&buf, "fx_s", fmt_f64_sig(spec.fx_start))
+    append_field($&buf, "fx_e", fmt_f64_sig(spec.fx_end))
+    append_field($&buf, "fx_f", fmt_f64_sig(spec.fx_fade))
+
+    append_bool_field($&buf, "ov_b", spec.overlay_badge)
+    append_int_field($&buf, "ov_x", spec.overlay_x)
+    append_int_field($&buf, "ov_y", spec.overlay_y)
+    append_int_field($&buf, "ov_w", spec.overlay_w)
+    append_int_field($&buf, "ov_h", spec.overlay_h)
+    append_field($&buf, "ov_o", fmt_f64_sig(spec.overlay_opacity))
+    append_field($&buf, "ov_sha", hash_optional_resource(&spec.overlay_path))
+
+    append_int_field($&buf, "lut_sz", spec.lut_size)
+    append_field($&buf, "lut_sha", hash_optional_resource(&spec.lut_path))
+
+    append_int_field($&buf, "sub_fs", spec.sub_font_size)
+    append_int_field($&buf, "sub_mb", spec.sub_margin_bottom)
+    append_int_field($&buf, "sub_n", spec.sub_cues_text.len)
+    for si in 0:spec.sub_cues_text.len {
+        append_field($&buf, "sub_t", spec.sub_cues_text[si])
+        if si < spec.sub_cues_start.len { append_int_field($&buf, "sub_s", spec.sub_cues_start[si]) }
+        if si < spec.sub_cues_end.len { append_int_field($&buf, "sub_e", spec.sub_cues_end[si]) }
+    }
+    append_field($&buf, "sub_sha", hash_optional_resource(&spec.subtitle_path))
+
+    append_int_field($&buf, "ts_ms", spec.trim_start_ms)
+    append_int_field($&buf, "td_ms", spec.trim_duration_ms)
+    append_field($&buf, "enc_opts", spec.encoder_opts)
+
+    << hash.sha256_string(&buf)
+}

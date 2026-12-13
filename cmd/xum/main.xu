@@ -6,6 +6,7 @@
 #strings
 #sync/pool
 platform #"github.com/xulang-org/xum/core/platform"
+media #"github.com/xulang-org/xum/core/media"
 detect #"github.com/xulang-org/xum/format/detect"
 hls #"github.com/xulang-org/xum/protocol/hls"
 rtmp #"github.com/xulang-org/xum/protocol/rtmp"
@@ -18,6 +19,7 @@ live #"github.com/xulang-org/xum/protocol/live"
 relay #"github.com/xulang-org/xum/protocol/relay"
 studio #"github.com/xulang-org/xum/protocol/studio"
 ir #"github.com/xulang-org/xum/graph/ir"
+backend #"github.com/xulang-org/xum/graph/backend"
 dsl #"github.com/xulang-org/xum/graph/dsl"
 compiler #"github.com/xulang-org/xum/graph/compiler"
 scheduler #"github.com/xulang-org/xum/graph/scheduler"
@@ -47,6 +49,7 @@ struct ParsedCliSpec {
     as_json bool
     show_shader bool
     shader_backend string
+    is_preview_shader_backend bool
 }
 
 
@@ -80,17 +83,31 @@ fn parse_transcode_args(args &[]string, require_output bool) ParsedCliSpec {
     $show_shader := false
     $auto_crop := false
     $shader_backend := "metal"
+    $is_preview_shader_backend := false
     $i := 2
     while i < args.len {
         a := args[i] + ""
         if a == "--json" { as_json = true }
         else if a == "--show-shader" { show_shader = true }
         else if a == "--auto-crop" { auto_crop = true }
-        else if a == "--backend" && i + 1 < args.len {
+        else if a == "--backend" {
+            if i + 1 >= args.len { >> errors.new("xum: --backend requires a value") }
             i += 1
-            shader_backend = strings.to_lower(&args[i])
-            if shader_backend == "portable" || shader_backend == "metal" || shader_backend == "auto" {
-                spec.backend = shader_backend + ""
+            raw_bk := strings.trim_space(&args[i])
+            bv := strings.to_lower(&raw_bk)
+            if bv == "apple" || bv == "metal" {
+                spec.backend = "apple"
+                shader_backend = "metal"
+                is_preview_shader_backend = false
+            } else if bv == "portable" || bv == "auto" {
+                spec.backend = bv + ""
+                shader_backend = "metal"
+                is_preview_shader_backend = false
+            } else if bv == "vulkan" || bv == "glsl" || bv == "spirv" || bv == "webgpu" || bv == "wgsl" || bv == "directx" || bv == "hlsl" {
+                shader_backend = bv + ""
+                is_preview_shader_backend = true
+            } else {
+                >> errors.new("xum: unsupported --backend '" + args[i] + "' (use auto, apple, metal, or portable; shader preview also accepts vulkan/webgpu/directx)")
             }
         }
         else if a == "--hw-enc" && i + 1 < args.len {
@@ -103,11 +120,25 @@ fn parse_transcode_args(args &[]string, require_output bool) ParsedCliSpec {
         else if a == "--flip-h" { spec.flip_h = true }
         else if a == "--flip-v" { spec.flip_v = true }
         else if a == "--timecode" { spec.burn_timecode = true }
-        else if a == "--redact" && i + 1 < args.len {
+        else if a == "--redact" {
+            if i + 1 >= args.len {
+                >> errors.new("xum: --redact requires a non-empty zone specification")
+            }
+            next_r := args[i + 1] + ""
+            if strings.trim_space(&next_r).len == 0 {
+                >> errors.new("xum: --redact requires a non-empty zone specification")
+            }
             i += 1
             if spec.redact_spec.len > 0 { spec.redact_spec = spec.redact_spec + "," + args[i] }
             else { spec.redact_spec = args[i] + "" }
-        } else if a == "--mosaic" && i + 1 < args.len {
+        } else if a == "--mosaic" {
+            if i + 1 >= args.len {
+                >> errors.new("xum: --mosaic requires a non-empty zone specification")
+            }
+            next_m := args[i + 1] + ""
+            if strings.trim_space(&next_m).len == 0 {
+                >> errors.new("xum: --mosaic requires a non-empty zone specification")
+            }
             i += 1
             mz := "mosaic:" + args[i]
             if spec.redact_spec.len > 0 { spec.redact_spec = spec.redact_spec + "," + mz }
@@ -330,6 +361,9 @@ fn parse_transcode_args(args &[]string, require_output bool) ParsedCliSpec {
     }
     if spec.input_path.len == 0 { >> errors.new("missing <input> path") }
     if require_output && spec.output_path.len == 0 { >> errors.new("missing -o <output> path") }
+    if is_preview_shader_backend && !show_shader {
+        >> errors.new("xum: backend '" + shader_backend + "' is shader-preview only; pass --show-shader with 'xum plan', or use auto/apple/metal/portable for execution")
+    }
     if auto_crop && !spec.has_crop {
         cr := metrics.detect_crop(spec.input_path + "", 24, 8) >>>
         if cr.has_borders {
@@ -344,7 +378,7 @@ fn parse_transcode_args(args &[]string, require_output bool) ParsedCliSpec {
             }
         }
     }
-    << ParsedCliSpec{spec: spec, as_json: as_json, show_shader: show_shader, shader_backend: shader_backend}
+    << ParsedCliSpec{spec: spec, as_json: as_json, show_shader: show_shader, shader_backend: shader_backend, is_preview_shader_backend: is_preview_shader_backend}
 }
 
 
@@ -358,9 +392,67 @@ fn cmd_plan(args &[]string) int {
         eprintln("xum plan: " + err.msg())
         << 1
     }
-    plan := compiler.compile(&info, &parsed.spec) >>> (err) {
+    if !(parsed.show_shader && parsed.is_preview_shader_backend) {
+        dec := backend.validate_and_select(&info, &parsed.spec) >>> (err) {
+            eprintln("xum plan: " + err.msg())
+            << 1
+        }
+        if dec.selected_backend == "portable" {
+            $vname := parsed.spec.vcodec + ""
+            if vname.len == 0 { vname = "hevc" }
+            $src_name := "unknown"
+            sidx := dec.src_stream_idx
+            if sidx >= 0 && sidx < info.streams.len {
+                src_name = media.codec_name(info.streams[sidx].codec)
+            }
+            $pstages := []string{}
+            if parsed.spec.has_crop { pstages.push("portable_crop") }
+            if dec.dst_width != dec.src_width || dec.dst_height != dec.src_height {
+                pstages.push("portable_scale(" + strconv.itoa(dec.dst_width) + "x" + strconv.itoa(dec.dst_height) + ")")
+            }
+            if parsed.spec.flip_h { pstages.push("portable_flip_h") }
+            if parsed.spec.flip_v { pstages.push("portable_flip_v") }
+            if parsed.spec.rotate_deg != 0 { pstages.push("portable_rotate_" + strconv.itoa(parsed.spec.rotate_deg)) }
+            pstages.push("portable_encode(" + vname + ")")
+            dec_eng := "libavcodec-" + src_name
+            enc_eng := "libavcodec-" + vname
+            if parsed.as_json {
+                $j := "{\n"
+                j = j + "  \"decode_engine\": " + cfmt.json_escape(&dec_eng) + ",\n"
+                j = j + "  \"filter_engine\": \"portable-c11-simd\",\n"
+                j = j + "  \"encode_engine\": " + cfmt.json_escape(&enc_eng) + ",\n"
+                j = j + "  \"src_resolution\": \"" + strconv.itoa(dec.src_width) + "x" + strconv.itoa(dec.src_height) + "\",\n"
+                j = j + "  \"dst_resolution\": \"" + strconv.itoa(dec.dst_width) + "x" + strconv.itoa(dec.dst_height) + "\",\n"
+                j = j + "  \"fused_passes\": 1,\n"
+                j = j + "  \"zero_copy_expected\": false,\n"
+                j = j + "  \"fused_stages\": ["
+                for i in 0:pstages.len {
+                    if i > 0 { j = j + ", " }
+                    j = j + cfmt.json_escape(&pstages[i])
+                }
+                j = j + "]\n}"
+                println(j)
+            } else {
+                println("xum plan  " + parsed.spec.input_path)
+                println("  Decode   : libavcodec-" + src_name)
+                println("  Filter   : portable-c11-simd")
+                println("  Encode   : libavcodec-" + vname)
+                println("  Geometry : " + strconv.itoa(dec.src_width) + "x" + strconv.itoa(dec.src_height) +
+                    " -> " + strconv.itoa(dec.dst_width) + "x" + strconv.itoa(dec.dst_height))
+                println("  Stages   :")
+                for i in 0:pstages.len {
+                    println("    " + strconv.itoa(i + 1) + ". " + pstages[i])
+                }
+            }
+            << 0
+        }
+    }
+    $plan := compiler.compile(&info, &parsed.spec) >>> (err) {
         eprintln("xum plan: " + err.msg())
         << 1
+    }
+    if parsed.is_preview_shader_backend {
+        plan.notes.push("Preview-only shader target (" + parsed.shader_backend + "): execution backend not verified for this target")
     }
     if parsed.as_json {
         $j := "{\n"
@@ -899,7 +991,19 @@ fn cmd_batch(args &[]string) int {
         else if a == "--skip-existing" { skip_existing = true }
         else if a == "--no-audio" { spec.copy_audio = false }
         else if a == "--timecode" { spec.burn_timecode = true }
-        else if a == "--redact" && i + 1 < args.len {
+        else if a == "--backend" && i + 1 < args.len {
+            i += 1
+            spec.backend = strings.to_lower(&args[i])
+        } else if a == "--redact" {
+            if i + 1 >= args.len {
+                eprintln("xum batch: --redact requires a non-empty zone specification")
+                << 2
+            }
+            next_br := args[i + 1] + ""
+            if strings.trim_space(&next_br).len == 0 {
+                eprintln("xum batch: --redact requires a non-empty zone specification")
+                << 2
+            }
             i += 1
             if spec.redact_spec.len > 0 { spec.redact_spec = spec.redact_spec + "," + args[i] }
             else { spec.redact_spec = args[i] + "" }
@@ -1022,6 +1126,7 @@ fn cmd_batch(args &[]string) int {
             }
         }
     }
+    if rep.failed > 0 { << 1 }
     << 0
 }
 

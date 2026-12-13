@@ -49,10 +49,14 @@ def inspect_sdk(root: Path) -> tuple[bool, str, Path, Path]:
 
 
 def candidate_roots() -> list[Path]:
-    candidates: list[Path] = [
+    candidates: list[Path] = []
+    xu_root_env = os.environ.get("XU_ROOT", "").strip()
+    if xu_root_env:
+        candidates.append(Path(xu_root_env).expanduser())
+    candidates.extend([
         ROOT.parent / "xu",
         Path.home() / ".xu",
-    ]
+    ])
     which_xu = shutil.which(compiler_binary_name()) or shutil.which("xu")
     if which_xu:
         p = Path(which_xu).resolve()
@@ -69,11 +73,10 @@ def candidate_roots() -> list[Path]:
 
 
 def print_root(fallback: bool) -> int:
-    for env_key in ("XU_DEV_ROOT", "XU_ROOT"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            print(Path(val).expanduser())
-            return 0
+    val = os.environ.get("XU_DEV_ROOT", "").strip()
+    if val:
+        print(Path(val).expanduser())
+        return 0
 
     pinned = read_pinned_xu_version()
     checked: list[str] = []
