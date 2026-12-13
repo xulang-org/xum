@@ -1,4 +1,4 @@
-# `xum` CLI Help & User Guide (`v0.3.3`)
+# `xum` CLI Help & User Guide (`v0.3.4`)
 
 `xum` is a GPU-first, zero-GC, AOT-compiled multimedia & AI engine written in [Xu](https://xulang.org) with native cross-platform bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
@@ -15,8 +15,8 @@ curl -fsSL https://github.com/xulang-org/xum/releases/latest/download/install.sh
 Install a specific version or custom directory:
 
 ```sh
-XUM_VERSION=v0.3.3 XUM_BIN_DIR="$HOME/.local/bin" \
-  curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.3/install.sh | sh
+curl -fsSL https://github.com/xulang-org/xum/releases/download/v0.3.4/install.sh | \
+  XUM_VERSION=v0.3.4 XUM_BIN_DIR="$HOME/.local/bin" sh
 ```
 
 ### Windows (`x64`, PowerShell One-Line Installer)
@@ -25,9 +25,15 @@ XUM_VERSION=v0.3.3 XUM_BIN_DIR="$HOME/.local/bin" \
 irm https://github.com/xulang-org/xum/releases/latest/download/install.ps1 | iex
 ```
 
+Or install a specific version:
+
+```powershell
+$env:XUM_VERSION='v0.3.4'; irm https://github.com/xulang-org/xum/releases/download/v0.3.4/install.ps1 | iex
+```
+
 Or manually:
 
-1. Download `xum-v0.3.3-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
+1. Download `xum-v0.3.4-windows-x64.zip` from [GitHub Releases](https://github.com/xulang-org/xum/releases).
 2. Extract the archive keeping `xum.exe` and the `native\` directory together.
 3. Add the extracted directory to your `PATH`, then run `xum.exe --version`.
 
@@ -218,7 +224,7 @@ xum skill --profile agent
 # Start MCP 2.0 server (stdio or HTTP)
 xum serve --mcp --profile agent           # 19 high-level tools (~7.1 KiB schema)
 xum serve --mcp --profile core            # 36 core tools (~11.9 KiB schema)
-xum serve --mcp --profile full            # 158 full tools
+xum serve --mcp --profile full            # 173 full tools
 xum serve --mcp-http 127.0.0.1:8788 --profile agent
 ```
 

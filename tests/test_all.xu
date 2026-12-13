@@ -1831,8 +1831,8 @@ fn test_m44_v45_rgba8_repr_c_and_dl() {
     assert(strings.contains(&v45, "\"portable_exports\":46"))
     assert(strings.contains(&v45, "\"audio_exports\":14"))
     assert(strings.contains(&v45, "\"visual_rgba8_modules\":8"))
-    assert(strings.contains(&v45, "\"mcp_core\":36"))
-    assert(strings.contains(&v45, "\"mcp_full\":156") || strings.contains(&v45, "\"mcp_full\":157") || strings.contains(&v45, "\"mcp_full\":158"))
+    assert(strings.contains(&v45, "\"mcp_core\":" + strconv.itoa(mcp.mcp_tool_count_core())))
+    assert(strings.contains(&v45, "\"mcp_full\":" + strconv.itoa(mcp.mcp_tool_count_full())))
 }
 
 fn abs_f64_t(v f64) f64 {
@@ -1987,8 +1987,8 @@ fn test_m45_v46_simd_span_and_f32() {
     assert(strings.contains(&v46, "\"xu_u9_zero_copy_span\":true"))
     assert(strings.contains(&v46, "\"xu_u10_native_f32\":true"))
     assert(strings.contains(&v46, "\"simd_stubs_count\":8"))
-    assert(strings.contains(&v46, "\"mcp_core\":36"))
-    assert(strings.contains(&v46, "\"mcp_full\":157") || strings.contains(&v46, "\"mcp_full\":158"))
+    assert(strings.contains(&v46, "\"mcp_core\":" + strconv.itoa(mcp.mcp_tool_count_core())))
+    assert(strings.contains(&v46, "\"mcp_full\":" + strconv.itoa(mcp.mcp_tool_count_full())))
 }
 
 fn test_m46_v50_gpu_compute_and_u11() {
@@ -2097,8 +2097,8 @@ fn test_m46_v50_gpu_compute_and_u11() {
     assert(strings.contains(&v50, "\"xu_u11_texture3d\":true"))
     assert(strings.contains(&v50, "\"xu_u11_external_surface\":true"))
     assert(strings.contains(&v50, "\"shader_targets\":[\"msl\",\"spirv\",\"dxil\",\"wgsl\"]"))
-    assert(strings.contains(&v50, "\"mcp_core\":36"))
-    assert(strings.contains(&v50, "\"mcp_full\":158"))
+    assert(strings.contains(&v50, "\"mcp_core\":" + strconv.itoa(mcp.mcp_tool_count_core())))
+    assert(strings.contains(&v50, "\"mcp_full\":" + strconv.itoa(mcp.mcp_tool_count_full())))
 }
 
 fn ff_parse(tail []string) compat.FfPlan {
@@ -4294,6 +4294,39 @@ fn test_wave17_switch_pull_health_wav_ticker() {
     assert(strings.contains(&cj2, "\"channel\":\"failch\"") && strings.contains(&cj2, "\"active_source\":\"camA\""))
     assert(hub.close_channel("pgm"))
 
+    // L1: Switch cancellation (A->B->A), override (A->B->C), idempotent A->A, failover vs manual switch priority
+    _ := hub.publish_start_session("camC")
+    hub.publish_packet("camC", &vs_a)
+    hub.publish_packet("camC", &as_a)
+    assert(hub.switch_channel("canc_ch", "camA", "camB"))
+    assert(hub.switch_channel("canc_ch", "camB", ""))
+    assert(hub.switch_channel("canc_ch", "camA", ""))
+    vb_late := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 6000, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(1), u8(2), u8(3)]}
+    hub.publish_packet("camB", &vb_late)
+    cj_cancel := hub.channels_json()
+    assert(strings.contains(&cj_cancel, "\"channel\":\"canc_ch\",\"active_source\":\"camA\",\"fallback_source\":\"camB\",\"pending_source\":\"\",\"waiting_keyframe\":false"))
+    assert(strings.contains(&cj_cancel, "\"cuts_total\":0"))
+
+    // Repeat A->A stays idle with zero cuts
+    assert(hub.switch_channel("canc_ch", "camA", ""))
+    cj_noop := hub.channels_json()
+    assert(strings.contains(&cj_noop, "\"channel\":\"canc_ch\",\"active_source\":\"camA\"") && strings.contains(&cj_noop, "\"cuts_total\":0"))
+
+    // A->B->C override ignores stale camB keyframe and cuts cleanly once on camC keyframe
+    assert(hub.switch_channel("canc_ch", "camB", ""))
+    assert(hub.switch_channel("canc_ch", "camC", ""))
+    hub.publish_packet("camB", &vb_late)
+    cj_mid := hub.channels_json()
+    assert(strings.contains(&cj_mid, "\"channel\":\"canc_ch\",\"active_source\":\"camA\"") && strings.contains(&cj_mid, "\"pending_source\":\"camC\""))
+    vc_new := live.LivePacket{kind: live.PKT_VIDEO, codec: live.CODEC_H264, is_key: true, is_seq_header: false, dts_ms: 7000, cts_ms: 0, data: [u8(0), u8(0), u8(0), u8(4), u8(0x65), u8(4), u8(5), u8(6)]}
+    hub.publish_packet("camC", &vc_new)
+    cj_over := hub.channels_json()
+    assert(strings.contains(&cj_over, "\"channel\":\"canc_ch\",\"active_source\":\"camC\"") && strings.contains(&cj_over, "\"cuts_total\":1"))
+    // Failover check does not clobber manual camC active/pending selection when expecting camA
+    assert(!hub.failover_channel("canc_ch", "camA", "camB", ""))
+    assert(hub.close_channel("canc_ch"))
+    assert(hub.close_channel("failch"))
+
     // 2. Pull queue + Health Telemetry
     pid := hub.add_pull_stream("edge1", "http://127.0.0.1:8080/live/cam.flv")
     preqs := hub.pop_pull_streams()
@@ -4778,10 +4811,20 @@ fn helper_mcp_list_count(prof string) int {
 }
 
 fn test_v040_mcp_catalog_parity() {
-    // 1. Strict tools/list counts across agent / core / full profiles
-    assert(helper_mcp_list_count("agent") == 19)
-    assert(helper_mcp_list_count("core") == 36)
-    assert(helper_mcp_list_count("full") == 173)
+    // 1. Strict tools/list counts across agent / core / full profiles driven from single registry
+    reg := mcp.mcp_tool_registry()
+    assert(mcp.mcp_tool_count("agent") == 19)
+    assert(mcp.mcp_tool_count("core") == 36)
+    assert(mcp.mcp_tool_count("full") == reg.len && reg.len == 173)
+    assert(helper_mcp_list_count("agent") == mcp.mcp_tool_count_agent())
+    assert(helper_mcp_list_count("core") == mcp.mcp_tool_count_core())
+    assert(helper_mcp_list_count("full") == mcp.mcp_tool_count_full())
+    for i in 0:reg.len {
+        ni := reg[i].name + ""
+        for j in (i + 1):reg.len {
+            assert(ni != reg[j].name)
+        }
+    }
 
     // 2. All 31 catalog tools + xum_pull + xum_push + xum_ffprobe dispatch with zero -32601 unknown-tool errors
     defs_j := catalog.export_tool_defs_json("mcp") >>> (err) {
@@ -6231,7 +6274,7 @@ fn test_wave30_phase_am_cli_agent_mcp_security() {
 }
 
 fn test_dsp_tts() {
-    // 1. STFT -> iSTFT round-trip parity
+    // 1. STFT -> iSTFT round-trip parity & centered tail sample preservation
     sr := 24000
     n_sig := 4096
     $sig := []f32{}
@@ -6255,6 +6298,27 @@ fn test_dsp_tts() {
     snr := 10.0 * math.log10(sig_sq / (err_sq + 1.0e-15))
     assert(snr > 60.0)
 
+    for len_t in [120, 255, 256, 4096, 4101, 24000] {
+        $csig := []f32{}
+        csig.reserve(len_t)
+        for k in 0:len_t { csig.push(f32(0.25)) }
+        st_c := tts.stft_f32(&csig, &spec)
+        rec_c := tts.istft_f32(&st_c, &spec, len_t)
+        assert(rec_c.len == len_t)
+        for k in 0:len_t {
+            assert(abs_f64_t(f64(rec_c[k]) - 0.25) <= 0.001)
+        }
+        $psig := []f32{}
+        psig.resize_zero(len_t)
+        psig[len_t - 1] = f32(0.8)
+        st_p := tts.stft_f32(&psig, &spec)
+        rec_p := tts.istft_f32(&st_p, &spec, len_t)
+        assert(rec_p.len == len_t && abs_f64_t(f64(rec_p[len_t - 1]) - 0.8) <= 0.01)
+    }
+    bad_spec := tts.StftSpec{n_fft: 1024, hop: 0, win_len: 1024, center: true}
+    assert(tts.stft_f32(&sig, &bad_spec).n_frames == 0)
+    assert(tts.istft_f32(&st, &bad_spec, n_sig).len == 0)
+
     // 2. Log-Mel spectrogram
     mspec := tts.default_mel_spec()
     $n_mframes := 0
@@ -6262,10 +6326,16 @@ fn test_dsp_tts() {
     assert(n_mframes == st.n_frames && mel.len == mspec.n_mels * n_mframes)
 
     // 3. Chinese broadcast TN + StreamSentenceChunker
-    raw_txt := "**限时特价**¥199.9，20:30开抢，折扣35%，日期2026-12-08！"
+    raw_txt := "**限时特价**¥199.9，原价￥1,299.00，误写￥1,29，温差-3.5℃，涨幅-20%，区间0.5-1.5，时间08:05:30，20:30开抢，折扣35%，日期2026-12-08！"
     norm_txt := tts.normalize_zh_broadcast_text(&raw_txt)
     assert(!strings.contains(&norm_txt, "**"))
     assert(strings.contains(&norm_txt, "一百九十九点九元"))
+    assert(strings.contains(&norm_txt, "一千二百九十九元"))
+    assert(strings.contains(&norm_txt, "￥1,29"))
+    assert(strings.contains(&norm_txt, "负三点五摄氏度"))
+    assert(strings.contains(&norm_txt, "负百分之二十"))
+    assert(strings.contains(&norm_txt, "零点五到一点五"))
+    assert(strings.contains(&norm_txt, "八点零五分三十秒"))
     assert(strings.contains(&norm_txt, "二十点三十分"))
     assert(strings.contains(&norm_txt, "百分之三十五"))
     assert(strings.contains(&norm_txt, "二零二六年十二月八日"))
@@ -6280,20 +6350,57 @@ fn test_dsp_tts() {
     if tail.len > 0 { parts.push(tail) }
     assert(parts.len >= 2)
 
-    // 4. VoiceProfile extract + ZBV1 save/load round-trip
+    // Streaming char-by-char chunker normalization matches whole-text normalization
+    $ck_char := tts.new_sentence_chunker(6, 10)
+    $stream_norm := ""
+    $ci := 0
+    while ci < raw_txt.len {
+        b0 := raw_txt[ci] & 255
+        $step := 1
+        if (b0 & 0xE0) == 0xC0 && ci + 1 < raw_txt.len { step = 2 }
+        else if (b0 & 0xF0) == 0xE0 && ci + 2 < raw_txt.len { step = 3 }
+        else if (b0 & 0xF8) == 0xF0 && ci + 3 < raw_txt.len { step = 4 }
+        ch_s := raw_txt[ci:ci + step] + ""
+        em_c := ck_char.push(&ch_s)
+        for j in 0:em_c.len { stream_norm = stream_norm + tts.normalize_zh_broadcast_text(&em_c[j]) }
+        ci += step
+    }
+    tail_c := ck_char.flush()
+    if tail_c.len > 0 { stream_norm = stream_norm + tts.normalize_zh_broadcast_text(&tail_c) }
+    assert(stream_norm == norm_txt)
+
+    // 4. VoiceProfile extract (including 100..400 Hz F0 accuracy) + ZBV1 save/load round-trip with temp cleanup
+    for tf0 in [100.0, 220.0, 330.0, 360.0, 400.0] {
+        $fsig := []f32{}
+        fsig.reserve(12000)
+        for k in 0:12000 {
+            tt := f64(k) / f64(sr)
+            fsig.push(f32(0.45 * math.sin(2.0 * 3.141592653589793 * tf0 * tt)))
+        }
+        vp_f := tts.extract_acoustic_voiceprint(&fsig, sr, "f0", "")
+        assert(abs_f64_t(vp_f.f0_hz - tf0) / tf0 <= 0.02)
+    }
     vp := tts.extract_acoustic_voiceprint(&sig, sr, "host_a", "测试声纹")
     assert(vp.f0_hz > 100.0 && vp.f0_hz < 500.0 && vp.embedding.len == 16)
-    vp_path := "/tmp/xum_tts_test.zbvoice"
+    vp_dir := os.mkdir_temp(platform.temp_dir(), "xum_tts_test_") >>> (e) {
+        _ := e.msg()
+        assert(false)
+        <<
+    }
+    vp_path := platform.join_path(vp_dir + "", "profile_" + strconv.itoa(os.getpid()) + ".zbvoice")
     _ := tts.save_voice_profile(vp_path + "", &vp) >>> (e) {
+        _ := os.remove_all(vp_dir + "")
         _ := e.msg()
         assert(false)
         <<
     }
     vp2 := tts.load_voice_profile(vp_path + "") >>> (e) {
+        _ := os.remove_all(vp_dir + "")
         _ := e.msg()
         assert(false)
         <<
     }
+    _ := os.remove_all(vp_dir + "")
     assert(vp2.name == "host_a" && vp2.sample_rate == sr && vp2.embedding.len == 16)
 
     // 5. Trim silence & crossfade

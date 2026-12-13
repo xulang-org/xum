@@ -83,12 +83,22 @@ pub struct LiveChannelRoute {
     pub fallback_source string
     pub pending_source string
     pub waiting_cut_key bool
+    pub switch_gen int
+    pub pending_gen int
+    pub pending_is_failover bool
+    pub has_out_vdts bool
     pub has_src_base bool
     pub src_base_dts_ms int
     pub ch_base_dts_ms int
     pub last_out_dts_ms int
     pub last_out_adts_ms int
     pub cuts_total int
+}
+
+fn stream_is_active_locked(streams &[]LiveStreamState, key &string) bool {
+    idx := find_stream_idx(streams, key)
+    if idx < 0 { << false }
+    << streams[idx].active
 }
 
 pub struct StreamHealthAlert {
@@ -873,16 +883,22 @@ fn route_channels_locked(st $&HubState, src_key &string, pkt &LivePacket) {
         if ch_name == *src_key { -> }
 
         if st.channels[ci].waiting_cut_key && st.channels[ci].pending_source == *src_key &&
+           st.channels[ci].pending_gen == st.channels[ci].switch_gen &&
            pkt.kind == PKT_VIDEO && pkt.is_key && !pkt.is_seq_header {
-            $max_out := st.channels[ci].last_out_dts_ms
-            if st.channels[ci].last_out_adts_ms > max_out { max_out = st.channels[ci].last_out_adts_ms }
-            cut_dts := max_out + 33
+            $cut_dts := 0
+            if st.channels[ci].has_out_vdts || st.channels[ci].last_out_adts_ms >= 0 {
+                $max_out := st.channels[ci].last_out_dts_ms
+                if st.channels[ci].last_out_adts_ms > max_out { max_out = st.channels[ci].last_out_adts_ms }
+                cut_dts = max_out + 33
+            }
             st.channels[ci].ch_base_dts_ms = cut_dts
             st.channels[ci].src_base_dts_ms = pkt.dts_ms
             st.channels[ci].has_src_base = true
             st.channels[ci].active_source = *src_key + ""
             st.channels[ci].pending_source = ""
             st.channels[ci].waiting_cut_key = false
+            st.channels[ci].pending_gen = 0
+            st.channels[ci].pending_is_failover = false
             st.channels[ci].cuts_total += 1
             if src_idx >= 0 {
                 if st.streams[src_idx].has_vseq {
@@ -932,9 +948,10 @@ fn route_channels_locked(st $&HubState, src_key &string, pkt &LivePacket) {
                 $out_dts := st.channels[ci].ch_base_dts_ms + (pkt.dts_ms - st.channels[ci].src_base_dts_ms)
                 if out_dts < 0 { out_dts = 0 }
                 if pkt.kind == PKT_VIDEO {
-                    if st.channels[ci].last_out_dts_ms > 0 && out_dts <= st.channels[ci].last_out_dts_ms {
+                    if st.channels[ci].has_out_vdts && out_dts <= st.channels[ci].last_out_dts_ms {
                         out_dts = st.channels[ci].last_out_dts_ms + 1
                     }
+                    st.channels[ci].has_out_vdts = true
                     st.channels[ci].last_out_dts_ms = out_dts
                 } else {
                     if st.channels[ci].last_out_adts_ms >= 0 && out_dts <= st.channels[ci].last_out_adts_ms {
@@ -979,8 +996,19 @@ pub fn (h &LiveHub) publish_stop(key string) {
         if st.channels[ci].active_source == key &&
            st.channels[ci].fallback_source.len > 0 &&
            st.channels[ci].fallback_source != key {
-            st.channels[ci].pending_source = st.channels[ci].fallback_source + ""
-            st.channels[ci].waiting_cut_key = true
+            pend := st.channels[ci].pending_source + ""
+            has_healthy_manual := st.channels[ci].waiting_cut_key &&
+                                 !st.channels[ci].pending_is_failover &&
+                                 pend.len > 0 &&
+                                 pend != key &&
+                                 stream_is_active_locked(&st.streams, &pend)
+            if !has_healthy_manual {
+                st.channels[ci].switch_gen += 1
+                st.channels[ci].pending_source = st.channels[ci].fallback_source + ""
+                st.channels[ci].waiting_cut_key = true
+                st.channels[ci].pending_gen = st.channels[ci].switch_gen
+                st.channels[ci].pending_is_failover = true
+            }
         }
     }
     push_event_locked($&st, "unpublish", key + "", "")
@@ -1762,12 +1790,18 @@ pub fn (h &LiveHub) switch_channel(channel string, source string, fallback strin
                 }
             }
         }
+        $had_vdts := false
+        if src_idx >= 0 && st.streams[src_idx].gop_cache.len > 0 { had_vdts = true }
         st.channels.push(LiveChannelRoute{
             channel: channel + "",
             active_source: source + "",
             fallback_source: fallback + "",
             pending_source: "",
             waiting_cut_key: false,
+            switch_gen: 1,
+            pending_gen: 0,
+            pending_is_failover: false,
+            has_out_vdts: had_vdts,
             has_src_base: has_sb,
             src_base_dts_ms: src_base,
             ch_base_dts_ms: 0,
@@ -1775,16 +1809,82 @@ pub fn (h &LiveHub) switch_channel(channel string, source string, fallback strin
             last_out_adts_ms: -1,
             cuts_total: 0
         })
+        push_event_locked($&st, "switch", channel + "", "source=" + source)
     } else {
         if fallback.len > 0 {
             st.channels[ri].fallback_source = fallback + ""
         }
-        if st.channels[ri].active_source != source {
+        if st.channels[ri].active_source == source {
+            if st.channels[ri].waiting_cut_key || st.channels[ri].pending_source.len > 0 {
+                st.channels[ri].pending_source = ""
+                st.channels[ri].waiting_cut_key = false
+                st.channels[ri].pending_is_failover = false
+                st.channels[ri].switch_gen += 1
+                st.channels[ri].pending_gen = 0
+                push_event_locked($&st, "switch", channel + "", "source=" + source + " action=cancel")
+            } else {
+                st.channels[ri].pending_source = ""
+                st.channels[ri].waiting_cut_key = false
+                st.channels[ri].pending_is_failover = false
+                st.channels[ri].pending_gen = 0
+                push_event_locked($&st, "switch", channel + "", "source=" + source + " action=noop")
+            }
+        } else {
+            st.channels[ri].switch_gen += 1
             st.channels[ri].pending_source = source + ""
             st.channels[ri].waiting_cut_key = true
+            st.channels[ri].pending_gen = st.channels[ri].switch_gen
+            st.channels[ri].pending_is_failover = false
+            push_event_locked($&st, "switch", channel + "", "source=" + source)
         }
     }
-    push_event_locked($&st, "switch", channel + "", "source=" + source)
+    h.state <- st
+    << true
+}
+
+pub fn (h &LiveHub) failover_channel(channel string, expected_active string, target string, fallback string) bool {
+    if channel.len == 0 || target.len == 0 { << false }
+    $st := <- h.state
+    $ri := -1
+    for i in 0:st.channels.len {
+        if st.channels[i].channel == channel {
+            ri = i
+            <-
+        }
+    }
+    if ri < 0 {
+        h.state <- st
+        << false
+    }
+    if expected_active.len > 0 && st.channels[ri].active_source != expected_active {
+        h.state <- st
+        << false
+    }
+    pend := st.channels[ri].pending_source + ""
+    if st.channels[ri].waiting_cut_key && !st.channels[ri].pending_is_failover &&
+       pend != expected_active &&
+       stream_is_active_locked(&st.streams, &pend) {
+        h.state <- st
+        << false
+    }
+    if fallback.len > 0 {
+        st.channels[ri].fallback_source = fallback + ""
+    }
+    if st.channels[ri].active_source == target {
+        st.channels[ri].pending_source = ""
+        st.channels[ri].waiting_cut_key = false
+        st.channels[ri].pending_is_failover = false
+        st.channels[ri].switch_gen += 1
+        st.channels[ri].pending_gen = 0
+        h.state <- st
+        << true
+    }
+    st.channels[ri].switch_gen += 1
+    st.channels[ri].pending_source = target + ""
+    st.channels[ri].waiting_cut_key = true
+    st.channels[ri].pending_gen = st.channels[ri].switch_gen
+    st.channels[ri].pending_is_failover = true
+    push_event_locked($&st, "failover", channel + "", "target=" + target)
     h.state <- st
     << true
 }
@@ -1801,7 +1901,9 @@ pub fn (h &LiveHub) close_channel(channel string) bool {
             kept.push(LiveChannelRoute{
                 channel: r.channel + "", active_source: r.active_source + "",
                 fallback_source: r.fallback_source + "", pending_source: r.pending_source + "",
-                waiting_cut_key: r.waiting_cut_key, has_src_base: r.has_src_base,
+                waiting_cut_key: r.waiting_cut_key, switch_gen: r.switch_gen,
+                pending_gen: r.pending_gen, pending_is_failover: r.pending_is_failover,
+                has_out_vdts: r.has_out_vdts, has_src_base: r.has_src_base,
                 src_base_dts_ms: r.src_base_dts_ms, ch_base_dts_ms: r.ch_base_dts_ms,
                 last_out_dts_ms: r.last_out_dts_ms, last_out_adts_ms: r.last_out_adts_ms, cuts_total: r.cuts_total
             })
@@ -1837,6 +1939,7 @@ pub fn (h &LiveHub) channels_json() string {
               ",\"fallback_source\":\"" + escape_cue_json(r.fallback_source + "") + "\"" +
               ",\"pending_source\":\"" + escape_cue_json(r.pending_source + "") + "\"" +
               ",\"waiting_keyframe\":" + w_s +
+              ",\"switch_gen\":" + strconv.itoa(r.switch_gen) +
               ",\"cuts_total\":" + strconv.itoa(r.cuts_total) +
               ",\"last_out_dts_ms\":" + strconv.itoa(r.last_out_dts_ms) + "}"
     }

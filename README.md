@@ -12,7 +12,7 @@
 - **Broadcast Audio DSP**: Pure-Xu ITU-R BS.1770-4 / EBU R128 `loudness`, `silence`, STFT `enhance`, `master`, `voice` de-esser, `podcast` cross-gate, `mix` auto-ducking, WSOLA `speed`/`pitch`, `beats`, `key`, `stems`, `spatial`, `waveform`, and `spectrogram`.
 - **AI & Vision**: Apple ANE (`ocr`, `auto-reframe`, `auto-redact`, `bg-matte`, `audio-events`, `coreml`, `smart-thumb`, `digest`), cross-platform ONNX Runtime (`onnx`), Tesseract OCR, and offline Whisper ASR (`transcribe`, `text-edit`).
 - **Drop-In FFmpeg / FFprobe Compatibility**: `xum --ffmpeg` (multi-branch `-filter_complex` DAGs, 12 BSFs, native capture, `-f tee`, introspection) and `xum --ffprobe` (JSON/CSV/Flat), plus `--explain`, `--dry-run`, and `--emit-workflow`.
-- **Agent-Native Runtime & MCP 2.0**: `deliver`, `workflow`, `watch`, `find`, `job`, `verify-edit`, and a 3-profile MCP 2.0 server (`agent`: 19 / `core`: 36 / `full`: 158 tools, stdio & HTTP).
+- **Agent-Native Runtime & MCP 2.0**: `deliver`, `workflow`, `watch`, `find`, `job`, `verify-edit`, and a 3-profile MCP 2.0 server (`agent`: 19 / `core`: 36 / `full`: 173 tools, stdio & HTTP).
 
 ## Install
 
@@ -56,7 +56,7 @@ xum enhance talk.mp4 -o clean.mp4 --preset podcast
 xum --ffmpeg -i in.mp4 -vf scale=1280:-2 -c:v libx264 out.mp4
 xum serve --rtmp 127.0.0.1:1935 --srt 127.0.0.1:9000 --http-flv 127.0.0.1:8080 --ll-hls
 xum live --in lavfi:testsrc2 --size 1280x720 --fps 30 --audio --out rtmp://127.0.0.1:1935/live/main
-xum serve --mcp --profile agent       # MCP 2.0 server (agent: 19 / core: 36 / full: 158)
+xum serve --mcp --profile agent       # MCP 2.0 server (agent: 19 / core: 36 / full: 173)
 ```
 
 See [docs/CLI.md](docs/CLI.md) for the full command catalog, `--ffmpeg` / `--ffprobe` migration guide, and Agent/MCP usage.

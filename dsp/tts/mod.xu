@@ -3,6 +3,8 @@
 #math
 enhance #"github.com/xulang-org/xum/dsp/enhance"
 
+const MAX_STFT_SAMPLES int = 268435456
+
 pub struct StftSpec {
     pub n_fft int
     pub hop int
@@ -43,6 +45,14 @@ pub fn default_mel_spec() MelSpec {
     }
 }
 
+fn valid_stft_params(n_fft int, hop int, win_len int) bool {
+    if n_fft < 16 || n_fft > 65536 { << false }
+    if (n_fft & (n_fft - 1)) != 0 { << false }
+    if hop <= 0 || hop > n_fft { << false }
+    if win_len <= 0 || win_len > n_fft { << false }
+    << true
+}
+
 pub fn hann_window_periodic(n int) []f64 {
     $w := []f64{}
     if n <= 0 { << w }
@@ -65,21 +75,23 @@ fn reflect_index(idx int, len int) int {
 }
 
 pub fn stft_f32(pcm &[]f32, spec &StftSpec) StftResult {
-    $n_fft := spec.n_fft
-    if n_fft < 16 { n_fft = 16 }
-    $hop := spec.hop
-    if hop <= 0 { hop = n_fft / 4 }
-    if hop <= 0 { hop = 1 }
-    $win_len := spec.win_len
-    if win_len <= 0 || win_len > n_fft { win_len = n_fft }
+    if !valid_stft_params(spec.n_fft, spec.hop, spec.win_len) {
+        << StftResult{n_bins: 0, n_frames: 0, real: []f64{}, imag: []f64{}}
+    }
+    n_fft := spec.n_fft
+    hop := spec.hop
+    win_len := spec.win_len
     n_bins := n_fft / 2 + 1
-    if pcm.len == 0 {
+    if pcm.len <= 0 || pcm.len > MAX_STFT_SAMPLES {
         << StftResult{n_bins: n_bins, n_frames: 0, real: []f64{}, imag: []f64{}}
     }
 
     $pad := 0
     if spec.center { pad = n_fft / 2 }
     padded_len := pcm.len + 2 * pad
+    if padded_len <= 0 || padded_len > MAX_STFT_SAMPLES {
+        << StftResult{n_bins: n_bins, n_frames: 0, real: []f64{}, imag: []f64{}}
+    }
     $sig := []f64{}
     sig.reserve(padded_len)
     for i in 0:padded_len {
@@ -87,11 +99,17 @@ pub fn stft_f32(pcm &[]f32, spec &StftSpec) StftResult {
         sig.push(f64(pcm[ri]))
     }
 
+    if hop <= 0 || n_bins <= 0 || n_fft <= 0 {
+        << StftResult{n_bins: 0, n_frames: 0, real: []f64{}, imag: []f64{}}
+    }
     $n_frames := 0
     if padded_len >= n_fft {
         n_frames = (padded_len - n_fft) / hop + 1
     } else {
         n_frames = 1
+    }
+    if n_frames <= 0 || n_frames > MAX_STFT_SAMPLES / n_bins {
+        << StftResult{n_bins: n_bins, n_frames: 0, real: []f64{}, imag: []f64{}}
     }
     win := hann_window_periodic(win_len)
     win_off := (n_fft - win_len) / 2
@@ -130,15 +148,24 @@ pub fn stft_f32(pcm &[]f32, spec &StftSpec) StftResult {
 }
 
 pub fn istft_f32(stft &StftResult, spec &StftSpec, target_len int) []f32 {
-    $n_fft := spec.n_fft
-    if n_fft < 16 { n_fft = 16 }
-    $hop := spec.hop
-    if hop <= 0 { hop = n_fft / 4 }
-    if hop <= 0 { hop = 1 }
-    $win_len := spec.win_len
-    if win_len <= 0 || win_len > n_fft { win_len = n_fft }
+    if !valid_stft_params(spec.n_fft, spec.hop, spec.win_len) {
+        << []f32{}
+    }
+    if target_len < 0 || target_len > MAX_STFT_SAMPLES {
+        << []f32{}
+    }
+    n_fft := spec.n_fft
+    hop := spec.hop
+    win_len := spec.win_len
     n_bins := n_fft / 2 + 1
-    if stft.n_frames <= 0 || stft.n_bins != n_bins {
+    if hop <= 0 || n_bins <= 0 || stft.n_frames <= 0 || stft.n_bins != n_bins {
+        << []f32{}
+    }
+    if stft.n_frames > MAX_STFT_SAMPLES / n_bins || (stft.n_frames - 1) > (MAX_STFT_SAMPLES - n_fft) / hop {
+        << []f32{}
+    }
+    need := stft.n_frames * n_bins
+    if stft.real.len < need || stft.imag.len < need {
         << []f32{}
     }
 
@@ -189,16 +216,20 @@ pub fn istft_f32(stft &StftResult, spec &StftSpec, target_len int) []f32 {
     }
     raw_len := end_i - start_i
     $out_len := raw_len
-    if target_len > 0 { out_len = target_len }
+    $read_limit := raw_len
+    if target_len > 0 {
+        out_len = target_len
+        $avail := padded_len - start_i
+        if avail < 0 { avail = 0 }
+        if target_len < avail { read_limit = target_len } else { read_limit = avail }
+    }
     $out := []f32{}
     out.resize_zero(out_len)
-    for i in 0:out_len {
-        if i < raw_len {
-            si := start_i + i
-            $v := 0.0
-            if wsum[si] > 1.0e-8 { v = acc[si] / wsum[si] }
-            out[i] = f32(v)
-        }
+    for i in 0:read_limit {
+        si := start_i + i
+        $v := 0.0
+        if si >= 0 && si < padded_len && wsum[si] > 1.0e-8 { v = acc[si] / wsum[si] }
+        out[i] = f32(v)
     }
     << out
 }
@@ -212,6 +243,10 @@ fn mel_to_hz(mel f64) f64 {
 }
 
 pub fn log_mel_spectrogram(pcm &[]f32, spec &MelSpec, out_frames $&int) []f32 {
+    if spec.sample_rate <= 0 || spec.n_mels <= 0 || !valid_stft_params(spec.n_fft, spec.hop, spec.n_fft) {
+        *out_frames = 0
+        << []f32{}
+    }
     st := stft_f32(pcm, &StftSpec{n_fft: spec.n_fft, hop: spec.hop, win_len: spec.n_fft, center: true})
     *out_frames = st.n_frames
     if st.n_frames <= 0 || spec.n_mels <= 0 { << []f32{} }

@@ -230,12 +230,25 @@ def cmd_assemble(args: argparse.Namespace) -> int:
     install_sh = ROOT / "scripts" / "install.sh"
     if install_sh.is_file():
         dst_sh = out_dir / "install.sh"
-        shutil.copy2(install_sh, dst_sh)
+        sh_txt = install_sh.read_text(encoding="utf-8")
+        if 'DEFAULT_VERSION="latest"' not in sh_txt:
+            raise SystemExit("scripts/install.sh is missing DEFAULT_VERSION=\"latest\" anchor")
+        dst_sh.write_text(
+            sh_txt.replace('DEFAULT_VERSION="latest"', f'DEFAULT_VERSION="{tag}"', 1),
+            encoding="utf-8",
+        )
         dst_sh.chmod(0o755)
 
     install_ps1 = ROOT / "scripts" / "install.ps1"
     if install_ps1.is_file():
-        shutil.copy2(install_ps1, out_dir / "install.ps1")
+        dst_ps1 = out_dir / "install.ps1"
+        ps1_txt = install_ps1.read_text(encoding="utf-8")
+        if "$DefaultVersion = 'latest'" not in ps1_txt:
+            raise SystemExit("scripts/install.ps1 is missing $DefaultVersion = 'latest' anchor")
+        dst_ps1.write_text(
+            ps1_txt.replace("$DefaultVersion = 'latest'", f"$DefaultVersion = '{tag}'", 1),
+            encoding="utf-8",
+        )
 
     # Generate SHA256SUMS for all release payloads
     payload_files = sorted(
@@ -263,12 +276,12 @@ def cmd_assemble(args: argparse.Namespace) -> int:
         "",
         "**macOS / Linux:**",
         "```sh",
-        f"curl -fsSL https://github.com/xulang-org/xum/releases/download/{tag}/install.sh | sh",
+        f"curl -fsSL https://github.com/xulang-org/xum/releases/download/{tag}/install.sh | XUM_VERSION={tag} sh",
         "```",
         "",
         "**Windows (PowerShell):**",
         "```powershell",
-        f"irm https://github.com/xulang-org/xum/releases/download/{tag}/install.ps1 | iex",
+        f"$env:XUM_VERSION='{tag}'; irm https://github.com/xulang-org/xum/releases/download/{tag}/install.ps1 | iex",
         "```",
         "",
         "### Release Assets",
