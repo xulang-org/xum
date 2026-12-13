@@ -592,7 +592,7 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 
 ## 6. Building from Source & Running Benchmarks
 
-Requires **Xu SDK `v0.18.1`** (pinned in `xu.xun`) and a host C/ObjC compiler (`clang` on macOS, `gcc`/`clang` on Linux, MinGW-w64 `gcc` on Windows).
+Requires **Xu SDK `v0.18.2`** (pinned in `xu.xun`) and a host C/ObjC compiler (`clang` on macOS, `gcc`/`clang` on Linux, MinGW-w64 `gcc` on Windows).
 
 ```sh
 # Build host native bridges + xum binary
