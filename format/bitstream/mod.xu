@@ -310,6 +310,175 @@ pub fn parse_avcc(data &[]u8, s $&media.StreamInfo) {
     }
 }
 
+fn parse_h264_sps_pre_vui_end(rbsp &[]u8) int {
+    $br := reader(rbsp)
+    profile_idc := br.read_bits(8) >>>
+    _ := br.read_bits(8) >>>
+    _ := br.read_bits(8) >>>
+    _ := br.read_ue() >>>
+    if profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
+       profile_idc == 244 || profile_idc == 44 || profile_idc == 83 ||
+       profile_idc == 86 || profile_idc == 118 || profile_idc == 128 ||
+       profile_idc == 138 || profile_idc == 139 || profile_idc == 134 {
+        chroma_idc := br.read_ue() >>>
+        if chroma_idc == 3 {
+            _ := br.read_bit() >>>
+        }
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_bit() >>>
+        scaling_present := br.read_bit() >>>
+        if scaling_present == 1 {
+            $count := 8
+            if chroma_idc == 3 { count = 12 }
+            for i in 0:count {
+                flag := br.read_bit() >>>
+                if flag == 1 {
+                    $sz := 16
+                    if i >= 6 { sz = 64 }
+                    $last_scale := 8
+                    $next_scale := 8
+                    for _ in 0:sz {
+                        if next_scale != 0 {
+                            delta := br.read_se() >>>
+                            next_scale = (last_scale + delta + 256) % 256
+                        }
+                        if next_scale != 0 { last_scale = next_scale }
+                    }
+                }
+            }
+        }
+    }
+    _ := br.read_ue() >>>
+    poc_type := br.read_ue() >>>
+    if poc_type == 0 {
+        _ := br.read_ue() >>>
+    } else if poc_type == 1 {
+        _ := br.read_bit() >>>
+        _ := br.read_se() >>>
+        _ := br.read_se() >>>
+        num_ref := br.read_ue() >>>
+        if num_ref > 256 { << -1 }
+        for _ in 0:num_ref {
+            _ := br.read_se() >>>
+        }
+    }
+    _ := br.read_ue() >>>
+    _ := br.read_bit() >>>
+    _ := br.read_ue() >>>
+    _ := br.read_ue() >>>
+    frame_mbs_only := br.read_bit() >>>
+    if frame_mbs_only == 0 {
+        _ := br.read_bit() >>>
+    }
+    _ := br.read_bit() >>>
+    frame_crop := br.read_bit() >>>
+    if frame_crop == 1 {
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+        _ := br.read_ue() >>>
+    }
+    << br.bit_pos
+}
+
+fn h264_sps_pre_vui_rbsp(nalu &[]u8, out_bits $&int) []u8 {
+    *out_bits = -1
+    if nalu.len < 4 { << []u8{} }
+    $start := 0
+    if (int(nalu[0]) & 0x1f) == 7 { start = 1 }
+    $raw := []u8{}
+    for i in start:nalu.len { raw.push(nalu[i]) }
+    rbsp := ebsp_to_rbsp(&raw)
+    bits := parse_h264_sps_pre_vui_end(&rbsp) >>> (err) {
+        _ := err.msg()
+        << []u8{}
+    }
+    *out_bits = bits
+    << rbsp
+}
+
+// Verify that two avcC records share identical header, pre-VUI SPS coding parameters
+// (tolerating SDR VUI color metadata variations), identical PPS payloads, and trailing bytes.
+pub fn avcc_decoder_compatible(a &[]u8, b &[]u8) bool {
+    if a.len == b.len {
+        $same := true
+        for i in 0:a.len {
+            if a[i] != b[i] { same = false <- }
+        }
+        if same { << true }
+    }
+    if a.len < 7 || b.len < 7 { << false }
+    for i in 0:5 {
+        if a[i] != b[i] { << false }
+    }
+    num_sps_a := int(a[5]) & 0x1f
+    num_sps_b := int(b[5]) & 0x1f
+    if num_sps_a <= 0 || num_sps_a != num_sps_b { << false }
+
+    $pa := 6
+    $pb := 6
+    for _ in 0:num_sps_a {
+        if pa + 2 > a.len || pb + 2 > b.len { << false }
+        la := (int(a[pa]) << 8) | int(a[pa + 1])
+        lb := (int(b[pb]) << 8) | int(b[pb + 1])
+        pa += 2
+        pb += 2
+        if la <= 0 || lb <= 0 || pa + la > a.len || pb + lb > b.len { << false }
+        $na := []u8{}
+        $nb := []u8{}
+        na.reserve(la)
+        nb.reserve(lb)
+        for i in 0:la { na.push(a[pa + i]) }
+        for i in 0:lb { nb.push(b[pb + i]) }
+        pa += la
+        pb += lb
+        if na[0] != nb[0] { << false }
+        $bits_a := -1
+        $bits_b := -1
+        ra := h264_sps_pre_vui_rbsp(&na, $&bits_a)
+        rb := h264_sps_pre_vui_rbsp(&nb, $&bits_b)
+        if bits_a <= 0 || bits_a != bits_b { << false }
+        full_bytes := bits_a >> 3
+        rem_bits := bits_a & 7
+        if full_bytes > ra.len || full_bytes > rb.len { << false }
+        for k in 0:full_bytes {
+            if ra[k] != rb[k] { << false }
+        }
+        if rem_bits > 0 {
+            if full_bytes >= ra.len || full_bytes >= rb.len { << false }
+            mask := (0xff << (8 - rem_bits)) & 0xff
+            if (int(ra[full_bytes]) & mask) != (int(rb[full_bytes]) & mask) { << false }
+        }
+    }
+
+    if pa >= a.len || pb >= b.len { << false }
+    num_pps_a := int(a[pa])
+    num_pps_b := int(b[pb])
+    pa += 1
+    pb += 1
+    if num_pps_a <= 0 || num_pps_a != num_pps_b { << false }
+    for _ in 0:num_pps_a {
+        if pa + 2 > a.len || pb + 2 > b.len { << false }
+        la := (int(a[pa]) << 8) | int(a[pa + 1])
+        lb := (int(b[pb]) << 8) | int(b[pb + 1])
+        pa += 2
+        pb += 2
+        if la != lb || pa + la > a.len || pb + lb > b.len { << false }
+        for i in 0:la {
+            if a[pa + i] != b[pb + i] { << false }
+        }
+        pa += la
+        pb += lb
+    }
+
+    if (a.len - pa) != (b.len - pb) { << false }
+    for i in 0:(a.len - pa) {
+        if a[pa + i] != b[pb + i] { << false }
+    }
+    << true
+}
+
 fn hevc_profile_name(idc int) string {
     if idc == 1 { << "Main" }
     if idc == 2 { << "Main 10" }

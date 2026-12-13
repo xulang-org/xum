@@ -1,0 +1,918 @@
+@"github.com/xulang-org/xum/format/mp4"
+
+#errors
+#strconv
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+
+// Unified ISOBMFF/MP4 presentation timeline, edit-list (`elst`) mapping,
+// and lossless `[start, end)` sample-range planner shared across `demux`, `mux`,
+// `detect` (remux & compat), `trim`, `scheduler`, and `concat`.
+
+pub struct EditEntry {
+    pub segment_duration int
+    pub media_time int
+    pub media_rate_int int
+    pub media_rate_frac int
+}
+
+pub struct EditListView {
+    pub has_elst bool
+    pub movie_timescale int
+    pub track_timescale int
+    pub entries []EditEntry
+    pub has_unsupported_rate bool
+    pub has_malformed bool
+}
+
+pub struct SamplePresInfo {
+    pub pres_start rational.Rational
+    pub pres_end rational.Rational
+    pub visible bool
+    pub edit_idx int
+}
+
+pub struct MediaPtsSpan {
+    pub start_pts int
+    pub end_pts int
+}
+
+pub struct SliceResult {
+    pub stream media.StreamInfo
+    pub has_samples bool
+    pub dec_start int
+    pub dec_end int
+    pub actual_start rational.Rational
+    pub actual_end rational.Rational
+    pub target_media_start int
+    pub target_media_end int
+}
+
+fn tl_rd_u32_be(buf &[]u8, pos int) int {
+    b0 := int(buf[pos])
+    b1 := int(buf[pos + 1])
+    b2 := int(buf[pos + 2])
+    b3 := int(buf[pos + 3])
+    << (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn tl_rd_u64_be(buf &[]u8, pos int) int {
+    hi := tl_rd_u32_be(buf, pos)
+    lo := tl_rd_u32_be(buf, pos + 4)
+    << (hi << 32) | lo
+}
+
+fn tl_u32_to_i32(u int) int {
+    if u >= 2147483648 { << u - 4294967296 }
+    << u
+}
+
+fn tl_put_u32(out $&[]u8, v int) {
+    out.push(u8((v >> 24) & 255))
+    out.push(u8((v >> 16) & 255))
+    out.push(u8((v >> 8) & 255))
+    out.push(u8(v & 255))
+}
+
+fn tl_put_u64(out $&[]u8, v int) {
+    hi := (v >> 32) & 0xffffffff
+    lo := v & 0xffffffff
+    tl_put_u32(out, hi)
+    tl_put_u32(out, lo)
+}
+
+fn tl_track_timescale(s &media.StreamInfo) int {
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den > 0 {
+        << s.timebase.den
+    }
+    << 1000
+}
+
+fn tl_mul_div_round(a int, b int, c int) int {
+    v := rational.mul_div_round(a, b, c) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << v
+}
+
+fn tl_mul_div_floor(a int, b int, c int) int {
+    v := rational.mul_div_floor(a, b, c) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << v
+}
+
+fn tl_sec_to_ticks_round(sec rational.Rational, tb rational.Rational) int {
+    r := rational.mul_checked(sec, tb.inv()) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << tl_mul_div_round(r.num, 1, r.den)
+}
+
+fn tl_sample_max_pts_end(s &media.StreamInfo, dts0 int) int {
+    $max_end := 0
+    for i in 0:s.samples.len {
+        ent := s.samples[i]
+        $d := ent.duration
+        if d <= 0 { d = 1 }
+        e := (ent.pts - dts0) + d
+        if e > max_end { max_end = e }
+    }
+    << max_end
+}
+
+pub fn parse_edit_list(s &media.StreamInfo) EditListView {
+    $m_ts := s.src_movie_timescale
+    if m_ts <= 0 { m_ts = 1000 }
+    t_ts := tl_track_timescale(s)
+    $view := EditListView{
+        has_elst: false,
+        movie_timescale: m_ts,
+        track_timescale: t_ts,
+        entries: []EditEntry{},
+        has_unsupported_rate: false,
+        has_malformed: false
+    }
+    raw := &s.edts_raw
+    if raw.len == 0 { << view }
+    if raw.len < 8 {
+        view.has_malformed = true
+        << view
+    }
+    $p := 0
+    while p + 8 <= raw.len {
+        raw_sz := tl_rd_u32_be(raw, p)
+        tag := string_from_byte(int(raw[p + 4])) + string_from_byte(int(raw[p + 5])) +
+               string_from_byte(int(raw[p + 6])) + string_from_byte(int(raw[p + 7]))
+        $bsz := raw_sz
+        $hdr_len := 8
+        if raw_sz == 1 {
+            if p + 16 > raw.len {
+                view.has_malformed = true
+                << view
+            }
+            bsz = tl_rd_u64_be(raw, p + 8)
+            hdr_len = 16
+        } else if raw_sz == 0 {
+            bsz = raw.len - p
+        }
+        if bsz < hdr_len || p + bsz > raw.len {
+            view.has_malformed = true
+            << view
+        }
+        end := p + bsz
+        if tag == "elst" {
+            ds := p + hdr_len
+            if end - ds < 8 {
+                view.has_malformed = true
+                << view
+            }
+            ver := int(raw[ds])
+            cnt := tl_rd_u32_be(raw, ds + 4)
+            $esz := 12
+            if ver == 1 { esz = 20 }
+            else if ver != 0 {
+                view.has_malformed = true
+                << view
+            }
+            if cnt < 0 || cnt > 100000 || ds + 8 + cnt * esz > end {
+                view.has_malformed = true
+                << view
+            }
+            view.has_elst = true
+            $ep := ds + 8
+            for _ in 0:cnt {
+                $sd := 0
+                $mt := 0
+                $mr_raw := 0
+                if ver == 1 {
+                    sd = tl_rd_u64_be(raw, ep)
+                    mt = tl_rd_u64_be(raw, ep + 8)
+                    mr_raw = tl_rd_u32_be(raw, ep + 16)
+                    ep += 20
+                } else {
+                    sd = tl_rd_u32_be(raw, ep)
+                    mtu := tl_rd_u32_be(raw, ep + 4)
+                    mt = tl_u32_to_i32(mtu)
+                    mr_raw = tl_rd_u32_be(raw, ep + 8)
+                    ep += 12
+                }
+                if sd < 0 || mt < -1 {
+                    view.has_malformed = true
+                    << view
+                }
+                $mr_int := (mr_raw >> 16) & 0xffff
+                if mr_int >= 32768 { mr_int = mr_int - 65536 }
+                mr_frac := mr_raw & 0xffff
+                if mt >= 0 && (mr_int != 1 || mr_frac != 0) {
+                    view.has_unsupported_rate = true
+                }
+                view.entries.push(EditEntry{
+                    segment_duration: sd,
+                    media_time: mt,
+                    media_rate_int: mr_int,
+                    media_rate_frac: mr_frac
+                })
+            }
+        }
+        p = end
+    }
+    << view
+}
+
+// Serialize entries into an `elst` box (the payload stored inside `StreamInfo.edts_raw`).
+pub fn build_edts_raw(entries &[]EditEntry) []u8 {
+    if entries.len == 0 { << []u8{} }
+    $need_v1 := false
+    for i in 0:entries.len {
+        e := &entries[i]
+        if e.segment_duration > 0xffffffff || e.media_time < -2147483648 || e.media_time > 2147483647 {
+            need_v1 = true
+            <-
+        }
+    }
+    $ver := 0
+    $esz := 12
+    if need_v1 {
+        ver = 1
+        esz = 20
+    }
+    box_sz := 16 + entries.len * esz
+    $out := []u8{}
+    out.reserve(box_sz)
+    tl_put_u32($&out, box_sz)
+    out.push(u8(101)) // 'e'
+    out.push(u8(108)) // 'l'
+    out.push(u8(115)) // 's'
+    out.push(u8(116)) // 't'
+    out.push(u8(ver))
+    out.push(u8(0))
+    out.push(u8(0))
+    out.push(u8(0))
+    tl_put_u32($&out, entries.len)
+    for i in 0:entries.len {
+        e := &entries[i]
+        mr_raw := ((e.media_rate_int & 0xffff) << 16) | (e.media_rate_frac & 0xffff)
+        if ver == 1 {
+            tl_put_u64($&out, e.segment_duration)
+            tl_put_u64($&out, e.media_time)
+            tl_put_u32($&out, mr_raw)
+        } else {
+            tl_put_u32($&out, e.segment_duration)
+            tl_put_u32($&out, e.media_time & 0xffffffff)
+            tl_put_u32($&out, mr_raw)
+        }
+    }
+    << out
+}
+
+pub fn leading_empty_edit_ms(s &media.StreamInfo) int {
+    view := parse_edit_list(s)
+    if !view.has_elst || view.has_malformed || view.movie_timescale <= 0 {
+        << 0
+    }
+    $tot := 0
+    for i in 0:view.entries.len {
+        if view.entries[i].media_time >= 0 { <- }
+        tot += view.entries[i].segment_duration
+    }
+    if tot <= 0 { << 0 }
+    << tl_mul_div_round(tot, 1000, view.movie_timescale)
+}
+
+pub fn validate_editable_timeline(s &media.StreamInfo) int {
+    view := parse_edit_list(s)
+    if view.has_malformed {
+        >> errors.new("mp4 timeline: malformed edit list (elst) on track #" + strconv.itoa(s.id))
+    }
+    if view.has_unsupported_rate {
+        >> errors.new("mp4 timeline: unsupported non-1.0x edit list media_rate on track #" + strconv.itoa(s.id))
+    }
+    << 0
+}
+
+pub fn edited_track_duration_ticks(s &media.StreamInfo, raw_media_dur int, movie_ts int) int {
+    if movie_ts <= 0 { << 0 }
+    t_ts := tl_track_timescale(s)
+    raw_movie_dur := tl_mul_div_round(raw_media_dur, movie_ts, t_ts)
+    view := parse_edit_list(s)
+    if view.has_elst && !view.has_malformed && view.entries.len > 0 && view.movie_timescale > 0 {
+        $total_sec := rational.make(0, 1)
+        $tb := s.timebase
+        if !tb.is_valid() { tb = rational.make(1, t_ts) }
+        for i in 0:view.entries.len {
+            e := &view.entries[i]
+            if e.segment_duration > 0 {
+                seg_r := rational.make(e.segment_duration, view.movie_timescale)
+                total_sec = rational.add(total_sec, seg_r) >>> (err) { << raw_movie_dur }
+            } else if e.segment_duration == 0 && e.media_time >= 0 {
+                $rem := raw_media_dur - e.media_time
+                if rem < 0 { rem = 0 }
+                seg_r := rational.mul_checked(rational.make(rem, 1), tb) >>> (err) { << raw_movie_dur }
+                total_sec = rational.add(total_sec, seg_r) >>> (err) { << raw_movie_dur }
+            }
+        }
+        << tl_mul_div_round(total_sec.num, movie_ts, total_sec.den)
+    }
+    if s.start_offset_ms > 0 {
+        off_ticks := tl_mul_div_round(s.start_offset_ms, movie_ts, 1000)
+        << raw_movie_dur + off_ticks
+    }
+    << raw_movie_dur
+}
+
+pub fn compute_sample_pres_times(s &media.StreamInfo) []SamplePresInfo {
+    _ := validate_editable_timeline(s) >>>
+    n := s.samples.len
+    $out := []SamplePresInfo{}
+    out.reserve(n)
+    if n == 0 { << out }
+    $tb := s.timebase
+    if !tb.is_valid() || tb.den <= 0 { tb = rational.make(1, 1000) }
+    view := parse_edit_list(s)
+    dts0 := s.samples[0].dts
+
+    if !view.has_elst || view.entries.len == 0 {
+        $base_off := rational.make(0, 1)
+        if s.start_offset_ms > 0 && dts0 == 0 {
+            base_off = rational.from_ms(s.start_offset_ms)
+        }
+        for i in 0:n {
+            ent := s.samples[i]
+            $d := ent.duration
+            if d <= 0 { d = 1 }
+            ps_rel := rational.mul_checked(rational.make(ent.pts, 1), tb) >>>
+            dur_r := rational.mul_checked(rational.make(d, 1), tb) >>>
+            ps := rational.add(base_off, ps_rel) >>>
+            pe := rational.add(ps, dur_r) >>>
+            out.push(SamplePresInfo{pres_start: ps, pres_end: pe, visible: true, edit_idx: 0})
+        }
+        << out
+    }
+
+    for _ in 0:n {
+        out.push(SamplePresInfo{
+            pres_start: rational.make(0, 1),
+            pres_end: rational.make(0, 1),
+            visible: false,
+            edit_idx: -1
+        })
+    }
+
+    max_pts_end := tl_sample_max_pts_end(s, dts0)
+    $pres_cursor := rational.make(0, 1)
+    $seen_media := false
+    $first_media_pres := rational.make(0, 1)
+    $first_media_mt := 0
+
+    for k in 0:view.entries.len {
+        e := &view.entries[k]
+        if e.media_time < 0 {
+            if e.segment_duration > 0 {
+                seg_r := rational.make(e.segment_duration, view.movie_timescale)
+                pres_cursor = rational.add(pres_cursor, seg_r) >>>
+            }
+            ->
+        }
+        if !seen_media {
+            seen_media = true
+            first_media_pres = pres_cursor
+            first_media_mt = e.media_time
+        }
+        $seg_r := rational.make(0, 1)
+        if e.segment_duration > 0 {
+            seg_r = rational.make(e.segment_duration, view.movie_timescale)
+        } else {
+            $rem := max_pts_end - e.media_time
+            if rem < 0 { rem = 0 }
+            seg_r = rational.mul_checked(rational.make(rem, 1), tb) >>>
+        }
+        seg_end := rational.add(pres_cursor, seg_r) >>>
+
+        for i in 0:n {
+            ent := s.samples[i]
+            $d := ent.duration
+            if d <= 0 { d = 1 }
+            mpts := ent.pts - dts0
+            ps_rel := rational.mul_checked(rational.make(mpts - e.media_time, 1), tb) >>>
+            dur_r := rational.mul_checked(rational.make(d, 1), tb) >>>
+            ps := rational.add(pres_cursor, ps_rel) >>>
+            pe := rational.add(ps, dur_r) >>>
+
+            $vis := false
+            if s.kind == media.TRACK_AUDIO {
+                vis = (mpts + d > e.media_time) && (e.segment_duration == 0 || rational.cmp(ps, seg_end) < 0)
+            } else {
+                vis = (mpts >= e.media_time) && (e.segment_duration == 0 || rational.cmp(ps, seg_end) < 0)
+            }
+            if vis {
+                if !out[i].visible {
+                    out[i] = SamplePresInfo{pres_start: ps, pres_end: pe, visible: true, edit_idx: k}
+                } else {
+                    >> errors.new("mp4 timeline: non-monotonic/repeating edit list repeats sample #" + strconv.itoa(i) + " on track #" + strconv.itoa(s.id))
+                }
+            }
+        }
+        pres_cursor = seg_end
+    }
+
+    for i in 0:n {
+        if !out[i].visible {
+            ent := s.samples[i]
+            $d := ent.duration
+            if d <= 0 { d = 1 }
+            $base_pres := rational.make(0, 1)
+            $base_mt := 0
+            if seen_media {
+                base_pres = first_media_pres
+                base_mt = first_media_mt
+            }
+            mpts := ent.pts - dts0
+            ps_rel := rational.mul_checked(rational.make(mpts - base_mt, 1), tb) >>>
+            dur_r := rational.mul_checked(rational.make(d, 1), tb) >>>
+            ps := rational.add(base_pres, ps_rel) >>>
+            pe := rational.add(ps, dur_r) >>>
+            out[i] = SamplePresInfo{pres_start: ps, pres_end: pe, visible: false, edit_idx: -1}
+        }
+    }
+    << out
+}
+
+pub fn plan_video_keyframe_anchor(streams &[]media.StreamInfo, req_start rational.Rational) rational.Rational {
+    if !req_start.is_valid() || req_start.num <= 0 {
+        << rational.make(0, 1)
+    }
+    for si in 0:streams.len {
+        if streams[si].kind == media.TRACK_VIDEO && streams[si].samples.len > 0 {
+            vs := &streams[si]
+            pres := compute_sample_pres_times(vs) >>>
+            $found := false
+            $best := rational.make(0, 1)
+            for j in 0:vs.samples.len {
+                if vs.samples[j].is_key && pres[j].visible {
+                    if rational.cmp(pres[j].pres_start, req_start) <= 0 {
+                        if !found || rational.cmp(pres[j].pres_start, best) > 0 {
+                            best = pres[j].pres_start
+                            found = true
+                        }
+                    }
+                }
+            }
+            if found { << best }
+            << req_start
+        }
+    }
+    << req_start
+}
+
+pub fn map_pres_span_to_media_pts(s &media.StreamInfo, req_start rational.Rational, req_end rational.Rational) MediaPtsSpan {
+    _ := validate_editable_timeline(s) >>>
+    if s.samples.len == 0 {
+        << MediaPtsSpan{start_pts: 0, end_pts: 0}
+    }
+    $tb := s.timebase
+    if !tb.is_valid() || tb.den <= 0 { tb = rational.make(1, 1000) }
+    dts0 := s.samples[0].dts
+    view := parse_edit_list(s)
+
+    if !view.has_elst || view.entries.len == 0 {
+        $base_off := rational.make(0, 1)
+        if s.start_offset_ms > 0 && dts0 == 0 {
+            base_off = rational.from_ms(s.start_offset_ms)
+        }
+        s_rel := rational.sub(req_start, base_off) >>>
+        e_rel := rational.sub(req_end, base_off) >>>
+        $s_pts := tl_sec_to_ticks_round(s_rel, tb)
+        $e_pts := tl_sec_to_ticks_round(e_rel, tb)
+        if dts0 == 0 && s.start_offset_ms == 0 {
+            s_pts = tl_sec_to_ticks_round(req_start, tb)
+            e_pts = tl_sec_to_ticks_round(req_end, tb)
+        }
+        << MediaPtsSpan{start_pts: dts0 + s_pts, end_pts: dts0 + e_pts}
+    }
+
+    // Reject multi-segment edits or non-contiguous edits in single-span accurate decode
+    $media_edits := 0
+    $lead_sec := rational.make(0, 1)
+    $edit_mt := 0
+    $edit_dur_sec := rational.make(0, 1)
+    $has_edit_dur := false
+    for k in 0:view.entries.len {
+        e := &view.entries[k]
+        if e.media_time < 0 {
+            if media_edits > 0 {
+                >> errors.new("mp4 timeline: mid-stream empty edit on track #" + strconv.itoa(s.id) + " not supported in single-span decode")
+            }
+            if e.segment_duration > 0 {
+                lead_sec = rational.add(lead_sec, rational.make(e.segment_duration, view.movie_timescale)) >>>
+            }
+        } else {
+            media_edits += 1
+            if media_edits > 1 {
+                >> errors.new("mp4 timeline: multi-segment edit list on track #" + strconv.itoa(s.id) + " not supported in single-span decode")
+            }
+            edit_mt = e.media_time
+            if e.segment_duration > 0 {
+                has_edit_dur = true
+                edit_dur_sec = rational.make(e.segment_duration, view.movie_timescale)
+            }
+        }
+    }
+    if media_edits == 0 {
+        >> errors.new("mp4 timeline: track #" + strconv.itoa(s.id) + " has empty edit list with no media")
+    }
+    $eff_s := req_start
+    if rational.cmp(eff_s, lead_sec) < 0 { eff_s = lead_sec }
+    $eff_e := req_end
+    if has_edit_dur {
+        edit_end := rational.add(lead_sec, edit_dur_sec) >>>
+        if rational.cmp(eff_e, edit_end) > 0 { eff_e = edit_end }
+    }
+    rel_s := rational.sub(eff_s, lead_sec) >>>
+    rel_e := rational.sub(eff_e, lead_sec) >>>
+    s_ticks := tl_sec_to_ticks_round(rel_s, tb)
+    e_ticks := tl_sec_to_ticks_round(rel_e, tb)
+    << MediaPtsSpan{start_pts: dts0 + edit_mt + s_ticks, end_pts: dts0 + edit_mt + e_ticks}
+}
+
+fn tl_find_keyframe_at_or_before(vs &media.StreamInfo, idx int) int {
+    $k := idx
+    if k >= vs.samples.len { k = vs.samples.len - 1 }
+    while k > 0 && !vs.samples[k].is_key { k -= 1 }
+    << k
+}
+
+fn tl_find_next_keyframe_after(vs &media.StreamInfo, idx int) int {
+    $k := idx + 1
+    while k < vs.samples.len && !vs.samples[k].is_key { k += 1 }
+    << k
+}
+
+fn tl_empty_slice_result(src &media.StreamInfo) SliceResult {
+    $out := media.clone_stream_meta(src)
+    out.edts_raw = []u8{}
+    out.start_offset_ms = 0
+    out.src_movie_timescale = 0
+    << SliceResult{
+        stream: out,
+        has_samples: false,
+        dec_start: 0,
+        dec_end: 0,
+        actual_start: rational.make(0, 1),
+        actual_end: rational.make(0, 1),
+        target_media_start: 0,
+        target_media_end: 0
+    }
+}
+
+// Rebase samples in [dec_start, dec_end) and produce an accurate MP4/non-MP4 sliced StreamInfo.
+// `anchor_start` and `[req_start, req_end)` are presentation-timeline rationals in seconds.
+pub fn slice_stream_lossless(src &media.StreamInfo, req_start rational.Rational, req_end rational.Rational,
+                               has_end bool, anchor_start rational.Rational, keep_ts bool,
+                               snap_end_to_keyframe bool, out_is_mp4 bool) SliceResult {
+    if src.samples.len == 0 { << tl_empty_slice_result(src) }
+    $out := media.clone_stream_meta(src)
+    out.edts_raw = []u8{}
+    out.start_offset_ms = 0
+    out.src_movie_timescale = 0
+
+    pres := compute_sample_pres_times(src) >>>
+    view := parse_edit_list(src)
+    $tb := src.timebase
+    if !tb.is_valid() || tb.den <= 0 { tb = rational.make(1, 1000) }
+    dts0 := src.samples[0].dts
+    n := src.samples.len
+
+    // Window is [anchor_start, req_end)
+    $first_vis := -1
+    $last_vis := -1
+    $last_active_edit := -1
+    $distinct_active_edits := 0
+    $prev_edit_idx := -2
+    $prev_mt := -1
+
+    for i in 0:n {
+        if !pres[i].visible { -> }
+        $in_win := false
+        if src.kind == media.TRACK_VIDEO {
+            in_win = rational.cmp(pres[i].pres_start, anchor_start) >= 0 && (!has_end || rational.cmp(pres[i].pres_start, req_end) < 0)
+        } else {
+            in_win = rational.cmp(pres[i].pres_end, anchor_start) > 0 && (!has_end || rational.cmp(pres[i].pres_start, req_end) < 0)
+        }
+        if in_win {
+            if first_vis < 0 { first_vis = i }
+            last_vis = i
+            if pres[i].edit_idx != prev_edit_idx {
+                if pres[i].edit_idx >= 0 && view.has_elst {
+                    cur_mt := view.entries[pres[i].edit_idx].media_time
+                    if prev_mt >= 0 && cur_mt < prev_mt {
+                        >> errors.new("mp4 timeline: non-monotonic edit list on track #" + strconv.itoa(src.id) + " cannot be sliced losslessly")
+                    }
+                    prev_mt = cur_mt
+                }
+                prev_edit_idx = pres[i].edit_idx
+                distinct_active_edits += 1
+            }
+            last_active_edit = pres[i].edit_idx
+        }
+    }
+    _ := last_active_edit
+    if first_vis < 0 || last_vis < first_vis { << tl_empty_slice_result(src) }
+
+    $dec_start := first_vis
+    $dec_end := last_vis + 1
+    if src.kind == media.TRACK_VIDEO {
+        dec_start = tl_find_keyframe_at_or_before(src, first_vis)
+        if snap_end_to_keyframe && dec_end < n && !src.samples[dec_end].is_key {
+            dec_end = tl_find_next_keyframe_after(src, dec_end - 1)
+        }
+    } else if src.kind == media.TRACK_AUDIO && out_is_mp4 && src.codec == media.CODEC_AAC && dec_start > 0 {
+        // Include 1 AAC MDCT priming packet before dec_start and trim it via elst
+        dec_start -= 1
+    }
+    if dec_end > n { dec_end = n }
+    if dec_start >= dec_end { << tl_empty_slice_result(src) }
+
+    base_dts := src.samples[dec_start].dts
+    $min_vis_ps := rational.make(0, 1)
+    $max_vis_pe := rational.make(0, 1)
+    $have_vis_span := false
+    $min_vis_new_pts := 0
+    $have_vis_pts := false
+    $sum_durs := 0
+
+    for j in dec_start:dec_end {
+        ent := src.samples[j]
+        $d := ent.duration
+        if d <= 0 { d = 1 }
+        sum_durs += d
+
+        $out_dts := ent.dts - base_dts
+        $out_pts := ent.pts - base_dts
+        if !out_is_mp4 && keep_ts {
+            out_dts = ent.dts
+            out_pts = ent.pts
+        }
+        out.samples.push(media.SampleEntry{
+            offset: ent.offset,
+            size: ent.size,
+            pts: out_pts,
+            dts: out_dts,
+            duration: d,
+            is_key: ent.is_key
+        })
+
+        // Compute true visible bounds of this sample in [anchor_start, req_end)
+        $is_v := false
+        if pres[j].visible {
+            if src.kind == media.TRACK_VIDEO {
+                is_v = rational.cmp(pres[j].pres_start, anchor_start) >= 0 &&
+                       (snap_end_to_keyframe || !has_end || rational.cmp(pres[j].pres_start, req_end) < 0)
+            } else {
+                is_v = rational.cmp(pres[j].pres_end, anchor_start) > 0 &&
+                       (snap_end_to_keyframe || !has_end || rational.cmp(pres[j].pres_start, req_end) < 0)
+            }
+        }
+        if is_v {
+            $eff_ps := pres[j].pres_start
+            $eff_pe := pres[j].pres_end
+            if rational.cmp(eff_ps, anchor_start) < 0 { eff_ps = anchor_start }
+            if has_end && !snap_end_to_keyframe && rational.cmp(eff_pe, req_end) > 0 {
+                eff_pe = req_end
+            }
+            if !have_vis_span {
+                min_vis_ps = eff_ps
+                max_vis_pe = eff_pe
+                have_vis_span = true
+            } else {
+                if rational.cmp(eff_ps, min_vis_ps) < 0 { min_vis_ps = eff_ps }
+                if rational.cmp(eff_pe, max_vis_pe) > 0 { max_vis_pe = eff_pe }
+            }
+            if !have_vis_pts || out_pts < min_vis_new_pts {
+                min_vis_new_pts = out_pts
+                have_vis_pts = true
+            }
+        }
+    }
+
+    if !have_vis_span {
+        min_vis_ps = pres[first_vis].pres_start
+        max_vis_pe = pres[last_vis].pres_end
+    }
+
+    // Determine timeline offset relative to output t=0
+    $lead_empty := rational.make(0, 1)
+    if keep_ts {
+        lead_empty = min_vis_ps
+        if lead_empty.num == 0 && req_start.num > 0 {
+            lead_empty = req_start
+        }
+    } else if rational.cmp(min_vis_ps, anchor_start) > 0 {
+        lead_empty = rational.sub(min_vis_ps, anchor_start) >>>
+    }
+
+    lead_ms := tl_mul_div_round(lead_empty.num, 1000, lead_empty.den)
+    vis_dur_rat := rational.sub(max_vis_pe, min_vis_ps) >>>
+    vis_dur_ms := tl_mul_div_round(vis_dur_rat.num, 1000, vis_dur_rat.den)
+    raw_dur_ms := rational.to_ms(sum_durs, tb)
+
+    // For audio / single-edit media_start_ticks: compute exact media tick corresponding to min_vis_ps
+    $media_start_ticks := min_vis_new_pts
+    if src.kind == media.TRACK_AUDIO && view.has_elst && view.entries.len > 0 && distinct_active_edits <= 1 {
+        // Compute from actual visible start inside [dec_start, dec_end)
+        for k in 0:view.entries.len {
+            e := &view.entries[k]
+            if e.media_time < 0 { -> }
+            if pres[first_vis].edit_idx == k {
+                off_s := rational.sub(min_vis_ps, pres[first_vis].pres_start) >>>
+                off_ticks := tl_sec_to_ticks_round(off_s, tb)
+                cand_mt := (src.samples[first_vis].pts - base_dts) + off_ticks
+                if cand_mt >= 0 { media_start_ticks = cand_mt }
+                <-
+            }
+        }
+    } else if src.kind == media.TRACK_AUDIO && dec_start < first_vis {
+        // AAC priming packet included at dec_start
+        off_s := rational.sub(min_vis_ps, pres[first_vis].pres_start) >>>
+        off_ticks := tl_sec_to_ticks_round(off_s, tb)
+        cand_mt := (src.samples[first_vis].pts - base_dts) + off_ticks
+        if cand_mt >= 0 { media_start_ticks = cand_mt }
+    }
+
+    if out_is_mp4 {
+        if view.has_elst && distinct_active_edits > 1 {
+            // Project multi-segment monotonic edits onto [min_vis_ps, max_vis_pe)
+            $edits := []EditEntry{}
+            if lead_ms > 0 {
+                edits.push(EditEntry{segment_duration: lead_ms, media_time: -1, media_rate_int: 1, media_rate_frac: 0})
+            }
+            $epos := rational.make(0, 1)
+            $cum_ms := 0
+            $cum_exact := rational.make(0, 1)
+            for k in 0:view.entries.len {
+                e := &view.entries[k]
+                if e.media_time < 0 {
+                    if e.segment_duration > 0 {
+                        seg_r := rational.make(e.segment_duration, view.movie_timescale)
+                        epos = rational.add(epos, seg_r) >>>
+                    }
+                    ->
+                }
+                $seg_r := rational.make(0, 1)
+                if e.segment_duration > 0 {
+                    seg_r = rational.make(e.segment_duration, view.movie_timescale)
+                } else {
+                    max_end := tl_sample_max_pts_end(src, dts0)
+                    $rem := max_end - e.media_time
+                    if rem < 0 { rem = 0 }
+                    seg_r = rational.mul_checked(rational.make(rem, 1), tb) >>>
+                }
+                e_end := rational.add(epos, seg_r) >>>
+                $ov_s := epos
+                if rational.cmp(min_vis_ps, ov_s) > 0 { ov_s = min_vis_ps }
+                $ov_e := e_end
+                if rational.cmp(max_vis_pe, ov_e) < 0 { ov_e = max_vis_pe }
+                if rational.cmp(ov_e, ov_s) > 0 {
+                    if edits.len > 0 || rational.cmp(ov_s, min_vis_ps) > 0 {
+                        // Emit any inter-edit gap if present
+                        gap_start := rational.add(min_vis_ps, cum_exact) >>>
+                        if rational.cmp(ov_s, gap_start) > 0 {
+                            gap_r := rational.sub(ov_s, gap_start) >>>
+                            cum_exact = rational.add(cum_exact, gap_r) >>>
+                            target_ms := tl_mul_div_round(cum_exact.num, 1000, cum_exact.den)
+                            g_ms := target_ms - cum_ms
+                            if g_ms > 0 {
+                                edits.push(EditEntry{segment_duration: g_ms, media_time: -1, media_rate_int: 1, media_rate_frac: 0})
+                                cum_ms += g_ms
+                            }
+                        }
+                    }
+                    shift_s := rational.sub(ov_s, epos) >>>
+                    shift_ticks := tl_sec_to_ticks_round(shift_s, tb)
+                    mt_new := (e.media_time + shift_ticks) - (base_dts - dts0)
+                    dur_r := rational.sub(ov_e, ov_s) >>>
+                    cum_exact = rational.add(cum_exact, dur_r) >>>
+                    target_ms := tl_mul_div_round(cum_exact.num, 1000, cum_exact.den)
+                    $d_ms := target_ms - cum_ms
+                    if d_ms < 1 { d_ms = 1 }
+                    cum_ms += d_ms
+                    edits.push(EditEntry{segment_duration: d_ms, media_time: mt_new, media_rate_int: 1, media_rate_frac: 0})
+                }
+                epos = e_end
+            }
+            out.edts_raw = build_edts_raw(&edits)
+            out.src_movie_timescale = 1000
+            out.start_offset_ms = lead_ms
+        } else if lead_ms > 0 || media_start_ticks != 0 || (vis_dur_ms > 0 && vis_dur_ms < raw_dur_ms - 1) {
+            $edits := []EditEntry{}
+            if lead_ms > 0 {
+                edits.push(EditEntry{segment_duration: lead_ms, media_time: -1, media_rate_int: 1, media_rate_frac: 0})
+            }
+            $m_dur := vis_dur_ms
+            if m_dur <= 0 { m_dur = raw_dur_ms }
+            edits.push(EditEntry{segment_duration: m_dur, media_time: media_start_ticks, media_rate_int: 1, media_rate_frac: 0})
+            out.edts_raw = build_edts_raw(&edits)
+            out.src_movie_timescale = 1000
+            out.start_offset_ms = lead_ms
+        }
+    } else if lead_ms > 0 && !keep_ts {
+        off_ticks := tl_mul_div_round(lead_ms, tb.den, tb.num * 1000)
+        for k in 0:out.samples.len {
+            out.samples[k].pts += off_ticks
+            out.samples[k].dts += off_ticks
+        }
+    }
+
+    out.duration_ticks = 0
+    out.duration_ms = 0
+    media.analyze_stream_stats($&out)
+    out_has_samples := out.samples.len > 0
+
+    << SliceResult{
+        stream: out,
+        has_samples: out_has_samples,
+        dec_start: dec_start,
+        dec_end: dec_end,
+        actual_start: min_vis_ps,
+        actual_end: max_vis_pe,
+        target_media_start: media_start_ticks,
+        target_media_end: sum_durs
+    }
+}
+
+// Prepend an empty edit of `offset_ms` ms while preserving any existing `media_time` edits
+// (e.g. H.264 B-frame PTS shift or AAC priming trim).
+pub fn prepend_empty_edit(st $&media.StreamInfo, offset_ms int, raw_media_dur int) {
+    if offset_ms <= 0 || st.samples.len == 0 { << }
+    view := parse_edit_list(st)
+    $tb := st.timebase
+    if !tb.is_valid() || tb.den <= 0 { tb = rational.make(1, 1000) }
+    $edits := []EditEntry{}
+    edits.push(EditEntry{segment_duration: offset_ms, media_time: -1, media_rate_int: 1, media_rate_frac: 0})
+    if view.has_elst && !view.has_malformed && view.entries.len > 0 && view.movie_timescale > 0 {
+        for i in 0:view.entries.len {
+            e := &view.entries[i]
+            $sd_ms := 0
+            if e.segment_duration > 0 {
+                sd_ms = tl_mul_div_round(e.segment_duration, 1000, view.movie_timescale)
+            } else if e.media_time >= 0 {
+                $rem := raw_media_dur - e.media_time
+                if rem < 0 { rem = 0 }
+                sd_ms = rational.to_ms(rem, tb)
+            }
+            if sd_ms > 0 {
+                edits.push(EditEntry{
+                    segment_duration: sd_ms,
+                    media_time: e.media_time,
+                    media_rate_int: e.media_rate_int,
+                    media_rate_frac: e.media_rate_frac
+                })
+            }
+        }
+    } else {
+        raw_ms := rational.to_ms(raw_media_dur, tb)
+        if st.start_offset_ms > 0 {
+            edits[0].segment_duration += st.start_offset_ms
+        }
+        edits.push(EditEntry{segment_duration: raw_ms, media_time: 0, media_rate_int: 1, media_rate_frac: 0})
+    }
+    st.edts_raw = build_edts_raw(&edits)
+    st.src_movie_timescale = 1000
+    st.start_offset_ms = leading_empty_edit_ms(st)
+}
+
+// Strip leading empty edits (used for `-start_at_zero`), preserving any media_time offset.
+pub fn strip_leading_empty_edits(st $&media.StreamInfo) {
+    view := parse_edit_list(st)
+    st.start_offset_ms = 0
+    if !view.has_elst || view.has_malformed || view.entries.len == 0 {
+        st.edts_raw = []u8{}
+        <<
+    }
+    $kept := []EditEntry{}
+    $skipping := true
+    for i in 0:view.entries.len {
+        e := view.entries[i]
+        if skipping && e.media_time < 0 { -> }
+        skipping = false
+        $sd_ms := 0
+        if e.segment_duration > 0 && view.movie_timescale > 0 {
+            sd_ms = tl_mul_div_round(e.segment_duration, 1000, view.movie_timescale)
+        }
+        kept.push(EditEntry{
+            segment_duration: sd_ms,
+            media_time: e.media_time,
+            media_rate_int: e.media_rate_int,
+            media_rate_frac: e.media_rate_frac
+        })
+    }
+    if kept.len == 0 {
+        st.edts_raw = []u8{}
+        <<
+    }
+    st.edts_raw = build_edts_raw(&kept)
+    st.src_movie_timescale = 1000
+}

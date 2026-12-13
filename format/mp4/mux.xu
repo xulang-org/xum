@@ -4,6 +4,7 @@
 #ffi
 #os
 #os/mmap
+#strconv
 rational #"github.com/xulang-org/xum/core/rational"
 media #"github.com/xulang-org/xum/core/media"
 platform #"github.com/xulang-org/xum/core/platform"
@@ -698,11 +699,7 @@ fn build_trak_box_ex(s &media.StreamInfo, track_id int, movie_timescale int, chu
         if d <= 0 { d = 1 }
         track_dur += d
     }
-    movie_dur := rational.mul_div_round(track_dur, movie_timescale, ts) >>> (err) { << TrakBoxBuilt{box: []u8{}, co64_entries_off: 0} }
-    $tkhd_dur := movie_dur
-    if s.edts_raw.len == 0 && s.start_offset_ms > 0 {
-        tkhd_dur = movie_dur + s.start_offset_ms
-    }
+    tkhd_dur := edited_track_duration_ticks(s, track_dur, movie_timescale)
 
     // tkhd (v0 or v1 for >32-bit duration, flags=3: enabled | in_movie)
     $tkhd := new_writer(92)
@@ -927,22 +924,23 @@ fn build_trak_box_ex(s &media.StreamInfo, track_id int, movie_timescale int, chu
     if s.edts_raw.len > 0 {
         edts_box = rescale_edts_box(&s.edts_raw, s.src_movie_timescale, movie_timescale)
     } else if s.start_offset_ms > 0 {
+        raw_movie_dur := rational.mul_div_round(track_dur, movie_timescale, ts) >>> (err) { << TrakBoxBuilt{box: []u8{}, co64_entries_off: 0} }
         $elst_ver := 0
-        if s.start_offset_ms > 0xffffffff || movie_dur > 0xffffffff { elst_ver = 1 }
+        if s.start_offset_ms > 0xffffffff || raw_movie_dur > 0xffffffff { elst_ver = 1 }
         $elst := new_writer(48)
         elst.put_u32(2)
         if elst_ver == 1 {
             elst.put_u64(s.start_offset_ms)
             elst.put_u64(-1)
             elst.put_u32(0x00010000)
-            elst.put_u64(movie_dur)
+            elst.put_u64(raw_movie_dur)
             elst.put_u64(0)
             elst.put_u32(0x00010000)
         } else {
             elst.put_u32(s.start_offset_ms)
             elst.put_u32(0xFFFFFFFF)
             elst.put_u32(0x00010000)
-            elst.put_u32(movie_dur)
+            elst.put_u32(raw_movie_dur)
             elst.put_u32(0)
             elst.put_u32(0x00010000)
         }
@@ -1120,8 +1118,15 @@ fn build_moov_single_pass(streams &[]media.StreamInfo, chunk_offsets &[][]int, c
     movie_ts := 1000
     $max_dur := 0
     for i in 0:streams.len {
-        end_ms := streams[i].duration_ms + streams[i].start_offset_ms
-        if end_ms > max_dur { max_dur = end_ms }
+        ts := frag_track_timescale(&streams[i])
+        $raw_dur := 0
+        for si in 0:streams[i].samples.len {
+            $d := frag_rescale_val(streams[i].samples[si].duration, &streams[i], ts)
+            if d <= 0 { d = 1 }
+            raw_dur += d
+        }
+        ed_dur := edited_track_duration_ticks(&streams[i], raw_dur, movie_ts)
+        if ed_dur > max_dur { max_dur = ed_dur }
     }
     $mvhd := new_writer(108)
     $mvhd_ver := 0
@@ -1857,9 +1862,23 @@ fn build_frag_trak_box(s &media.StreamInfo, track_id int) []u8 {
 }
 
 // Write a spec-compliant single-file fragmented MP4 (fMP4):
-//   ftyp(isom/iso6/mp41) + moov(mvhd, trak..., mvex/trex...) + keyframe-aligned [moof + mdat]...
-// Streams media payload bytes zero-copy from `m` via write_to_file.
+//   ftyp(isom/iso6/mp41) + moov(mvhd, trak..., mvex/trex...) + [moof + mdat]...
+// When `frag_every_frame` is true, each sample of the primary track is emitted
+// in its own `moof + mdat`; otherwise fragments align to primary video keyframes.
 pub fn write_fragmented_mp4(m &mmap.Mapping, streams &[]media.StreamInfo, out_path string) int {
+    << write_fragmented_mp4_ex(m, streams, out_path, false) >>>
+}
+
+fn fmp4_cleanup_q(f $&os.File, tmp_path string) {
+    f.close() >>> (err) {
+        _ := err.msg()
+        os.remove(tmp_path + "") >>> (e2) { << }
+        <<
+    }
+    os.remove(tmp_path + "") >>> (err) { << }
+}
+
+pub fn write_fragmented_mp4_ex(m &mmap.Mapping, streams &[]media.StreamInfo, out_path string, frag_every_frame bool) int {
     if streams.len == 0 {
         >> errors.new("mp4 fmp4: no streams selected")
     }
@@ -1908,10 +1927,17 @@ pub fn write_fragmented_mp4(m &mmap.Mapping, streams &[]media.StreamInfo, out_pa
     moov.put_bytes(&mvex_box)
     moov_box := wrap_box("moov", &moov.buf)
 
-    $fout := os.create(out_path + "") >>>
+    tmp_path := out_path + ".xum_fmp4_" + strconv.itoa(os.getpid()) + ".tmp"
+    $fout := os.create(tmp_path + "") >>>
     $total_written := 0
-    total_written += write_bytes_to_file(&fout, &ftyp_box) >>>
-    total_written += write_bytes_to_file(&fout, &moov_box) >>>
+    total_written += write_bytes_to_file(&fout, &ftyp_box) >>> (err) {
+        fmp4_cleanup_q($&fout, tmp_path + "")
+        >> err
+    }
+    total_written += write_bytes_to_file(&fout, &moov_box) >>> (err) {
+        fmp4_cleanup_q($&fout, tmp_path + "")
+        >> err
+    }
 
     // Identify primary video stream for keyframe-aligned fragment boundaries
     $v_idx := -1
@@ -1952,17 +1978,21 @@ pub fn write_fragmented_mp4(m &mmap.Mapping, streams &[]media.StreamInfo, out_pa
         if v_idx >= 0 && cursors[v_idx] < streams[v_idx].samples.len {
             $ve := cursors[v_idx] + 1
             vn := streams[v_idx].samples.len
-            while ve < vn && !streams[v_idx].samples[ve].is_key {
-                ve += 1
+            if !frag_every_frame {
+                while ve < vn && !streams[v_idx].samples[ve].is_key {
+                    ve += 1
+                }
             }
             v_end = ve
             if ve < vn {
                 end_dts_ms = rational.to_ms(streams[v_idx].samples[ve].dts, streams[v_idx].timebase)
             }
         } else {
-            // Audio/subtitle-only fragment: group up to 50 samples per fragment
+            // Audio/subtitle-only fragment: 1 sample per fragment in frag_every_frame, else up to 50
             sn := streams[first_rem].samples.len
-            $fe := cursors[first_rem] + 50
+            $step := 50
+            if frag_every_frame { step = 1 }
+            $fe := cursors[first_rem] + step
             if fe < sn {
                 end_dts_ms = rational.to_ms(streams[first_rem].samples[fe].dts, streams[first_rem].timebase)
             }
@@ -2093,8 +2123,14 @@ pub fn write_fragmented_mp4(m &mmap.Mapping, streams &[]media.StreamInfo, out_pa
             mdat_hdr.put_fourcc("mdat")
         }
 
-        total_written += write_bytes_to_file(&fout, &moof_box) >>>
-        total_written += write_bytes_to_file(&fout, &mdat_hdr.buf) >>>
+        total_written += write_bytes_to_file(&fout, &moof_box) >>> (err) {
+            fmp4_cleanup_q($&fout, tmp_path + "")
+            >> err
+        }
+        total_written += write_bytes_to_file(&fout, &mdat_hdr.buf) >>> (err) {
+            fmp4_cleanup_q($&fout, tmp_path + "")
+            >> err
+        }
 
         // Zero-copy stream each active track's samples in order with contiguous-span coalescing
         for ai in 0:active.len {
@@ -2111,12 +2147,22 @@ pub fn write_fragmented_mp4(m &mmap.Mapping, streams &[]media.StreamInfo, out_pa
                     k += 1
                 }
                 if rl > 0 {
-                    total_written += m.write_to_file(&fout, ro, rl) >>>
+                    total_written += m.write_to_file(&fout, ro, rl) >>> (err) {
+                        fmp4_cleanup_q($&fout, tmp_path + "")
+                        >> err
+                    }
                 }
             }
         }
     }
 
-    fout.close() >>>
+    fout.close() >>> (err) {
+        os.remove(tmp_path + "") >>> (e2) { << 0 }
+        >> err
+    }
+    if platform.commit_temp_file(tmp_path + "", out_path + "") != 0 {
+        os.remove(tmp_path + "") >>> (e2) { << 0 }
+        >> errors.new("mp4 fmp4: failed to commit output file '" + out_path + "'")
+    }
     << total_written
 }

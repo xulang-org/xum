@@ -351,6 +351,8 @@ pub struct RemuxReport {
     pub streams_copied int
     pub samples_copied int
     pub faststart bool
+    pub actual_start_ms int
+    pub actual_end_ms int
 }
 
 pub struct RemuxStreamTag {
@@ -407,81 +409,7 @@ fn infer_output_format(opts &RemuxOptions, in_fmt &string) string {
     << "mp4"
 }
 
-fn mul_div_or_det(a int, b int, c int, fallback int) int {
-    v := rational.mul_div(a, b, c) >>> (err) {
-        _ := err.msg()
-        << fallback
-    }
-    << v
-}
-
-// Trim a stream to [start_ms, end_ms), snapping video start back to the nearest
-// preceding keyframe so output playback always begins cleanly on an IDR frame.
-fn append_sliced_stream(src &media.StreamInfo, end_ms int, actual_start_ms int, keep_ts bool, out_streams $&[]media.StreamInfo) int {
-    $out := media.clone_stream_meta(src)
-    out.edts_raw = []u8{}
-    if src.samples.len == 0 { << 0 }
-    $base_dts := 0
-    $has_base := false
-    for i in 0:src.samples.len {
-        ent := src.samples[i]
-        if !has_base {
-            if actual_start_ms > 0 {
-                ms := rational.to_ms(ent.pts, src.timebase)
-                if src.kind == media.TRACK_VIDEO {
-                    if !ent.is_key || ms < actual_start_ms { -> }
-                } else {
-                    if ms < actual_start_ms { -> }
-                }
-            }
-            if !keep_ts {
-                if actual_start_ms > 0 && src.timebase.num > 0 && src.timebase.den > 0 {
-                    $calc_base := mul_div_or_det(actual_start_ms, src.timebase.den, src.timebase.num * 1000, ent.dts)
-                    if calc_base > ent.dts { calc_base = ent.dts }
-                    base_dts = calc_base
-                } else {
-                    base_dts = ent.dts
-                }
-            }
-            has_base = true
-        }
-        if end_ms > 0 && rational.to_ms(ent.dts, src.timebase) >= end_ms { <- }
-        out.samples.push(media.SampleEntry{
-            offset: ent.offset,
-            size: ent.size,
-            pts: ent.pts - base_dts,
-            dts: ent.dts - base_dts,
-            duration: ent.duration,
-            is_key: ent.is_key
-        })
-    }
-    if out.samples.len == 0 { << 0 }
-    out.duration_ticks = 0
-    out.duration_ms = 0
-    media.analyze_stream_stats($&out)
-    n := out.samples.len
-    out_streams.push(out)
-    << n
-}
-
-fn find_keyframe_start_ms(streams &[]media.StreamInfo, want_ms int) int {
-    if want_ms <= 0 { << 0 }
-    // Snap to nearest video keyframe <= want_ms so cut is GOP-clean.
-    for i in 0:streams.len {
-        if streams[i].kind == media.TRACK_VIDEO {
-            $best := 0
-            for j in 0:streams[i].samples.len {
-                ent := streams[i].samples[j]
-                if ent.is_key {
-                    ms := rational.to_ms(ent.pts, streams[i].timebase)
-                    if ms <= want_ms { best = ms } else { <- }
-                }
-            }
-            << best
-        }
-    }
-    << want_ms
-}
+// Note: Stream timeline slicing now lives in `format/mp4/timeline.xu` (`slice_stream_lossless`).
 
 pub fn remux_ts_to_temp_mp4(src_path string, info &media.ContainerInfo, tmp_base string) string {
     if info.format_name != "mpegts" && info.format_name != "m2ts" { << "" }
@@ -551,51 +479,59 @@ fn remove_file_quiet(p string) {
     os.remove(p + "") >>> (err) { << }
 }
 
+fn det_rat_to_ms(r rational.Rational) int {
+    << rational.mul_div_round(r.num, 1000, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn det_plan_anchor_or(streams &[]media.StreamInfo, req rational.Rational) rational.Rational {
+    << mp4.plan_video_keyframe_anchor(streams, req) >>> (err) {
+        _ := err.msg()
+        << req
+    }
+}
+
 pub fn apply_remux_stream_offset(st $&media.StreamInfo, offset_ms int) {
     if offset_ms == 0 || st.samples.len == 0 { << }
-    $ts := 1000
-    if st.timebase.is_valid() && st.timebase.num == 1 && st.timebase.den > 0 { ts = st.timebase.den }
-    delta_ticks := (offset_ms * ts) / 1000
-    if offset_ms > 0 {
-        st.start_offset_ms = st.start_offset_ms + offset_ms
-        st.edts_raw = []u8{}
+    delta_ticks := rational.rescale(offset_ms, rational.make(1, 1000), st.timebase) >>> (err) {
+        _ := err.msg()
+        <<
     }
-    if delta_ticks > 0 {
+    if offset_ms > 0 {
+        $raw_dur := 0
         for i in 0:st.samples.len {
-            st.samples[i].pts = st.samples[i].pts + delta_ticks
-            st.samples[i].dts = st.samples[i].dts + delta_ticks
+            $d := st.samples[i].duration
+            if d <= 0 { d = 1 }
+            raw_dur += d
+        }
+        mp4.prepend_empty_edit(st, offset_ms, raw_dur)
+        if delta_ticks != 0 {
+            for i in 0:st.samples.len {
+                st.samples[i].pts = st.samples[i].pts + delta_ticks
+                st.samples[i].dts = st.samples[i].dts + delta_ticks
+            }
         }
     } else if delta_ticks < 0 {
-        st.edts_raw = []u8{}
-        $skip_ticks := 0 - delta_ticks
+        req_s := rational.from_ms(0 - offset_ms)
+        $one := []media.StreamInfo{}
+        one.push(media.clone_stream(st))
+        $anchor := req_s
         if st.kind == media.TRACK_VIDEO {
-            $best_i := -1
-            for i in 0:st.samples.len {
-                if st.samples[i].is_key {
-                    if st.samples[i].dts <= skip_ticks { best_i = i }
-                    else if best_i < 0 { best_i = i <- }
-                    else { <- }
-                }
-            }
-            if best_i >= 0 { skip_ticks = st.samples[best_i].dts }
+            anchor = det_plan_anchor_or(&one, req_s)
         }
-        $kept := []media.SampleEntry{}
-        for i in 0:st.samples.len {
-            ent := st.samples[i]
-            if ent.dts >= skip_ticks {
-                kept.push(media.SampleEntry{
-                    offset: ent.offset,
-                    size: ent.size,
-                    pts: ent.pts - skip_ticks,
-                    dts: ent.dts - skip_ticks,
-                    duration: ent.duration,
-                    is_key: ent.is_key
-                })
-            }
+        sr := mp4.slice_stream_lossless(st, req_s, rational.make(0, 1), false, anchor, false, false, true) >>> (err) {
+            _ := err.msg()
+            <<
         }
-        if kept.len > 0 {
+        if sr.has_samples {
+            st.edts_raw = []u8{}
+            for i in 0:sr.stream.edts_raw.len { st.edts_raw.push(sr.stream.edts_raw[i]) }
+            st.src_movie_timescale = sr.stream.src_movie_timescale
+            st.start_offset_ms = sr.stream.start_offset_ms
             st.samples = []media.SampleEntry{}
-            for ki in 0:kept.len { st.samples.push(kept[ki]) }
+            for ki in 0:sr.stream.samples.len { st.samples.push(sr.stream.samples[ki]) }
         }
     }
     st.duration_ticks = 0
@@ -729,8 +665,11 @@ fn write_remux_output(src &mmap.Mapping, out_fmt &string, streams &[]media.Strea
         }
         << mp4.write_faststart_with_brand(src, streams, brand, out_path + "") >>>
     }
+    if *out_fmt == "fmp4_frame" {
+        << mp4.write_fragmented_mp4_ex(src, streams, out_path + "", true) >>>
+    }
     if *out_fmt == "fmp4" {
-        << mp4.write_fragmented_mp4(src, streams, out_path + "") >>>
+        << mp4.write_fragmented_mp4_ex(src, streams, out_path + "", false) >>>
     }
     if *out_fmt == "mkv" {
         << mkv.write_mkv_with_meta(src, streams, out_path + "", false, chapters, tags) >>>
@@ -819,7 +758,9 @@ fn remux_file_body(m &mmap.Mapping, opts &RemuxOptions, primaries int, transfer 
                 output_bytes: fast_written,
                 streams_copied: info.streams.len,
                 samples_copied: fast_samples,
-                faststart: (out_fmt == "mp4")
+                faststart: (out_fmt == "mp4"),
+                actual_start_ms: 0,
+                actual_end_ms: info.duration_ms
             }
         }
     }
@@ -884,19 +825,57 @@ pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, ou
     $total_samples := 0
     $trim_origin_ms := 0
     $trim_end_ms := 0
+    $rep_actual_start_ms := 0
+    $rep_actual_end_ms := 0
+    out_is_mp4 := (out_fmt == "mp4" || out_fmt == "mov" || out_fmt == "3gp" ||
+                   out_fmt == "3g2" || out_fmt == "fmp4" || out_fmt == "fmp4_frame")
     if start_ms > 0 || duration_ms > 0 {
-        snap_start := find_keyframe_start_ms(selected, start_ms)
-        keep_ts := meta_ops.copyts && !meta_ops.start_at_zero
-        if !keep_ts { trim_origin_ms = snap_start }
+        req_start := rational.from_ms(start_ms)
+        has_end := (duration_ms > 0)
         $end_ms := 0
         if duration_ms > 0 { end_ms = start_ms + duration_ms }
-        trim_end_ms = end_ms
+        req_end := rational.from_ms(end_ms)
+        anchor := mp4.plan_video_keyframe_anchor(selected, req_start) >>> (err) {
+            if tmp_es_path.len > 0 { remove_file_quiet(tmp_es_path + "") }
+            >> errors.new(err.msg())
+        }
+        keep_ts := meta_ops.copyts && !meta_ops.start_at_zero
+        anchor_ms := det_rat_to_ms(anchor)
+        $have_bounds := false
+        $min_act_ms := 0
+        $max_act_ms := 0
         for i in 0:selected.len {
-            total_samples += append_sliced_stream(&selected[i], end_ms, snap_start, keep_ts, $&final_streams)
+            sr := mp4.slice_stream_lossless(&selected[i], req_start, req_end, has_end, anchor, keep_ts, false, out_is_mp4) >>> (err) {
+                if tmp_es_path.len > 0 { remove_file_quiet(tmp_es_path + "") }
+                >> errors.new(err.msg())
+            }
+            if sr.has_samples {
+                s_ms := det_rat_to_ms(sr.actual_start)
+                e_ms := det_rat_to_ms(sr.actual_end)
+                if !have_bounds || selected[i].kind == media.TRACK_VIDEO {
+                    min_act_ms = s_ms
+                    max_act_ms = e_ms
+                    have_bounds = true
+                }
+                total_samples += sr.stream.samples.len
+                final_streams.push(media.clone_stream(&sr.stream))
+            }
+        }
+        if have_bounds {
+            rep_actual_start_ms = min_act_ms
+            rep_actual_end_ms = max_act_ms
+            if !keep_ts { trim_origin_ms = min_act_ms }
+            trim_end_ms = max_act_ms
+        } else {
+            if !keep_ts { trim_origin_ms = anchor_ms }
+            trim_end_ms = end_ms
         }
     } else {
         for i in 0:selected.len {
             total_samples += selected[i].samples.len
+            if selected[i].duration_ms > rep_actual_end_ms {
+                rep_actual_end_ms = selected[i].duration_ms
+            }
             final_streams.push(media.clone_stream(&selected[i]))
         }
     }
@@ -986,8 +965,16 @@ pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, ou
                         st.samples[k].pts = st.samples[k].pts - base_dts
                         st.samples[k].dts = st.samples[k].dts - base_dts
                     }
-                    st.start_offset_ms = 0
-                    st.edts_raw = []u8{}
+                    if meta_ops.avoid_neg_ts && !meta_ops.start_at_zero {
+                        st.start_offset_ms = 0
+                        st.edts_raw = []u8{}
+                    }
+                }
+                if meta_ops.start_at_zero {
+                    mp4.strip_leading_empty_edits(st)
+                    st.duration_ticks = 0
+                    st.duration_ms = 0
+                    media.analyze_stream_stats(st)
                 }
             }
         }
@@ -1070,7 +1057,7 @@ pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, ou
         for ci in 0:in_chapters.len {
             cs := in_chapters[ci].start_ms
             if trim_end_ms > 0 && cs >= trim_end_ms { -> }
-            if (start_ms > 0 || duration_ms > 0) && trim_origin_ms > 0 && cs < trim_origin_ms { -> }
+            if (start_ms > 0 || duration_ms > 0) && rep_actual_start_ms > 0 && cs < rep_actual_start_ms { -> }
             $adj := cs - trim_origin_ms
             if adj < 0 { adj = 0 }
             out_chapters.push(media.ChapterEntry{start_ms: adj, title: in_chapters[ci].title + ""})
@@ -1180,6 +1167,8 @@ pub fn remux_selected_streams(m &mmap.Mapping, selected $&[]media.StreamInfo, ou
         output_bytes: written,
         streams_copied: copied_streams,
         samples_copied: rep_samples,
-        faststart: faststart
+        faststart: faststart,
+        actual_start_ms: rep_actual_start_ms,
+        actual_end_ms: rep_actual_end_ms
     }
 }

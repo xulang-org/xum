@@ -501,7 +501,7 @@ static void process_and_encode_frame(XumApplePipe *p, CVPixelBufferRef srcPB, in
     if (p->keep_count > 0) {
         int matched = 0;
         for (int i = 0; i < p->keep_count; i++) {
-            if (pts >= p->keep_ranges[i].start_pts && pts <= p->keep_ranges[i].end_pts) {
+            if (pts >= p->keep_ranges[i].start_pts && pts < p->keep_ranges[i].end_pts) {
                 pts = p->keep_ranges[i].out_base_pts + (pts - p->keep_ranges[i].start_pts);
                 matched = 1;
                 break;

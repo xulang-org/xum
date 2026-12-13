@@ -10,6 +10,7 @@
 rational #"github.com/xulang-org/xum/core/rational"
 color #"github.com/xulang-org/xum/core/color"
 media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
 detect #"github.com/xulang-org/xum/format/detect"
 mp4 #"github.com/xulang-org/xum/format/mp4"
 ir #"github.com/xulang-org/xum/graph/ir"
@@ -124,11 +125,34 @@ fn find_next_keyframe_after(vs &media.StreamInfo, idx int) int {
     << k
 }
 
-fn sample_time_sec(s &media.StreamInfo, idx int) f64 {
-    if idx < 0 || idx >= s.samples.len { << 0.0 }
-    if !s.timebase.is_valid() || s.timebase.den <= 0 { << 0.0 }
-    base := s.samples[0].dts
-    << (f64(s.samples[idx].pts - base) * f64(s.timebase.num)) / f64(s.timebase.den)
+fn trim_rat_to_ms(r rational.Rational) int {
+    << rational.mul_div_round(r.num, 1000, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn trim_f64_sec_to_rat(sec f64) rational.Rational {
+    ms := int(sec * 1000.0 + 0.5)
+    << rational.from_ms(ms)
+}
+
+fn trim_rat_sub_q(a rational.Rational, b rational.Rational) rational.Rational {
+    << rational.sub(a, b) >>> (err) {
+        _ := err.msg()
+        << rational.make(0, 1)
+    }
+}
+
+fn trim_sec_to_ticks_q(sec rational.Rational, tb rational.Rational) int {
+    r := rational.mul_checked(sec, tb.inv()) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << rational.mul_div_round(r.num, 1, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
 }
 
 fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapping,
@@ -147,23 +171,38 @@ fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapp
 
     if vidx >= 0 {
         vs := &info.streams[vidx]
-        // Map each keep span to keyframe-snapped video sample ranges [s_idx, e_idx) and merge overlaps
+        pres_v := mp4.compute_sample_pres_times(vs) >>>
+        // Map each keep span to keyframe-snapped video sample ranges [s_key, e_key) using exact presentation times
         $v_starts := []int{}
         $v_ends := []int{}
         for ki in 0:raw_keeps.len {
-            ks := raw_keeps[ki].start_sec
-            ke := raw_keeps[ki].end_sec
-            $si := 0
-            while si < vs.samples.len && sample_time_sec(vs, si) < ks - 0.005 { si += 1 }
-            $ei := si
-            while ei < vs.samples.len && sample_time_sec(vs, ei) < ke - 0.005 { ei += 1 }
-            if ei <= si && si < vs.samples.len { ei = si + 1 }
-            s_key := find_keyframe_at_or_before(vs, si)
-            // Snap end to the next keyframe only if ei isn't already sitting on a keyframe boundary!
-            $e_key := ei
-            if e_key < vs.samples.len && !vs.samples[e_key].is_key {
-                e_key = find_next_keyframe_after(vs, ei - 1)
+            ks_rat := trim_f64_sec_to_rat(raw_keeps[ki].start_sec)
+            ke_rat := trim_f64_sec_to_rat(raw_keeps[ki].end_sec)
+            $first_vis := -1
+            $last_vis := -1
+            for si in 0:vs.samples.len {
+                if !pres_v[si].visible { -> }
+                if rational.cmp(pres_v[si].pres_start, ks_rat) >= 0 && rational.cmp(pres_v[si].pres_start, ke_rat) < 0 {
+                    if first_vis < 0 { first_vis = si }
+                    last_vis = si
+                }
             }
+            if first_vis < 0 {
+                for si in 0:vs.samples.len {
+                    if pres_v[si].visible && rational.cmp(pres_v[si].pres_start, ks_rat) >= 0 {
+                        first_vis = si
+                        last_vis = si
+                        <-
+                    }
+                }
+            }
+            if first_vis < 0 { -> }
+            s_key := find_keyframe_at_or_before(vs, first_vis)
+            $e_key := last_vis + 1
+            if e_key < vs.samples.len && !vs.samples[e_key].is_key {
+                e_key = find_next_keyframe_after(vs, e_key - 1)
+            }
+            if e_key > vs.samples.len { e_key = vs.samples.len }
             if e_key <= s_key { -> }
             if v_starts.len > 0 && s_key <= v_ends[v_ends.len - 1] {
                 if e_key > v_ends[v_ends.len - 1] {
@@ -178,20 +217,22 @@ fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapp
             >> errors.new("xum trim: no video frames remained after trimming")
         }
 
-        // Build re-based video stream
+        // Build re-based video stream preserving B-frame reorder offsets & per-segment elst
         $vout := media.clone_stream_meta(vs)
         vout.edts_raw = []u8{}
+        vout.start_offset_ms = 0
+        vout.src_movie_timescale = 0
         $dts_cur := 0
+        $v_edits := []mp4.EditEntry{}
+        $need_elst := false
         for ri in 0:v_starts.len {
             s0 := v_starts[ri]
             e0 := v_ends[ri]
-            t_s := sample_time_sec(vs, s0)
-            $t_e := dur_sec
-            if e0 < vs.samples.len { t_e = sample_time_sec(vs, e0) }
-            if t_e < t_s { t_e = t_s }
-            final_keeps.push(KeepSpan{start_sec: t_s, end_sec: t_e})
-            kept_sec = kept_sec + (t_e - t_s)
-
+            $seg_min_ps := pres_v[s0].pres_start
+            $seg_max_pe := pres_v[s0].pres_end
+            $have_vis := false
+            $min_vis_rel_pts := 0
+            $have_vis_pts := false
             base_dts := vs.samples[s0].dts
             $seg_dur := 0
             for j in s0:e0 {
@@ -208,9 +249,40 @@ fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapp
                     duration: d,
                     is_key: e.is_key
                 })
+                if pres_v[j].visible {
+                    if !have_vis {
+                        seg_min_ps = pres_v[j].pres_start
+                        seg_max_pe = pres_v[j].pres_end
+                        have_vis = true
+                    } else {
+                        if rational.cmp(pres_v[j].pres_start, seg_min_ps) < 0 { seg_min_ps = pres_v[j].pres_start }
+                        if rational.cmp(pres_v[j].pres_end, seg_max_pe) > 0 { seg_max_pe = pres_v[j].pres_end }
+                    }
+                    if !have_vis_pts || rel_pts < min_vis_rel_pts {
+                        min_vis_rel_pts = rel_pts
+                        have_vis_pts = true
+                    }
+                }
                 seg_dur += d
             }
+            t_s := seg_min_ps.to_f64()
+            $t_e := seg_max_pe.to_f64()
+            if t_e < t_s { t_e = t_s }
+            final_keeps.push(KeepSpan{start_sec: t_s, end_sec: t_e})
+            kept_sec = kept_sec + (t_e - t_s)
+            seg_ms := rational.to_ms(seg_dur, vs.timebase)
+            if min_vis_rel_pts > 0 { need_elst = true }
+            v_edits.push(mp4.EditEntry{
+                segment_duration: seg_ms,
+                media_time: dts_cur + min_vis_rel_pts,
+                media_rate_int: 1,
+                media_rate_frac: 0
+            })
             dts_cur += seg_dur
+        }
+        if need_elst && v_edits.len > 0 {
+            vout.edts_raw = mp4.build_edts_raw(&v_edits)
+            vout.src_movie_timescale = 1000
         }
         vout.duration_ticks = 0
         vout.duration_ms = 0
@@ -226,15 +298,30 @@ fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapp
     // Copy matching audio packets aligned to final_keeps
     if aidx >= 0 {
         au := &info.streams[aidx]
+        pres_a := mp4.compute_sample_pres_times(au) >>>
         $aout := media.clone_stream_meta(au)
         aout.edts_raw = []u8{}
+        aout.start_offset_ms = 0
+        aout.src_movie_timescale = 0
         $adts_cur := 0
+        $a_edits := []mp4.EditEntry{}
         for ri in 0:final_keeps.len {
-            ks := final_keeps[ri].start_sec
-            ke := final_keeps[ri].end_sec
+            ks_rat := trim_f64_sec_to_rat(final_keeps[ri].start_sec)
+            ke_rat := trim_f64_sec_to_rat(final_keeps[ri].end_sec)
+            $seg_dur := 0
+            $seg_start_off := 0
+            $first_j := -1
             for j in 0:au.samples.len {
-                t := sample_time_sec(au, j)
-                if t >= ks - 0.005 && t < ke + 0.005 {
+                if !pres_a[j].visible { -> }
+                if rational.cmp(pres_a[j].pres_end, ks_rat) > 0 && rational.cmp(pres_a[j].pres_start, ke_rat) < 0 {
+                    if first_j < 0 {
+                        first_j = j
+                        if rational.cmp(ks_rat, pres_a[j].pres_start) > 0 {
+                            diff_r := trim_rat_sub_q(ks_rat, pres_a[j].pres_start)
+                            off_t := trim_sec_to_ticks_q(diff_r, au.timebase)
+                            if off_t > 0 { seg_start_off = off_t }
+                        }
+                    }
                     e := au.samples[j]
                     $d := e.duration
                     if d <= 0 { d = 1024 }
@@ -247,10 +334,26 @@ fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapp
                         is_key: true
                     })
                     adts_cur += d
+                    seg_dur += d
                 }
+            }
+            if seg_dur > 0 {
+                target_ms := trim_rat_to_ms(trim_rat_sub_q(ke_rat, ks_rat))
+                $ed_ms := target_ms
+                if ed_ms <= 0 { ed_ms = rational.to_ms(seg_dur, au.timebase) }
+                a_edits.push(mp4.EditEntry{
+                    segment_duration: ed_ms,
+                    media_time: (adts_cur - seg_dur) + seg_start_off,
+                    media_rate_int: 1,
+                    media_rate_frac: 0
+                })
             }
         }
         if aout.samples.len > 0 {
+            if a_edits.len > 0 && vidx >= 0 {
+                aout.edts_raw = mp4.build_edts_raw(&a_edits)
+                aout.src_movie_timescale = 1000
+            }
             aout.duration_ticks = 0
             aout.duration_ms = 0
             media.analyze_stream_stats($&aout)
@@ -258,7 +361,15 @@ fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapp
         }
     }
 
-    out_bytes := mp4.write_faststart(m, &out_streams, opts.output_path + "") >>>
+    tmp_out := opts.output_path + ".xum_zctrim_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
+    out_bytes := mp4.write_faststart(m, &out_streams, tmp_out + "") >>> (err) {
+        rm_quiet(tmp_out + "")
+        >> err
+    }
+    if platform.commit_temp_file(tmp_out + "", opts.output_path + "") != 0 {
+        rm_quiet(tmp_out + "")
+        >> errors.new("xum trim: failed to commit output file '" + opts.output_path + "'")
+    }
     $rem_sec := dur_sec - kept_sec
     if rem_sec < 0.0 { rem_sec = 0.0 }
     $saved := 0.0
@@ -367,6 +478,7 @@ fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.M
     }
     if vidx < 0 { >> errors.new("xum trim --accurate: input has no video stream") }
     vs := &info.streams[vidx]
+    _ := mp4.validate_editable_timeline(vs) >>>
 
     $spec := ir.default_spec()
     spec.input_path = opts.input_path + ""
@@ -388,20 +500,22 @@ fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.M
         >> errors.new(err.msg())
     }
 
-    // Register exact keep PTS ranges and determine only the GOP sample ranges that must be decoded!
-    $ts_f := 1000.0
-    if vs.timebase.is_valid() && vs.timebase.num > 0 && vs.timebase.den > 0 {
-        ts_f = f64(vs.timebase.den) / f64(vs.timebase.num)
-    }
-    base_dts := vs.samples[0].dts
+    // Register exact keep PTS ranges (mapped through elst) and determine minimal GOP decode ranges!
     $out_pts_cur := 0
     $kept_sec := 0.0
     $feed_starts := []int{}
     $feed_ends := []int{}
 
     for ki in 0:keeps.len {
-        s_pts := base_dts + int(keeps[ki].start_sec * ts_f + 0.5)
-        e_pts := base_dts + int(keeps[ki].end_sec * ts_f + 0.5)
+        ks_r := trim_f64_sec_to_rat(keeps[ki].start_sec)
+        ke_r := trim_f64_sec_to_rat(keeps[ki].end_sec)
+        span := mp4.map_pres_span_to_media_pts(vs, ks_r, ke_r) >>> (err) {
+            pipe.close()
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        s_pts := span.start_pts
+        e_pts := span.end_pts
         if e_pts <= s_pts { -> }
         pipe.add_keep_range(s_pts, e_pts, out_pts_cur) >>> (err) {
             pipe.close()
@@ -411,14 +525,19 @@ fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.M
         out_pts_cur += (e_pts - s_pts)
         kept_sec = kept_sec + (keeps[ki].end_sec - keeps[ki].start_sec)
 
-        // Locate minimal GOP range covering [s_pts, e_pts] so fully silent GOPs are never even decoded!
-        $si := 0
-        while si < vs.samples.len && vs.samples[si].pts < s_pts { si += 1 }
-        $ei := si
-        while ei < vs.samples.len && vs.samples[ei].pts <= e_pts { ei += 1 }
-        if ei < vs.samples.len { ei += 4 } // B-frame lookahead margin
+        $first_i := -1
+        $last_i := -1
+        for si in 0:vs.samples.len {
+            p := vs.samples[si].pts
+            if p >= s_pts && p < e_pts {
+                if first_i < 0 { first_i = si }
+                last_i = si
+            }
+        }
+        if first_i < 0 { -> }
+        $ei := last_i + 4
         if ei > vs.samples.len { ei = vs.samples.len }
-        g_start := find_keyframe_at_or_before(vs, si)
+        g_start := find_keyframe_at_or_before(vs, first_i)
         if feed_starts.len > 0 && g_start <= feed_ends[feed_ends.len - 1] {
             if ei > feed_ends[feed_ends.len - 1] { feed_ends[feed_ends.len - 1] = ei }
         } else {
@@ -505,6 +624,7 @@ fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.M
         if adat_path.len > 0 { rm_quiet(adat_path + "") }
         >> errors.new(err.msg())
     }
+    tmp_final := opts.output_path + ".xum_gtrim_out_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
     $out_bytes := 0
     if adat_path.len > 0 {
         $amap := mmap.open(adat_path + "") >>> (err) {
@@ -513,9 +633,10 @@ fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.M
             rm_quiet(adat_path + "")
             >> errors.new(err.msg())
         }
-        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, tmp_final + "") >>> (err) {
             close_m_quiet($&amap)
             close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
             rm_quiet(vdat_path + "")
             rm_quiet(adat_path + "")
             >> errors.new(err.msg())
@@ -523,14 +644,19 @@ fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.M
         close_m_quiet($&amap)
         rm_quiet(adat_path + "")
     } else {
-        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, tmp_final + "") >>> (err) {
             close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
             rm_quiet(vdat_path + "")
             >> errors.new(err.msg())
         }
     }
     close_m_quiet($&vmap)
     rm_quiet(vdat_path + "")
+    if platform.commit_temp_file(tmp_final + "", opts.output_path + "") != 0 {
+        rm_quiet(tmp_final + "")
+        >> errors.new("xum trim --accurate: failed to commit output file '" + opts.output_path + "'")
+    }
 
     $rem_sec := dur_sec - kept_sec
     if rem_sec < 0.0 { rem_sec = 0.0 }
@@ -603,6 +729,7 @@ fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &m
     }
     if vidx < 0 { >> errors.new("xum trim --accurate: input has no video stream") }
     vs := &info.streams[vidx]
+    _ := mp4.validate_editable_timeline(vs) >>>
 
     caps := hw.portable_video_codec_caps()
     vc := strings.to_lower(&opts.vcodec)
@@ -645,11 +772,6 @@ fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &m
     if gop < 15 { gop = 30 }
     if gop > 120 { gop = 60 }
 
-    $ts_f := 1000.0
-    if vs.timebase.is_valid() && vs.timebase.num > 0 && vs.timebase.den > 0 {
-        ts_f = f64(vs.timebase.den) / f64(vs.timebase.num)
-    }
-    base_dts := vs.samples[0].dts
     $kept_sec := 0.0
     $s_pts_arr := []int{}
     $e_pts_arr := []int{}
@@ -657,21 +779,30 @@ fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &m
     $feed_ends := []int{}
 
     for ki in 0:keeps.len {
-        s_pts := base_dts + int(keeps[ki].start_sec * ts_f + 0.5)
-        $e_pts := base_dts + int(keeps[ki].end_sec * ts_f + 0.5)
         if keeps[ki].end_sec <= keeps[ki].start_sec { -> }
+        ks_r := trim_f64_sec_to_rat(keeps[ki].start_sec)
+        ke_r := trim_f64_sec_to_rat(keeps[ki].end_sec)
+        span := mp4.map_pres_span_to_media_pts(vs, ks_r, ke_r) >>>
+        s_pts := span.start_pts
+        $e_pts := span.end_pts
         if e_pts <= s_pts { e_pts = s_pts + 1 }
         s_pts_arr.push(s_pts)
         e_pts_arr.push(e_pts)
         kept_sec = kept_sec + (keeps[ki].end_sec - keeps[ki].start_sec)
 
-        $si := 0
-        while si < vs.samples.len && vs.samples[si].pts < s_pts { si += 1 }
-        $ei := si
-        while ei < vs.samples.len && vs.samples[ei].pts <= e_pts { ei += 1 }
-        if ei < vs.samples.len { ei += 4 }
+        $first_i := -1
+        $last_i := -1
+        for si in 0:vs.samples.len {
+            p := vs.samples[si].pts
+            if p >= s_pts && p < e_pts {
+                if first_i < 0 { first_i = si }
+                last_i = si
+            }
+        }
+        if first_i < 0 { -> }
+        $ei := last_i + 4
         if ei > vs.samples.len { ei = vs.samples.len }
-        g_start := find_keyframe_at_or_before(vs, si)
+        g_start := find_keyframe_at_or_before(vs, first_i)
         if feed_starts.len > 0 && g_start <= feed_ends[feed_ends.len - 1] {
             if ei > feed_ends[feed_ends.len - 1] { feed_ends[feed_ends.len - 1] = ei }
         } else {
@@ -792,6 +923,7 @@ fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &m
         if adat_path.len > 0 { rm_quiet(adat_path + "") }
         >> errors.new(err.msg())
     }
+    tmp_final := opts.output_path + ".xum_ptrim_out_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
     $out_bytes := 0
     if adat_path.len > 0 {
         $amap := mmap.open(adat_path + "") >>> (err) {
@@ -800,9 +932,10 @@ fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &m
             rm_quiet(adat_path + "")
             >> errors.new(err.msg())
         }
-        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, tmp_final + "") >>> (err) {
             close_m_quiet($&amap)
             close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
             rm_quiet(vdat_path + "")
             rm_quiet(adat_path + "")
             >> errors.new(err.msg())
@@ -810,14 +943,19 @@ fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &m
         close_m_quiet($&amap)
         rm_quiet(adat_path + "")
     } else {
-        out_bytes = mp4.write_faststart(&vmap, &out_streams, opts.output_path + "") >>> (err) {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, tmp_final + "") >>> (err) {
             close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
             rm_quiet(vdat_path + "")
             >> errors.new(err.msg())
         }
     }
     close_m_quiet($&vmap)
     rm_quiet(vdat_path + "")
+    if platform.commit_temp_file(tmp_final + "", opts.output_path + "") != 0 {
+        rm_quiet(tmp_final + "")
+        >> errors.new("xum trim --accurate: failed to commit output file '" + opts.output_path + "'")
+    }
 
     $rem_sec := dur_sec - kept_sec
     if rem_sec < 0.0 { rem_sec = 0.0 }
