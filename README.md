@@ -1,5 +1,7 @@
 # `xum` — GPU-First Multi-Core Media & AI Engine in Xu
 
+[English](README.md) · [简体中文](README.zh-CN.md)
+
 `xum` is a memory-safe, zero-GC, AOT-compiled cross-platform multimedia & AI engine (`v0.3.4`, built with [Xu](https://xulang.org) `v0.18.4`) shipping native binaries and dynamic bridges for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`), and **Windows** (`x64`).
 
 [CLI Guide](docs/CLI.md) · [FFmpeg Benchmarks](bench/reports/ffmpeg_comparison.md) · [Releases](https://github.com/xulang-org/xum/releases) · [Contributing](CONTRIBUTING.md)
