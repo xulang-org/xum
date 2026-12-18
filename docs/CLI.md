@@ -425,8 +425,8 @@ Every `xum` command also supports `xum help <command>` and `xum <command> --help
 - **`gpu-compute`** — Headless `#gpu` compute capabilities check, benchmark, and 3D LUT pipeline.
   - Usage: `xum gpu-compute [--caps|--bench|--lut-preset P] [<in.mp4> -o <out.mp4>] [--width W] [--height H] [--frames N] [--sharpen F] [--vignette F] [--json]`
   - Example: `xum gpu-compute --bench --width 1920 --height 1080 --frames 60`
-- **`shader`** — Emit generated GPU compute shaders for Metal, Vulkan, D3D12, WebGPU, or SDL3.
-  - Usage: `xum shader [--backend metal|vulkan|d3d12|webgpu|sdl-msl|sdl-glsl|sdl-hlsl] [--json]`
+- **`shader`** — Emit generated GPU compute shaders for Metal, Vulkan, D3D12, WebGPU, or `#gpu`.
+  - Usage: `xum shader [--backend metal|vulkan|d3d12|webgpu|gpu-msl|gpu-glsl|gpu-hlsl] [--json]`
   - Example: `xum shader --backend webgpu`
 
 ### 5.4 Broadcast Audio DSP & Mastering
