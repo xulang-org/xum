@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xum-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+
+jobs:
+  version-check:
+    name: Version Metadata Check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify version metadata consistency
+        run: python3 tools/sync_version.py --check
+
+  build-and-test:
+    name: Build & Test (${{ matrix.target }})
+    needs: version-check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            os: macos-latest
+            ext: ""
+          - target: macos-x64
+            os: macos-15-intel
+            ext: ""
+          - target: linux-x64
+            os: ubuntu-24.04
+            ext: ""
+          - target: linux-arm64
+            os: ubuntu-24.04-arm
+            ext: ""
+          - target: windows-x64
+            os: windows-2022
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: ${{ endsWith(matrix.target, '-arm64') && 'arm64' || 'x64' }}
+
+      - name: Python3 & MinGW toolchain setup [Windows]
+        if: runner.os == 'Windows'
+        run: |
+          if ! command -v python3 >/dev/null 2>&1; then
+            PY_BIN="$(command -v python)"
+            cp "$PY_BIN" "$(dirname "$PY_BIN")/python3.exe"
+          fi
+          for cand in "/c/msys64/mingw64/bin" "/c/ProgramData/mingw64/mingw64/bin"; do
+            if [ -x "$cand/gcc.exe" ]; then
+              echo "$cand" >> "$GITHUB_PATH"
+              echo "WIN_CC=$cand/gcc.exe" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+
+      - name: Install runtime media codec libraries [Linux]
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends ffmpeg libavcodec-dev libavutil-dev libturbojpeg libopus0 zlib1g
+
+      - name: Ensure FFmpeg runtime [macOS arm64]
+        if: matrix.target == 'macos-arm64'
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            brew install ffmpeg
+          fi
+
+      - name: Cache FFmpeg runtime [macOS x64]
+        if: matrix.target == 'macos-x64'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/macos-x64-ffmpeg
+          key: xum-macos-x64-ffmpeg-v1
+
+      - name: Ensure FFmpeg runtime [macOS x64]
+        if: matrix.target == 'macos-x64'
+        run: |
+          FF_PREFIX="${{ runner.temp }}/macos-x64-ffmpeg"
+          if [ ! -x "$FF_PREFIX/bin/ffmpeg" ]; then
+            MM_DIR="${{ runner.temp }}/micromamba"
+            mkdir -p "$MM_DIR"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$MM_DIR" bin/micromamba
+            "$MM_DIR/bin/micromamba" create -y -p "$FF_PREFIX" -c conda-forge "ffmpeg=*=gpl*" libjpeg-turbo
+          fi
+          echo "$FF_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=$FF_PREFIX/lib" >> "$GITHUB_ENV"
+          mkdir -p /usr/local/lib
+          for lib in libavcodec.dylib libavutil.dylib libturbojpeg.0.dylib libturbojpeg.dylib libopus.0.dylib libopus.dylib; do
+            if [ -e "$FF_PREFIX/lib/$lib" ]; then
+              ln -sf "$FF_PREFIX/lib/$lib" "/usr/local/lib/$lib"
+            fi
+          done
+          "$FF_PREFIX/bin/ffmpeg" -version | head -n 2
+          ls -l /usr/local/lib/libavcodec.dylib /usr/local/lib/libavutil.dylib
+
+      - name: Cache FFmpeg shared DLLs [Windows]
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg-shared
+          key: xum-win-ffmpeg-shared-v1
+
+      - name: Install FFmpeg shared DLLs [Windows]
+        if: runner.os == 'Windows'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, urllib.request, zipfile
+          dest = pathlib.Path(os.environ["RUNNER_TEMP"]) / "ffmpeg-shared"
+          bins = list(dest.rglob("ffmpeg.exe"))
+          if not bins:
+              dest.mkdir(parents=True, exist_ok=True)
+              req = urllib.request.Request(
+                  "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest",
+                  headers={"Authorization": f"Bearer {os.environ['GH_TOKEN']}", "User-Agent": "xum-ci"},
+              )
+              rel = json.loads(urllib.request.urlopen(req, timeout=30).read().decode("utf-8"))
+              assets = [a for a in rel.get("assets", []) if "win64-gpl-shared" in a["name"] and a["name"].endswith(".zip")]
+              # Prefer versioned release (e.g. n8.1 / n9.1) over master
+              versioned = [a for a in assets if a["name"].startswith("ffmpeg-n")]
+              chosen = sorted(versioned, key=lambda a: a["name"])[-1] if versioned else assets[0]
+              zpath = dest / chosen["name"]
+              print(f"Downloading {chosen['name']}...")
+              urllib.request.urlretrieve(chosen["browser_download_url"], zpath)
+              with zipfile.ZipFile(zpath) as zf:
+                  zf.extractall(dest)
+              zpath.unlink(missing_ok=True)
+              bins = list(dest.rglob("ffmpeg.exe"))
+          bin_dir = bins[0].parent
+          print(f"Windows FFmpeg shared bin_dir: {bin_dir}")
+          with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as f:
+              f.write(str(bin_dir) + "\n")
+          PY
+
+      - name: Cache Xu SDK
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/xu-sdk
+          key: xum-xu-sdk-${{ matrix.target }}-${{ hashFiles('xu.xun') }}
+
+      - name: Install pinned Xu SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/install_xu_sdk.py --target "${{ matrix.target }}" --dest "${{ runner.temp }}/xu-sdk" --github-env
+
+      - name: Build native C/ObjC bridges
+        run: python3 native/build.py
+
+      - name: Static check & build xum binary
+        run: |
+          "$XU" check cmd/xum/main.xu
+          "$XU" build cmd/xum/main.xu -o "xum${{ matrix.ext }}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp scripts/xum.exe.manifest xum.exe.manifest
+          fi
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - ./xum
+          fi
+
+      - name: CLI & native bridge smoke tests
+        run: |
+          ./xum${{ matrix.ext }} --version
+          ./xum${{ matrix.ext }} --help >/dev/null
+          ./xum${{ matrix.ext }} help run >/dev/null
+          ./xum${{ matrix.ext }} run --help >/dev/null
+          ./xum${{ matrix.ext }} platform --test-portable
+          ./xum${{ matrix.ext }} doctor --json
+          ./xum${{ matrix.ext }} selftest --json
+          ./xum${{ matrix.ext }} --ffmpeg -i in.mp4 -vf scale=640:-2 out.mp4 --explain --json
+
+      - name: Build & run Xu unit and regression suite
+        run: |
+          "$XU" build tests/test_all.xu -o "test_all${{ matrix.ext }}"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - ./test_all
+          fi
+          ./test_all${{ matrix.ext }}
+          rm -f "test_all${{ matrix.ext }}"
+
+      - name: Cross-platform end-to-end media verification
+        run: python3 tools/ci_e2e_smoke.py --xum "./xum${{ matrix.ext }}" --require-video

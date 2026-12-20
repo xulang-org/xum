@@ -1,0 +1,643 @@
+@"github.com/xulang-org/xum/format/concat"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+bitstream #"github.com/xulang-org/xum/format/bitstream"
+
+// 100% Pure-Xu Zero-Copy Multi-File Seamless Concatenator (`xum concat`).
+// Performs full pre-write track layout & decoder-config compatibility preflight,
+// rejects incompatible or ambiguous multi-track layouts before touching the output,
+// appends samples in O(N) without quadratic scans, and emits exact coalesced
+// multi-segment `elst` edit lists when B-frame pre-roll or AAC encoder priming
+// creates non-contiguous media boundaries across segments.
+
+pub struct ConcatReport {
+    pub inputs int
+    pub output_path string
+    pub streams_copied int
+    pub total_samples int
+    pub total_duration_ms int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+struct ClipPiece {
+    dur rational.Rational
+    media_time int // -1 for empty edit; else >= 0 relative to clip's own media 0 origin
+}
+
+struct ConcatEditAcc {
+    exact_dur rational.Rational
+    media_time int
+}
+
+fn rescale_safe(v int, a rational.Rational, b rational.Rational, def int) int {
+    << rational.rescale(v, a, b) >>> (err) {
+        _ := err.msg()
+        << def
+    }
+}
+
+fn cat_sec_to_ticks_round(sec rational.Rational, tb rational.Rational) int {
+    r := rational.mul_checked(sec, tb.inv()) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << rational.mul_div_round(r.num, 1, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn cat_rat_to_ms_round(r rational.Rational) int {
+    << rational.mul_div_round(r.num, 1000, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn rm_concat_tmps(paths &[]string) {
+    for i in 0:paths.len {
+        os.remove(paths[i] + "") >>> (err) {
+            _ := err.msg()
+            ->
+        }
+    }
+}
+
+fn is_isobmff_fmt(fmt_name &string) bool {
+    << *fmt_name == "mp4" || *fmt_name == "mov" || *fmt_name == "3gp" || *fmt_name == "3g2"
+}
+
+fn is_non_mp4_output(out_path &string) bool {
+    p := strings.to_lower(out_path)
+    << strings.has_suffix(&p, ".ts") || strings.has_suffix(&p, ".m2ts") ||
+       strings.has_suffix(&p, ".mts") || strings.has_suffix(&p, ".mkv") ||
+       strings.has_suffix(&p, ".webm") || strings.has_suffix(&p, ".flv") ||
+       strings.has_suffix(&p, ".avi") || strings.has_suffix(&p, ".ogg")
+}
+
+fn bytes_equal(a &[]u8, b &[]u8) bool {
+    if a.len != b.len { << false }
+    for i in 0:a.len {
+        if a[i] != b[i] { << false }
+    }
+    << true
+}
+
+fn sar_mismatch(a &media.StreamInfo, b &media.StreamInfo) bool {
+    $an := a.sar_num
+    $ad := a.sar_den
+    if an <= 0 || ad <= 0 { an = 1 ad = 1 }
+    $bn := b.sar_num
+    $bd := b.sar_den
+    if bn <= 0 || bd <= 0 { bn = 1 bd = 1 }
+    << (an * bd) != (bn * ad)
+}
+
+fn norm_bit_depth(s &media.StreamInfo) int {
+    if s.color.bit_depth > 0 { << s.color.bit_depth }
+    << 8
+}
+
+fn append_mismatch(out $&string, fld string) {
+    if out.len > 0 { *out = *out + ", " }
+    *out = *out + fld
+}
+
+fn color_field_compat(a int, b int, hdr_a bool, hdr_b bool) bool {
+    spec_a := a > 0 && a != 2
+    spec_b := b > 0 && b != 2
+    if spec_a && spec_b { << a == b }
+    if !spec_a && !spec_b { << true }
+    // Allow SDR vs unspecified color tags (e.g. testsrc unspecified vs smptebars bt470bg),
+    // but reject HDR vs unspecified.
+    << !hdr_a && !hdr_b
+}
+
+fn color_meta_mismatch(ref &media.StreamInfo, src &media.StreamInfo) bool {
+    hdr_a := ref.color.is_hdr()
+    hdr_b := src.color.is_hdr()
+    if hdr_a != hdr_b { << true }
+    if ref.color.full_range != src.color.full_range { << true }
+    if !color_field_compat(ref.color.primaries, src.color.primaries, hdr_a, hdr_b) { << true }
+    if !color_field_compat(ref.color.transfer, src.color.transfer, hdr_a, hdr_b) { << true }
+    if !color_field_compat(ref.color.matrix, src.color.matrix, hdr_a, hdr_b) { << true }
+    << false
+}
+
+fn check_stream_compat(ref &media.StreamInfo, src &media.StreamInfo, clip_no int) string {
+    $diffs := ""
+    if ref.kind == media.TRACK_VIDEO {
+        if src.codec != ref.codec {
+            append_mismatch($&diffs, "codec(" + media.codec_name(ref.codec) + " vs " + media.codec_name(src.codec) + ")")
+        }
+        if src.width != ref.width || src.height != ref.height {
+            append_mismatch($&diffs, "dimensions(" + strconv.itoa(ref.width) + "x" + strconv.itoa(ref.height) +
+                " vs " + strconv.itoa(src.width) + "x" + strconv.itoa(src.height) + ")")
+        }
+        if sar_mismatch(ref, src) {
+            append_mismatch($&diffs, "sar")
+        }
+        if src.rotation_deg != ref.rotation_deg {
+            append_mismatch($&diffs, "rotation(" + strconv.itoa(ref.rotation_deg) + " vs " + strconv.itoa(src.rotation_deg) + ")")
+        }
+        if (ref.profile.len > 0 || src.profile.len > 0) && ref.profile != src.profile {
+            append_mismatch($&diffs, "profile(" + ref.profile + " vs " + src.profile + ")")
+        }
+        if src.nalu_len_size != ref.nalu_len_size {
+            append_mismatch($&diffs, "nalu_len_size(" + strconv.itoa(ref.nalu_len_size) + " vs " + strconv.itoa(src.nalu_len_size) + ")")
+        }
+        if norm_bit_depth(ref) != norm_bit_depth(src) {
+            append_mismatch($&diffs, "bit_depth(" + strconv.itoa(norm_bit_depth(ref)) + " vs " + strconv.itoa(norm_bit_depth(src)) + ")")
+        }
+        if (ref.color.chroma_subsampling.len > 0 || src.color.chroma_subsampling.len > 0) &&
+           ref.color.chroma_subsampling != src.color.chroma_subsampling {
+            append_mismatch($&diffs, "chroma_subsampling(" + ref.color.chroma_subsampling + " vs " + src.color.chroma_subsampling + ")")
+        }
+        if color_meta_mismatch(ref, src) {
+            append_mismatch($&diffs, "color_metadata")
+        }
+        $extra_ok := (ref.extradata_box == src.extradata_box)
+        if extra_ok {
+            if ref.codec == media.CODEC_H264 && (ref.extradata_box == "avcC" || ref.extradata_box.len == 0) {
+                extra_ok = bitstream.avcc_decoder_compatible(&ref.extradata, &src.extradata)
+            } else {
+                extra_ok = bytes_equal(&ref.extradata, &src.extradata)
+            }
+        }
+        if !extra_ok {
+            append_mismatch($&diffs, "extradata/parameter_sets")
+        }
+    } else if ref.kind == media.TRACK_AUDIO {
+        if src.codec != ref.codec {
+            append_mismatch($&diffs, "codec(" + media.codec_name(ref.codec) + " vs " + media.codec_name(src.codec) + ")")
+        }
+        if src.sample_rate != ref.sample_rate {
+            append_mismatch($&diffs, "sample_rate(" + strconv.itoa(ref.sample_rate) + " vs " + strconv.itoa(src.sample_rate) + ")")
+        }
+        if src.channels != ref.channels {
+            append_mismatch($&diffs, "channels(" + strconv.itoa(ref.channels) + " vs " + strconv.itoa(src.channels) + ")")
+        }
+        if ref.bits_per_sample > 0 && src.bits_per_sample > 0 && src.bits_per_sample != ref.bits_per_sample {
+            append_mismatch($&diffs, "bits_per_sample(" + strconv.itoa(ref.bits_per_sample) + " vs " + strconv.itoa(src.bits_per_sample) + ")")
+        }
+        if ref.extradata_box != src.extradata_box || !bytes_equal(&ref.extradata, &src.extradata) {
+            append_mismatch($&diffs, "extradata/audio_config")
+        }
+    }
+    if diffs.len > 0 {
+        << "xum concat: incompatible clip #" + strconv.itoa(clip_no) + " track #" + strconv.itoa(src.id) +
+           " (" + media.track_kind_name(ref.kind) + "): mismatch in " + diffs
+    }
+    << ""
+}
+
+fn check_multitrack_uniqueness(streams &[]media.StreamInfo, kind int, clip_no int) string {
+    $langs := []string{}
+    for i in 0:streams.len {
+        s := &streams[i]
+        if s.kind == kind && s.samples.len > 0 {
+            if s.language.len == 0 || s.language == "und" {
+                << "xum concat: clip #" + strconv.itoa(clip_no) + " has multiple " + media.track_kind_name(kind) +
+                   " tracks with ambiguous 'und' language"
+            }
+            for k in 0:langs.len {
+                if langs[k] == s.language {
+                    << "xum concat: clip #" + strconv.itoa(clip_no) + " has multiple " + media.track_kind_name(kind) +
+                       " tracks sharing language '" + s.language + "'"
+                }
+            }
+            langs.push(s.language + "")
+        }
+    }
+    << ""
+}
+
+fn cat_rat_add_q(a rational.Rational, b rational.Rational) rational.Rational {
+    << rational.add(a, b) >>> (err) {
+        _ := err.msg()
+        << a
+    }
+}
+
+fn cat_rat_sub_q(a rational.Rational, b rational.Rational) rational.Rational {
+    << rational.sub(a, b) >>> (err) {
+        _ := err.msg()
+        << rational.make(0, 1)
+    }
+}
+
+fn cat_ticks_to_sec_q(ticks int, tb rational.Rational) rational.Rational {
+    << rational.mul_checked(rational.make(ticks, 1), tb) >>> (err) {
+        _ := err.msg()
+        << rational.from_ms(rational.to_ms(ticks, tb))
+    }
+}
+
+fn extract_clip_pieces(src &media.StreamInfo, raw_media_ticks int, dst_tb rational.Rational) []ClipPiece {
+    $pieces := []ClipPiece{}
+    view := mp4.parse_edit_list(src)
+    $src_tb := src.timebase
+    if !src_tb.is_valid() || src_tb.den <= 0 { src_tb = rational.make(1, 1000) }
+    raw_media_rat := cat_ticks_to_sec_q(raw_media_ticks, dst_tb)
+
+    if !view.has_elst || view.entries.len == 0 {
+        if src.start_offset_ms > 0 {
+            pieces.push(ClipPiece{dur: rational.from_ms(src.start_offset_ms), media_time: -1})
+        }
+        pieces.push(ClipPiece{dur: raw_media_rat, media_time: 0})
+        << pieces
+    }
+
+    for k in 0:view.entries.len {
+        e := &view.entries[k]
+        $mt_dst := -1
+        if e.media_time >= 0 {
+            mt_dst = rescale_safe(e.media_time, src_tb, dst_tb, e.media_time)
+            if mt_dst < 0 { mt_dst = 0 }
+        }
+        $sd_rat := rational.make(0, 1)
+        if e.segment_duration > 0 {
+            sd_rat = rational.make(e.segment_duration, view.movie_timescale)
+        } else if mt_dst >= 0 {
+            $rem := raw_media_ticks - mt_dst
+            if rem < 0 { rem = 0 }
+            sd_rat = cat_ticks_to_sec_q(rem, dst_tb)
+        }
+        if sd_rat.num > 0 {
+            pieces.push(ClipPiece{dur: sd_rat, media_time: mt_dst})
+        }
+    }
+    if pieces.len == 0 {
+        pieces.push(ClipPiece{dur: raw_media_rat, media_time: 0})
+    }
+    << pieces
+}
+
+fn append_coalesced_edit(acc $&[]ConcatEditAcc, piece ConcatEditAcc, dst_tb rational.Rational) {
+    if piece.exact_dur.num <= 0 { << }
+    if acc.len > 0 {
+        last_idx := acc.len - 1
+        prev_mt := acc[last_idx].media_time
+        if prev_mt < 0 && piece.media_time < 0 {
+            acc[last_idx].exact_dur = rational.add(acc[last_idx].exact_dur, piece.exact_dur) >>> (err) { << }
+            <<
+        }
+        if prev_mt >= 0 && piece.media_time >= 0 {
+            prev_end_mt := prev_mt + cat_sec_to_ticks_round(acc[last_idx].exact_dur, dst_tb)
+            if prev_end_mt == piece.media_time {
+                acc[last_idx].exact_dur = rational.add(acc[last_idx].exact_dur, piece.exact_dur) >>> (err) { << }
+                <<
+            }
+        }
+    }
+    acc.push(piece)
+}
+
+pub fn concat_files(input_paths &[]string, out_path string) ConcatReport {
+    t0 := now_ns()
+    if input_paths.len < 2 {
+        >> errors.new("xum concat: requires at least 2 input files")
+    }
+
+    $eff_paths := []string{}
+    $tmp_files := []string{}
+    $infos := []media.ContainerInfo{}
+    pid_str := strconv.itoa(os.getpid())
+
+    for fi in 0:input_paths.len {
+        src_p := input_paths[fi] + ""
+        $info_cur := detect.probe_file(src_p + "") >>> (err) {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(err.msg())
+        }
+        if is_isobmff_fmt(&info_cur.format_name) {
+            eff_paths.push(src_p + "")
+        } else {
+            tmp_mp4 := out_path + ".xum_cat_in_" + pid_str + "_" + strconv.itoa(fi) + ".tmp.mp4"
+            _ := detect.remux_file(&detect.RemuxOptions{
+                input_path: src_p + "",
+                output_path: tmp_mp4 + "",
+                output_format: "mp4",
+                no_video: false,
+                no_audio: false,
+                no_sub: true,
+                track_id: 0,
+                start_ms: 0,
+                duration_ms: 0
+            }) >>> (err) {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new(err.msg())
+            }
+            tmp_files.push(tmp_mp4 + "")
+            info_cur = detect.probe_file(tmp_mp4 + "") >>> (err) {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new(err.msg())
+            }
+            eff_paths.push(tmp_mp4 + "")
+        }
+        infos.push(info_cur)
+    }
+
+    // Build canonical track layout from clip #1
+    first := &infos[0]
+    $out_streams := []media.StreamInfo{}
+    $ref_tracks := []media.StreamInfo{}
+    $sample_fids := [][]int{}
+    $dts_cursors := []int{}
+    $edit_accs := [][]ConcatEditAcc{}
+    $ref_v_cnt := 0
+    $ref_a_cnt := 0
+
+    for i in 0:first.streams.len {
+        s := &first.streams[i]
+        if (s.kind == media.TRACK_VIDEO || s.kind == media.TRACK_AUDIO) && s.samples.len > 0 {
+            _ := mp4.validate_editable_timeline(s) >>> (err) {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new("xum concat: clip #1 " + err.msg())
+            }
+            $meta := media.clone_stream_meta(s)
+            meta.edts_raw = []u8{}
+            meta.start_offset_ms = 0
+            meta.src_movie_timescale = 0
+            out_streams.push(meta)
+            ref_tracks.push(media.clone_stream_meta(s))
+            sample_fids.push([]int{})
+            dts_cursors.push(0)
+            edit_accs.push([]ConcatEditAcc{})
+            if s.kind == media.TRACK_VIDEO { ref_v_cnt += 1 }
+            else if s.kind == media.TRACK_AUDIO { ref_a_cnt += 1 }
+        }
+    }
+    if out_streams.len == 0 {
+        rm_concat_tmps(&tmp_files)
+        >> errors.new("xum concat: first input has no video or audio streams")
+    }
+    if ref_v_cnt > 1 {
+        amb_v := check_multitrack_uniqueness(&first.streams, media.TRACK_VIDEO, 1)
+        if amb_v.len > 0 {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(amb_v)
+        }
+    }
+    if ref_a_cnt > 1 {
+        amb_a := check_multitrack_uniqueness(&first.streams, media.TRACK_AUDIO, 1)
+        if amb_a.len > 0 {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(amb_a)
+        }
+    }
+
+    // Full compatibility & track-layout preflight BEFORE writing any output
+    $clip_track_map := [][]int{}
+    for fi in 0:infos.len {
+        info := &infos[fi]
+        $v_cnt := 0
+        $a_cnt := 0
+        for si in 0:info.streams.len {
+            st := &info.streams[si]
+            if st.samples.len == 0 { -> }
+            if st.kind == media.TRACK_VIDEO { v_cnt += 1 }
+            else if st.kind == media.TRACK_AUDIO { a_cnt += 1 }
+        }
+        if v_cnt != ref_v_cnt {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " has " + strconv.itoa(v_cnt) +
+                " video track(s), expected " + strconv.itoa(ref_v_cnt) + " to match clip #1")
+        }
+        if a_cnt != ref_a_cnt {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " has " + strconv.itoa(a_cnt) +
+                " audio track(s), expected " + strconv.itoa(ref_a_cnt) + " to match clip #1")
+        }
+        if ref_v_cnt > 1 {
+            av := check_multitrack_uniqueness(&info.streams, media.TRACK_VIDEO, fi + 1)
+            if av.len > 0 {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new(av)
+            }
+        }
+        if ref_a_cnt > 1 {
+            aa := check_multitrack_uniqueness(&info.streams, media.TRACK_AUDIO, fi + 1)
+            if aa.len > 0 {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new(aa)
+            }
+        }
+
+        $used := []bool{}
+        for _ in 0:info.streams.len { used.push(false) }
+        $tmap := []int{}
+        for oi in 0:ref_tracks.len {
+            want_kind := ref_tracks[oi].kind
+            want_lang := ref_tracks[oi].language + ""
+            need_lang := (want_kind == media.TRACK_VIDEO && ref_v_cnt > 1) ||
+                         (want_kind == media.TRACK_AUDIO && ref_a_cnt > 1)
+            $src_idx := -1
+            for si in 0:info.streams.len {
+                if used[si] { -> }
+                st := &info.streams[si]
+                if st.kind == want_kind && st.samples.len > 0 {
+                    if !need_lang || st.language == want_lang {
+                        used[si] = true
+                        src_idx = si
+                        <-
+                    }
+                }
+            }
+            if src_idx < 0 {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " missing matching " +
+                    media.track_kind_name(want_kind) + " track (lang=" + want_lang + ")")
+            }
+            src := &info.streams[src_idx]
+            _ := mp4.validate_editable_timeline(src) >>> (err) {
+                rm_concat_tmps(&tmp_files)
+                >> errors.new("xum concat: clip #" + strconv.itoa(fi + 1) + " " + err.msg())
+            }
+            if fi > 0 {
+                compat_err := check_stream_compat(&ref_tracks[oi], src, fi + 1)
+                if compat_err.len > 0 {
+                    rm_concat_tmps(&tmp_files)
+                    >> errors.new(compat_err)
+                }
+            }
+            tmap.push(src_idx)
+        }
+        clip_track_map.push(tmap)
+    }
+
+    // O(N) sample append + unified exact-rational presentation cursor & per-segment edit list build
+    $total_samples := 0
+    $global_pres_cursor := rational.make(0, 1)
+
+    for fi in 0:infos.len {
+        info := &infos[fi]
+        $clip_pieces := [][]ClipPiece{}
+        $track_clip_durs := []rational.Rational{}
+        $max_clip_pres := rational.make(0, 1)
+
+        for oi in 0:out_streams.len {
+            mapped_idx := clip_track_map[fi][oi]
+            src := &info.streams[mapped_idx]
+            dst_tb := out_streams[oi].timebase
+            src_tb := src.timebase
+            cur_dts := dts_cursors[oi]
+            $clip_ticks := 0
+
+            for j in 0:src.samples.len {
+                e := src.samples[j]
+                cts := rescale_safe(e.pts - e.dts, src_tb, dst_tb, 0)
+                $dur := rescale_safe(e.duration, src_tb, dst_tb, 1)
+                if dur <= 0 { dur = 1 }
+                new_dts := cur_dts + clip_ticks
+                new_pts := new_dts + cts
+                out_streams[oi].samples.push(media.SampleEntry{
+                    offset: e.offset,
+                    size: e.size,
+                    pts: new_pts,
+                    dts: new_dts,
+                    duration: dur,
+                    is_key: e.is_key
+                })
+                sample_fids[oi].push(fi)
+                clip_ticks += dur
+                total_samples += 1
+            }
+            dts_cursors[oi] = cur_dts + clip_ticks
+
+            $pcs := extract_clip_pieces(src, clip_ticks, dst_tb)
+            $t_pres := rational.make(0, 1)
+            for pi in 0:pcs.len {
+                $pc := pcs[pi]
+                if pc.media_time >= 0 { pc.media_time = pc.media_time + cur_dts }
+                pcs[pi] = pc
+                t_pres = cat_rat_add_q(t_pres, pc.dur)
+            }
+            if rational.cmp(t_pres, max_clip_pres) > 0 { max_clip_pres = t_pres }
+            clip_pieces.push(pcs)
+            track_clip_durs.push(t_pres)
+        }
+
+        for oi in 0:out_streams.len {
+            dst_tb := out_streams[oi].timebase
+            pcs := &clip_pieces[oi]
+            for pi in 0:pcs.len {
+                append_coalesced_edit($&edit_accs[oi], ConcatEditAcc{
+                    exact_dur: pcs[pi].dur,
+                    media_time: pcs[pi].media_time
+                }, dst_tb)
+            }
+            if rational.cmp(track_clip_durs[oi], max_clip_pres) < 0 {
+                pad_r := cat_rat_sub_q(max_clip_pres, track_clip_durs[oi])
+                if pad_r.num > 0 {
+                    append_coalesced_edit($&edit_accs[oi], ConcatEditAcc{
+                        exact_dur: pad_r,
+                        media_time: -1
+                    }, dst_tb)
+                }
+            }
+        }
+        global_pres_cursor = cat_rat_add_q(global_pres_cursor, max_clip_pres)
+    }
+
+    // Materialize coalesced error-diffused `elst` per stream and validate output container capabilities
+    $needs_multi_elst := false
+    for oi in 0:out_streams.len {
+        acc := &edit_accs[oi]
+        if acc.len > 1 { needs_multi_elst = true }
+        $elst_entries := []mp4.EditEntry{}
+        $cum_r := rational.make(0, 1)
+        $emitted_ms := 0
+        $non_trivial := (acc.len > 1)
+        for k in 0:acc.len {
+            cum_r = cat_rat_add_q(cum_r, acc[k].exact_dur)
+            target_ms := cat_rat_to_ms_round(cum_r)
+            $seg_ms := target_ms - emitted_ms
+            if seg_ms < 1 { seg_ms = 1 }
+            emitted_ms += seg_ms
+            if acc[k].media_time != 0 { non_trivial = true }
+            elst_entries.push(mp4.EditEntry{
+                segment_duration: seg_ms,
+                media_time: acc[k].media_time,
+                media_rate_int: 1,
+                media_rate_frac: 0
+            })
+        }
+        raw_dur_ms := rational.to_ms(dts_cursors[oi], out_streams[oi].timebase)
+        if emitted_ms != raw_dur_ms { non_trivial = true }
+        if non_trivial && elst_entries.len > 0 {
+            out_streams[oi].edts_raw = mp4.build_edts_raw(&elst_entries)
+            out_streams[oi].src_movie_timescale = 1000
+            out_streams[oi].start_offset_ms = mp4.leading_empty_edit_ms(&out_streams[oi])
+        }
+        out_streams[oi].duration_ticks = 0
+        out_streams[oi].duration_ms = 0
+        media.analyze_stream_stats($&out_streams[oi])
+    }
+
+    non_mp4 := is_non_mp4_output(&out_path)
+    if needs_multi_elst && non_mp4 {
+        rm_concat_tmps(&tmp_files)
+        >> errors.new("xum concat: output container cannot represent multi-segment edit lists required for gapless A/V sync; use .mp4/.mov or re-encode")
+    }
+
+    total_dur_ms := cat_rat_to_ms_round(global_pres_cursor)
+    stage_mp4 := out_path + ".xum_cat_stage_" + pid_str + ".tmp.mp4"
+    tmp_files.push(stage_mp4 + "")
+
+    $out_bytes := mp4.write_faststart_multi(&eff_paths, &sample_fids, &out_streams, stage_mp4 + "") >>> (err) {
+        rm_concat_tmps(&tmp_files)
+        >> errors.new(err.msg())
+    }
+    if non_mp4 {
+        stage_other := out_path + ".xum_cat_final_" + pid_str + ".tmp"
+        tmp_files.push(stage_other + "")
+        rep := detect.remux_file(&detect.RemuxOptions{
+            input_path: stage_mp4 + "",
+            output_path: stage_other + "",
+            output_format: "",
+            no_video: false,
+            no_audio: false,
+            no_sub: true,
+            track_id: 0,
+            start_ms: 0,
+            duration_ms: 0
+        }) >>> (err) {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new(err.msg())
+        }
+        out_bytes = rep.output_bytes
+        if platform.commit_temp_file(stage_other + "", out_path + "") != 0 {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new("xum concat: failed to commit output file '" + out_path + "'")
+        }
+    } else {
+        if platform.commit_temp_file(stage_mp4 + "", out_path + "") != 0 {
+            rm_concat_tmps(&tmp_files)
+            >> errors.new("xum concat: failed to commit output file '" + out_path + "'")
+        }
+    }
+
+    rm_concat_tmps(&tmp_files)
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << ConcatReport{
+        inputs: input_paths.len,
+        output_path: out_path + "",
+        streams_copied: out_streams.len,
+        total_samples: total_samples,
+        total_duration_ms: total_dur_ms,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

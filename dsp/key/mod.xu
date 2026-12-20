@@ -1,0 +1,362 @@
+@"github.com/xulang-org/xum/dsp/key"
+
+#errors
+#ffi
+#math
+#strings
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+enhance #"github.com/xulang-org/xum/dsp/enhance"
+
+const NOTE_NAMES [12]string = [12]string{
+    "C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
+}
+const CAMELOT_MINOR [12]string = [12]string{
+    "5A", "12A", "7A", "2A", "9A", "4A", "11A", "6A", "1A", "8A", "3A", "10A"
+}
+const CAMELOT_MAJOR [12]string = [12]string{
+    "8B", "3B", "10B", "5B", "12B", "7B", "2B", "9B", "4B", "11B", "6B", "1B"
+}
+const OPEN_KEY_MINOR [12]string = [12]string{
+    "10m", "5m", "12m", "7m", "2m", "9m", "4m", "11m", "6m", "1m", "8m", "3m"
+}
+const OPEN_KEY_MAJOR [12]string = [12]string{
+    "1d", "8d", "3d", "10d", "5d", "12d", "7d", "2d", "9d", "4d", "11d", "6d"
+}
+const KEY_MAJ_PROFILE [12]f64 = [12]f64{
+    6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88
+}
+const KEY_MIN_PROFILE [12]f64 = [12]f64{
+    6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17
+}
+
+// 100% Pure-Xu Musical Key, Scale & Chroma Analyzer (`xum key`):
+//   - N=4096 Hann-windowed Radix-2 FFT (~11.7 Hz resolution @ 48kHz)
+//   - Log-frequency pitch-class chroma folding (65..2200 Hz, configurable A4 tuning)
+//   - Krumhansl-Schmuckler 24-key (12 Major + 12 Minor) Pearson correlation
+//   - Outputs musical key ("A minor"), Camelot Wheel ("8A"), Open Key ("1m"),
+//     relative key, confidence (0..1), top-3 candidates, and 12-bin chroma vector!
+
+pub struct KeyOptions {
+    pub input_path string
+    pub tuning_hz f64     // default 440.0 Hz (A4 reference)
+    pub max_sec f64       // default 90.0 (cap analysis window for long DJ mixes)
+}
+
+pub struct KeyCandidate {
+    pub key string
+    pub camelot string
+    pub open_key string
+    pub correlation f64
+}
+
+pub struct KeyReport {
+    pub input_path string
+    pub duration_sec f64
+    pub sample_rate int
+    pub tuning_hz f64
+    pub key string
+    pub tonic string
+    pub mode string       // "major" | "minor"
+    pub camelot string    // e.g. "8A", "8B"
+    pub open_key string   // e.g. "1m", "1d"
+    pub relative_key string
+    pub correlation f64
+    pub confidence f64    // 0.0..1.0
+    pub chroma []f64      // 12 normalized bins [C, C#, D, ..., B]
+    pub top_candidates []KeyCandidate
+    pub elapsed_ms f64
+}
+
+pub fn default_key_options() KeyOptions {
+    << KeyOptions{
+        input_path: "",
+        tuning_hz: 440.0,
+        max_sec: 90.0
+    }
+}
+
+fn note_name(pc int) string {
+    << NOTE_NAMES[((pc % 12) + 12) % 12]
+}
+
+fn camelot_code(pc int, is_minor bool) string {
+    p := ((pc % 12) + 12) % 12
+    if is_minor { << CAMELOT_MINOR[p] }
+    << CAMELOT_MAJOR[p]
+}
+
+fn open_key_code(pc int, is_minor bool) string {
+    p := ((pc % 12) + 12) % 12
+    if is_minor { << OPEN_KEY_MINOR[p] }
+    << OPEN_KEY_MAJOR[p]
+}
+
+fn pearson_rot(chroma &[]f64, is_minor bool, shift int) f64 {
+    $mc := 0.0
+    $mp := 0.0
+    for i in 0:12 {
+        mc = mc + chroma[i]
+        $pv := KEY_MAJ_PROFILE[i]
+        if is_minor { pv = KEY_MIN_PROFILE[i] }
+        mp = mp + pv
+    }
+    mc = mc / 12.0
+    mp = mp / 12.0
+    $num := 0.0
+    $dc := 0.0
+    $dp := 0.0
+    for i in 0:12 {
+        c := chroma[(i + shift) % 12] - mc
+        $pv := KEY_MAJ_PROFILE[i]
+        if is_minor { pv = KEY_MIN_PROFILE[i] }
+        p := pv - mp
+        num = num + c * p
+        dc = dc + c * c
+        dp = dp + p * p
+    }
+    den := math.sqrt(dc * dp)
+    if den < 1e-12 { << 0.0 }
+    << num / den
+}
+
+pub fn analyze_key_pcm(pcm &[]f32, sr int, ch int, tuning_hz f64, max_sec f64, input_path string) KeyReport {
+    t0 := now_ns()
+    if sr <= 0 || ch <= 0 || pcm.len == 0 {
+        >> errors.new("xum key: invalid audio PCM")
+    }
+    total_frames := pcm.len / ch
+    if total_frames < 1024 {
+        >> errors.new("xum key: audio too short (< 1024 samples)")
+    }
+    dur_sec := f64(total_frames) / f64(sr)
+    $a4 := tuning_hz
+    if a4 < 400.0 || a4 > 480.0 { a4 = 440.0 }
+
+    $use_frames := total_frames
+    if max_sec > 1.0 {
+        cap_f := int(max_sec * f64(sr))
+        if use_frames > cap_f { use_frames = cap_f }
+    }
+
+    // Build f32 mono buffer for fast FFT windowing
+    $mono := []f32{}
+    mono.resize_zero(use_frames)
+    if ch == 2 {
+        half_f := f32(0.5)
+        for i in 0:use_frames {
+            mono[i] = (pcm[i * 2] + pcm[i * 2 + 1]) * half_f
+        }
+    } else if ch == 1 {
+        unsafe {
+            ffi.memcpy(ffi.f32_mut_ptr($&mono), ffi.f32_ptr(pcm), use_frames * 4)
+        }
+    } else {
+        half_f := f32(0.5)
+        for i in 0:use_frames {
+            mono[i] = (pcm[i * ch] + pcm[i * ch + 1]) * half_f
+        }
+    }
+
+    nfft := 4096
+    hop := 2048
+    $win := []f64{}
+    win.resize_zero(nfft)
+    twopi := 2.0 * 3.141592653589793
+    for i in 0:nfft {
+        win[i] = 0.5 * (1.0 - math.cos(twopi * f64(i) / f64(nfft)))
+    }
+    plan := enhance.make_fft_plan(nfft)
+
+    // Precompute active bin list (62 Hz .. 2400 Hz) so inner frame loop visits only ~200 bins instead of 2048
+    half := nfft / 2
+    $act_k := []int{}
+    $act_pc := []int{}
+    $act_w := []f64{}
+    ln2 := math.log(2.0)
+    for k in 1:half {
+        freq := (f64(k) * f64(sr)) / f64(nfft)
+        if freq >= 62.0 && freq <= 2400.0 {
+            midi := 69.0 + 12.0 * (math.log(freq / a4) / ln2)
+            nearest := int(math.floor(midi + 0.5))
+            diff := midi - f64(nearest)
+            w := math.exp(-4.5 * diff * diff) / (1.0 + 0.0004 * freq)
+            pc := ((nearest % 12) + 12) % 12
+            act_k.push(k)
+            act_pc.push(pc)
+            act_w.push(w)
+        }
+    }
+    n_act := act_k.len
+
+    $chroma := []f64{}
+    chroma.resize_zero(12)
+
+    $re := []f64{}
+    $im := []f64{}
+    re.resize_zero(nfft)
+    im.resize_zero(nfft)
+
+    // Pack pairs of real windows into a single complex FFT: z = win0 + j * win1 (halves FFT count!)
+    $pos := 0
+    while pos < use_frames {
+        pos1 := pos + hop
+        has_second := (use_frames > nfft) && (pos1 < use_frames)
+        if has_second {
+            if pos1 + nfft <= use_frames {
+                for i in 0:nfft {
+                    w := win[i]
+                    re[i] = f64(mono[pos + i]) * w
+                    im[i] = f64(mono[pos1 + i]) * w
+                }
+            } else {
+                for i in 0:nfft {
+                    idx0 := pos + i
+                    idx1 := pos1 + i
+                    w := win[i]
+                    if idx0 < use_frames { re[i] = f64(mono[idx0]) * w } else { re[i] = 0.0 }
+                    if idx1 < use_frames { im[i] = f64(mono[idx1]) * w } else { im[i] = 0.0 }
+                }
+            }
+            enhance.fft_with_plan($&re, $&im, &plan, false)
+            for ai in 0:n_act {
+                k := act_k[ai]
+                nk := nfft - k
+                pc := act_pc[ai]
+                bw := act_w[ai]
+                zr := re[k]
+                zi := im[k]
+                cr := re[nk]
+                ci := im[nk]
+                r0 := 0.5 * (zr + cr)
+                i0 := 0.5 * (zi - ci)
+                r1 := 0.5 * (zi + ci)
+                i1 := 0.5 * (cr - zr)
+                mag0 := math.sqrt(r0 * r0 + i0 * i0)
+                mag1 := math.sqrt(r1 * r1 + i1 * i1)
+                chroma[pc] = chroma[pc] + (math.log(1.0 + 12.0 * mag0) + math.log(1.0 + 12.0 * mag1)) * bw
+            }
+            pos += hop * 2
+        } else {
+            for i in 0:nfft {
+                idx0 := pos + i
+                if idx0 < use_frames { re[i] = f64(mono[idx0]) * win[i] } else { re[i] = 0.0 }
+                im[i] = 0.0
+            }
+            enhance.fft_with_plan($&re, $&im, &plan, false)
+            for ai in 0:n_act {
+                k := act_k[ai]
+                pc := act_pc[ai]
+                mag := math.sqrt(re[k] * re[k] + im[k] * im[k])
+                chroma[pc] = chroma[pc] + math.log(1.0 + 12.0 * mag) * act_w[ai]
+            }
+            pos += hop
+        }
+        if use_frames <= nfft { <- }
+    }
+
+    $max_c := 1e-12
+    for i in 0:12 {
+        if chroma[i] > max_c { max_c = chroma[i] }
+    }
+    for i in 0:12 {
+        chroma[i] = chroma[i] / max_c
+    }
+
+    // Krumhansl-Schmuckler tonal hierarchy profiles (Major & Minor)
+    $cands := []KeyCandidate{}
+    $cand_pc := []int{}
+    $cand_min := []bool{}
+    cands.reserve(24)
+    cand_pc.reserve(24)
+    cand_min.reserve(24)
+
+    for pc in 0:12 {
+        rmaj := pearson_rot(&chroma, false, pc)
+        cands.push(KeyCandidate{
+            key: note_name(pc) + " major",
+            camelot: camelot_code(pc, false),
+            open_key: open_key_code(pc, false),
+            correlation: rmaj
+        })
+        cand_pc.push(pc)
+        cand_min.push(false)
+
+        rmin := pearson_rot(&chroma, true, pc)
+        cands.push(KeyCandidate{
+            key: note_name(pc) + " minor",
+            camelot: camelot_code(pc, true),
+            open_key: open_key_code(pc, true),
+            correlation: rmin
+        })
+        cand_pc.push(pc)
+        cand_min.push(true)
+    }
+
+    // Selection sort top 3 candidates descending by correlation
+    $order := []int{}
+    for i in 0:24 { order.push(i) }
+    for i in 0:3 {
+        $best := i
+        for j in (i + 1):24 {
+            if cands[order[j]].correlation > cands[order[best]].correlation {
+                best = j
+            }
+        }
+        tmp := order[i] order[i] = order[best] order[best] = tmp
+    }
+
+    b0 := order[0]
+    b1 := order[1]
+    best_pc := cand_pc[b0]
+    best_is_min := cand_min[b0]
+    best_r := cands[b0].correlation
+    margin := best_r - cands[b1].correlation
+    $conf := best_r * 0.65 + margin * 1.4
+    if conf < 0.0 { conf = 0.0 }
+    if conf > 1.0 { conf = 1.0 }
+
+    $mode_s := "major"
+    $rel_s := note_name((best_pc + 9) % 12) + " minor"
+    if best_is_min {
+        mode_s = "minor"
+        rel_s = note_name((best_pc + 3) % 12) + " major"
+    }
+
+    $top3 := []KeyCandidate{}
+    for i in 0:3 {
+        idx := order[i]
+        top3.push(KeyCandidate{
+            key: cands[idx].key + "",
+            camelot: cands[idx].camelot + "",
+            open_key: cands[idx].open_key + "",
+            correlation: cands[idx].correlation
+        })
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << KeyReport{
+        input_path: input_path + "",
+        duration_sec: dur_sec,
+        sample_rate: sr,
+        tuning_hz: a4,
+        key: cands[b0].key + "",
+        tonic: note_name(best_pc),
+        mode: mode_s,
+        camelot: cands[b0].camelot + "",
+        open_key: cands[b0].open_key + "",
+        relative_key: rel_s,
+        correlation: best_r,
+        confidence: conf,
+        chroma: chroma,
+        top_candidates: top3,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn run_key(opts &KeyOptions) KeyReport {
+    if opts.input_path.len == 0 {
+        >> errors.new("xum key: requires <input audio/video>")
+    }
+    dec := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    << analyze_key_pcm(&dec.pcm, dec.sample_rate, dec.channels, opts.tuning_hz, opts.max_sec, opts.input_path + "")
+}

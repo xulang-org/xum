@@ -1,0 +1,527 @@
+@"github.com/xulang-org/xum/graph/batch"
+
+#encoding/json
+#errors
+#os
+#strconv
+#strings
+#sync/pool
+ver #"github.com/xulang-org/xum/core/version"
+platform #"github.com/xulang-org/xum/core/platform"
+hash #"github.com/xulang-org/xum/format/hash"
+codegen #"github.com/xulang-org/xum/gpu_filter/codegen"
+ir #"github.com/xulang-org/xum/graph/ir"
+backend #"github.com/xulang-org/xum/graph/backend"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+hw #"github.com/xulang-org/xum/codec/hw"
+audio #"github.com/xulang-org/xum/codec/audio"
+av1 #"github.com/xulang-org/xum/codec/av1"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// Multi-File Native M:N Parallel Batch Pipeline Engine (`xum batch`):
+//   Scans a directory for media files, skips completed outputs when `--skip-existing` is set,
+//   runs per-file GPU-fused transcodes concurrently across xu-dev's M:N OS thread scheduler
+//   with strict per-file error isolation and structured summary reporting.
+
+pub struct BatchOptions {
+    pub in_dir string
+    pub out_dir string
+    pub exts string          // comma-separated extensions (default ".mp4,.mov,.mkv,.webm,.ts")
+    pub out_ext string       // default ".mp4"
+    pub suffix string        // optional filename suffix before extension (e.g. "_1080p")
+    pub workers int          // <=0 = auto (min(4, cpu_count))
+    pub skip_existing bool
+    pub base_spec ir.TranscodeSpec
+}
+
+pub struct BatchItemResult {
+    pub input_path string
+    pub output_path string
+    pub status string        // "ok" | "skipped" | "failed"
+    pub error_msg string
+    pub frames int
+    pub input_bytes int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub struct BatchReport {
+    pub in_dir string
+    pub out_dir string
+    pub workers int
+    pub total_files int
+    pub succeeded int
+    pub skipped int
+    pub failed int
+    pub total_frames int
+    pub total_in_bytes int
+    pub total_out_bytes int
+    pub total_ms f64
+    pub aggregate_fps f64
+    pub items []BatchItemResult
+}
+
+struct BatchJob {
+    idx int
+    input_path string
+    output_path string
+    spec ir.TranscodeSpec
+}
+
+struct BatchWorkerMsg {
+    idx int
+    res BatchItemResult
+}
+
+fn clone_spec(s &ir.TranscodeSpec, in_p string, out_p string) ir.TranscodeSpec {
+    $c := ir.default_spec()
+    c.input_path = in_p + ""
+    c.output_path = out_p + ""
+    c.output_format = s.output_format + ""
+    c.vcodec = s.vcodec + ""
+    c.bitrate_kbps = s.bitrate_kbps
+    c.quality = s.quality
+    c.bit_depth = s.bit_depth
+    c.allow_bframes = s.allow_bframes
+    c.gop_size = s.gop_size
+    c.hdr_mode = s.hdr_mode
+    c.copy_audio = s.copy_audio
+    c.acodec = s.acodec + ""
+    c.abitrate_kbps = s.abitrate_kbps
+    c.loudnorm_lufs = s.loudnorm_lufs
+    c.av1_preset = s.av1_preset
+    c.crf = s.crf
+    c.target_psnr = s.target_psnr
+    c.target_ssim = s.target_ssim
+    c.has_crop = s.has_crop
+    c.crop_x = s.crop_x
+    c.crop_y = s.crop_y
+    c.crop_w = s.crop_w
+    c.crop_h = s.crop_h
+    c.dst_width = s.dst_width
+    c.dst_height = s.dst_height
+    c.scale_filter = s.scale_filter
+    c.reframe_mode = s.reframe_mode
+    c.bg_blur_sigma = s.bg_blur_sigma
+    c.tonemap_method = s.tonemap_method
+    c.peak_nits = s.peak_nits
+    c.exposure = s.exposure
+    c.contrast = s.contrast
+    c.saturation = s.saturation
+    c.gamma = s.gamma
+    c.sharpen = s.sharpen
+    c.blur = s.blur
+    c.denoise = s.denoise
+    c.grain = s.grain
+    c.wb_temp = s.wb_temp
+    c.wb_tint = s.wb_tint
+    c.vignette = s.vignette
+    c.lut_path = s.lut_path + ""
+    c.rotate_deg = s.rotate_deg
+    c.rotate_rad = s.rotate_rad
+    c.burn_timecode = s.burn_timecode
+    c.redact_spec = s.redact_spec + ""
+    c.fx_spec = s.fx_spec + ""
+    c.fx_start = s.fx_start
+    c.fx_end = s.fx_end
+    c.fx_fade = s.fx_fade
+    c.flip_h = s.flip_h
+    c.flip_v = s.flip_v
+    c.overlay_path = s.overlay_path + ""
+    c.overlay_badge = s.overlay_badge
+    c.overlay_x = s.overlay_x
+    c.overlay_y = s.overlay_y
+    c.overlay_w = s.overlay_w
+    c.overlay_h = s.overlay_h
+    c.overlay_opacity = s.overlay_opacity
+    c.subtitle_path = s.subtitle_path + ""
+    c.sub_font_size = s.sub_font_size
+    c.sub_margin_bottom = s.sub_margin_bottom
+    c.backend = s.backend + ""
+    c.hw_enc = s.hw_enc + ""
+    c.encoder_opts = s.encoder_opts + ""
+    c.trim_start_ms = s.trim_start_ms
+    c.trim_duration_ms = s.trim_duration_ms
+    c.ff_eq_mode = s.ff_eq_mode
+    c.hue_deg = s.hue_deg
+    c.jobs_explicit = s.jobs_explicit
+    c.jobs = 1 // Batch level owns M:N concurrency across files
+    c.chunk_gops = 0
+    c.resume = false
+    c.keep_state = false
+    << c
+}
+
+fn has_matching_ext(name &string, exts &[]string) bool {
+    low := strings.to_lower(name)
+    for i in 0:exts.len {
+        if strings.has_suffix(&low, exts[i] + "") { << true }
+    }
+    << false
+}
+
+fn strip_ext(name &string) string {
+    $dot := -1
+    for i in 0:name.len {
+        if (name[i] & 255) == 46 { dot = i }
+    }
+    if dot <= 0 { << name + "" }
+    << name[0:dot] + ""
+}
+
+fn file_exists_nonempty(path string) bool {
+    fi := os.stat(path + "") >>> (err) { << false }
+    << !fi.is_dir && fi.size > 0
+}
+
+fn j_str_b(doc &json.Doc, node int, key string) string {
+    n := doc.get(node, key)
+    if n < 0 { << "" }
+    << doc.as_string(n) >>> (err) {
+        _ := err.msg()
+        << ""
+    }
+}
+
+fn rm_best_effort_b(p string) {
+    _ := os.remove(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn try_write_batch_receipt(out_dir &string, in_p &string, out_p &string, spec_sig &string) string {
+    _ := write_batch_receipt(out_dir, in_p, out_p, spec_sig) >>> (err) {
+        << err.msg()
+    }
+    << ""
+}
+
+fn receipt_path_for(out_dir &string, out_p &string) string {
+    h := hash.sha256_string(out_p)
+    << *out_dir + "/.xum-batch-state/" + h[0:16] + ".json"
+}
+
+fn verify_batch_receipt(out_dir &string, in_p &string, out_p &string, spec_sig &string) bool {
+    rp := receipt_path_for(out_dir, out_p)
+    raw := os.read(rp + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if raw.len == 0 { << false }
+    doc := json.parse(&raw)
+    if !doc.ok() { << false }
+    root := doc.root()
+    if !doc.is_dict(root) { << false }
+    if j_str_b(&doc, root, "format") != "XUM_BATCH_V1" { << false }
+    if j_str_b(&doc, root, "xum_version") != ver.XUM_VERSION { << false }
+    if j_str_b(&doc, root, "spec_sig") != *spec_sig { << false }
+    if j_str_b(&doc, root, "output_path") != *out_p { << false }
+    in_sha := hash.sha256_file(*in_p + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if j_str_b(&doc, root, "input_sha256") != in_sha { << false }
+    out_sha := hash.sha256_file(*out_p + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    if j_str_b(&doc, root, "output_sha256") != out_sha { << false }
+    << true
+}
+
+fn write_batch_receipt(out_dir &string, in_p &string, out_p &string, spec_sig &string) int {
+    sdir := *out_dir + "/.xum-batch-state"
+    os.mkdir_all(sdir + "") >>>
+    in_sha := hash.sha256_file(*in_p + "") >>>
+    out_sha := hash.sha256_file(*out_p + "") >>>
+    rp := receipt_path_for(out_dir, out_p)
+    tmp := rp + ".tmp." + strconv.itoa(os.getpid())
+    payload := "{\"format\":\"XUM_BATCH_V1\"" +
+        ",\"xum_version\":" + cfmt.json_escape(&ver.XUM_VERSION) +
+        ",\"spec_sig\":" + cfmt.json_escape(spec_sig) +
+        ",\"input_path\":" + cfmt.json_escape(in_p) +
+        ",\"output_path\":" + cfmt.json_escape(out_p) +
+        ",\"input_sha256\":" + cfmt.json_escape(&in_sha) +
+        ",\"output_sha256\":" + cfmt.json_escape(&out_sha) + "}\n"
+    os.write(tmp + "", payload + "") >>>
+    platform.commit_temp_file(tmp + "", rp + "") >>> (err) {
+        rm_best_effort_b(tmp + "")
+        >> errors.new(err.msg())
+    }
+    << 0
+}
+
+fn run_one_batch_job(job BatchJob, out_ch chan BatchItemResult) {
+    t0 := now_ns()
+    rep := scheduler.run_transcode(&job.spec) >>> (err) {
+        out_ch <- BatchItemResult{
+            input_path: job.input_path + "",
+            output_path: job.output_path + "",
+            status: "failed",
+            error_msg: err.msg(),
+            frames: 0,
+            input_bytes: 0,
+            output_bytes: 0,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+        <<
+    }
+    out_ch <- BatchItemResult{
+        input_path: job.input_path + "",
+        output_path: job.output_path + "",
+        status: "ok",
+        error_msg: "",
+        frames: rep.frames_encoded,
+        input_bytes: rep.input_bytes,
+        output_bytes: rep.output_bytes,
+        elapsed_ms: rep.total_ms
+    }
+}
+
+fn str_gt(a &string, b &string) bool {
+    $lim := a.len
+    if b.len < lim { lim = b.len }
+    for i in 0:lim {
+        ca := a[i] & 255
+        cb := b[i] & 255
+        if ca != cb { << ca > cb }
+    }
+    << a.len > b.len
+}
+
+fn sort_strings(arr $&[]string) {
+    n := arr.len
+    $i := 1
+    while i < n {
+        $j := i
+        while j > 0 {
+            jm1 := j - 1
+            if !str_gt(&arr[jm1], &arr[j]) { <- }
+            tmp := arr[j] + ""
+            arr[j] = arr[jm1] + ""
+            arr[jm1] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn run_batch(opts &BatchOptions) BatchReport {
+    t0 := now_ns()
+    if opts.in_dir.len == 0 || opts.out_dir.len == 0 {
+        >> errors.new("xum batch: requires <in_dir> and -o <out_dir>")
+    }
+    be_norm := backend.normalize_backend(&opts.base_spec.backend) >>>
+    _ := codegen.parse_redact_zones_strict(&opts.base_spec.redact_spec, 0, 0) >>>
+    if be_norm == "portable" {
+        unsup := backend.collect_portable_unsupported(&opts.base_spec)
+        if unsup.len > 0 {
+            >> errors.new("xum batch: backend 'portable' does not support requested options (redact/timecode)")
+        }
+    }
+    spec_sig := backend.canonical_spec_sig(&opts.base_spec, &be_norm, &"", &"batch")
+
+    $ext_str := opts.exts + ""
+    if ext_str.len == 0 { ext_str = ".mp4,.mov,.mkv,.webm,.ts" }
+    raw_exts := strings.split(&ext_str, ",")
+    $exts := []string{}
+    for i in 0:raw_exts.len {
+        t := strings.trim_space(&raw_exts[i])
+        if t.len > 0 {
+            $tl := strings.to_lower(&t)
+            if (tl[0] & 255) != 46 { tl = "." + tl }
+            exts.push(tl)
+        }
+    }
+
+    $out_ext := opts.out_ext + ""
+    if out_ext.len == 0 {
+        if opts.base_spec.output_format == "mkv" { out_ext = ".mkv" }
+        else if opts.base_spec.output_format == "webm" { out_ext = ".webm" }
+        else if opts.base_spec.vcodec == "prores" { out_ext = ".mov" }
+        else { out_ext = ".mp4" }
+    }
+    if (out_ext[0] & 255) != 46 { out_ext = "." + out_ext }
+
+    raw_listing := os.read_dir(opts.in_dir + "") >>>
+    lines := strings.split(&raw_listing, "\n")
+    $names := []string{}
+    for i in 0:lines.len {
+        n := strings.trim_space(&lines[i])
+        if n.len == 0 || n == "." || n == ".." || (n[0] & 255) == 46 { -> }
+        if has_matching_ext(&n, &exts) { names.push(n) }
+    }
+    sort_strings($&names)
+
+    if names.len == 0 {
+        >> errors.new("xum batch: no matching media files found in " + opts.in_dir)
+    }
+
+    // Output filename collision preflight before creating output directory or writing files
+    $seen_keys := []string{}
+    $seen_ins := []string{}
+    $seen_outs := []string{}
+    ci_fs := platform.is_macos() || platform.is_windows()
+    for i in 0:names.len {
+        nm := names[i] + ""
+        in_p := opts.in_dir + "/" + nm
+        stem := strip_ext(&nm)
+        out_p := opts.out_dir + "/" + stem + opts.suffix + out_ext
+        $key := out_p + ""
+        if ci_fs { key = strings.to_lower(&out_p) }
+        for si in 0:seen_keys.len {
+            if seen_keys[si] == key {
+                >> errors.new("xum batch: output filename collision: '" + seen_ins[si] + "' and '" + in_p + "' both map to '" + seen_outs[si] + "'")
+            }
+        }
+        seen_keys.push(key)
+        seen_ins.push(in_p)
+        seen_outs.push(out_p)
+    }
+
+    os.mkdir_all(opts.out_dir + "") >>>
+
+    $n_workers := opts.workers
+    nc := pool.cpu_count()
+    if n_workers <= 0 {
+        n_workers = 3
+        if nc < n_workers { n_workers = nc }
+        if n_workers < 1 { n_workers = 1 }
+    }
+    if n_workers > names.len { n_workers = names.len }
+
+    $items := []BatchItemResult{}
+    $pending_jobs := []BatchJob{}
+    $skipped_cnt := 0
+    $fail_cnt := 0
+
+    for i in 0:names.len {
+        nm := names[i] + ""
+        in_p := opts.in_dir + "/" + nm
+        stem := strip_ext(&nm)
+        out_p := opts.out_dir + "/" + stem + opts.suffix + out_ext
+
+        if opts.skip_existing && file_exists_nonempty(out_p + "") {
+            if verify_batch_receipt(&opts.out_dir, &in_p, &out_p, &spec_sig) {
+                skipped_cnt += 1
+                items.push(BatchItemResult{
+                    input_path: in_p,
+                    output_path: out_p,
+                    status: "skipped",
+                    error_msg: "",
+                    frames: 0,
+                    input_bytes: 0,
+                    output_bytes: 0,
+                    elapsed_ms: 0.0
+                })
+            } else {
+                fail_cnt += 1
+                items.push(BatchItemResult{
+                    input_path: in_p,
+                    output_path: out_p,
+                    status: "failed",
+                    error_msg: "existing output is unverified (missing or mismatched batch receipt); refusing to skip or clobber",
+                    frames: 0,
+                    input_bytes: 0,
+                    output_bytes: 0,
+                    elapsed_ms: 0.0
+                })
+            }
+        } else {
+            sp := clone_spec(&opts.base_spec, in_p + "", out_p + "")
+            job_idx := pending_jobs.len
+            pending_jobs.push(BatchJob{
+                idx: job_idx,
+                input_path: in_p,
+                output_path: out_p,
+                spec: sp
+            })
+        }
+    }
+
+    $ok_cnt := 0
+    $tot_frames := 0
+    $tot_in := 0
+    $tot_out := 0
+
+    if pending_jobs.len > 0 {
+        // Pre-initialize process-global FFI bridge slots on the main thread before spawning M:N workers
+        _ := hw.apple_available()
+        _ := hw.portable_video_available()
+        _ := audio.audio_bridge_available()
+        _ := av1.encoder_available()
+        actual := pool.set_max_procs(n_workers)
+        out_ch := chan BatchItemResult{cap: pending_jobs.len + 1}
+        $inflight := 0
+        $next_j := 0
+        $collected := 0
+
+        while collected < pending_jobs.len {
+            while inflight < n_workers && next_j < pending_jobs.len {
+                job := BatchJob{
+                    idx: pending_jobs[next_j].idx,
+                    input_path: pending_jobs[next_j].input_path + "",
+                    output_path: pending_jobs[next_j].output_path + "",
+                    spec: clone_spec(&pending_jobs[next_j].spec,
+                                     pending_jobs[next_j].input_path + "",
+                                     pending_jobs[next_j].output_path + "")
+                }
+                next_j += 1
+                inflight += 1
+                xu run_one_batch_job(job, out_ch)
+            }
+            $res := <-out_ch
+            inflight -= 1
+            collected += 1
+            if res.status == "ok" {
+                rc_err := try_write_batch_receipt(&opts.out_dir, &res.input_path, &res.output_path, &spec_sig)
+                if rc_err.len > 0 {
+                    res = BatchItemResult{
+                        input_path: res.input_path + "",
+                        output_path: res.output_path + "",
+                        status: "failed",
+                        error_msg: "failed to write batch receipt: " + rc_err,
+                        frames: res.frames,
+                        input_bytes: res.input_bytes,
+                        output_bytes: res.output_bytes,
+                        elapsed_ms: res.elapsed_ms
+                    }
+                    fail_cnt += 1
+                } else {
+                    ok_cnt += 1
+                    tot_frames += res.frames
+                    tot_in += res.input_bytes
+                    tot_out += res.output_bytes
+                }
+            } else {
+                fail_cnt += 1
+            }
+            items.push(res)
+        }
+        if actual > 1 {
+            pool.stop_scheduler()
+        }
+    }
+
+    tot_ns := now_ns() - t0
+    tot_ms := f64(tot_ns) / 1000000.0
+    $agg_fps := 0.0
+    if tot_ns > 0 { agg_fps = f64(tot_frames) / (f64(tot_ns) / 1000000000.0) }
+
+    << BatchReport{
+        in_dir: opts.in_dir + "",
+        out_dir: opts.out_dir + "",
+        workers: n_workers,
+        total_files: names.len,
+        succeeded: ok_cnt,
+        skipped: skipped_cnt,
+        failed: fail_cnt,
+        total_frames: tot_frames,
+        total_in_bytes: tot_in,
+        total_out_bytes: tot_out,
+        total_ms: tot_ms,
+        aggregate_fps: agg_fps,
+        items: items
+    }
+}

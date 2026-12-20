@@ -1,0 +1,237 @@
+@"github.com/xulang-org/xum/codec/plugin"
+
+#ffi
+#os
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// Cross-Platform Dynamic Codec & Runtime Plugin Architecture (dlopen / LoadLibrary ABI boundary).
+// Keeps xum core strictly Apache-2.0 / MIT clean while dynamically discovering
+// system / Homebrew / Linux / Windows codec & AI runtimes (SVT-AV1, dav1d, Opus,
+// FDK-AAC, libvpx, x264, x265, Vulkan/MoltenVK, ONNX Runtime) at runtime without
+// compile-time static linkage or GPL contagion.
+
+extern "C" fn c_version_str(fp c_ptr) c_ptr = dynamic
+
+pub struct PluginInfo {
+    pub name string
+    pub codec string
+    pub role string       // "hw-pipeline" | "gpu-compute" | "ai-runtime" | "container" | "video-encoder" | "video-decoder" | "video-codec" | "audio-codec"
+    pub license string
+    pub available bool
+    pub path string
+    pub version string
+}
+
+fn push_unique_dir(dirs $&[]string, raw string) {
+    d := strings.trim_space(&raw)
+    if d.len == 0 { << }
+    for i in 0:dirs.len {
+        if dirs[i] == d { << }
+    }
+    dirs.push(d)
+}
+
+fn search_dirs() []string {
+    $dirs := []string{}
+    sep := platform.path_list_sep()
+    env_p := os.getenv("XUM_PLUGIN_PATH")
+    if env_p.len > 0 {
+        parts := strings.split(&env_p, sep + "")
+        for i in 0:parts.len {
+            push_unique_dir($&dirs, parts[i] + "")
+        }
+    }
+    if platform.is_macos() {
+        push_unique_dir($&dirs, "/opt/homebrew/lib")
+        push_unique_dir($&dirs, "/usr/local/lib")
+        push_unique_dir($&dirs, "/usr/lib")
+    } else if platform.is_linux() {
+        push_unique_dir($&dirs, "/usr/local/lib")
+        push_unique_dir($&dirs, "/usr/lib/aarch64-linux-gnu")
+        push_unique_dir($&dirs, "/usr/lib/x86_64-linux-gnu")
+        push_unique_dir($&dirs, "/usr/lib64")
+        push_unique_dir($&dirs, "/usr/lib")
+    } else if platform.is_windows() {
+        args := os.args()
+        if args.len > 0 {
+            exe := args[0] + ""
+            push_unique_dir($&dirs, platform.dir_of(&exe))
+        }
+        cwd := os.getwd()
+        if cwd.len > 0 {
+            push_unique_dir($&dirs, cwd)
+        }
+        push_unique_dir($&dirs, "C:\\Windows\\System32")
+        sys_path := os.getenv("PATH")
+        if sys_path.len > 0 {
+            pparts := strings.split(&sys_path, sep + "")
+            for i in 0:pparts.len {
+                push_unique_dir($&dirs, pparts[i] + "")
+            }
+        }
+    }
+    << dirs
+}
+
+fn probe_dylib(name string, codec string, role string, license string,
+               mac_file string, linux_file string, win_file string,
+               req_sym string, ver_sym string) PluginInfo {
+    $lib_name := linux_file + ""
+    if platform.is_macos() {
+        lib_name = mac_file + ""
+    } else if platform.is_windows() {
+        lib_name = win_file + ""
+    }
+    dirs := search_dirs()
+
+    $candidates := []string{}
+    for i in 0:dirs.len {
+        candidates.push(platform.join_path(dirs[i] + "", lib_name + ""))
+    }
+    candidates.push(lib_name + "")
+
+    unsafe {
+        for i in 0:candidates.len {
+            cand := candidates[i] + ""
+            h := ffi.dlopen_local(&cand)
+            if ffi.is_null(h) { -> }
+            f := ffi.dlsym(h, &req_sym)
+            if ffi.is_null(f) {
+                _ := ffi.dlclose(h)
+                ->
+            }
+            $ver := "loaded"
+            if ver_sym.len > 0 {
+                vf := ffi.dlsym(h, &ver_sym)
+                if !ffi.is_null(vf) {
+                    vp := c_version_str(vf)
+                    if !ffi.is_null(vp) {
+                        vs := ffi.string_from(vp)
+                        if vs.len > 0 { ver = vs }
+                    }
+                }
+            }
+            _ := ffi.dlclose(h)
+            << PluginInfo{
+                name: name + "",
+                codec: codec + "",
+                role: role + "",
+                license: license + "",
+                available: true,
+                path: cand,
+                version: ver
+            }
+        }
+    }
+    << PluginInfo{
+        name: name + "",
+        codec: codec + "",
+        role: role + "",
+        license: license + "",
+        available: false,
+        path: "",
+        version: "not found"
+    }
+}
+
+pub fn probe_all() []PluginInfo {
+    $list := []PluginInfo{}
+
+    // Built-in pure-Xu & platform native engines
+    list.push(PluginInfo{
+        name: "xum-containers",
+        codec: "mp4/mov/fmp4/mkv/webm",
+        role: "container",
+        license: "Apache-2.0 (pure Xu)",
+        available: true,
+        path: "builtin",
+        version: "zero-copy mmap"
+    })
+    if hw.apple_available() {
+        list.push(PluginInfo{
+            name: "apple-videotoolbox-metal",
+            codec: "hevc/h264 + metal-compute",
+            role: "hw-pipeline",
+            license: "Apple System Framework (dlopen)",
+            available: true,
+            path: "libxum_apple_media.dylib",
+            version: hw.apple_device_name()
+        })
+    } else {
+        list.push(PluginInfo{
+            name: "apple-videotoolbox-metal",
+            codec: "hevc/h264 + metal-compute",
+            role: "hw-pipeline",
+            license: "Apple System Framework",
+            available: false,
+            path: "",
+            version: "unavailable"
+        })
+    }
+
+    if hw.portable_available() {
+        list.push(PluginInfo{
+            name: "xum-portable-media",
+            codec: "vulkan/d3d12/vaapi/nvenc + rgb24/nv12",
+            role: "hw-pipeline",
+            license: "Apache-2.0 (dlopen bridge)",
+            available: true,
+            path: platform.lib_filename("xum_portable_media"),
+            version: hw.portable_gpu_name()
+        })
+    } else {
+        list.push(PluginInfo{
+            name: "xum-portable-media",
+            codec: "vulkan/d3d12/vaapi/nvenc + rgb24/nv12",
+            role: "hw-pipeline",
+            license: "Apache-2.0 (dlopen bridge)",
+            available: false,
+            path: "",
+            version: "unavailable"
+        })
+    }
+
+    // Cross-platform GPU & AI runtime probes
+    list.push(probe_dylib("vulkan-compute", "vulkan/spirv", "gpu-compute", "Apache-2.0 / Khronos",
+        "libMoltenVK.dylib", "libvulkan.so.1", "vulkan-1.dll", "vkCreateInstance", ""))
+    $ort := probe_dylib("onnx-runtime", "onnx-ai", "ai-runtime", "MIT (dlopen plugin)",
+        "libonnxruntime.dylib", "libonnxruntime.so", "onnxruntime.dll", "OrtGetApiBase", "")
+    if hw.onnx_available() {
+        ort.available = true
+        ov := hw.onnx_runtime_version()
+        if ov.len > 0 && ov != "not-installed" { ort.version = ov }
+        if ort.path.len == 0 {
+            pjson := hw.onnx_providers_json()
+            lp_i := strings.index_of(&pjson, "\"lib_path\":\"")
+            if lp_i >= 0 {
+                rest := pjson[lp_i + 12 : pjson.len]
+                q_i := strings.index_of(&rest, "\"")
+                if q_i > 0 { ort.path = rest[0 : q_i] }
+            }
+            if ort.path.len == 0 {
+                ort.path = platform.lib_filename("xum_onnx_bridge")
+            }
+        }
+    }
+    list.push(ort)
+
+    // Dynamic third-party codec plugins (strictly isolated via dlopen/dlsym)
+    list.push(probe_dylib("svt-av1", "av1", "video-encoder", "BSD-3-Clause",
+        "libSvtAv1Enc.dylib", "libSvtAv1Enc.so", "SvtAv1Enc.dll", "svt_av1_enc_init_handle", ""))
+    list.push(probe_dylib("dav1d", "av1", "video-decoder", "BSD-2-Clause",
+        "libdav1d.dylib", "libdav1d.so", "dav1d.dll", "dav1d_version", "dav1d_version"))
+    list.push(probe_dylib("opus", "opus", "audio-codec", "BSD-3-Clause",
+        "libopus.dylib", "libopus.so", "opus.dll", "opus_get_version_string", "opus_get_version_string"))
+    list.push(probe_dylib("fdk-aac", "aac", "audio-codec", "Fraunhofer FDK (isolated plugin)",
+        "libfdk-aac.dylib", "libfdk-aac.so.2", "libfdk-aac.dll", "aacEncOpen", ""))
+    list.push(probe_dylib("libvpx", "vp8/vp9", "video-codec", "BSD-3-Clause",
+        "libvpx.dylib", "libvpx.so", "vpx.dll", "vpx_codec_version_str", "vpx_codec_version_str"))
+    list.push(probe_dylib("x264", "h264", "video-encoder", "GPL-2.0 (isolated plugin)",
+        "libx264.dylib", "libx264.so", "libx264.dll", "x264_param_default", ""))
+    list.push(probe_dylib("x265", "hevc", "video-encoder", "GPL-2.0 (isolated plugin)",
+        "libx265.dylib", "libx265.so", "libx265.dll", "x265_param_default", ""))
+
+    << list
+}

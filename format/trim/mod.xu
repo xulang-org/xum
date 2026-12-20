@@ -1,0 +1,1149 @@
+@"github.com/xulang-org/xum/format/trim"
+
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+ir #"github.com/xulang-org/xum/graph/ir"
+compiler #"github.com/xulang-org/xum/graph/compiler"
+hw #"github.com/xulang-org/xum/codec/hw"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// Smart Silence Auto-Jumpcut & Precision Trimmer (`xum trim`):
+//   Mode 1 (Default): Zero-Copy Keyframe-Snapped Auto-Jumpcut (milliseconds, 0 re-encoding!)
+//   Mode 2 (`--accurate`): Frame-Accurate VideoToolbox + Metal GPU Video Jumpcut (skips silent GOPs!)
+//                          + Sample-Accurate 10ms Equal-Power Crossfade Audio Cut + AudioToolbox AAC / Opus.
+
+pub struct TrimOptions {
+    pub input_path string
+    pub output_path string
+    pub remove_silence bool
+    pub threshold_db f64   // default -35.0 dBFS
+    pub min_silence_sec f64 // default 0.50 s
+    pub pad_sec f64        // breathing pad around speech (default 0.10 s)
+    pub start_sec f64      // manual trim start (>=0)
+    pub end_sec f64        // manual trim end (<=0 means full file)
+    pub accurate bool      // true = frame-accurate GPU + audio crossfade; false = zero-copy keyframe snap
+    pub acodec string      // "aac" | "opus" (for --accurate)
+    pub abitrate_kbps int  // default 128
+    pub vcodec string      // "" (match source) | "hevc" | "h264"
+}
+
+pub struct KeepSpan {
+    pub start_sec f64
+    pub end_sec f64
+}
+
+pub struct TrimReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub input_duration_sec f64
+    pub kept_duration_sec f64
+    pub removed_duration_sec f64
+    pub saved_pct f64
+    pub kept_segments int
+    pub silent_spans_removed int
+    pub kept []KeepSpan
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_trim_options() TrimOptions {
+    << TrimOptions{
+        input_path: "",
+        output_path: "",
+        remove_silence: false,
+        threshold_db: -35.0,
+        min_silence_sec: 0.50,
+        pad_sec: 0.10,
+        start_sec: 0.0,
+        end_sec: 0.0,
+        accurate: false,
+        acodec: "aac",
+        abitrate_kbps: 128,
+        vcodec: ""
+    }
+}
+
+fn close_m_quiet(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_quiet(p string) { os.remove(p + "") >>> (err) { << } }
+
+fn compute_keep_spans(dur_sec f64, sil_spans &[]loudness.SilenceSpan, pad_sec f64) []KeepSpan {
+    $raw := []KeepSpan{}
+    $cursor := 0.0
+    for i in 0:sil_spans.len {
+        sp := &sil_spans[i]
+        if sp.start_sec > cursor + 0.02 {
+            raw.push(KeepSpan{start_sec: cursor, end_sec: sp.start_sec})
+        }
+        if sp.end_sec > cursor { cursor = sp.end_sec }
+    }
+    if dur_sec > cursor + 0.02 {
+        raw.push(KeepSpan{start_sec: cursor, end_sec: dur_sec})
+    }
+
+    // Apply breathing pad and merge overlapping/adjacent intervals
+    $merged := []KeepSpan{}
+    for i in 0:raw.len {
+        $s := raw[i].start_sec - pad_sec
+        $e := raw[i].end_sec + pad_sec
+        if s < 0.0 { s = 0.0 }
+        if e > dur_sec { e = dur_sec }
+        if e - s < 0.04 { -> }
+        if merged.len > 0 && s <= merged[merged.len - 1].end_sec + 0.05 {
+            if e > merged[merged.len - 1].end_sec {
+                merged[merged.len - 1].end_sec = e
+            }
+        } else {
+            merged.push(KeepSpan{start_sec: s, end_sec: e})
+        }
+    }
+    << merged
+}
+
+fn find_keyframe_at_or_before(vs &media.StreamInfo, idx int) int {
+    $k := idx
+    if k >= vs.samples.len { k = vs.samples.len - 1 }
+    while k > 0 && !vs.samples[k].is_key { k -= 1 }
+    << k
+}
+
+fn find_next_keyframe_after(vs &media.StreamInfo, idx int) int {
+    $k := idx + 1
+    while k < vs.samples.len && !vs.samples[k].is_key { k += 1 }
+    << k
+}
+
+fn trim_rat_to_ms(r rational.Rational) int {
+    << rational.mul_div_round(r.num, 1000, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn trim_f64_sec_to_rat(sec f64) rational.Rational {
+    ms := int(sec * 1000.0 + 0.5)
+    << rational.from_ms(ms)
+}
+
+fn trim_rat_sub_q(a rational.Rational, b rational.Rational) rational.Rational {
+    << rational.sub(a, b) >>> (err) {
+        _ := err.msg()
+        << rational.make(0, 1)
+    }
+}
+
+fn trim_sec_to_ticks_q(sec rational.Rational, tb rational.Rational) int {
+    r := rational.mul_checked(sec, tb.inv()) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+    << rational.mul_div_round(r.num, 1, r.den) >>> (err) {
+        _ := err.msg()
+        << 0
+    }
+}
+
+fn run_zero_copy_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapping,
+                      raw_keeps &[]KeepSpan, sil_removed int, dur_sec f64, t0 int) TrimReport {
+    $vidx := -1
+    $aidx := -1
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 && aidx < 0 { aidx = i }
+    }
+    if vidx < 0 && aidx < 0 { >> errors.new("xum trim: input has no video or audio streams") }
+
+    $out_streams := []media.StreamInfo{}
+    $final_keeps := []KeepSpan{}
+    $kept_sec := 0.0
+
+    if vidx >= 0 {
+        vs := &info.streams[vidx]
+        pres_v := mp4.compute_sample_pres_times(vs) >>>
+        // Map each keep span to keyframe-snapped video sample ranges [s_key, e_key) using exact presentation times
+        $v_starts := []int{}
+        $v_ends := []int{}
+        for ki in 0:raw_keeps.len {
+            ks_rat := trim_f64_sec_to_rat(raw_keeps[ki].start_sec)
+            ke_rat := trim_f64_sec_to_rat(raw_keeps[ki].end_sec)
+            $first_vis := -1
+            $last_vis := -1
+            for si in 0:vs.samples.len {
+                if !pres_v[si].visible { -> }
+                if rational.cmp(pres_v[si].pres_start, ks_rat) >= 0 && rational.cmp(pres_v[si].pres_start, ke_rat) < 0 {
+                    if first_vis < 0 { first_vis = si }
+                    last_vis = si
+                }
+            }
+            if first_vis < 0 {
+                for si in 0:vs.samples.len {
+                    if pres_v[si].visible && rational.cmp(pres_v[si].pres_start, ks_rat) >= 0 {
+                        first_vis = si
+                        last_vis = si
+                        <-
+                    }
+                }
+            }
+            if first_vis < 0 { -> }
+            s_key := find_keyframe_at_or_before(vs, first_vis)
+            $e_key := last_vis + 1
+            if e_key < vs.samples.len && !vs.samples[e_key].is_key {
+                e_key = find_next_keyframe_after(vs, e_key - 1)
+            }
+            if e_key > vs.samples.len { e_key = vs.samples.len }
+            if e_key <= s_key { -> }
+            if v_starts.len > 0 && s_key <= v_ends[v_ends.len - 1] {
+                if e_key > v_ends[v_ends.len - 1] {
+                    v_ends[v_ends.len - 1] = e_key
+                }
+            } else {
+                v_starts.push(s_key)
+                v_ends.push(e_key)
+            }
+        }
+        if v_starts.len == 0 {
+            >> errors.new("xum trim: no video frames remained after trimming")
+        }
+
+        // Build re-based video stream preserving B-frame reorder offsets & per-segment elst
+        $vout := media.clone_stream_meta(vs)
+        vout.edts_raw = []u8{}
+        vout.start_offset_ms = 0
+        vout.src_movie_timescale = 0
+        $dts_cur := 0
+        $v_edits := []mp4.EditEntry{}
+        $need_elst := false
+        for ri in 0:v_starts.len {
+            s0 := v_starts[ri]
+            e0 := v_ends[ri]
+            $seg_min_ps := pres_v[s0].pres_start
+            $seg_max_pe := pres_v[s0].pres_end
+            $have_vis := false
+            $min_vis_rel_pts := 0
+            $have_vis_pts := false
+            base_dts := vs.samples[s0].dts
+            $seg_dur := 0
+            for j in s0:e0 {
+                e := vs.samples[j]
+                $d := e.duration
+                if d <= 0 { d = 1 }
+                rel_dts := e.dts - base_dts
+                rel_pts := e.pts - base_dts
+                vout.samples.push(media.SampleEntry{
+                    offset: e.offset,
+                    size: e.size,
+                    pts: dts_cur + rel_pts,
+                    dts: dts_cur + rel_dts,
+                    duration: d,
+                    is_key: e.is_key
+                })
+                if pres_v[j].visible {
+                    if !have_vis {
+                        seg_min_ps = pres_v[j].pres_start
+                        seg_max_pe = pres_v[j].pres_end
+                        have_vis = true
+                    } else {
+                        if rational.cmp(pres_v[j].pres_start, seg_min_ps) < 0 { seg_min_ps = pres_v[j].pres_start }
+                        if rational.cmp(pres_v[j].pres_end, seg_max_pe) > 0 { seg_max_pe = pres_v[j].pres_end }
+                    }
+                    if !have_vis_pts || rel_pts < min_vis_rel_pts {
+                        min_vis_rel_pts = rel_pts
+                        have_vis_pts = true
+                    }
+                }
+                seg_dur += d
+            }
+            t_s := seg_min_ps.to_f64()
+            $t_e := seg_max_pe.to_f64()
+            if t_e < t_s { t_e = t_s }
+            final_keeps.push(KeepSpan{start_sec: t_s, end_sec: t_e})
+            kept_sec = kept_sec + (t_e - t_s)
+            seg_ms := rational.to_ms(seg_dur, vs.timebase)
+            if min_vis_rel_pts > 0 { need_elst = true }
+            v_edits.push(mp4.EditEntry{
+                segment_duration: seg_ms,
+                media_time: dts_cur + min_vis_rel_pts,
+                media_rate_int: 1,
+                media_rate_frac: 0
+            })
+            dts_cur += seg_dur
+        }
+        if need_elst && v_edits.len > 0 {
+            vout.edts_raw = mp4.build_edts_raw(&v_edits)
+            vout.src_movie_timescale = 1000
+        }
+        vout.duration_ticks = 0
+        vout.duration_ms = 0
+        media.analyze_stream_stats($&vout)
+        out_streams.push(vout)
+    } else {
+        for ki in 0:raw_keeps.len {
+            final_keeps.push(raw_keeps[ki])
+            kept_sec = kept_sec + (raw_keeps[ki].end_sec - raw_keeps[ki].start_sec)
+        }
+    }
+
+    // Copy matching audio packets aligned to final_keeps
+    if aidx >= 0 {
+        au := &info.streams[aidx]
+        pres_a := mp4.compute_sample_pres_times(au) >>>
+        $aout := media.clone_stream_meta(au)
+        aout.edts_raw = []u8{}
+        aout.start_offset_ms = 0
+        aout.src_movie_timescale = 0
+        $adts_cur := 0
+        $a_edits := []mp4.EditEntry{}
+        for ri in 0:final_keeps.len {
+            ks_rat := trim_f64_sec_to_rat(final_keeps[ri].start_sec)
+            ke_rat := trim_f64_sec_to_rat(final_keeps[ri].end_sec)
+            $seg_dur := 0
+            $seg_start_off := 0
+            $first_j := -1
+            for j in 0:au.samples.len {
+                if !pres_a[j].visible { -> }
+                if rational.cmp(pres_a[j].pres_end, ks_rat) > 0 && rational.cmp(pres_a[j].pres_start, ke_rat) < 0 {
+                    if first_j < 0 {
+                        first_j = j
+                        if rational.cmp(ks_rat, pres_a[j].pres_start) > 0 {
+                            diff_r := trim_rat_sub_q(ks_rat, pres_a[j].pres_start)
+                            off_t := trim_sec_to_ticks_q(diff_r, au.timebase)
+                            if off_t > 0 { seg_start_off = off_t }
+                        }
+                    }
+                    e := au.samples[j]
+                    $d := e.duration
+                    if d <= 0 { d = 1024 }
+                    aout.samples.push(media.SampleEntry{
+                        offset: e.offset,
+                        size: e.size,
+                        pts: adts_cur,
+                        dts: adts_cur,
+                        duration: d,
+                        is_key: true
+                    })
+                    adts_cur += d
+                    seg_dur += d
+                }
+            }
+            if seg_dur > 0 {
+                target_ms := trim_rat_to_ms(trim_rat_sub_q(ke_rat, ks_rat))
+                $ed_ms := target_ms
+                if ed_ms <= 0 { ed_ms = rational.to_ms(seg_dur, au.timebase) }
+                a_edits.push(mp4.EditEntry{
+                    segment_duration: ed_ms,
+                    media_time: (adts_cur - seg_dur) + seg_start_off,
+                    media_rate_int: 1,
+                    media_rate_frac: 0
+                })
+            }
+        }
+        if aout.samples.len > 0 {
+            if a_edits.len > 0 && vidx >= 0 {
+                aout.edts_raw = mp4.build_edts_raw(&a_edits)
+                aout.src_movie_timescale = 1000
+            }
+            aout.duration_ticks = 0
+            aout.duration_ms = 0
+            media.analyze_stream_stats($&aout)
+            out_streams.push(media.clone_stream(&aout))
+        }
+    }
+
+    tmp_out := opts.output_path + ".xum_zctrim_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
+    out_bytes := mp4.write_faststart(m, &out_streams, tmp_out + "") >>> (err) {
+        rm_quiet(tmp_out + "")
+        >> err
+    }
+    if platform.commit_temp_file(tmp_out + "", opts.output_path + "") != 0 {
+        rm_quiet(tmp_out + "")
+        >> errors.new("xum trim: failed to commit output file '" + opts.output_path + "'")
+    }
+    $rem_sec := dur_sec - kept_sec
+    if rem_sec < 0.0 { rem_sec = 0.0 }
+    $saved := 0.0
+    if dur_sec > 0.001 { saved = (rem_sec * 100.0) / dur_sec }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << TrimReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: "zero-copy",
+        input_duration_sec: dur_sec,
+        kept_duration_sec: kept_sec,
+        removed_duration_sec: rem_sec,
+        saved_pct: saved,
+        kept_segments: final_keeps.len,
+        silent_spans_removed: sil_removed,
+        kept: final_keeps,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+fn slice_audio_crossfade(pcm &[]f32, sr int, ch int, keeps &[]KeepSpan) []f32 {
+    if ch <= 0 || sr <= 0 { << []f32{} }
+    n_frames := pcm.len / ch
+    xf_frames := sr / 100 // 10ms equal-power cosine crossfade (480 samples at 48kHz) -> 0 audio pops!
+    pi := 3.141592653589793
+    $out := []f32{}
+    out.reserve(pcm.len)
+
+    for ki in 0:keeps.len {
+        $s := int(keeps[ki].start_sec * f64(sr))
+        $e := int(keeps[ki].end_sec * f64(sr))
+        if s < 0 { s = 0 }
+        if e > n_frames { e = n_frames }
+        if e <= s { -> }
+        seg_len := e - s
+        $xf := xf_frames
+        if xf > seg_len / 4 { xf = seg_len / 4 }
+        if ki > 0 && xf > 0 && out.len >= xf * ch {
+            // Equal-power overlap crossfade with tail of previous kept segment
+            out_base := (out.len / ch) - xf
+            xf_f := f64(xf)
+            for fi in 0:xf {
+                t := f64(fi) / xf_f
+                w_in := 0.5 - 0.5 * math.cos(pi * t)
+                w_out := 1.0 - w_in
+                for c in 0:ch {
+                    prev_v := f64(out[(out_base + fi) * ch + c])
+                    cur_v := f64(pcm[(s + fi) * ch + c])
+                    out[(out_base + fi) * ch + c] = f32(prev_v * w_out + cur_v * w_in)
+                }
+            }
+            for fi in xf:seg_len {
+                for c in 0:ch { out.push(pcm[(s + fi) * ch + c]) }
+            }
+        } else {
+            for fi in 0:seg_len {
+                for c in 0:ch { out.push(pcm[(s + fi) * ch + c]) }
+            }
+        }
+    }
+    << out
+}
+
+fn normalize_pipe_samples(pipe &hw.ApplePipe, fallback_dur int) []media.SampleEntry {
+    n := pipe.sample_count()
+    $out := []media.SampleEntry{}
+    out.reserve(n)
+    for i in 0:n {
+        out.push(media.SampleEntry{
+            offset: pipe.sample_field(i, 0),
+            size: pipe.sample_field(i, 1),
+            pts: pipe.sample_field(i, 2),
+            dts: pipe.sample_field(i, 3),
+            duration: pipe.sample_field(i, 4),
+            is_key: pipe.sample_field(i, 5) != 0
+        })
+    }
+    if n == 0 { << out }
+    base_dts := out[0].dts
+    for i in 0:n {
+        out[i].dts = out[i].dts - base_dts
+        out[i].pts = out[i].pts - base_dts
+    }
+    for i in 0:n {
+        if i + 1 < n {
+            d := out[i + 1].dts - out[i].dts
+            if d > 0 { out[i].duration = d }
+            else if out[i].duration <= 0 { out[i].duration = fallback_dur }
+        } else if out[i].duration <= 0 {
+            out[i].duration = fallback_dur
+        }
+        if out[i].duration <= 0 { out[i].duration = 1 }
+    }
+    << out
+}
+
+fn run_accurate_gpu_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapping,
+                         keeps &[]KeepSpan, sil_removed int, dur_sec f64, t0 int) TrimReport {
+    $vidx := -1
+    $has_audio := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 { has_audio = true }
+    }
+    if vidx < 0 { >> errors.new("xum trim --accurate: input has no video stream") }
+    vs := &info.streams[vidx]
+    _ := mp4.validate_editable_timeline(vs) >>>
+
+    $spec := ir.default_spec()
+    spec.input_path = opts.input_path + ""
+    spec.output_path = opts.output_path + ""
+    if opts.vcodec.len > 0 {
+        spec.vcodec = opts.vcodec + ""
+    } else if vs.codec == media.CODEC_H264 {
+        spec.vcodec = "h264"
+    } else {
+        spec.vcodec = "hevc"
+    }
+    spec.allow_bframes = false // Crisp zero-reorder cut boundaries
+    spec.quality = 0.72
+    plan := compiler.compile(info, &spec) >>>
+
+    vdat_path := opts.output_path + ".xum_trimv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $pipe := hw.open_apple_pipe(plan.pipe_cfg, plan.uniforms, &vs.extradata, &plan.msl_source, vdat_path + "") >>> (err) {
+        rm_quiet(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+
+    // Register exact keep PTS ranges (mapped through elst) and determine minimal GOP decode ranges!
+    $out_pts_cur := 0
+    $kept_sec := 0.0
+    $feed_starts := []int{}
+    $feed_ends := []int{}
+
+    for ki in 0:keeps.len {
+        ks_r := trim_f64_sec_to_rat(keeps[ki].start_sec)
+        ke_r := trim_f64_sec_to_rat(keeps[ki].end_sec)
+        span := mp4.map_pres_span_to_media_pts(vs, ks_r, ke_r) >>> (err) {
+            pipe.close()
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        s_pts := span.start_pts
+        e_pts := span.end_pts
+        if e_pts <= s_pts { -> }
+        pipe.add_keep_range(s_pts, e_pts, out_pts_cur) >>> (err) {
+            pipe.close()
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_pts_cur += (e_pts - s_pts)
+        kept_sec = kept_sec + (keeps[ki].end_sec - keeps[ki].start_sec)
+
+        $first_i := -1
+        $last_i := -1
+        for si in 0:vs.samples.len {
+            p := vs.samples[si].pts
+            if p >= s_pts && p < e_pts {
+                if first_i < 0 { first_i = si }
+                last_i = si
+            }
+        }
+        if first_i < 0 { -> }
+        $ei := last_i + 4
+        if ei > vs.samples.len { ei = vs.samples.len }
+        g_start := find_keyframe_at_or_before(vs, first_i)
+        if feed_starts.len > 0 && g_start <= feed_ends[feed_ends.len - 1] {
+            if ei > feed_ends[feed_ends.len - 1] { feed_ends[feed_ends.len - 1] = ei }
+        } else {
+            feed_starts.push(g_start)
+            feed_ends.push(ei)
+        }
+    }
+
+    unsafe {
+        base_ptr := m.raw_ptr()
+        for fi in 0:feed_starts.len {
+            for j in feed_starts[fi]:feed_ends[fi] {
+                ent := vs.samples[j]
+                if ent.size <= 0 { -> }
+                pipe.feed_packet_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts, ent.duration) >>> (err) {
+                    pipe.close()
+                    rm_quiet(vdat_path + "")
+                    >> errors.new(err.msg())
+                }
+            }
+        }
+    }
+    pipe.flush() >>> (err) {
+        pipe.close()
+        rm_quiet(vdat_path + "")
+        >> errors.new(err.msg())
+    }
+    enc_extra := pipe.extradata()
+    $fb_dur := 1
+    if vs.samples.len > 0 && vs.samples[0].duration > 0 { fb_dur = vs.samples[0].duration }
+    enc_samples := normalize_pipe_samples(&pipe, fb_dur)
+    pipe.close()
+
+    if enc_samples.len == 0 {
+        rm_quiet(vdat_path + "")
+        >> errors.new("xum trim --accurate: hardware encoder produced 0 frames")
+    }
+
+    $out_v := media.empty_stream(1)
+    out_v.kind = media.TRACK_VIDEO
+    out_v.codec = plan.dst_codec
+    if plan.dst_codec == media.CODEC_H264 {
+        out_v.codec_tag = "avc1"
+        out_v.extradata_box = "avcC"
+    } else {
+        out_v.codec_tag = "hvc1"
+        out_v.extradata_box = "hvcC"
+    }
+    out_v.timebase = vs.timebase
+    out_v.width = plan.dst_width
+    out_v.height = plan.dst_height
+    out_v.color = color.clone(&plan.dst_color)
+    out_v.language = vs.language + ""
+    out_v.extradata = enc_extra
+    out_v.samples = enc_samples
+    media.analyze_stream_stats($&out_v)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(out_v)
+    srcs.push(0)
+
+    $adat_path := ""
+    if has_audio {
+        da := loudness.decode_file_audio_f32(opts.input_path + "") >>> (err) {
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        cut_pcm := slice_audio_crossfade(&da.pcm, da.sample_rate, da.channels, keeps)
+        if cut_pcm.len > 0 {
+            adat_path = opts.output_path + ".xum_trima_" + strconv.itoa(os.getpid()) + ".tmp"
+            aenc := audio_enc.encode_pcm_audio(&cut_pcm, da.sample_rate, da.channels, adat_path + "",
+                                               opts.acodec + "", opts.abitrate_kbps, 0.0, 2) >>> (err) {
+                rm_quiet(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            out_streams.push(media.clone_stream(&aenc.stream))
+            srcs.push(1)
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_quiet(vdat_path + "")
+        if adat_path.len > 0 { rm_quiet(adat_path + "") }
+        >> errors.new(err.msg())
+    }
+    tmp_final := opts.output_path + ".xum_gtrim_out_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            close_m_quiet($&vmap)
+            rm_quiet(vdat_path + "")
+            rm_quiet(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, tmp_final + "") >>> (err) {
+            close_m_quiet($&amap)
+            close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
+            rm_quiet(vdat_path + "")
+            rm_quiet(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_quiet($&amap)
+        rm_quiet(adat_path + "")
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, tmp_final + "") >>> (err) {
+            close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_quiet($&vmap)
+    rm_quiet(vdat_path + "")
+    if platform.commit_temp_file(tmp_final + "", opts.output_path + "") != 0 {
+        rm_quiet(tmp_final + "")
+        >> errors.new("xum trim --accurate: failed to commit output file '" + opts.output_path + "'")
+    }
+
+    $rem_sec := dur_sec - kept_sec
+    if rem_sec < 0.0 { rem_sec = 0.0 }
+    $saved := 0.0
+    if dur_sec > 0.001 { saved = (rem_sec * 100.0) / dur_sec }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    $kept_copy := []KeepSpan{}
+    for i in 0:keeps.len { kept_copy.push(keeps[i]) }
+    << TrimReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: "frame-accurate-gpu",
+        input_duration_sec: dur_sec,
+        kept_duration_sec: kept_sec,
+        removed_duration_sec: rem_sec,
+        saved_pct: saved,
+        kept_segments: kept_copy.len,
+        silent_spans_removed: sil_removed,
+        kept: kept_copy,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+fn normalize_pvenc_trim_samples(enc &hw.PortableVideoEncoder, fallback_dur int) []media.SampleEntry {
+    n := enc.sample_count()
+    $out := []media.SampleEntry{}
+    out.reserve(n)
+    for i in 0:n {
+        out.push(media.SampleEntry{
+            offset: enc.sample_field(i, 0),
+            size: enc.sample_field(i, 1),
+            pts: enc.sample_field(i, 2),
+            dts: enc.sample_field(i, 3),
+            duration: enc.sample_field(i, 4),
+            is_key: enc.sample_field(i, 5) != 0
+        })
+    }
+    if n == 0 { << out }
+    base_dts := out[0].dts
+    for i in 0:n {
+        out[i].dts = out[i].dts - base_dts
+        out[i].pts = out[i].pts - base_dts
+        if out[i].duration <= 0 { out[i].duration = fallback_dur }
+        if out[i].duration <= 0 { out[i].duration = 1 }
+    }
+    << out
+}
+
+fn pts_in_keep_spans(pts int, s_pts_arr &[]int, e_pts_arr &[]int) bool {
+    for i in 0:s_pts_arr.len {
+        if pts >= s_pts_arr[i] && pts < e_pts_arr[i] {
+            << true
+        }
+    }
+    << false
+}
+
+fn run_accurate_portable_trim(opts &TrimOptions, info &media.ContainerInfo, m &mmap.Mapping,
+                              keeps &[]KeepSpan, sil_removed int, dur_sec f64, t0 int) TrimReport {
+    if !hw.portable_video_available() {
+        >> errors.new("xum trim --accurate: portable video codec bridge unavailable")
+    }
+    $vidx := -1
+    $has_audio := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 && vidx < 0 { vidx = i }
+        if info.streams[i].kind == media.TRACK_AUDIO && info.streams[i].samples.len > 0 { has_audio = true }
+    }
+    if vidx < 0 { >> errors.new("xum trim --accurate: input has no video stream") }
+    vs := &info.streams[vidx]
+    _ := mp4.validate_editable_timeline(vs) >>>
+
+    caps := hw.portable_video_codec_caps()
+    vc := strings.to_lower(&opts.vcodec)
+    $dst_codec := media.CODEC_H264
+    $dst_tag := "avc1"
+    $dst_box := "avcC"
+    if vc == "prores" || vc == "prores_ks" || vc == "prores_aw" {
+        dst_codec = media.CODEC_PRORES
+        dst_tag = "apcn"
+        dst_box = ""
+    } else if vc == "av1" && (caps & hw.VCAP_AV1_ENC) != 0 {
+        dst_codec = media.CODEC_AV1
+        dst_tag = "av01"
+        dst_box = "av1C"
+    } else if (vc == "hevc" || vc == "h265" || (vc.len == 0 && vs.codec == media.CODEC_HEVC)) && (caps & hw.VCAP_HEVC_ENC) != 0 {
+        dst_codec = media.CODEC_HEVC
+        dst_tag = "hvc1"
+        dst_box = "hvcC"
+    } else if (caps & hw.VCAP_H264_ENC) == 0 && (caps & hw.VCAP_HEVC_ENC) != 0 {
+        dst_codec = media.CODEC_HEVC
+        dst_tag = "hvc1"
+        dst_box = "hvcC"
+    }
+
+    $dw := vs.width
+    $dh := vs.height
+    if dw < 2 { dw = 2 }
+    if dh < 2 { dh = 2 }
+    if (dw & 1) == 1 { dw += 1 }
+    if (dh & 1) == 1 { dh += 1 }
+
+    $fps_num := 30
+    $fps_den := 1
+    if vs.fps.is_valid() && vs.fps.num > 0 && vs.fps.den > 0 {
+        fps_num = vs.fps.num
+        fps_den = vs.fps.den
+    }
+    $gop := 30
+    if fps_den > 0 { gop = fps_num / fps_den }
+    if gop < 15 { gop = 30 }
+    if gop > 120 { gop = 60 }
+
+    $kept_sec := 0.0
+    $s_pts_arr := []int{}
+    $e_pts_arr := []int{}
+    $feed_starts := []int{}
+    $feed_ends := []int{}
+
+    for ki in 0:keeps.len {
+        if keeps[ki].end_sec <= keeps[ki].start_sec { -> }
+        ks_r := trim_f64_sec_to_rat(keeps[ki].start_sec)
+        ke_r := trim_f64_sec_to_rat(keeps[ki].end_sec)
+        span := mp4.map_pres_span_to_media_pts(vs, ks_r, ke_r) >>>
+        s_pts := span.start_pts
+        $e_pts := span.end_pts
+        if e_pts <= s_pts { e_pts = s_pts + 1 }
+        s_pts_arr.push(s_pts)
+        e_pts_arr.push(e_pts)
+        kept_sec = kept_sec + (keeps[ki].end_sec - keeps[ki].start_sec)
+
+        $first_i := -1
+        $last_i := -1
+        for si in 0:vs.samples.len {
+            p := vs.samples[si].pts
+            if p >= s_pts && p < e_pts {
+                if first_i < 0 { first_i = si }
+                last_i = si
+            }
+        }
+        if first_i < 0 { -> }
+        $ei := last_i + 4
+        if ei > vs.samples.len { ei = vs.samples.len }
+        g_start := find_keyframe_at_or_before(vs, first_i)
+        if feed_starts.len > 0 && g_start <= feed_ends[feed_ends.len - 1] {
+            if ei > feed_ends[feed_ends.len - 1] { feed_ends[feed_ends.len - 1] = ei }
+        } else {
+            feed_starts.push(g_start)
+            feed_ends.push(ei)
+        }
+    }
+
+    vdat_path := opts.output_path + ".xum_ptrimv_" + strconv.itoa(os.getpid()) + ".tmp"
+    $pvenc := hw.open_portable_video_encoder(dst_codec, dw, dh, fps_num, fps_den, 2500000, gop, vdat_path + "") >>>
+    $rgb_buf := []u8{}
+    rgb_buf.resize_zero(dw * dh * 3)
+    $frames_encoded := 0
+    $loop_err := ""
+
+    for fi in 0:feed_starts.len {
+        $pvdec := hw.open_portable_video_decoder(vs.codec, vs.width, vs.height, &vs.extradata, dw, dh) >>> (err) {
+            pvenc.close()
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        $pts_tmp := 0
+        unsafe {
+            base_ptr := m.raw_ptr()
+            for j in feed_starts[fi]:feed_ends[fi] {
+                ent := vs.samples[j]
+                if ent.size <= 0 { -> }
+                _ := pvdec.feed_ptr(ffi.offset(base_ptr, ent.offset), ent.size, ent.pts, ent.dts)
+                while pvdec.ready() > 0 {
+                    if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
+                    if pts_in_keep_spans(pts_tmp, &s_pts_arr, &e_pts_arr) {
+                        if pvenc.feed_rgb24(&rgb_buf, frames_encoded * fps_den, fps_den) < 0 {
+                            loop_err = "portable video encoder failed"
+                            <-
+                        }
+                        frames_encoded += 1
+                    }
+                }
+                if loop_err.len > 0 { <- }
+            }
+        }
+        if loop_err.len == 0 {
+            _ := pvdec.flush()
+            while pvdec.ready() > 0 {
+                if pvdec.pop_rgb24($&rgb_buf, $&pts_tmp) <= 0 { <- }
+                if pts_in_keep_spans(pts_tmp, &s_pts_arr, &e_pts_arr) {
+                    if pvenc.feed_rgb24(&rgb_buf, frames_encoded * fps_den, fps_den) < 0 {
+                        loop_err = "portable video encoder failed"
+                        <-
+                    }
+                    frames_encoded += 1
+                }
+            }
+        }
+        pvdec.close()
+        if loop_err.len > 0 { <- }
+    }
+
+    if loop_err.len > 0 {
+        pvenc.close()
+        rm_quiet(vdat_path + "")
+        >> errors.new("xum trim --accurate: " + loop_err)
+    }
+    _ := pvenc.flush()
+    enc_extra := pvenc.extradata()
+    enc_samples := normalize_pvenc_trim_samples(&pvenc, fps_den)
+    pvenc.close()
+
+    if enc_samples.len == 0 {
+        rm_quiet(vdat_path + "")
+        >> errors.new("xum trim --accurate: portable encoder produced 0 frames")
+    }
+
+    $out_v := media.empty_stream(1)
+    out_v.kind = media.TRACK_VIDEO
+    out_v.codec = dst_codec
+    out_v.codec_tag = dst_tag + ""
+    out_v.extradata_box = dst_box + ""
+    out_v.timebase = rational.make(1, fps_num)
+    out_v.width = dw
+    out_v.height = dh
+    out_v.color = color.bt709()
+    if dst_codec == media.CODEC_PRORES {
+        out_v.color.bit_depth = 10
+        out_v.color.chroma_subsampling = "4:2:2"
+    }
+    out_v.language = vs.language + ""
+    out_v.extradata = enc_extra
+    out_v.samples = enc_samples
+    media.analyze_stream_stats($&out_v)
+
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    out_streams.push(out_v)
+    srcs.push(0)
+
+    $adat_path := ""
+    if has_audio && opts.acodec != "none" {
+        da := loudness.decode_file_audio_f32(opts.input_path + "") >>> (err) {
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+        cut_pcm := slice_audio_crossfade(&da.pcm, da.sample_rate, da.channels, keeps)
+        if cut_pcm.len > 0 {
+            adat_path = opts.output_path + ".xum_ptrima_" + strconv.itoa(os.getpid()) + ".tmp"
+            aenc := audio_enc.encode_pcm_audio(&cut_pcm, da.sample_rate, da.channels, adat_path + "",
+                                               opts.acodec + "", opts.abitrate_kbps, 0.0, 2) >>> (err) {
+                rm_quiet(vdat_path + "")
+                >> errors.new(err.msg())
+            }
+            out_streams.push(media.clone_stream(&aenc.stream))
+            srcs.push(1)
+        }
+    }
+
+    $vmap := mmap.open(vdat_path + "") >>> (err) {
+        rm_quiet(vdat_path + "")
+        if adat_path.len > 0 { rm_quiet(adat_path + "") }
+        >> errors.new(err.msg())
+    }
+    tmp_final := opts.output_path + ".xum_ptrim_out_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
+    $out_bytes := 0
+    if adat_path.len > 0 {
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            close_m_quiet($&vmap)
+            rm_quiet(vdat_path + "")
+            rm_quiet(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        out_bytes = mp4.write_faststart_dual(&vmap, &amap, &out_streams, &srcs, tmp_final + "") >>> (err) {
+            close_m_quiet($&amap)
+            close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
+            rm_quiet(vdat_path + "")
+            rm_quiet(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_quiet($&amap)
+        rm_quiet(adat_path + "")
+    } else {
+        out_bytes = mp4.write_faststart(&vmap, &out_streams, tmp_final + "") >>> (err) {
+            close_m_quiet($&vmap)
+            rm_quiet(tmp_final + "")
+            rm_quiet(vdat_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    close_m_quiet($&vmap)
+    rm_quiet(vdat_path + "")
+    if platform.commit_temp_file(tmp_final + "", opts.output_path + "") != 0 {
+        rm_quiet(tmp_final + "")
+        >> errors.new("xum trim --accurate: failed to commit output file '" + opts.output_path + "'")
+    }
+
+    $rem_sec := dur_sec - kept_sec
+    if rem_sec < 0.0 { rem_sec = 0.0 }
+    $saved := 0.0
+    if dur_sec > 0.001 { saved = (rem_sec * 100.0) / dur_sec }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    $kept_copy := []KeepSpan{}
+    for i in 0:keeps.len { kept_copy.push(keeps[i]) }
+    << TrimReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: "frame-accurate-gpu",
+        input_duration_sec: dur_sec,
+        kept_duration_sec: kept_sec,
+        removed_duration_sec: rem_sec,
+        saved_pct: saved,
+        kept_segments: kept_copy.len,
+        silent_spans_removed: sil_removed,
+        kept: kept_copy,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn run_trim(opts &TrimOptions) TrimReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum trim: requires input and -o output path")
+    }
+    $eff_in := opts.input_path + ""
+    $m := mmap.open(eff_in + "") >>>
+    $info := detect.probe_mapping(&m, eff_in + "") >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    $tmp_ts_mp4 := detect.remux_ts_to_temp_mp4(eff_in + "", &info, opts.output_path + "") >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    if tmp_ts_mp4.len > 0 {
+        close_m_quiet($&m)
+        eff_in = tmp_ts_mp4 + ""
+        m = mmap.open(eff_in + "") >>> (err) {
+            os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+        info = detect.probe_mapping(&m, eff_in + "") >>> (err) {
+            close_m_quiet($&m)
+            os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) }
+            >> errors.new(err.msg())
+        }
+    }
+    dur_sec := f64(info.duration_ms) / 1000.0
+    if dur_sec <= 0.0 {
+        close_m_quiet($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum trim: unable to determine input duration") } }
+        >> errors.new("xum trim: unable to determine input duration")
+    }
+
+    $keeps := []KeepSpan{}
+    $sil_removed := 0
+    if opts.remove_silence {
+        srep := loudness.detect_silence_file(eff_in + "", opts.threshold_db, opts.min_silence_sec) >>> (err) {
+            close_m_quiet($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) } }
+            >> errors.new(err.msg())
+        }
+        sil_removed = srep.spans.len
+        // In zero-copy mode, IDR keyframe snapping naturally provides breathing room;
+        // avoid pre-padding before snapping so tight GOPs don't accidentally swallow adjacent silent GOPs.
+        $eff_pad := opts.pad_sec
+        if !opts.accurate { eff_pad = 0.0 }
+        keeps = compute_keep_spans(dur_sec, &srep.spans, eff_pad)
+        if keeps.len == 0 {
+            close_m_quiet($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum trim: entire audio track is below silence threshold") } }
+            >> errors.new("xum trim: entire audio track is below silence threshold")
+        }
+    } else {
+        $s := opts.start_sec
+        $e := opts.end_sec
+        if s < 0.0 { s = 0.0 }
+        if e <= 0.0 || e > dur_sec { e = dur_sec }
+        if e <= s {
+            close_m_quiet($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new("xum trim: end time must be greater than start time") } }
+            >> errors.new("xum trim: end time must be greater than start time")
+        }
+        keeps.push(KeepSpan{start_sec: s, end_sec: e})
+    }
+
+    if opts.accurate {
+        if hw.apple_available() {
+            rep := run_accurate_gpu_trim(opts, &info, &m, &keeps, sil_removed, dur_sec, t0) >>> (err) {
+                if hw.portable_video_available() {
+                    prep := run_accurate_portable_trim(opts, &info, &m, &keeps, sil_removed, dur_sec, t0) >>> (perr) {
+                        close_m_quiet($&m)
+                        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(perr.msg()) } }
+                        >> errors.new(perr.msg())
+                    }
+                    close_m_quiet($&m)
+                    if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { << prep } }
+                    << prep
+                }
+                close_m_quiet($&m)
+                if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) } }
+                >> errors.new(err.msg())
+            }
+            close_m_quiet($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { << rep } }
+            << rep
+        }
+        prep := run_accurate_portable_trim(opts, &info, &m, &keeps, sil_removed, dur_sec, t0) >>> (perr) {
+            close_m_quiet($&m)
+            if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(perr.msg()) } }
+            >> errors.new(perr.msg())
+        }
+        close_m_quiet($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { << prep } }
+        << prep
+    }
+
+    rep := run_zero_copy_trim(opts, &info, &m, &keeps, sil_removed, dur_sec, t0) >>> (err) {
+        close_m_quiet($&m)
+        if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { >> errors.new(err.msg()) } }
+        >> errors.new(err.msg())
+    }
+    close_m_quiet($&m)
+    if tmp_ts_mp4.len > 0 { os.remove(tmp_ts_mp4 + "") >>> (e) { << rep } }
+    << rep
+}
+
+// Execute trim/jumpcut over an explicit caller-provided list of KeepSpans (used by `xum highlights`).
+pub fn run_trim_spans(opts &TrimOptions, keeps_in &[]KeepSpan) TrimReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum highlights: requires input and -o output path")
+    }
+    if keeps_in.len == 0 {
+        >> errors.new("xum highlights: no highlight spans provided")
+    }
+    $m := mmap.open(opts.input_path + "") >>>
+    info := detect.probe_mapping(&m, opts.input_path + "") >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    dur_sec := f64(info.duration_ms) / 1000.0
+    $keeps := []KeepSpan{}
+    for i in 0:keeps_in.len {
+        $s := keeps_in[i].start_sec
+        $e := keeps_in[i].end_sec
+        if s < 0.0 { s = 0.0 }
+        if e > dur_sec && dur_sec > 0.0 { e = dur_sec }
+        if e > s + 0.05 { keeps.push(KeepSpan{start_sec: s, end_sec: e}) }
+    }
+    if keeps.len == 0 {
+        close_m_quiet($&m)
+        >> errors.new("xum highlights: all highlight spans outside media duration")
+    }
+    if opts.accurate {
+        if hw.apple_available() {
+            rep := run_accurate_gpu_trim(opts, &info, &m, &keeps, 0, dur_sec, t0) >>> (err) {
+                if hw.portable_video_available() {
+                    prep := run_accurate_portable_trim(opts, &info, &m, &keeps, 0, dur_sec, t0) >>> (perr) {
+                        close_m_quiet($&m)
+                        >> errors.new(perr.msg())
+                    }
+                    close_m_quiet($&m)
+                    << prep
+                }
+                close_m_quiet($&m)
+                >> errors.new(err.msg())
+            }
+            close_m_quiet($&m)
+            << rep
+        }
+        prep := run_accurate_portable_trim(opts, &info, &m, &keeps, 0, dur_sec, t0) >>> (perr) {
+            close_m_quiet($&m)
+            >> errors.new(perr.msg())
+        }
+        close_m_quiet($&m)
+        << prep
+    }
+    rep := run_zero_copy_trim(opts, &info, &m, &keeps, 0, dur_sec, t0) >>> (err) {
+        close_m_quiet($&m)
+        >> errors.new(err.msg())
+    }
+    close_m_quiet($&m)
+    << rep
+}

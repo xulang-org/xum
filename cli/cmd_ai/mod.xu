@@ -1,0 +1,1279 @@
+@"github.com/xulang-org/xum/cli/cmd_ai"
+
+#encoding/json
+#strconv
+#strings
+#sync/pool
+platform #"github.com/xulang-org/xum/core/platform"
+hw #"github.com/xulang-org/xum/codec/hw"
+audio #"github.com/xulang-org/xum/codec/audio"
+ir #"github.com/xulang-org/xum/graph/ir"
+dsl #"github.com/xulang-org/xum/graph/dsl"
+vision #"github.com/xulang-org/xum/graph/vision"
+digest #"github.com/xulang-org/xum/graph/digest"
+coreml #"github.com/xulang-org/xum/graph/coreml"
+onnx #"github.com/xulang-org/xum/graph/onnx"
+imgfx #"github.com/xulang-org/xum/graph/imgfx"
+textedit #"github.com/xulang-org/xum/graph/textedit"
+verify #"github.com/xulang-org/xum/graph/verify"
+sound_ai #"github.com/xulang-org/xum/dsp/sound_ai"
+transcribe #"github.com/xulang-org/xum/dsp/transcribe"
+cfmt #"github.com/xulang-org/xum/cli/fmt"
+
+// AI-Native Apple Silicon ANE Vision, SoundAnalysis & Multimodal Digest CLI Commands (v3.7.0):
+//   xum ocr          — Multilingual ANE OCR + optional SRT export
+//   xum smart-thumb  — AI Hero Thumbnail selector (Faces + Sharpness + Exposure) -> PNG
+//   xum auto-reframe — Zero-copy ANE Face/Saliency smooth-pan aspect reframe (16:9 -> 9:16, HDR10)
+//   xum auto-redact  — Zero-copy ANE dynamic Face/Saliency privacy redaction (mosaic/blur/solid)
+//   xum bg-matte     — Zero-copy ANE Person Segmentation background matte (bokeh/remove/color/VFX)
+//   xum audio-events — ANE SoundAnalysis 300-class timestamped audio event detector
+//   xum digest       — Single-call <32 KiB multimodal AI context packet + contact sheet
+
+fn parse_aspect_dims(spec &string, out_w $&int, out_h $&int) bool {
+    s := strings.trim_space(spec)
+    low := strings.to_lower(&s)
+    if low == "9:16" || low == "vertical" || low == "shorts" || low == "reels" || low == "tiktok" {
+        *out_w = 1080
+        *out_h = 1920
+        << true
+    }
+    if low == "1:1" || low == "square" {
+        *out_w = 1080
+        *out_h = 1080
+        << true
+    }
+    if low == "4:5" || low == "portrait" || low == "instagram" {
+        *out_w = 1080
+        *out_h = 1350
+        << true
+    }
+    if low == "16:9" || low == "landscape" || low == "youtube" {
+        *out_w = 1920
+        *out_h = 1080
+        << true
+    }
+    if low == "4:3" {
+        *out_w = 1440
+        *out_h = 1080
+        << true
+    }
+    parts := strings.split(&low, ":")
+    if parts.len == 2 {
+        a := cfmt.parse_f64(&parts[0])
+        b := cfmt.parse_f64(&parts[1])
+        if a > 0.0 && b > 0.0 {
+            if a >= b {
+                w := 1920
+                $h := int(f64(w) * b / a + 0.5)
+                h = (h / 2) * 2
+                if h < 64 { h = 64 }
+                *out_w = w
+                *out_h = h
+            } else {
+                h := 1920
+                $w := int(f64(h) * a / b + 0.5)
+                w = (w / 2) * 2
+                if w < 64 { w = 64 }
+                *out_w = w
+                *out_h = h
+            }
+            << true
+        }
+    }
+    << false
+}
+
+pub fn cmd_ocr(args &[]string) int {
+    $opts := vision.default_ocr_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--fast" { opts.fast = true }
+        else if a == "--langs" && i + 1 < args.len { i += 1 opts.langs = args[i] + "" }
+        else if a == "--backend" && i + 1 < args.len { i += 1 opts.backend = strings.to_lower(&args[i]) }
+        else if a == "--fps" && i + 1 < args.len { i += 1 opts.sample_fps = cfmt.parse_f64(&args[i]) }
+        else if (a == "--srt" || a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.srt_out = args[i] + "" }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum ocr: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 {
+        eprintln("xum ocr: requires <input.mp4|image>")
+        << 2
+    }
+    rep := vision.run_ocr(&opts) >>> (err) {
+        eprintln("xum ocr: " + err.msg())
+        << 1
+    }
+    if as_json {
+        $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"backend_used\":" + cfmt.json_escape(&rep.backend_used) +
+            ",\"frames_analyzed\":" + strconv.itoa(rep.frames_analyzed) +
+            ",\"unique_texts\":" + strconv.itoa(rep.unique_texts) +
+            ",\"srt_path\":" + cfmt.json_escape(&rep.srt_path) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+            ",\"entries\":["
+        for k in 0:rep.entries.len {
+            e := &rep.entries[k]
+            if k > 0 { j = j + "," }
+            j = j + "{\"time_sec\":" + cfmt.format_f2(e.time_sec) +
+                ",\"text\":" + cfmt.json_escape(&e.text) +
+                ",\"conf\":" + cfmt.format_f4(e.conf) +
+                ",\"x\":" + cfmt.format_f4(e.x) +
+                ",\"y\":" + cfmt.format_f4(e.y) +
+                ",\"w\":" + cfmt.format_f4(e.w) +
+                ",\"h\":" + cfmt.format_f4(e.h) + "}"
+        }
+        j = j + "]}"
+        println(j)
+    } else {
+        println("xum ocr [" + rep.backend_used + "]: " + rep.input_path + "  |  " + strconv.itoa(rep.frames_analyzed) + " frames  |  " +
+            strconv.itoa(rep.unique_texts) + " unique texts  |  " + cfmt.format_f2(rep.elapsed_ms) + " ms")
+        if rep.srt_path.len > 0 {
+            println("  SRT exported: " + rep.srt_path)
+        }
+        for k in 0:rep.entries.len {
+            e := &rep.entries[k]
+            println("  [" + cfmt.format_f2(e.time_sec) + "s] (" + cfmt.format_f2(e.conf) + ") " + e.text)
+        }
+    }
+    << 0
+}
+
+pub fn cmd_smart_thumb(args &[]string) int {
+    $opts := vision.default_smart_thumb_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--samples" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.samples = strconv.atoi(v) >>> (err) {
+                eprintln("xum smart-thumb: invalid --samples")
+                << 2
+            }
+        } else if a == "--width" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.width = strconv.atoi(v) >>> (err) {
+                eprintln("xum smart-thumb: invalid --width")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum smart-thumb: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum smart-thumb: requires <input.mp4> -o <cover.png>")
+        << 2
+    }
+    rep := vision.run_smart_thumb(&opts) >>> (err) {
+        eprintln("xum smart-thumb: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"best_frame\":" + strconv.itoa(rep.best_frame) +
+            ",\"best_time_sec\":" + cfmt.format_f2(rep.best_time_sec) +
+            ",\"hero_score\":" + cfmt.format_f2(rep.hero_score) +
+            ",\"sharpness\":" + cfmt.format_f2(rep.sharpness) +
+            ",\"luma\":" + cfmt.format_f4(rep.luma) +
+            ",\"faces_found\":" + strconv.itoa(rep.faces_found) +
+            ",\"frames_scored\":" + strconv.itoa(rep.frames_scored) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum smart-thumb: " + rep.output_path + " (" + cfmt.format_bytes(rep.output_bytes) + ")  |  best@" +
+            cfmt.format_f2(rep.best_time_sec) + "s (frame " + strconv.itoa(rep.best_frame) + ")  |  hero=" +
+            cfmt.format_f2(rep.hero_score) + "  sharp=" + cfmt.format_f2(rep.sharpness) +
+            "  faces=" + strconv.itoa(rep.faces_found) + "  |  " + cfmt.format_f2(rep.elapsed_ms) + " ms")
+    }
+    << 0
+}
+
+pub fn cmd_auto_reframe(args &[]string) int {
+    $opts := vision.default_auto_reframe_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--aspect" && i + 1 < args.len {
+            i += 1
+            $w := opts.dst_width
+            $h := opts.dst_height
+            if !parse_aspect_dims(&args[i], $&w, $&h) {
+                eprintln("xum auto-reframe: invalid --aspect " + args[i])
+                << 2
+            }
+            opts.dst_width = w
+            opts.dst_height = h
+        } else if a == "--resize" && i + 1 < args.len {
+            i += 1
+            $tmp := ir.default_spec()
+            dsl.parse_resize_into(&args[i], $&tmp) >>> (err) {
+                eprintln("xum auto-reframe: " + err.msg())
+                << 2
+            }
+            opts.dst_width = tmp.dst_width
+            opts.dst_height = tmp.dst_height
+        } else if a == "--smooth" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.smooth_radius = strconv.atoi(v) >>> (err) {
+                eprintln("xum auto-reframe: invalid --smooth")
+                << 2
+            }
+        } else if a == "--sample-step" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.sample_step = strconv.atoi(v) >>> (err) {
+                eprintln("xum auto-reframe: invalid --sample-step")
+                << 2
+            }
+        } else if a == "--zoom" && i + 1 < args.len {
+            i += 1
+            opts.zoom = cfmt.parse_f64(&args[i])
+        } else if a == "--vcodec" && i + 1 < args.len {
+            i += 1
+            opts.vcodec = strings.to_lower(&args[i])
+        } else if a == "--bitrate" && i + 1 < args.len {
+            i += 1
+            opts.bitrate_kbps = dsl.parse_bitrate_kbps(&args[i])
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum auto-reframe: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum auto-reframe: requires <input.mp4> -o <output.mp4>")
+        << 2
+    }
+    rep := vision.run_auto_reframe(&opts) >>> (err) {
+        eprintln("xum auto-reframe: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"src_width\":" + strconv.itoa(rep.src_width) +
+            ",\"src_height\":" + strconv.itoa(rep.src_height) +
+            ",\"dst_width\":" + strconv.itoa(rep.dst_width) +
+            ",\"dst_height\":" + strconv.itoa(rep.dst_height) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) +
+            ",\"faces_detected_frames\":" + strconv.itoa(rep.faces_detected_frames) +
+            ",\"saliency_fallback_frames\":" + strconv.itoa(rep.saliency_fallback_frames) +
+            ",\"zero_copy_pct\":" + cfmt.format_f2(rep.zero_copy_pct) +
+            ",\"audio_zero_copy\":" + cfmt.bool_str(rep.audio_zero_copy) +
+            ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+            ",\"fps\":" + cfmt.format_f2(rep.fps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum auto-reframe: " + rep.output_path + " (" + strconv.itoa(rep.src_width) + "x" + strconv.itoa(rep.src_height) +
+            " -> " + strconv.itoa(rep.dst_width) + "x" + strconv.itoa(rep.dst_height) + ", " + cfmt.format_bytes(rep.output_bytes) + ")  |  " +
+            cfmt.format_f2(rep.fps) + " fps  |  0-copy=" + cfmt.format_f2(rep.zero_copy_pct) + "%  |  hdr10=" + cfmt.bool_str(rep.hdr10))
+    }
+    << 0
+}
+
+pub fn cmd_auto_redact(args &[]string) int {
+    $opts := vision.default_auto_redact_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--style" && i + 1 < args.len { i += 1 opts.style = strings.to_lower(&args[i]) }
+        else if a == "--target" && i + 1 < args.len { i += 1 opts.target = strings.to_lower(&args[i]) }
+        else if a == "--strength" && i + 1 < args.len { i += 1 opts.strength = cfmt.parse_f64(&args[i]) }
+        else if a == "--pad" && i + 1 < args.len { i += 1 opts.pad = cfmt.parse_f64(&args[i]) }
+        else if a == "--sample-step" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.sample_step = strconv.atoi(v) >>> (err) {
+                eprintln("xum auto-redact: invalid --sample-step")
+                << 2
+            }
+        } else if a == "--vcodec" && i + 1 < args.len {
+            i += 1
+            opts.vcodec = strings.to_lower(&args[i])
+        } else if a == "--bitrate" && i + 1 < args.len {
+            i += 1
+            opts.bitrate_kbps = dsl.parse_bitrate_kbps(&args[i])
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum auto-redact: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum auto-redact: requires <input.mp4> -o <output.mp4>")
+        << 2
+    }
+    rep := vision.run_auto_redact(&opts) >>> (err) {
+        eprintln("xum auto-redact: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"style\":" + cfmt.json_escape(&rep.style) +
+            ",\"target\":" + cfmt.json_escape(&rep.target) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) +
+            ",\"frames_with_boxes\":" + strconv.itoa(rep.frames_with_boxes) +
+            ",\"total_boxes_redacted\":" + strconv.itoa(rep.total_boxes_redacted) +
+            ",\"zero_copy_pct\":" + cfmt.format_f2(rep.zero_copy_pct) +
+            ",\"audio_zero_copy\":" + cfmt.bool_str(rep.audio_zero_copy) +
+            ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+            ",\"fps\":" + cfmt.format_f2(rep.fps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum auto-redact: " + rep.output_path + " [" + rep.target + "/" + rep.style + "]  |  boxes=" +
+            strconv.itoa(rep.total_boxes_redacted) + " across " + strconv.itoa(rep.frames_with_boxes) + "f  |  " +
+            cfmt.format_f2(rep.fps) + " fps  |  0-copy=" + cfmt.format_f2(rep.zero_copy_pct) + "%")
+    }
+    << 0
+}
+
+pub fn cmd_bg_matte(args &[]string, default_mode string) int {
+    $opts := vision.default_bg_matte_options()
+    if default_mode.len > 0 { opts.mode = default_mode + "" }
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if (a == "--mode" || a == "-m") && i + 1 < args.len { i += 1 opts.mode = strings.to_lower(&args[i]) }
+        else if a == "--strength" && i + 1 < args.len { i += 1 opts.strength = cfmt.parse_f64(&args[i]) }
+        else if a == "--bg-color" && i + 1 < args.len { i += 1 opts.bg_color = args[i] + "" }
+        else if a == "--quality" && i + 1 < args.len { i += 1 opts.quality = strings.to_lower(&args[i]) }
+        else if a == "--vcodec" && i + 1 < args.len { i += 1 opts.vcodec = strings.to_lower(&args[i]) }
+        else if a == "--bitrate" && i + 1 < args.len { i += 1 opts.bitrate_kbps = dsl.parse_bitrate_kbps(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum bg-matte: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum bg-matte: requires <input.mp4> -o <output.mp4>")
+        << 2
+    }
+    rep := vision.run_bg_matte(&opts) >>> (err) {
+        eprintln("xum bg-matte: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println("{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+            ",\"mode\":" + cfmt.json_escape(&rep.mode) +
+            ",\"quality\":" + cfmt.json_escape(&rep.quality) +
+            ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) +
+            ",\"ane_frames\":" + strconv.itoa(rep.ane_frames) +
+            ",\"zero_copy_pct\":" + cfmt.format_f2(rep.zero_copy_pct) +
+            ",\"audio_zero_copy\":" + cfmt.bool_str(rep.audio_zero_copy) +
+            ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+            ",\"fps\":" + cfmt.format_f2(rep.fps) +
+            ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+            ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}")
+    } else {
+        println("xum bg-matte: " + rep.output_path + " [" + rep.mode + "/" + rep.quality + "]  |  " +
+            strconv.itoa(rep.frames_encoded) + "f (ANE=" + strconv.itoa(rep.ane_frames) + ")  |  " +
+            cfmt.format_f2(rep.fps) + " fps  |  0-copy=" + cfmt.format_f2(rep.zero_copy_pct) + "%")
+    }
+    << 0
+}
+
+pub fn cmd_audio_events(args &[]string) int {
+    $input_path := ""
+    $min_conf := 0.35
+    $window_sec := 1.5
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--min-conf" && i + 1 < args.len { i += 1 min_conf = cfmt.parse_f64(&args[i]) }
+        else if a == "--window" && i + 1 < args.len { i += 1 window_sec = cfmt.parse_f64(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum audio-events: unknown flag " + a)
+            << 2
+        } else if input_path.len == 0 {
+            input_path = a + ""
+        }
+        i += 1
+    }
+    if input_path.len == 0 {
+        eprintln("xum audio-events: requires <input>")
+        << 2
+    }
+    rep := sound_ai.analyze_file(input_path + "", min_conf, window_sec) >>> (err) {
+        eprintln("xum audio-events: " + err.msg())
+        << 1
+    }
+    if as_json {
+        $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+            ",\"duration_sec\":" + cfmt.format_f2(rep.duration_sec) +
+            ",\"sample_rate\":" + strconv.itoa(rep.sample_rate) +
+            ",\"events_count\":" + strconv.itoa(rep.events.len) +
+            ",\"top_labels\":["
+        for k in 0:rep.top_labels.len {
+            if k > 0 { j = j + "," }
+            j = j + cfmt.json_escape(&rep.top_labels[k])
+        }
+        j = j + "],\"events\":["
+        for k in 0:rep.events.len {
+            ev := &rep.events[k]
+            if k > 0 { j = j + "," }
+            j = j + "{\"label\":" + cfmt.json_escape(&ev.label) +
+                ",\"start_sec\":" + cfmt.format_f2(ev.start_sec) +
+                ",\"end_sec\":" + cfmt.format_f2(ev.end_sec) +
+                ",\"confidence\":" + cfmt.format_f4(ev.confidence) + "}"
+        }
+        j = j + "],\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+        println(j)
+    } else {
+        println("xum audio-events: " + rep.input_path + " (" + cfmt.format_f2(rep.duration_sec) + "s @ " +
+            strconv.itoa(rep.sample_rate) + " Hz)  |  " + strconv.itoa(rep.events.len) + " events  |  " +
+            cfmt.format_f2(rep.elapsed_ms) + " ms")
+        for k in 0:rep.events.len {
+            ev := &rep.events[k]
+            println("  [" + cfmt.format_f2(ev.start_sec) + "s - " + cfmt.format_f2(ev.end_sec) + "s] " +
+                ev.label + " (" + cfmt.format_f2(ev.confidence) + ")")
+        }
+    }
+    << 0
+}
+
+pub fn format_digest_json(rep &digest.DigestReport, max_ocr int) string {
+    $sc_lim := rep.scenes.len
+    if sc_lim > 40 { sc_lim = 40 }
+    $ocr_lim := rep.ocr_entries.len
+    if max_ocr > 0 && ocr_lim > max_ocr { ocr_lim = max_ocr }
+    if ocr_lim > 32 { ocr_lim = 32 }
+    $ev_lim := rep.audio_events.len
+    if ev_lim > 32 { ev_lim = 32 }
+
+    $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"duration_sec\":" + cfmt.format_f2(rep.duration_sec) +
+        ",\"width\":" + strconv.itoa(rep.width) +
+        ",\"height\":" + strconv.itoa(rep.height) +
+        ",\"fps\":" + cfmt.format_f2(rep.fps) +
+        ",\"vcodec\":" + cfmt.json_escape(&rep.vcodec) +
+        ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+        ",\"lufs\":" + cfmt.format_f2(rep.lufs) +
+        ",\"true_peak_dbtp\":" + cfmt.format_f2(rep.true_peak_dbtp) +
+        ",\"scenes_count\":" + strconv.itoa(rep.scenes.len) +
+        ",\"scenes\":["
+    for k in 0:sc_lim {
+        sc := &rep.scenes[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"id\":" + strconv.itoa(sc.id) +
+            ",\"start_sec\":" + cfmt.format_f2(sc.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f2(sc.end_sec) +
+            ",\"score\":" + cfmt.format_f2(sc.score) + "}"
+    }
+    j = j + "],\"ocr_count\":" + strconv.itoa(rep.ocr_entries.len) + ",\"ocr_texts\":["
+    for k in 0:ocr_lim {
+        oe := &rep.ocr_entries[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"time_sec\":" + cfmt.format_f2(oe.time_sec) +
+            ",\"text\":" + cfmt.json_escape(&oe.text) +
+            ",\"conf\":" + cfmt.format_f2(oe.conf) + "}"
+    }
+    j = j + "],\"audio_events_count\":" + strconv.itoa(rep.audio_events.len) + ",\"audio_events\":["
+    for k in 0:ev_lim {
+        ae := &rep.audio_events[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"label\":" + cfmt.json_escape(&ae.label) +
+            ",\"start_sec\":" + cfmt.format_f2(ae.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f2(ae.end_sec) +
+            ",\"confidence\":" + cfmt.format_f2(ae.confidence) + "}"
+    }
+    j = j + "],\"faces_detected_pct\":" + cfmt.format_f2(rep.faces_detected_pct) +
+        ",\"hero_time_sec\":" + cfmt.format_f2(rep.hero_time_sec) +
+        ",\"hero_score\":" + cfmt.format_f2(rep.hero_score) +
+        ",\"contact_sheet\":" + cfmt.json_escape(&rep.contact_sheet) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+    << j
+}
+
+pub fn cmd_digest(args &[]string) int {
+    $opts := digest.default_digest_options()
+    opts.max_ocr = 12
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--contact-sheet" && i + 1 < args.len { i += 1 opts.contact_sheet = args[i] + "" }
+        else if a == "--ocr-fps" && i + 1 < args.len { i += 1 opts.ocr_fps = cfmt.parse_f64(&args[i]) }
+        else if a == "--min-sound-conf" && i + 1 < args.len { i += 1 opts.min_sound_conf = cfmt.parse_f64(&args[i]) }
+        else if a == "--max-ocr" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.max_ocr = strconv.atoi(v) >>> (err) {
+                eprintln("xum digest: invalid --max-ocr")
+                << 2
+            }
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum digest: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 {
+        eprintln("xum digest: requires <input.mp4>")
+        << 2
+    }
+    rep := digest.run_digest(&opts) >>> (err) {
+        eprintln("xum digest: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(format_digest_json(&rep, opts.max_ocr))
+    } else {
+        println("xum digest: " + rep.input_path + " (" + strconv.itoa(rep.width) + "x" + strconv.itoa(rep.height) +
+            " @ " + cfmt.format_f2(rep.fps) + " fps, " + cfmt.format_f2(rep.duration_sec) + "s, " + rep.vcodec +
+            ", hdr10=" + cfmt.bool_str(rep.hdr10) + ")")
+        println("  Audio : " + cfmt.format_f2(rep.lufs) + " LUFS  |  TP=" + cfmt.format_f2(rep.true_peak_dbtp) +
+            " dBTP  |  events=" + strconv.itoa(rep.audio_events.len))
+        println("  Vision: scenes=" + strconv.itoa(rep.scenes.len) + "  |  ocr=" + strconv.itoa(rep.ocr_entries.len) +
+            "  |  faces=" + cfmt.format_f2(rep.faces_detected_pct) + "%  |  hero=" + cfmt.format_f2(rep.hero_score) +
+            " @" + cfmt.format_f2(rep.hero_time_sec) + "s")
+        if rep.contact_sheet.len > 0 {
+            println("  Sheet : " + rep.contact_sheet)
+        }
+        println("  Time  : " + cfmt.format_f2(rep.elapsed_ms) + " ms")
+    }
+    << 0
+}
+
+pub fn format_coreml_json(rep &coreml.CoreMLReport) string {
+    << "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+        ",\"model\":" + cfmt.json_escape(&rep.model_path) +
+        ",\"units\":" + cfmt.json_escape(&rep.units) +
+        ",\"blend\":" + cfmt.format_f2(rep.blend) +
+        ",\"model_in_w\":" + strconv.itoa(rep.model_in_w) +
+        ",\"model_in_h\":" + strconv.itoa(rep.model_in_h) +
+        ",\"model_out_w\":" + strconv.itoa(rep.model_out_w) +
+        ",\"model_out_h\":" + strconv.itoa(rep.model_out_h) +
+        ",\"dst_width\":" + strconv.itoa(rep.dst_width) +
+        ",\"dst_height\":" + strconv.itoa(rep.dst_height) +
+        ",\"frames_encoded\":" + strconv.itoa(rep.frames_encoded) +
+        ",\"coreml_frames\":" + strconv.itoa(rep.coreml_frames) +
+        ",\"zero_copy_pct\":" + cfmt.format_f2(rep.zero_copy_pct) +
+        ",\"audio_zero_copy\":" + cfmt.bool_str(rep.audio_zero_copy) +
+        ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+        ",\"fps\":" + cfmt.format_f2(rep.fps) +
+        ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+}
+
+pub fn cmd_coreml(args &[]string) int {
+    $opts := coreml.default_coreml_options()
+    $inspect_path := ""
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--inspect" && i + 1 < args.len { i += 1 inspect_path = args[i] + "" }
+        else if (a == "--model" || a == "-m") && i + 1 < args.len { i += 1 opts.model_path = args[i] + "" }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--units" && i + 1 < args.len { i += 1 opts.units = strings.to_lower(&args[i]) }
+        else if a == "--blend" && i + 1 < args.len { i += 1 opts.blend = cfmt.parse_f64(&args[i]) }
+        else if a == "--vcodec" && i + 1 < args.len { i += 1 opts.vcodec = strings.to_lower(&args[i]) }
+        else if a == "--bitrate" && i + 1 < args.len { i += 1 opts.bitrate_kbps = dsl.parse_bitrate_kbps(&args[i]) }
+        else if a == "--resize" && i + 1 < args.len {
+            i += 1
+            $tmp := ir.default_spec()
+            dsl.parse_resize_into(&args[i], $&tmp) >>> (err) {
+                eprintln("xum coreml: " + err.msg())
+                << 2
+            }
+            opts.dst_width = tmp.dst_width
+            opts.dst_height = tmp.dst_height
+        } else if strings.has_prefix(&a, "-") {
+            eprintln("xum coreml: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if inspect_path.len > 0 {
+        js := coreml.inspect_model(inspect_path + "") >>> (err) {
+            eprintln("xum coreml --inspect: " + err.msg())
+            << 1
+        }
+        println(js)
+        << 0
+    }
+    if opts.input_path.len == 0 || opts.model_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum coreml: requires <input.mp4> --model <net.mlmodelc|mlmodel> -o <output.mp4> (or --inspect <model>)")
+        << 2
+    }
+    rep := coreml.run_coreml(&opts) >>> (err) {
+        eprintln("xum coreml: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(format_coreml_json(&rep))
+    } else {
+        println("xum coreml: " + rep.output_path + " (" + strconv.itoa(rep.dst_width) + "x" + strconv.itoa(rep.dst_height) +
+            ", " + cfmt.format_bytes(rep.output_bytes) + ")  |  model=" + strconv.itoa(rep.model_in_w) + "x" + strconv.itoa(rep.model_in_h) +
+            "->" + strconv.itoa(rep.model_out_w) + "x" + strconv.itoa(rep.model_out_h) + " [" + rep.units + "]  |  " +
+            cfmt.format_f2(rep.fps) + " fps  |  0-copy=" + cfmt.format_f2(rep.zero_copy_pct) + "%  |  hdr10=" + cfmt.bool_str(rep.hdr10))
+    }
+    << 0
+}
+
+pub fn cmd_transcribe(args &[]string) int {
+    $opts := transcribe.default_transcribe_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--model" && i + 1 < args.len { i += 1 opts.model = args[i] + "" }
+        else if (a == "--lang" || a == "--language") && i + 1 < args.len { i += 1 opts.language = args[i] + "" }
+        else if a == "--engine" && i + 1 < args.len { i += 1 opts.engine = strings.to_lower(&args[i]) }
+        else if a == "--srt" && i + 1 < args.len { i += 1 opts.srt_out = args[i] + "" }
+        else if a == "--vtt" && i + 1 < args.len { i += 1 opts.vtt_out = args[i] + "" }
+        else if a == "--json-out" && i + 1 < args.len { i += 1 opts.json_out = args[i] + "" }
+        else if a == "--burn" && i + 1 < args.len { i += 1 opts.burn_out = args[i] + "" }
+        else if a == "--theme" && i + 1 < args.len { i += 1 opts.burn_theme = strings.to_lower(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum transcribe: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 {
+        eprintln("xum transcribe: requires <input>")
+        << 2
+    }
+    rep := transcribe.run_transcribe(&opts) >>> (err) {
+        eprintln("xum transcribe: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(transcribe.format_transcript_json(&rep))
+    } else {
+        println("xum transcribe: " + rep.input_path + " [" + rep.engine + "/" + rep.model + ", lang=" + rep.language +
+            "]  |  " + strconv.itoa(rep.words_count) + " words (" + strconv.itoa(rep.fillers_count) + " fillers)  |  " +
+            cfmt.format_f2(rep.elapsed_ms) + " ms")
+        println("  Text: " + rep.text)
+        if rep.srt_path.len > 0 { println("  SRT : " + rep.srt_path) }
+        if rep.vtt_path.len > 0 { println("  VTT : " + rep.vtt_path) }
+        if rep.json_path.len > 0 { println("  JSON: " + rep.json_path) }
+        if rep.burn_path.len > 0 { println("  Burn: " + rep.burn_path) }
+    }
+    << 0
+}
+
+pub fn format_text_edit_json(rep &textedit.TextEditReport) string {
+    $j := "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+        ",\"mode\":" + cfmt.json_escape(&rep.mode) +
+        ",\"input_duration_sec\":" + cfmt.format_f2(rep.input_duration_sec) +
+        ",\"output_duration_sec\":" + cfmt.format_f2(rep.output_duration_sec) +
+        ",\"saved_sec\":" + cfmt.format_f2(rep.saved_sec) +
+        ",\"saved_pct\":" + cfmt.format_f2(rep.saved_pct) +
+        ",\"removed_words_count\":" + strconv.itoa(rep.removed_words_count) +
+        ",\"removed_spans\":["
+    for k in 0:rep.removed_spans.len {
+        rs := &rep.removed_spans[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"start_sec\":" + cfmt.format_f2(rs.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f2(rs.end_sec) +
+            ",\"reason\":" + cfmt.json_escape(&rs.reason) + "}"
+    }
+    j = j + "],\"kept_spans\":["
+    for k in 0:rep.kept_spans.len {
+        ks := &rep.kept_spans[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"start_sec\":" + cfmt.format_f2(ks.start_sec) +
+            ",\"end_sec\":" + cfmt.format_f2(ks.end_sec) + "}"
+    }
+    j = j + "],\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+    << j
+}
+
+pub fn cmd_text_edit(args &[]string) int {
+    $opts := textedit.default_text_edit_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--remove-fillers" { opts.remove_fillers = true }
+        else if a == "--accurate" { opts.accurate = true }
+        else if a == "--fast" || a == "--zero-copy" { opts.accurate = false }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--transcript" && i + 1 < args.len { i += 1 opts.transcript_path = args[i] + "" }
+        else if a == "--model" && i + 1 < args.len { i += 1 opts.model = args[i] + "" }
+        else if (a == "--lang" || a == "--language") && i + 1 < args.len { i += 1 opts.language = args[i] + "" }
+        else if a == "--remove-words" && i + 1 < args.len { i += 1 opts.remove_words = args[i] + "" }
+        else if a == "--keep-words" && i + 1 < args.len { i += 1 opts.keep_words = args[i] + "" }
+        else if a == "--pad" && i + 1 < args.len { i += 1 opts.pad_sec = cfmt.parse_f64(&args[i]) }
+        else if a == "--acodec" && i + 1 < args.len { i += 1 opts.acodec = strings.to_lower(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum text-edit: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum text-edit: requires <input.mp4> -o <output.mp4>")
+        << 2
+    }
+    rep := textedit.run_text_edit(&opts) >>> (err) {
+        eprintln("xum text-edit: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(format_text_edit_json(&rep))
+    } else {
+        println("xum text-edit: " + rep.output_path + " [" + rep.mode + "]  |  " +
+            cfmt.format_f2(rep.input_duration_sec) + "s -> " + cfmt.format_f2(rep.output_duration_sec) +
+            "s (saved " + cfmt.format_f2(rep.saved_sec) + "s / " + cfmt.format_f2(rep.saved_pct) + "%)  |  removed=" +
+            strconv.itoa(rep.removed_words_count) + " words  |  " + cfmt.format_f2(rep.elapsed_ms) + " ms")
+    }
+    << 0
+}
+
+pub fn format_verify_json(rep &verify.VerifyEditReport) string {
+    $j := "{\"before\":" + cfmt.json_escape(&rep.before_path) +
+        ",\"after\":" + cfmt.json_escape(&rep.after_path) +
+        ",\"verdict\":" + cfmt.json_escape(&rep.verdict) +
+        ",\"score\":" + strconv.itoa(rep.score) +
+        ",\"passed_checks\":" + strconv.itoa(rep.passed_checks) +
+        ",\"warnings\":" + strconv.itoa(rep.warnings) +
+        ",\"failed_checks\":" + strconv.itoa(rep.failed_checks) +
+        ",\"after_width\":" + strconv.itoa(rep.after_width) +
+        ",\"after_height\":" + strconv.itoa(rep.after_height) +
+        ",\"after_duration_sec\":" + cfmt.format_f2(rep.after_duration_sec) +
+        ",\"duration_delta_sec\":" + cfmt.format_f2(rep.duration_delta_sec) +
+        ",\"after_lufs\":" + cfmt.format_f2(rep.after_lufs) +
+        ",\"after_true_peak\":" + cfmt.format_f2(rep.after_true_peak) +
+        ",\"hdr10\":" + cfmt.bool_str(rep.hdr10) +
+        ",\"faststart\":" + cfmt.bool_str(rep.faststart) +
+        ",\"checks\":["
+    for k in 0:rep.checks.len {
+        ck := &rep.checks[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"name\":" + cfmt.json_escape(&ck.name) +
+            ",\"status\":" + cfmt.json_escape(&ck.status) +
+            ",\"detail\":" + cfmt.json_escape(&ck.detail) + "}"
+    }
+    j = j + "],\"repair_hints\":["
+    for k in 0:rep.repair_hints.len {
+        if k > 0 { j = j + "," }
+        j = j + cfmt.json_escape(&rep.repair_hints[k])
+    }
+    j = j + "],\"repair_actions\":["
+    for k in 0:rep.repair_actions.len {
+        act := &rep.repair_actions[k]
+        if k > 0 { j = j + "," }
+        $pj := act.params_json + ""
+        if pj.len == 0 { pj = "{}" }
+        j = j + "{\"check_name\":" + cfmt.json_escape(&act.check_name) +
+            ",\"op\":" + cfmt.json_escape(&act.op) +
+            ",\"params\":" + pj +
+            ",\"cli_command\":" + cfmt.json_escape(&act.cli_command) +
+            ",\"reason\":" + cfmt.json_escape(&act.reason) + "}"
+    }
+    j = j + "],\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+    << j
+}
+
+pub fn cmd_verify_edit(args &[]string) int {
+    $opts := verify.default_verify_edit_options()
+    $as_json := false
+    $auto_fix := false
+    $out_path := ""
+    $max_rounds := 2
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--auto-fix" { auto_fix = true }
+        else if a == "--expect-hdr10" { opts.expect_hdr10 = true }
+        else if a == "--expect-no-black" { opts.expect_no_black = true }
+        else if a == "--expect-no-freeze" { opts.expect_no_freeze = true }
+        else if a == "--expect-no-silence" { opts.expect_no_silence = true }
+        else if (a == "--out" || a == "-o") && i + 1 < args.len { i += 1 out_path = args[i] + "" }
+        else if a == "--max-rounds" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            mr := strconv.atoi(v) >>> (err) {
+                eprintln("xum verify-edit: invalid --max-rounds")
+                << 2
+            }
+            if mr > 0 { max_rounds = mr }
+        }
+        else if a == "--before" && i + 1 < args.len { i += 1 opts.before_path = args[i] + "" }
+        else if a == "--after" && i + 1 < args.len { i += 1 opts.after_path = args[i] + "" }
+        else if a == "--expect-aspect" && i + 1 < args.len { i += 1 opts.expect_aspect = args[i] + "" }
+        else if a == "--expect-min-dur" && i + 1 < args.len { i += 1 opts.expect_min_dur = cfmt.parse_f64(&args[i]) }
+        else if a == "--expect-max-dur" && i + 1 < args.len { i += 1 opts.expect_max_dur = cfmt.parse_f64(&args[i]) }
+        else if a == "--expect-lufs" && i + 1 < args.len { i += 1 opts.expect_lufs = cfmt.parse_f64(&args[i]) }
+        else if a == "--lufs-tol" && i + 1 < args.len { i += 1 opts.lufs_tol = cfmt.parse_f64(&args[i]) }
+        else if a == "--expect-ocr" && i + 1 < args.len { i += 1 opts.expect_ocr = args[i] + "" }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum verify-edit: unknown flag " + a)
+            << 2
+        } else if opts.after_path.len == 0 {
+            opts.after_path = a + ""
+        }
+        i += 1
+    }
+    if opts.after_path.len == 0 {
+        eprintln("xum verify-edit: requires --after <edited.mp4>")
+        << 2
+    }
+    if auto_fix {
+        arep := verify.auto_repair_edit(&opts, out_path + "", max_rounds) >>> (err) {
+            eprintln("xum verify-edit --auto-fix: " + err.msg())
+            << 1
+        }
+        if as_json {
+            $acts_j := "["
+            for k in 0:arep.actions_applied.len {
+                if k > 0 { acts_j = acts_j + "," }
+                acts_j = acts_j + cfmt.json_escape(&arep.actions_applied[k])
+            }
+            acts_j = acts_j + "]"
+            out_j := "{\"verdict\":" + cfmt.json_escape(&arep.final_report.verdict) +
+                ",\"score\":" + strconv.itoa(arep.final_report.score) +
+                ",\"repaired_path\":" + cfmt.json_escape(&arep.repaired_path) +
+                ",\"rounds_executed\":" + strconv.itoa(arep.rounds_executed) +
+                ",\"improved\":" + cfmt.bool_str(arep.improved) +
+                ",\"actions_applied\":" + acts_j +
+                ",\"initial\":" + format_verify_json(&arep.initial) +
+                ",\"final_report\":" + format_verify_json(&arep.final_report) + "}"
+            println(out_j)
+        } else {
+            println("xum verify-edit --auto-fix [" + arep.final_report.verdict + " | score=" +
+                strconv.itoa(arep.initial.score) + "->" + strconv.itoa(arep.final_report.score) +
+                ", rounds=" + strconv.itoa(arep.rounds_executed) + "] -> " + arep.repaired_path)
+        }
+        if arep.final_report.verdict == "RETRY" { << 1 }
+        << 0
+    }
+    rep := verify.run_verify_edit(&opts) >>> (err) {
+        eprintln("xum verify-edit: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(format_verify_json(&rep))
+    } else {
+        println("xum verify-edit [" + rep.verdict + " | score=" + strconv.itoa(rep.score) + "/100] " +
+            rep.after_path + " (" + strconv.itoa(rep.after_width) + "x" + strconv.itoa(rep.after_height) + ", " +
+            cfmt.format_f2(rep.after_duration_sec) + "s, " + cfmt.format_f2(rep.after_lufs) + " LUFS)")
+        for k in 0:rep.checks.len {
+            ck := &rep.checks[k]
+            println("  [" + ck.status + "] " + ck.name + ": " + ck.detail)
+        }
+        if rep.repair_hints.len > 0 {
+            println("  Repair hints:")
+            for k in 0:rep.repair_hints.len {
+                println("    - " + rep.repair_hints[k])
+            }
+        }
+    }
+    if rep.verdict == "RETRY" { << 1 }
+    << 0
+}
+
+pub fn build_platform_json() string {
+    os_n := platform.os_name()
+    pgpu := hw.portable_gpu_name()
+    pprobe := hw.portable_probe_json()
+    over := hw.onnx_runtime_version()
+    oprov := hw.onnx_providers_json()
+    ocr_be := vision.ocr_backend_name()
+    backs := hw.list_backends()
+    $j := "{\"os\":" + cfmt.json_escape(&os_n) +
+        ",\"cpu_cores\":" + strconv.itoa(pool.cpu_count()) +
+        ",\"apple_metal_vt\":" + cfmt.bool_str(hw.apple_available()) +
+        ",\"ane_vision\":" + cfmt.bool_str(hw.vision_available()) +
+        ",\"coreml_ane\":" + cfmt.bool_str(hw.coreml_available()) +
+        ",\"sound_ai\":" + cfmt.bool_str(sound_ai.sound_ai_available()) +
+        ",\"portable_bridge\":" + cfmt.bool_str(hw.portable_available()) +
+        ",\"portable_hw_caps\":" + strconv.itoa(hw.portable_hw_caps()) +
+        ",\"portable_video\":" + cfmt.bool_str(hw.portable_video_available()) +
+        ",\"portable_video_caps\":" + strconv.itoa(hw.portable_video_codec_caps()) +
+        ",\"img_caps\":" + strconv.itoa(hw.portable_img_caps()) +
+        ",\"zlib_png\":" + cfmt.bool_str((hw.portable_img_caps() & hw.IMGCAP_ZLIB_PNG) != 0) +
+        ",\"portable_gpu\":" + cfmt.json_escape(&pgpu) +
+        ",\"portable_probe\":" + pprobe +
+        ",\"onnx_bridge_loaded\":" + cfmt.bool_str(hw.onnx_bridge_loaded()) +
+        ",\"onnx_runtime\":" + cfmt.bool_str(hw.onnx_available()) +
+        ",\"onnx_version\":" + cfmt.json_escape(&over) +
+        ",\"onnx_providers\":" + oprov +
+        ",\"ocr_backend\":" + cfmt.json_escape(&ocr_be) +
+        ",\"transcribe_available\":" + cfmt.bool_str(transcribe.transcribe_available()) +
+        ",\"whisper_native\":" + cfmt.bool_str(audio.whisper_native_available()) +
+        ",\"transcribe_backends\":" + transcribe.transcribe_backends_json() +
+        ",\"backends\":["
+    for k in 0:backs.len {
+        b := &backs[k]
+        if k > 0 { j = j + "," }
+        j = j + "{\"id\":" + cfmt.json_escape(&b.id) +
+            ",\"gpu_api\":" + cfmt.json_escape(&b.gpu_api) +
+            ",\"shader_lang\":" + cfmt.json_escape(&b.shader_lang) +
+            ",\"hw_codec_api\":" + cfmt.json_escape(&b.hw_codec_api) +
+            ",\"surface_contract\":" + cfmt.json_escape(&b.surface_contract) +
+            ",\"active_on_host\":" + cfmt.bool_str(b.active_on_host) +
+            ",\"device_name\":" + cfmt.json_escape(&b.device_name) + "}"
+    }
+    j = j + "]}"
+    << j
+}
+
+pub fn run_portable_pixel_selfcheck_json() string {
+    if !hw.portable_available() {
+        << "{\"ok\":false,\"portable_available\":false,\"roundtrip_mad\":999.0,\"resized_bytes\":0}"
+    }
+    w := 64
+    h := 64
+    $src := []u8{}
+    src.reserve(w * h * 3)
+    for y in 0:h {
+        for x in 0:w {
+            r := 24 + (x * 3)
+            g := 32 + (y * 3)
+            b := 40 + ((x + y) * 3) / 2
+            src.push(u8(r))
+            src.push(u8(g))
+            src.push(u8(b))
+        }
+    }
+    $py := []u8{}
+    $puv := []u8{}
+    rc := hw.portable_rgb24_to_nv12(&src, w, h, $&py, $&puv)
+    if rc != 0 {
+        << "{\"ok\":false,\"portable_available\":true,\"roundtrip_mad\":999.0,\"resized_bytes\":0}"
+    }
+    rt := hw.portable_nv12_to_rgb24(&py, &puv, w, h)
+    $diff_sum := 0
+    $n := src.len
+    if rt.len < n { n = rt.len }
+    for k in 0:n {
+        $d := int(src[k]) - int(rt[k])
+        if d < 0 { d = 0 - d }
+        diff_sum += d
+    }
+    $mad := 999.0
+    if n > 0 { mad = f64(diff_sum) / f64(n) }
+    rs := hw.portable_rgb24_resize(&src, w, h, 32, 32)
+    ok := (rt.len == src.len && mad < 4.0 && rs.len == 3072)
+    << "{\"ok\":" + cfmt.bool_str(ok) +
+        ",\"portable_available\":true" +
+        ",\"roundtrip_mad\":" + cfmt.format_f4(mad) +
+        ",\"resized_bytes\":" + strconv.itoa(rs.len) + "}"
+}
+
+pub fn cmd_platform(args &[]string) int {
+    $inspect_onnx := ""
+    $test_portable := false
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--test-portable" { test_portable = true }
+        else if a == "--inspect-onnx" && i + 1 < args.len { i += 1 inspect_onnx = args[i] + "" }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum platform: unknown flag " + a)
+            << 2
+        }
+        i += 1
+    }
+    if inspect_onnx.len > 0 {
+        js := hw.onnx_inspect_model(inspect_onnx + "") >>> (err) {
+            eprintln("xum platform --inspect-onnx: " + err.msg())
+            << 1
+        }
+        println(js)
+        << 0
+    }
+    if test_portable {
+        println(run_portable_pixel_selfcheck_json())
+        << 0
+    }
+    if as_json {
+        println(build_platform_json())
+    } else {
+        os_n := platform.os_name()
+        println("xum platform — Cross-Platform Runtime Matrix (" + os_n + ", " + strconv.itoa(pool.cpu_count()) + " CPU cores)")
+        println("  Portable Bridge: loaded=" + cfmt.bool_str(hw.portable_available()) + "  |  GPU=" + hw.portable_gpu_name())
+        println("  ONNX Runtime   : bridge=" + cfmt.bool_str(hw.onnx_bridge_loaded()) + "  |  runtime=" + cfmt.bool_str(hw.onnx_available()) + " (" + hw.onnx_runtime_version() + ")")
+        println("  AI Backends    : OCR=" + vision.ocr_backend_name() + "  |  Transcribe=" + cfmt.bool_str(transcribe.transcribe_available()))
+        backs := hw.list_backends()
+        for k in 0:backs.len {
+            b := &backs[k]
+            println("  Backend [" + b.id + "]: active=" + cfmt.bool_str(b.active_on_host) + "  |  " + b.gpu_api + " (" + b.device_name + ")")
+        }
+    }
+    << 0
+}
+
+fn atoi_or_ai(s string, def int) int {
+    << strconv.atoi(s) >>> (err) { << def }
+}
+
+pub fn format_onnx_json(rep &onnx.OnnxReport) string {
+    $valid := false
+    $ir_ver := 0
+    $opset := 0
+    if rep.model_info_json.len > 0 {
+        mdoc := json.parse(&rep.model_info_json)
+        if mdoc.ok() {
+            r := mdoc.root()
+            nv := mdoc.get(r, "valid")
+            if nv >= 0 && mdoc.text(nv) == "true" { valid = true }
+            ni := mdoc.get(r, "ir_version")
+            if ni >= 0 { ir_ver = atoi_or_ai(mdoc.text(ni), 0) }
+            no := mdoc.get(r, "opset")
+            if no >= 0 { opset = atoi_or_ai(mdoc.text(no), 0) }
+        }
+    }
+    $mi := "{}"
+    if rep.model_info_json.len > 0 { mi = rep.model_info_json + "" }
+    $si := "{}"
+    if rep.session_info_json.len > 0 { si = rep.session_info_json + "" }
+    << "{\"model\":" + cfmt.json_escape(&rep.model_path) +
+        ",\"input\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+        ",\"mode\":" + cfmt.json_escape(&rep.mode) +
+        ",\"provider\":" + cfmt.json_escape(&rep.provider) +
+        ",\"runtime_version\":" + cfmt.json_escape(&rep.runtime_version) +
+        ",\"valid\":" + cfmt.bool_str(valid) +
+        ",\"ir_version\":" + strconv.itoa(ir_ver) +
+        ",\"opset\":" + strconv.itoa(opset) +
+        ",\"width\":" + strconv.itoa(rep.width) +
+        ",\"height\":" + strconv.itoa(rep.height) +
+        ",\"frames_processed\":" + strconv.itoa(rep.frames_processed) +
+        ",\"fps\":" + cfmt.format_f2(rep.fps) +
+        ",\"mean_abs_diff\":" + cfmt.format_f4(rep.mean_abs_diff) +
+        ",\"audio_zero_copy\":" + cfmt.bool_str(rep.audio_zero_copy) +
+        ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) +
+        ",\"model_info\":" + mi +
+        ",\"session_info\":" + si + "}"
+}
+
+pub fn cmd_onnx(args &[]string) int {
+    $opts := onnx.default_onnx_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if a == "--inspect" {
+            opts.inspect_only = true
+            if i + 1 < args.len {
+                nxt := args[i + 1] + ""
+                low := strings.to_lower(&nxt)
+                if !strings.has_prefix(&nxt, "-") && strings.has_suffix(&low, ".onnx") && opts.model_path.len == 0 {
+                    i += 1
+                    opts.model_path = nxt + ""
+                }
+            }
+        } else if (a == "--model" || a == "-m") && i + 1 < args.len { i += 1 opts.model_path = args[i] + "" }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--provider" && i + 1 < args.len { i += 1 opts.provider = strings.to_lower(&args[i]) }
+        else if a == "--blend" && i + 1 < args.len { i += 1 opts.blend = cfmt.parse_f64(&args[i]) }
+        else if (a == "--scale" || a == "--input-scale") && i + 1 < args.len { i += 1 opts.input_scale = cfmt.parse_f64(&args[i]) }
+        else if a == "--vcodec" && i + 1 < args.len { i += 1 opts.vcodec = strings.to_lower(&args[i]) }
+        else if a == "--bitrate" && i + 1 < args.len { i += 1 opts.bitrate_kbps = dsl.parse_bitrate_kbps(&args[i]) }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum onnx: unknown flag " + a)
+            << 2
+        } else {
+            low := strings.to_lower(&a)
+            if strings.has_suffix(&low, ".onnx") && opts.model_path.len == 0 {
+                opts.model_path = a + ""
+            } else if opts.model_path.len == 0 {
+                opts.model_path = a + ""
+            } else if opts.input_path.len == 0 {
+                opts.input_path = a + ""
+            } else if opts.output_path.len == 0 {
+                opts.output_path = a + ""
+            }
+        }
+        i += 1
+    }
+    if opts.model_path.len == 0 {
+        eprintln("xum onnx: requires <model.onnx> [<input> -o <output>] or --inspect")
+        << 2
+    }
+    rep := onnx.run_onnx(&opts) >>> (err) {
+        eprintln("xum onnx: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(format_onnx_json(&rep))
+    } else {
+        if rep.mode == "inspect" {
+            println("xum onnx [inspect]: " + rep.model_path + "  |  ORT=" + rep.runtime_version + " (" + rep.provider + ")")
+            println("  Model  : " + rep.model_info_json)
+            if rep.session_info_json.len > 0 { println("  Session: " + rep.session_info_json) }
+        } else {
+            println("xum onnx [" + rep.mode + "]: " + rep.output_path + " (" + strconv.itoa(rep.width) + "x" + strconv.itoa(rep.height) +
+                ", " + cfmt.format_bytes(rep.output_bytes) + ")  |  ORT=" + rep.runtime_version + " [" + rep.provider + "]  |  " +
+                strconv.itoa(rep.frames_processed) + "f (" + cfmt.format_f2(rep.fps) + " fps)  |  MAD=" +
+                cfmt.format_f2(rep.mean_abs_diff) + "  |  " + cfmt.format_f2(rep.elapsed_ms) + " ms")
+        }
+    }
+    << 0
+}
+
+pub fn parse_imgfx_crop(spec &string, opts $&imgfx.ImgFxOptions) bool {
+    $norm := strings.replace_all(spec, ",", ":")
+    parts := strings.split(&norm, ":")
+    if parts.len != 4 { << false }
+    x := strconv.atoi(parts[0]) >>> (err) { << false }
+    y := strconv.atoi(parts[1]) >>> (err) { << false }
+    w := strconv.atoi(parts[2]) >>> (err) { << false }
+    h := strconv.atoi(parts[3]) >>> (err) { << false }
+    if w <= 0 || h <= 0 { << false }
+    opts.crop_x = x
+    opts.crop_y = y
+    opts.crop_w = w
+    opts.crop_h = h
+    << true
+}
+
+pub fn format_imgfx_json(rep &imgfx.ImgFxReport) string {
+    << "{\"input\":" + cfmt.json_escape(&rep.input_path) +
+        ",\"output\":" + cfmt.json_escape(&rep.output_path) +
+        ",\"backend\":" + cfmt.json_escape(&rep.backend) +
+        ",\"preset\":" + cfmt.json_escape(&rep.preset) +
+        ",\"src_width\":" + strconv.itoa(rep.src_width) +
+        ",\"src_height\":" + strconv.itoa(rep.src_height) +
+        ",\"dst_width\":" + strconv.itoa(rep.dst_width) +
+        ",\"dst_height\":" + strconv.itoa(rep.dst_height) +
+        ",\"mean_abs_diff\":" + cfmt.format_f4(rep.mean_abs_diff) +
+        ",\"output_bytes\":" + strconv.itoa(rep.output_bytes) +
+        ",\"elapsed_ms\":" + cfmt.format_f2(rep.elapsed_ms) + "}"
+}
+
+pub fn cmd_imgfx(args &[]string) int {
+    $opts := imgfx.default_imgfx_options()
+    $as_json := false
+    $i := 2
+    while i < args.len {
+        a := args[i] + ""
+        if a == "--json" { as_json = true }
+        else if (a == "-o" || a == "--output") && i + 1 < args.len { i += 1 opts.output_path = args[i] + "" }
+        else if a == "--preset" && i + 1 < args.len { i += 1 opts.preset = strings.to_lower(&args[i]) }
+        else if a == "--resize" && i + 1 < args.len {
+            i += 1
+            $tmp := ir.default_spec()
+            dsl.parse_resize_into(&args[i], $&tmp) >>> (err) {
+                eprintln("xum imgfx: " + err.msg())
+                << 2
+            }
+            opts.dst_width = tmp.dst_width
+            opts.dst_height = tmp.dst_height
+        } else if a == "--crop" && i + 1 < args.len {
+            i += 1
+            if !parse_imgfx_crop(&args[i], $&opts) {
+                eprintln("xum imgfx: invalid --crop (expected X:Y:W:H)")
+                << 2
+            }
+        } else if a == "--exposure" && i + 1 < args.len { i += 1 opts.exposure = cfmt.parse_f64(&args[i]) }
+        else if a == "--contrast" && i + 1 < args.len { i += 1 opts.contrast = cfmt.parse_f64(&args[i]) }
+        else if a == "--saturation" && i + 1 < args.len { i += 1 opts.saturation = cfmt.parse_f64(&args[i]) }
+        else if a == "--gamma" && i + 1 < args.len { i += 1 opts.gamma = cfmt.parse_f64(&args[i]) }
+        else if a == "--vignette" && i + 1 < args.len { i += 1 opts.vignette = cfmt.parse_f64(&args[i]) }
+        else if a == "--sharpen" && i + 1 < args.len { i += 1 opts.sharpen = cfmt.parse_f64(&args[i]) }
+        else if a == "--blur" && i + 1 < args.len { i += 1 opts.blur_radius = cfmt.parse_f64(&args[i]) }
+        else if a == "--sepia" && i + 1 < args.len { i += 1 opts.sepia = cfmt.parse_f64(&args[i]) }
+        else if a == "--posterize" && i + 1 < args.len {
+            i += 1
+            v := args[i] + ""
+            opts.posterize_levels = strconv.atoi(v) >>> (err) {
+                eprintln("xum imgfx: invalid --posterize")
+                << 2
+            }
+        } else if a == "--invert" { opts.invert = true }
+        else if strings.has_prefix(&a, "-") {
+            eprintln("xum imgfx: unknown flag " + a)
+            << 2
+        } else if opts.input_path.len == 0 {
+            opts.input_path = a + ""
+        } else if opts.output_path.len == 0 {
+            opts.output_path = a + ""
+        }
+        i += 1
+    }
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        eprintln("xum imgfx: requires <input.png|jpg> -o <output.png>")
+        << 2
+    }
+    rep := imgfx.run_imgfx(&opts) >>> (err) {
+        eprintln("xum imgfx: " + err.msg())
+        << 1
+    }
+    if as_json {
+        println(format_imgfx_json(&rep))
+    } else {
+        println("xum imgfx [" + rep.backend + "]: " + rep.output_path + " (" + strconv.itoa(rep.src_width) + "x" +
+            strconv.itoa(rep.src_height) + "->" + strconv.itoa(rep.dst_width) + "x" + strconv.itoa(rep.dst_height) +
+            ", " + cfmt.format_bytes(rep.output_bytes) + ")  |  MAD=" + cfmt.format_f2(rep.mean_abs_diff) +
+            "  |  " + cfmt.format_f2(rep.elapsed_ms) + " ms")
+    }
+    << 0
+}

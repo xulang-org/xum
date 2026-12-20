@@ -1,0 +1,1104 @@
+@"github.com/xulang-org/xum/graph/verify"
+
+#errors
+#math
+#os
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+metrics #"github.com/xulang-org/xum/metrics"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+vision #"github.com/xulang-org/xum/graph/vision"
+ir #"github.com/xulang-org/xum/graph/ir"
+scheduler #"github.com/xulang-org/xum/graph/scheduler"
+hw #"github.com/xulang-org/xum/codec/hw"
+fix #"github.com/xulang-org/xum/format/fix"
+trim #"github.com/xulang-org/xum/format/trim"
+master #"github.com/xulang-org/xum/dsp/master"
+
+// AI Agent Self-Verification & Closed-Loop Edit QA Engine (`xum verify-edit`):
+//   Inspects edited media outputs against explicit structural, temporal, aspect-ratio,
+//   HDR10, broadcast anomaly (black/freeze), EBU R128 loudness/true-peak/silence, and
+//   Apple Neural Engine OCR expectations. Emits a 0..100 score, PASS/WARN/RETRY verdict,
+//   and concrete repair hints so AI agents can automatically self-correct failed edits.
+
+pub struct VerifyCheck {
+    pub name string
+    pub status string    // "PASS" | "WARN" | "FAIL"
+    pub detail string
+}
+
+pub struct RepairAction {
+    pub check_name string
+    pub op string
+    pub params_json string
+    pub cli_command string
+    pub reason string
+}
+
+pub struct VerifyEditOptions {
+    pub before_path string       // optional original clip
+    pub after_path string        // required edited clip
+    pub expect_aspect string     // e.g. "9:16", "16:9", "1:1", "4:5"
+    pub expect_min_dur f64       // >0 checks duration >= expect_min_dur
+    pub expect_max_dur f64       // >0 checks duration <= expect_max_dur
+    pub expect_lufs f64          // non-zero (e.g. -14.0) checks |after_lufs - expect_lufs| <= lufs_tol
+    pub lufs_tol f64             // default 2.5 LU
+    pub expect_hdr10 bool        // require 10-bit HDR10/HLG BT.2020
+    pub expect_no_black bool     // fail if black spans detected
+    pub expect_no_freeze bool    // fail if freeze spans detected
+    pub expect_no_silence bool   // fail if silence spans (>=1.0s) detected
+    pub expect_ocr string        // comma-separated keywords expected in on-screen OCR
+}
+
+pub struct VerifyEditReport {
+    pub before_path string
+    pub after_path string
+    pub verdict string           // "PASS" | "WARN" | "RETRY"
+    pub score int                // 0..100
+    pub passed_checks int
+    pub warnings int
+    pub failed_checks int
+    pub after_width int
+    pub after_height int
+    pub after_duration_sec f64
+    pub duration_delta_sec f64
+    pub after_lufs f64
+    pub after_true_peak f64
+    pub hdr10 bool
+    pub faststart bool
+    pub checks []VerifyCheck
+    pub repair_hints []string
+    pub repair_actions []RepairAction
+    pub elapsed_ms f64
+}
+
+pub fn default_verify_edit_options() VerifyEditOptions {
+    << VerifyEditOptions{
+        before_path: "",
+        after_path: "",
+        expect_aspect: "",
+        expect_min_dur: 0.0,
+        expect_max_dur: 0.0,
+        expect_lufs: 0.0,
+        lufs_tol: 2.5,
+        expect_hdr10: false,
+        expect_no_black: false,
+        expect_no_freeze: false,
+        expect_no_silence: false,
+        expect_ocr: ""
+    }
+}
+
+struct VerifyAcc {
+    passed int
+    warns int
+    failed int
+    checks []VerifyCheck
+    hints []string
+    actions []RepairAction
+}
+
+fn new_verify_acc() VerifyAcc {
+    << VerifyAcc{
+        passed: 0,
+        warns: 0,
+        failed: 0,
+        checks: []VerifyCheck{},
+        hints: []string{},
+        actions: []RepairAction{}
+    }
+}
+
+fn (a $&VerifyAcc) add(name string, status string, detail string) {
+    a.checks.push(VerifyCheck{name: name, status: status + "", detail: detail})
+    if status == "PASS" {
+        a.passed += 1
+    } else if status == "WARN" {
+        a.warns += 1
+    } else {
+        a.failed += 1
+    }
+}
+
+fn (a $&VerifyAcc) hint(h string) {
+    for i in 0:a.hints.len {
+        if a.hints[i] == h { << }
+    }
+    a.hints.push(h)
+}
+
+fn (a $&VerifyAcc) action(check_name string, op string, params_json string, cli_command string, reason string) {
+    for i in 0:a.actions.len {
+        if a.actions[i].check_name == check_name && a.actions[i].op == op { << }
+    }
+    a.actions.push(RepairAction{
+        check_name: check_name + "",
+        op: op + "",
+        params_json: params_json + "",
+        cli_command: cli_command + "",
+        reason: reason + ""
+    })
+}
+
+fn json_esc_v(s &string) string {
+    $out := "\""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 34 { out = out + "\\\"" }
+        else if c == 92 { out = out + "\\\\" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c == 9 { out = out + "\\t" }
+        else if c < 32 { out = out + " " }
+        else { out = out + string_from_byte(c) }
+    }
+    << out + "\""
+}
+
+fn round_even_v(v int) int {
+    if v <= 2 { << 2 }
+    if (v & 1) == 1 { << v + 1 }
+    << v
+}
+
+struct AnomTry {
+    ok bool
+    err_msg string
+    rep metrics.AnomalyReport
+}
+
+struct OcrTry {
+    ok bool
+    err_msg string
+    rep vision.OcrReport
+}
+
+struct SilenceTry {
+    ok bool
+    err_msg string
+    rep loudness.SilenceReport
+}
+
+fn fmt1(v f64) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 {
+        neg = "-"
+        av = 0.0 - av
+    }
+    sc := int(av * 10.0 + 0.5)
+    << neg + strconv.itoa(sc / 10) + "." + strconv.itoa(sc % 10)
+}
+
+fn fmt2(v f64) string {
+    $neg := ""
+    $av := v
+    if av < 0.0 {
+        neg = "-"
+        av = 0.0 - av
+    }
+    sc := int(av * 100.0 + 0.5)
+    rem := sc % 100
+    $fr := strconv.itoa(rem)
+    if rem < 10 { fr = "0" + fr }
+    << neg + strconv.itoa(sc / 100) + "." + fr
+}
+
+fn fmt_signed2(v f64) string {
+    if v >= 0.0 { << "+" + fmt2(v) }
+    << fmt2(v)
+}
+
+fn parse_pos_f64(raw &string) f64 {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << -1.0 }
+    $whole := 0.0
+    $frac := 0.0
+    $scale := 0.1
+    $in_frac := false
+    $digits := 0
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 46 {
+            if in_frac { << -1.0 }
+            in_frac = true
+        } else if c >= 48 && c <= 57 {
+            d := f64(c - 48)
+            if !in_frac {
+                whole = whole * 10.0 + d
+            } else {
+                frac = frac + d * scale
+                scale = scale * 0.1
+            }
+            digits += 1
+        } else {
+            << -1.0
+        }
+    }
+    if digits == 0 { << -1.0 }
+    << whole + frac
+}
+
+// Parse aspect ratio string like "9:16", "16:9", "1:1", "4:5", "2.39:1", or "1.778".
+fn parse_aspect_ratio(raw &string) f64 {
+    s := strings.trim_space(raw)
+    if s.len == 0 { << -1.0 }
+    $norm := strings.replace_all(&s, "/", ":")
+    norm = strings.replace_all(&norm, "x", ":")
+    norm = strings.replace_all(&norm, "X", ":")
+    parts := strings.split(&norm, ":")
+    if parts.len == 2 {
+        a := parse_pos_f64(&parts[0])
+        b := parse_pos_f64(&parts[1])
+        if a > 0.0 && b > 0.0 { << a / b }
+        << -1.0
+    }
+    if parts.len == 1 {
+        v := parse_pos_f64(&parts[0])
+        if v > 0.0 { << v }
+    }
+    << -1.0
+}
+
+fn probe_duration_sec(info &media.ContainerInfo) f64 {
+    $dur := f64(info.duration_ms) / 1000.0
+    if dur <= 0.0 {
+        for i in 0:info.streams.len {
+            sd := f64(info.streams[i].duration_ms) / 1000.0
+            if sd > dur { dur = sd }
+        }
+    }
+    << dur
+}
+
+fn try_detect_anomalies(path string) AnomTry {
+    $aopts := metrics.default_anomaly_options()
+    aopts.input_path = path + ""
+    rep := metrics.detect_anomalies(&aopts) >>> (err) {
+        << AnomTry{
+            ok: false,
+            err_msg: err.msg(),
+            rep: metrics.AnomalyReport{
+                path: "",
+                width: 0,
+                height: 0,
+                frames: 0,
+                fps: 0.0,
+                duration_sec: 0.0,
+                black_spans: []metrics.AnomalySpan{},
+                freeze_spans: []metrics.AnomalySpan{},
+                flash_spans: []metrics.AnomalySpan{},
+                total_black_sec: 0.0,
+                total_freeze_sec: 0.0,
+                verdict: "WARN",
+                elapsed_ms: 0.0,
+                proc_fps: 0.0
+            }
+        }
+    }
+    << AnomTry{ok: true, err_msg: "", rep: rep}
+}
+
+fn try_loudness(path string) loudness.LoudnessReport {
+    << loudness.analyze_file_loudness(path + "") >>> (err) {
+        << loudness.LoudnessReport{
+            path: err.msg(),
+            sample_rate: 0,
+            channels: 0,
+            duration_sec: 0.0,
+            integrated_lufs: -70.0,
+            lra_lu: 0.0,
+            sample_peak_dbfs: -120.0,
+            true_peak_dbtp: -120.0,
+            elapsed_ms: 0.0
+        }
+    }
+}
+
+fn try_silence(path string, thresh_db f64, min_sec f64) SilenceTry {
+    rep := loudness.detect_silence_file(path + "", thresh_db, min_sec) >>> (err) {
+        << SilenceTry{
+            ok: false,
+            err_msg: err.msg(),
+            rep: loudness.SilenceReport{
+                path: "",
+                duration_sec: 0.0,
+                threshold_db: thresh_db,
+                min_sec: min_sec,
+                spans: []loudness.SilenceSpan{},
+                elapsed_ms: 0.0
+            }
+        }
+    }
+    << SilenceTry{ok: true, err_msg: "", rep: rep}
+}
+
+fn try_ocr(path string) OcrTry {
+    $oopts := vision.default_ocr_options()
+    oopts.input_path = path + ""
+    oopts.fast = true
+    oopts.sample_fps = 1.0
+    rep := vision.run_ocr(&oopts) >>> (err) {
+        << OcrTry{
+            ok: false,
+            err_msg: err.msg(),
+            rep: vision.OcrReport{
+                input_path: "",
+                backend_used: "",
+                frames_analyzed: 0,
+                unique_texts: 0,
+                entries: []vision.OcrEntry{},
+                srt_path: "",
+                elapsed_ms: 0.0
+            }
+        }
+    }
+    << OcrTry{ok: true, err_msg: "", rep: rep}
+}
+
+fn join_csv(items &[]string) string {
+    $out := ""
+    for i in 0:items.len {
+        if i > 0 { out = out + ", " }
+        out = out + items[i]
+    }
+    << out
+}
+
+pub fn run_verify_edit(opts &VerifyEditOptions) VerifyEditReport {
+    t0 := now_ns()
+    if opts.after_path.len == 0 {
+        >> errors.new("xum verify-edit: requires --after <edited.mp4>")
+    }
+
+    $acc := new_verify_acc()
+
+    // 1. Probe edited clip and validate primary video stream
+    info := detect.probe_file(opts.after_path + "") >>>
+    after_dur := probe_duration_sec(&info)
+
+    $vidx := -1
+    $has_audio := false
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.kind == media.TRACK_VIDEO && vidx < 0 {
+            vidx = i
+        } else if s.kind == media.TRACK_AUDIO && s.samples.len > 0 {
+            has_audio = true
+        }
+    }
+
+    $after_w := 0
+    $after_h := 0
+    $is_hdr10 := false
+    $hdr_desc := "no video stream"
+    $has_valid_video := false
+
+    if vidx >= 0 {
+        vs := &info.streams[vidx]
+        after_w = vs.width
+        after_h = vs.height
+        is_hdr10 = vs.color.is_hdr() || vs.color.bit_depth >= 10
+        hdr_desc = vs.color.summary()
+        if vs.width > 0 && vs.height > 0 && vs.samples.len > 0 {
+            has_valid_video = true
+            acc.add("video_stream", "PASS",
+                media.codec_name(vs.codec) + " " + strconv.itoa(vs.width) + "x" + strconv.itoa(vs.height) +
+                " (" + strconv.itoa(vs.samples.len) + " frames, " + fmt2(after_dur) + "s, " + vs.color.hdr_label() + ")")
+        } else {
+            acc.add("video_stream", "FAIL",
+                "invalid video stream (width=" + strconv.itoa(vs.width) +
+                ", height=" + strconv.itoa(vs.height) + ", samples=" + strconv.itoa(vs.samples.len) + ")")
+            acc.hint("Re-encode or remux output to produce a valid video stream")
+            acc.action("video_stream", "run", "{\"vcodec\":\"h264\"}",
+                "xum run " + opts.after_path + " -o fixed.mp4 --vcodec h264",
+                "Re-encode or remux output to produce a valid video stream")
+        }
+    } else {
+        acc.add("video_stream", "FAIL", "no video stream found in " + opts.after_path)
+        acc.hint("Re-encode or remux output to include a valid video stream")
+        acc.action("video_stream", "run", "{\"vcodec\":\"h264\"}",
+            "xum run " + opts.after_path + " -o fixed.mp4 --vcodec h264",
+            "Re-encode or remux output to include a valid video stream")
+    }
+
+    // 2. Faststart layout check (MP4/MOV)
+    is_faststart := info.is_faststart
+    if info.format_name == "mp4" || info.format_name == "mov" {
+        if is_faststart {
+            acc.add("faststart", "PASS", "moov precedes mdat (+faststart streaming-ready)")
+        } else {
+            acc.add("faststart", "WARN", "moov appears after mdat (not +faststart)")
+            acc.hint("Run: xum fix " + opts.after_path + " -o fixed.mp4 to relocate moov atom for +faststart")
+            acc.action("faststart", "fix", "{\"tag_bt709\":true}",
+                "xum fix " + opts.after_path + " -o fixed.mp4",
+                "Relocate moov atom to front for +faststart streaming")
+        }
+    } else {
+        acc.add("container_format", "PASS", "container=" + info.format_name)
+    }
+
+    // 3. Optional before/after comparison
+    $dur_delta := 0.0
+    if opts.before_path.len > 0 {
+        binfo := detect.probe_file(opts.before_path + "") >>>
+        before_dur := probe_duration_sec(&binfo)
+        $bw := 0
+        $bh := 0
+        for i in 0:binfo.streams.len {
+            if binfo.streams[i].kind == media.TRACK_VIDEO {
+                bw = binfo.streams[i].width
+                bh = binfo.streams[i].height
+                <-
+            }
+        }
+        dur_delta = after_dur - before_dur
+        acc.add("before_after_diff", "PASS",
+            strconv.itoa(bw) + "x" + strconv.itoa(bh) + " -> " +
+            strconv.itoa(after_w) + "x" + strconv.itoa(after_h) +
+            ", duration " + fmt2(before_dur) + "s -> " + fmt2(after_dur) +
+            "s (delta " + fmt_signed2(dur_delta) + "s)")
+    }
+
+    // 4. Optional aspect ratio check (within 4% relative tolerance)
+    if opts.expect_aspect.len > 0 {
+        target_ar := parse_aspect_ratio(&opts.expect_aspect)
+        $src_ref := opts.after_path + ""
+        if opts.before_path.len > 0 { src_ref = opts.before_path + "" }
+        if target_ar <= 0.0 {
+            acc.add("aspect_ratio", "FAIL", "invalid expect_aspect '" + opts.expect_aspect + "' (use A:B e.g. 9:16, 16:9, 1:1, 4:5)")
+        } else if after_w <= 0 || after_h <= 0 {
+            acc.add("aspect_ratio", "FAIL", "cannot check aspect ratio without valid video dimensions")
+            acc.hint("Run: xum auto-reframe " + src_ref + " -o out.mp4 --aspect " + opts.expect_aspect)
+            $tw := 1080
+            $th := round_even_v(int(1080.0 / target_ar + 0.5))
+            if target_ar < 1.0 {
+                th = 1920
+                tw = round_even_v(int(1920.0 * target_ar + 0.5))
+            }
+            acc.action("aspect_ratio", "run",
+                "{\"width\":" + strconv.itoa(tw) + ",\"height\":" + strconv.itoa(th) + ",\"aspect\":" + json_esc_v(&opts.expect_aspect) + "}",
+                "xum run " + src_ref + " -o out.mp4 --resize " + strconv.itoa(tw) + "x" + strconv.itoa(th),
+                "Reframe video to target aspect ratio " + opts.expect_aspect)
+        } else {
+            actual_ar := f64(after_w) / f64(after_h)
+            rel_err := math.abs(actual_ar - target_ar) / target_ar
+            if rel_err <= 0.04 {
+                acc.add("aspect_ratio", "PASS",
+                    strconv.itoa(after_w) + "x" + strconv.itoa(after_h) +
+                    " (ratio " + fmt2(actual_ar) + " matches " + opts.expect_aspect + " = " + fmt2(target_ar) + ")")
+            } else {
+                acc.add("aspect_ratio", "FAIL",
+                    strconv.itoa(after_w) + "x" + strconv.itoa(after_h) +
+                    " (ratio " + fmt2(actual_ar) + " vs expected " + opts.expect_aspect + " = " +
+                    fmt2(target_ar) + ", diff " + fmt1(rel_err * 100.0) + "%)")
+                acc.hint("Run: xum auto-reframe " + src_ref + " -o out.mp4 --aspect " + opts.expect_aspect)
+                $tw := round_even_v(after_w)
+                $th := round_even_v(after_h)
+                if actual_ar > target_ar {
+                    th = round_even_v(after_h)
+                    tw = round_even_v(int(f64(th) * target_ar + 0.5))
+                    if tw > after_w { tw = round_even_v(after_w) }
+                } else {
+                    tw = round_even_v(after_w)
+                    th = round_even_v(int(f64(tw) / target_ar + 0.5))
+                    if th > after_h { th = round_even_v(after_h) }
+                }
+                acc.action("aspect_ratio", "run",
+                    "{\"width\":" + strconv.itoa(tw) + ",\"height\":" + strconv.itoa(th) + ",\"aspect\":" + json_esc_v(&opts.expect_aspect) + "}",
+                    "xum run " + src_ref + " -o out.mp4 --resize " + strconv.itoa(tw) + "x" + strconv.itoa(th),
+                    "Crop/resize video to " + strconv.itoa(tw) + "x" + strconv.itoa(th) + " (" + opts.expect_aspect + ")")
+            }
+        }
+    }
+
+    // 5. Optional duration bounds check
+    if opts.expect_min_dur > 0.0 || opts.expect_max_dur > 0.0 {
+        $too_short := opts.expect_min_dur > 0.0 && after_dur < opts.expect_min_dur
+        $too_long := opts.expect_max_dur > 0.0 && after_dur > opts.expect_max_dur
+        $bounds := ""
+        if opts.expect_min_dur > 0.0 && opts.expect_max_dur > 0.0 {
+            bounds = "[" + fmt2(opts.expect_min_dur) + "s, " + fmt2(opts.expect_max_dur) + "s]"
+        } else if opts.expect_min_dur > 0.0 {
+            bounds = ">= " + fmt2(opts.expect_min_dur) + "s"
+        } else {
+            bounds = "<= " + fmt2(opts.expect_max_dur) + "s"
+        }
+        if !too_short && !too_long {
+            acc.add("duration_bounds", "PASS", "duration " + fmt2(after_dur) + "s within expected " + bounds)
+        } else {
+            acc.add("duration_bounds", "FAIL", "duration " + fmt2(after_dur) + "s outside expected " + bounds)
+            acc.hint("Adjust trim/text-edit window to meet target duration")
+            if too_long {
+                acc.action("duration_max", "trim",
+                    "{\"start_sec\":0.0,\"end_sec\":" + fmt2(opts.expect_max_dur) + ",\"accurate\":true}",
+                    "xum trim " + opts.after_path + " -o trimmed.mp4 --start 0 --end " + fmt2(opts.expect_max_dur) + " --accurate",
+                    "Trim clip to max duration " + fmt2(opts.expect_max_dur) + "s")
+            } else {
+                acc.action("duration_bounds", "trim",
+                    "{\"min_dur_sec\":" + fmt2(opts.expect_min_dur) + "}",
+                    "xum verify-edit --after " + opts.after_path + " --expect-min-dur " + fmt2(opts.expect_min_dur),
+                    "Adjust trim/text-edit window to meet minimum target duration")
+            }
+        }
+    }
+
+    // 6. Optional 10-bit HDR10 / HLG preservation check
+    if opts.expect_hdr10 {
+        if is_hdr10 {
+            acc.add("hdr10", "PASS", "10-bit HDR preserved (" + hdr_desc + ")")
+        } else {
+            acc.add("hdr10", "FAIL", "expected 10-bit HDR10/HLG BT.2020, got " + hdr_desc)
+            acc.hint("Re-encode with --vcodec hevc --hdr preserve to retain 10-bit HDR10 P010")
+            acc.action("hdr10", "run", "{\"vcodec\":\"hevc\",\"hdr\":\"preserve\"}",
+                "xum run " + opts.after_path + " -o out.mp4 --vcodec hevc --hdr preserve",
+                "Re-encode with 10-bit HEVC to preserve HDR10/HLG BT.2020")
+        }
+    }
+
+    // 7. Video anomalies scan (black frames & frozen frames via Apple VideoToolbox)
+    if has_valid_video {
+        at := try_detect_anomalies(opts.after_path + "")
+        if !at.ok {
+            if opts.expect_no_black || opts.expect_no_freeze {
+                acc.add("video_anomalies", "WARN", "anomaly detector unavailable: " + at.err_msg)
+            }
+        } else {
+            arep := &at.rep
+            if arep.black_spans.len > 0 {
+                bdet := strconv.itoa(arep.black_spans.len) + " black span(s), total " + fmt2(arep.total_black_sec) + "s"
+                if opts.expect_no_black {
+                    acc.add("black_frames", "FAIL", bdet)
+                } else {
+                    acc.add("black_frames", "WARN", bdet)
+                }
+                acc.hint("Black frames detected; trim black intervals with xum trim")
+                acc.action("black_frames", "trim", "{\"remove_black\":true}",
+                    "xum trim " + opts.after_path + " -o trimmed.mp4",
+                    "Trim black frame intervals")
+            } else {
+                acc.add("black_frames", "PASS", "0 black frame spans (" + strconv.itoa(arep.frames) + " frames scanned)")
+            }
+
+            if arep.freeze_spans.len > 0 {
+                fdet := strconv.itoa(arep.freeze_spans.len) + " freeze span(s), total " + fmt2(arep.total_freeze_sec) + "s"
+                if opts.expect_no_freeze {
+                    acc.add("freeze_frames", "FAIL", fdet)
+                } else {
+                    acc.add("freeze_frames", "WARN", fdet)
+                }
+                acc.hint("Frozen frames detected; inspect or trim frozen intervals with xum trim")
+                acc.action("freeze_frames", "trim", "{\"remove_freeze\":true}",
+                    "xum trim " + opts.after_path + " -o trimmed.mp4",
+                    "Inspect or trim frozen frame intervals")
+            } else {
+                acc.add("freeze_frames", "PASS", "0 frozen frame spans")
+            }
+        }
+    }
+
+    // 8. Audio BS.1770-4 loudness, true peak & dead-air silence checks
+    $after_lufs := -70.0
+    $after_tp := -120.0
+    if has_audio {
+        lrep := try_loudness(opts.after_path + "")
+        if lrep.sample_rate <= 0 {
+            if opts.expect_lufs != 0.0 {
+                acc.add("audio_loudness", "FAIL", "unable to decode audio for loudness check: " + lrep.path)
+            } else {
+                acc.add("audio_loudness", "WARN", "unable to decode audio: " + lrep.path)
+            }
+        } else {
+            after_lufs = lrep.integrated_lufs
+            after_tp = lrep.true_peak_dbtp
+            if opts.expect_lufs != 0.0 {
+                $tol := opts.lufs_tol
+                if tol <= 0.0 { tol = 2.5 }
+                diff := math.abs(after_lufs - opts.expect_lufs)
+                if diff <= tol {
+                    acc.add("audio_loudness", "PASS",
+                        "I=" + fmt2(after_lufs) + " LUFS (target " + fmt1(opts.expect_lufs) + " +/-" + fmt1(tol) + " LU)")
+                } else {
+                    acc.add("audio_loudness", "FAIL",
+                        "I=" + fmt2(after_lufs) + " LUFS deviates " + fmt2(diff) + " LU from target " +
+                        fmt1(opts.expect_lufs) + " LUFS (tol " + fmt1(tol) + " LU)")
+                    acc.hint("Run: xum master " + opts.after_path + " -o mastered.mp4 --lufs " + fmt1(opts.expect_lufs))
+                    acc.action("loudness", "master",
+                        "{\"target_lufs\":" + fmt1(opts.expect_lufs) + ",\"ceiling_dbtp\":-1.0}",
+                        "xum master " + opts.after_path + " -o mastered.mp4 --lufs " + fmt1(opts.expect_lufs),
+                        "Normalize loudness to " + fmt1(opts.expect_lufs) + " LUFS")
+                }
+            } else {
+                acc.add("audio_loudness", "PASS",
+                    "I=" + fmt2(after_lufs) + " LUFS, LRA=" + fmt2(lrep.lra_lu) + " LU")
+            }
+
+            if after_tp <= -0.2 {
+                acc.add("true_peak", "PASS", "True Peak=" + fmt2(after_tp) + " dBTP (<= -0.2 dBTP)")
+            } else {
+                acc.add("true_peak", "WARN", "True Peak=" + fmt2(after_tp) + " dBTP exceeds -0.2 dBTP ceiling")
+                acc.hint("Run: xum master --ceiling -1.0 to eliminate inter-sample true-peak clipping")
+                $tp_lufs := opts.expect_lufs
+                if tp_lufs == 0.0 {
+                    if after_lufs > -60.0 && after_lufs < -1.0 { tp_lufs = after_lufs }
+                    else { tp_lufs = -14.0 }
+                }
+                acc.action("true_peak", "master",
+                    "{\"target_lufs\":" + fmt1(tp_lufs) + ",\"ceiling_dbtp\":-1.0}",
+                    "xum master " + opts.after_path + " -o mastered.mp4 --ceiling -1.0 --lufs " + fmt1(tp_lufs),
+                    "Eliminate inter-sample true-peak clipping below -1.0 dBTP")
+            }
+        }
+
+        if opts.expect_no_silence {
+            st := try_silence(opts.after_path + "", -35.0, 1.0)
+            if !st.ok {
+                acc.add("no_silence", "FAIL", "silence detection failed: " + st.err_msg)
+            } else if st.rep.spans.len > 0 {
+                acc.add("no_silence", "FAIL",
+                    strconv.itoa(st.rep.spans.len) + " silence span(s) >= 1.0s detected (threshold -35.0 dBFS)")
+                acc.hint("Run: xum trim --remove-silence --accurate to cut dead-air silence")
+                acc.action("silence", "trim",
+                    "{\"remove_silence\":true,\"threshold_db\":-35.0,\"min_silence_sec\":1.0,\"accurate\":true}",
+                    "xum trim " + opts.after_path + " -o trimmed.mp4 --remove-silence --accurate",
+                    "Cut dead-air silence spans >= 1.0s")
+            } else {
+                acc.add("no_silence", "PASS", "0 dead-air silence spans >= 1.0s")
+            }
+        }
+    } else if opts.expect_lufs != 0.0 {
+        acc.add("audio_loudness", "FAIL",
+            "expected loudness " + fmt1(opts.expect_lufs) + " LUFS, but clip has no audio stream")
+        acc.hint("Run: xum master " + opts.after_path + " -o mastered.mp4 --lufs " + fmt1(opts.expect_lufs))
+        acc.action("loudness", "master",
+            "{\"target_lufs\":" + fmt1(opts.expect_lufs) + ",\"ceiling_dbtp\":-1.0}",
+            "xum master " + opts.after_path + " -o mastered.mp4 --lufs " + fmt1(opts.expect_lufs),
+            "Clip has no audio stream for loudness target " + fmt1(opts.expect_lufs) + " LUFS")
+    }
+
+    // 9. Optional ANE OCR on-screen text verification
+    if opts.expect_ocr.len > 0 {
+        norm_csv := strings.replace_all(&opts.expect_ocr, "，", ",")
+        raw_kws := strings.split(&norm_csv, ",")
+        $kws := []string{}
+        for i in 0:raw_kws.len {
+            kw := strings.trim_space(&raw_kws[i])
+            if kw.len > 0 { kws.push(kw) }
+        }
+        if kws.len > 0 {
+            ot := try_ocr(opts.after_path + "")
+            if !ot.ok {
+                acc.add("ocr_keywords", "FAIL", "ANE OCR failed: " + ot.err_msg)
+                acc.hint("Missing expected on-screen text; verify caption/banner burn-in")
+                acc.action("ocr_keywords", "captions",
+                    "{\"expect_ocr\":" + json_esc_v(&opts.expect_ocr) + "}",
+                    "xum captions " + opts.after_path + " -o captioned.mp4",
+                    "Missing expected on-screen text; verify caption/banner burn-in")
+            } else {
+                $all_text := ""
+                for ei in 0:ot.rep.entries.len {
+                    if all_text.len > 0 { all_text = all_text + " " }
+                    all_text = all_text + ot.rep.entries[ei].text
+                }
+                all_low := strings.to_lower(&all_text)
+                $missing := []string{}
+                for ki in 0:kws.len {
+                    kw_low := strings.to_lower(&kws[ki])
+                    if !strings.contains(&all_low, kw_low + "") {
+                        missing.push(kws[ki] + "")
+                    }
+                }
+                if missing.len == 0 {
+                    acc.add("ocr_keywords", "PASS",
+                        "matched all " + strconv.itoa(kws.len) + " expected OCR keyword(s) across " +
+                        strconv.itoa(ot.rep.frames_analyzed) + " frame(s)")
+                } else {
+                    acc.add("ocr_keywords", "FAIL",
+                        "missing expected on-screen text: " + join_csv(&missing) +
+                        " (scanned " + strconv.itoa(ot.rep.frames_analyzed) + " frames)")
+                    acc.hint("Missing expected on-screen text; verify caption/banner burn-in")
+                    acc.action("ocr_keywords", "captions",
+                        "{\"expect_ocr\":" + json_esc_v(&opts.expect_ocr) + "}",
+                        "xum captions " + opts.after_path + " -o captioned.mp4",
+                        "Missing expected on-screen text; verify caption/banner burn-in")
+                }
+            }
+        }
+    }
+
+    // 10. Compute final verdict and 0..100 score
+    $verdict := "PASS"
+    if acc.failed > 0 {
+        verdict = "RETRY"
+    } else if acc.warns > 0 {
+        verdict = "WARN"
+    }
+    $score := 100 - acc.failed * 25 - acc.warns * 8
+    if score < 0 { score = 0 }
+    if score > 100 { score = 100 }
+
+    $out_checks := []VerifyCheck{}
+    out_checks.reserve(acc.checks.len)
+    for i in 0:acc.checks.len {
+        c := &acc.checks[i]
+        out_checks.push(VerifyCheck{name: c.name + "", status: c.status + "", detail: c.detail + ""})
+    }
+    $out_hints := []string{}
+    out_hints.reserve(acc.hints.len)
+    for i in 0:acc.hints.len {
+        out_hints.push(acc.hints[i] + "")
+    }
+    $out_actions := []RepairAction{}
+    out_actions.reserve(acc.actions.len)
+    for i in 0:acc.actions.len {
+        act := &acc.actions[i]
+        out_actions.push(RepairAction{
+            check_name: act.check_name + "",
+            op: act.op + "",
+            params_json: act.params_json + "",
+            cli_command: act.cli_command + "",
+            reason: act.reason + ""
+        })
+    }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << VerifyEditReport{
+        before_path: opts.before_path + "",
+        after_path: opts.after_path + "",
+        verdict: verdict,
+        score: score,
+        passed_checks: acc.passed,
+        warnings: acc.warns,
+        failed_checks: acc.failed,
+        after_width: after_w,
+        after_height: after_h,
+        after_duration_sec: after_dur,
+        duration_delta_sec: dur_delta,
+        after_lufs: after_lufs,
+        after_true_peak: after_tp,
+        hdr10: is_hdr10,
+        faststart: is_faststart,
+        checks: out_checks,
+        repair_hints: out_hints,
+        repair_actions: out_actions,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub struct AutoRepairReport {
+    pub initial VerifyEditReport
+    pub final_report VerifyEditReport
+    pub repaired_path string
+    pub rounds_executed int
+    pub actions_applied []string
+    pub improved bool
+}
+
+fn clone_verify_report(r &VerifyEditReport) VerifyEditReport {
+    $checks := []VerifyCheck{}
+    checks.reserve(r.checks.len)
+    for i in 0:r.checks.len {
+        c := &r.checks[i]
+        checks.push(VerifyCheck{name: c.name + "", status: c.status + "", detail: c.detail + ""})
+    }
+    $hints := []string{}
+    hints.reserve(r.repair_hints.len)
+    for i in 0:r.repair_hints.len {
+        hints.push(r.repair_hints[i] + "")
+    }
+    $actions := []RepairAction{}
+    actions.reserve(r.repair_actions.len)
+    for i in 0:r.repair_actions.len {
+        a := &r.repair_actions[i]
+        actions.push(RepairAction{
+            check_name: a.check_name + "",
+            op: a.op + "",
+            params_json: a.params_json + "",
+            cli_command: a.cli_command + "",
+            reason: a.reason + ""
+        })
+    }
+    << VerifyEditReport{
+        before_path: r.before_path + "",
+        after_path: r.after_path + "",
+        verdict: r.verdict + "",
+        score: r.score,
+        passed_checks: r.passed_checks,
+        warnings: r.warnings,
+        failed_checks: r.failed_checks,
+        after_width: r.after_width,
+        after_height: r.after_height,
+        after_duration_sec: r.after_duration_sec,
+        duration_delta_sec: r.duration_delta_sec,
+        after_lufs: r.after_lufs,
+        after_true_peak: r.after_true_peak,
+        hdr10: r.hdr10,
+        faststart: r.faststart,
+        checks: checks,
+        repair_hints: hints,
+        repair_actions: actions,
+        elapsed_ms: r.elapsed_ms
+    }
+}
+
+fn clone_verify_opts(o &VerifyEditOptions, new_after string) VerifyEditOptions {
+    << VerifyEditOptions{
+        before_path: o.before_path + "",
+        after_path: new_after + "",
+        expect_aspect: o.expect_aspect + "",
+        expect_min_dur: o.expect_min_dur,
+        expect_max_dur: o.expect_max_dur,
+        expect_lufs: o.expect_lufs,
+        lufs_tol: o.lufs_tol,
+        expect_hdr10: o.expect_hdr10,
+        expect_no_black: o.expect_no_black,
+        expect_no_freeze: o.expect_no_freeze,
+        expect_no_silence: o.expect_no_silence,
+        expect_ocr: o.expect_ocr + ""
+    }
+}
+
+fn rm_best_effort_v(p string) {
+    os.remove(p + "") >>> (err) { << }
+}
+
+fn is_executable_repair(act &RepairAction) bool {
+    if act.check_name == "faststart" && act.op == "fix" { << true }
+    if (act.check_name == "loudness" || act.check_name == "true_peak") && act.op == "master" { << true }
+    if act.check_name == "aspect_ratio" && act.op == "run" { << true }
+    if (act.check_name == "duration_max" || act.check_name == "silence") && act.op == "trim" { << true }
+    << false
+}
+
+fn apply_aspect_repair(src_path string, dst_path string, expect_aspect &string, cur_w int, cur_h int) bool {
+    target_ar := parse_aspect_ratio(expect_aspect)
+    if target_ar <= 0.0 || cur_w <= 0 || cur_h <= 0 { << false }
+    actual_ar := f64(cur_w) / f64(cur_h)
+    $crop_w := round_even_v(cur_w)
+    $crop_h := round_even_v(cur_h)
+    if actual_ar > target_ar {
+        crop_h = cur_h
+        if (crop_h & 1) == 1 && crop_h > 2 { crop_h -= 1 }
+        crop_w = round_even_v(int(f64(crop_h) * target_ar + 0.5))
+        if crop_w > cur_w {
+            crop_w = cur_w
+            if (crop_w & 1) == 1 && crop_w > 2 { crop_w -= 1 }
+        }
+    } else {
+        crop_w = cur_w
+        if (crop_w & 1) == 1 && crop_w > 2 { crop_w -= 1 }
+        crop_h = round_even_v(int(f64(crop_w) / target_ar + 0.5))
+        if crop_h > cur_h {
+            crop_h = cur_h
+            if (crop_h & 1) == 1 && crop_h > 2 { crop_h -= 1 }
+        }
+    }
+    if crop_w < 2 { crop_w = 2 }
+    if crop_h < 2 { crop_h = 2 }
+    $crop_x := (cur_w - crop_w) / 2
+    $crop_y := (cur_h - crop_h) / 2
+    if crop_x < 0 { crop_x = 0 }
+    if crop_y < 0 { crop_y = 0 }
+
+    $spec := ir.default_spec()
+    spec.input_path = src_path + ""
+    spec.output_path = dst_path + ""
+    spec.vcodec = "h264"
+    spec.has_crop = true
+    spec.crop_x = crop_x
+    spec.crop_y = crop_y
+    spec.crop_w = crop_w
+    spec.crop_h = crop_h
+    spec.dst_width = crop_w
+    spec.dst_height = crop_h
+    spec.copy_audio = true
+    spec.acodec = "copy"
+    _ := scheduler.run_transcode_parallel(&spec) >>> (err) {
+        << false
+    }
+    << true
+}
+
+fn apply_single_repair(act &RepairAction, opts &VerifyEditOptions, cur_rep &VerifyEditReport, src_path string, dst_path string) bool {
+    if act.check_name == "faststart" && act.op == "fix" {
+        $fopts := fix.default_fix_options()
+        fopts.input_path = src_path + ""
+        fopts.output_path = dst_path + ""
+        _ := fix.run_fix(&fopts) >>> (err) {
+            << false
+        }
+        << true
+    }
+    if (act.check_name == "loudness" || act.check_name == "true_peak") && act.op == "master" {
+        $mopts := master.default_master_options()
+        mopts.input_path = src_path + ""
+        mopts.output_path = dst_path + ""
+        mopts.preset = "flat"
+        $tl := opts.expect_lufs
+        if tl >= 0.0 {
+            if cur_rep.after_lufs < -1.0 && cur_rep.after_lufs > -60.0 {
+                tl = cur_rep.after_lufs
+            } else {
+                tl = -14.0
+            }
+        }
+        mopts.target_lufs = tl
+        mopts.ceiling_dbtp = -1.0
+        mopts.acodec = "aac"
+        mopts.abitrate_kbps = 192
+        _ := master.run_master(&mopts) >>> (err) {
+            << false
+        }
+        << true
+    }
+    if act.check_name == "aspect_ratio" && act.op == "run" {
+        << apply_aspect_repair(src_path + "", dst_path + "", &opts.expect_aspect, cur_rep.after_width, cur_rep.after_height)
+    }
+    if act.check_name == "duration_max" && act.op == "trim" {
+        if opts.expect_max_dur <= 0.0 { << false }
+        $trim_end := opts.expect_max_dur - 0.06
+        if opts.expect_max_dur <= 0.25 {
+            trim_end = opts.expect_max_dur * 0.90
+        }
+        if trim_end < 0.05 { trim_end = 0.05 }
+        if hw.apple_available() {
+            $topts := trim.default_trim_options()
+            topts.input_path = src_path + ""
+            topts.output_path = dst_path + ""
+            topts.start_sec = 0.0
+            topts.end_sec = trim_end
+            topts.accurate = true
+            _ := trim.run_trim(&topts) >>> (err) {
+                << false
+            }
+            << true
+        }
+        $spec := ir.default_spec()
+        spec.input_path = src_path + ""
+        spec.output_path = dst_path + ""
+        spec.vcodec = "h264"
+        spec.trim_duration_ms = int(trim_end * 1000.0)
+        if spec.trim_duration_ms < 50 { spec.trim_duration_ms = 50 }
+        spec.copy_audio = true
+        spec.acodec = "copy"
+        _ := scheduler.run_transcode_parallel(&spec) >>> (err) {
+            << false
+        }
+        << true
+    }
+    if act.check_name == "silence" && act.op == "trim" {
+        $topts := trim.default_trim_options()
+        topts.input_path = src_path + ""
+        topts.output_path = dst_path + ""
+        topts.remove_silence = true
+        topts.threshold_db = -35.0
+        topts.min_silence_sec = 1.0
+        topts.accurate = hw.apple_available()
+        _ := trim.run_trim(&topts) >>> (err) {
+            << false
+        }
+        << true
+    }
+    << false
+}
+
+pub fn auto_repair_edit(opts &VerifyEditOptions, repaired_out string, max_rounds int) AutoRepairReport {
+    initial := run_verify_edit(opts) >>>
+    if initial.verdict == "PASS" || initial.repair_actions.len == 0 {
+        << AutoRepairReport{
+            initial: clone_verify_report(&initial),
+            final_report: clone_verify_report(&initial),
+            repaired_path: opts.after_path + "",
+            rounds_executed: 0,
+            actions_applied: []string{},
+            improved: false
+        }
+    }
+    if repaired_out.len == 0 {
+        >> errors.new("xum verify-edit: auto_repair_edit requires non-empty repaired_out path")
+    }
+
+    $rounds_cap := max_rounds
+    if rounds_cap < 1 { rounds_cap = 1 }
+    if rounds_cap > 3 { rounds_cap = 3 }
+
+    $cur_in := opts.after_path + ""
+    $cur_rep := clone_verify_report(&initial)
+    $applied := []string{}
+    $rounds := 0
+
+    for r in 0:rounds_cap {
+        if cur_rep.verdict == "PASS" || cur_rep.repair_actions.len == 0 { <- }
+
+        $exec_indices := []int{}
+        for ai in 0:cur_rep.repair_actions.len {
+            if is_executable_repair(&cur_rep.repair_actions[ai]) {
+                exec_indices.push(ai)
+            }
+        }
+        if exec_indices.len == 0 { <- }
+
+        $temps := []string{}
+        $round_applied := 0
+        $step_in := cur_in + ""
+        $master_done := false
+        for ei in 0:exec_indices.len {
+            act_idx := exec_indices[ei]
+            act := &cur_rep.repair_actions[act_idx]
+            // Avoid running master twice in the same round if both loudness and true_peak triggered
+            if act.op == "master" {
+                if master_done { -> }
+            }
+            $is_last := (ei == exec_indices.len - 1)
+            $step_out := repaired_out + ""
+            if !is_last || step_in == repaired_out {
+                step_out = repaired_out + ".xum_rep_r" + strconv.itoa(r) + "_s" + strconv.itoa(ei) + ".tmp.mp4"
+            }
+            ok := apply_single_repair(act, opts, &cur_rep, step_in + "", step_out + "")
+            if ok {
+                if act.op == "master" { master_done = true }
+                if step_out != repaired_out { temps.push(step_out + "") }
+                step_in = step_out + ""
+                applied.push(act.check_name + ":" + act.op)
+                round_applied += 1
+            }
+        }
+
+        if round_applied == 0 {
+            for ti in 0:temps.len { rm_best_effort_v(temps[ti] + "") }
+            <-
+        }
+
+        if step_in != repaired_out {
+            rm_best_effort_v(repaired_out + "")
+            os.rename(step_in + "", repaired_out + "") >>> (err) {
+                for ti in 0:temps.len { rm_best_effort_v(temps[ti] + "") }
+                >> errors.new("xum verify-edit: failed to move repaired output into " + repaired_out + ": " + err.msg())
+            }
+        }
+        for ti in 0:temps.len {
+            if temps[ti] != step_in && temps[ti] != repaired_out {
+                rm_best_effort_v(temps[ti] + "")
+            }
+        }
+
+        rounds += 1
+        cur_in = repaired_out + ""
+        vopts := clone_verify_opts(opts, repaired_out + "")
+        cur_rep = run_verify_edit(&vopts) >>>
+    }
+
+    $out_path := opts.after_path + ""
+    if rounds > 0 { out_path = repaired_out + "" }
+    improved := (cur_rep.score > initial.score) || (cur_rep.verdict == "PASS")
+    << AutoRepairReport{
+        initial: clone_verify_report(&initial),
+        final_report: clone_verify_report(&cur_rep),
+        repaired_path: out_path,
+        rounds_executed: rounds,
+        actions_applied: applied,
+        improved: improved
+    }
+}

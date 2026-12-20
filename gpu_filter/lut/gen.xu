@@ -1,0 +1,224 @@
+@"github.com/xulang-org/xum/gpu_filter/lut"
+
+#errors
+#math
+#os
+#strconv
+#strings
+
+// 100% Pure-Xu Adobe `.cube` 3D LUT Studio Generator (`xum lutgen`):
+//   Generates industry-standard 17^3 / 33^3 / 65^3 `.cube` 3D LUT files compatible with
+//   DaVinci Resolve, Premiere Pro, Final Cut Pro, and `xum run --lut` hardware MTLTexture3D.
+//   Supports cinematic film looks (`teal-orange`, `kodak2383`, `fuji3513`, `bleach-bypass`,
+//   `noir`, `cyberpunk`, `vintage`, `neutral`) plus parametric exposure/contrast/saturation/temp/tint/gamma!
+
+pub struct LutGenOptions {
+    pub output_path string
+    pub style string        // "teal-orange" | "kodak2383" | "fuji3513" | "bleach-bypass" | "noir" | "cyberpunk" | "vintage" | "neutral"
+    pub title string
+    pub size int            // 17 | 33 (default) | 65
+    pub exposure f64        // EV stops (0.0 = neutral)
+    pub contrast f64        // 1.0 = neutral
+    pub saturation f64      // 1.0 = neutral
+    pub gamma f64           // 1.0 = neutral
+    pub wb_temp f64         // -1.0..+1.0
+    pub wb_tint f64         // -1.0..+1.0
+    pub lift f64            // shadow offset (-0.2..+0.2)
+    pub strength f64        // 0.0..1.0 look blend intensity (default 1.0)
+}
+
+pub struct LutGenReport {
+    pub output_path string
+    pub style string
+    pub size int
+    pub entries int
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_lutgen_options() LutGenOptions {
+    << LutGenOptions{
+        output_path: "",
+        style: "teal-orange",
+        title: "",
+        size: 33,
+        exposure: 0.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        gamma: 1.0,
+        wb_temp: 0.0,
+        wb_tint: 0.0,
+        lift: 0.0,
+        strength: 1.0
+    }
+}
+
+fn clamp01_l(v f64) f64 {
+    if v < 0.0 { << 0.0 }
+    if v > 1.0 { << 1.0 }
+    << v
+}
+
+fn mix_f(a f64, b f64, t f64) f64 {
+    << a * (1.0 - t) + b * t
+}
+
+fn scurve(v f64, k f64) f64 {
+    x := clamp01_l(v)
+    s := x * x * (3.0 - 2.0 * x)
+    << mix_f(x, s, k)
+}
+
+fn fmt_f6_l(v f64) string {
+    c := clamp01_l(v)
+    scaled := int(c * 1000000.0 + 0.5)
+    whole := scaled / 1000000
+    rem := scaled % 1000000
+    $fr := strconv.itoa(rem)
+    while fr.len < 6 { fr = "0" + fr }
+    << strconv.itoa(whole) + "." + fr
+}
+
+struct RgbF64 {
+    r f64
+    g f64
+    b f64
+}
+
+pub struct CubeGenText {
+    pub text string
+    pub entries int
+}
+
+fn eval_style(r_in f64, g_in f64, b_in f64, style &string) RgbF64 {
+    $r := r_in
+    $g := g_in
+    $b := b_in
+    luma := 0.2126 * r + 0.7152 * g + 0.0722 * b
+    sh := (1.0 - luma) * (1.0 - luma)
+    hi := luma * luma
+    mid := 4.0 * luma * (1.0 - luma)
+
+    if *style == "teal-orange" {
+        r = scurve(r, 0.35) - 0.08 * sh + 0.09 * mid + 0.06 * hi
+        g = scurve(g, 0.32) + 0.03 * sh + 0.01 * mid + 0.02 * hi
+        b = scurve(b, 0.30) + 0.11 * sh - 0.08 * mid - 0.07 * hi
+    } else if *style == "kodak2383" {
+        r = scurve(r, 0.45) * 1.03 - 0.02 * sh + 0.05 * hi
+        g = scurve(g, 0.42) * 1.01 + 0.01 * hi
+        b = scurve(b, 0.38) * 0.96 + 0.05 * sh - 0.04 * hi
+        y2 := 0.2126 * r + 0.7152 * g + 0.0722 * b
+        r = mix_f(y2, r, 1.12)
+        g = mix_f(y2, g, 1.12)
+        b = mix_f(y2, b, 1.12)
+    } else if *style == "fuji3513" {
+        r = scurve(r, 0.30) * 0.98 + 0.02 * hi
+        g = scurve(g, 0.34) * 1.04 + 0.03 * mid
+        b = scurve(b, 0.32) * 1.03 + 0.04 * sh - 0.02 * hi
+    } else if *style == "bleach-bypass" {
+        r = scurve(mix_f(luma, r, 0.38), 0.72)
+        g = scurve(mix_f(luma, g, 0.38), 0.72)
+        b = scurve(mix_f(luma, b, 0.42), 0.72) + 0.02 * sh
+    } else if *style == "noir" {
+        bw := scurve(clamp01_l(0.32 * r + 0.56 * g + 0.12 * b), 0.65)
+        r = bw
+        g = bw
+        b = bw * 1.02
+    } else if *style == "cyberpunk" {
+        r = scurve(r, 0.40) + 0.12 * hi + 0.05 * mid - 0.06 * sh
+        g = scurve(g, 0.35) - 0.04 * mid + 0.06 * sh
+        b = scurve(b, 0.38) + 0.14 * sh + 0.10 * hi
+    } else if *style == "vintage" {
+        r = 0.05 + r * 0.90 + 0.05 * mid
+        g = 0.04 + g * 0.88 + 0.02 * mid
+        b = 0.03 + b * 0.80 + 0.04 * sh
+        y2 := 0.2126 * r + 0.7152 * g + 0.0722 * b
+        r = mix_f(y2, r, 0.82)
+        g = mix_f(y2, g, 0.82)
+        b = mix_f(y2, b, 0.82)
+    }
+    << RgbF64{r: clamp01_l(r), g: clamp01_l(g), b: clamp01_l(b)}
+}
+
+pub fn generate_cube_text(opts &LutGenOptions) CubeGenText {
+    $sz := opts.size
+    if sz <= 0 { sz = 33 }
+    if sz < 2 { sz = 2 }
+    if sz > 65 { sz = 65 }
+
+    $st := strings.to_lower(&opts.style)
+    if st.len == 0 { st = "teal-orange" }
+    $ttl := opts.title + ""
+    if ttl.len == 0 { ttl = "xum_" + st }
+
+    $blend := clamp01_l(opts.strength)
+    exp_mul := math.pow_f64(2.0, opts.exposure)
+    $gam := opts.gamma
+    if gam < 0.1 { gam = 1.0 }
+    inv_gam := 1.0 / gam
+    rg := 1.0 + opts.wb_temp * 0.28 + opts.wb_tint * 0.12
+    gg := 1.0 - opts.wb_tint * 0.22
+    bg := 1.0 - opts.wb_temp * 0.28 + opts.wb_tint * 0.12
+
+    total_entries := sz * sz * sz
+    $chunks := []string{}
+    chunks.reserve(sz * sz + 2)
+    chunks.push("# Generated by xum lutgen (Pure Xu 3D LUT Studio)\nTITLE \"" + ttl + "\"\nLUT_3D_SIZE " +
+        strconv.itoa(sz) + "\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n")
+
+    denom := f64(sz - 1)
+    for bi in 0:sz {
+        b0 := f64(bi) / denom
+        for gi in 0:sz {
+            g0 := f64(gi) / denom
+            $row := ""
+            for ri in 0:sz {
+                r0 := f64(ri) / denom
+                st_c := eval_style(r0, g0, b0, &st)
+                $r := mix_f(r0, st_c.r, blend)
+                $g := mix_f(g0, st_c.g, blend)
+                $b := mix_f(b0, st_c.b, blend)
+
+                r = clamp01_l((r * exp_mul + opts.lift - 0.5) * opts.contrast + 0.5)
+                g = clamp01_l((g * exp_mul + opts.lift - 0.5) * opts.contrast + 0.5)
+                b = clamp01_l((b * exp_mul + opts.lift - 0.5) * opts.contrast + 0.5)
+
+                luma := 0.2126 * r + 0.7152 * g + 0.0722 * b
+                r = clamp01_l(mix_f(luma, r, opts.saturation) * rg)
+                g = clamp01_l(mix_f(luma, g, opts.saturation) * gg)
+                b = clamp01_l(mix_f(luma, b, opts.saturation) * bg)
+
+                if inv_gam < 0.999 || inv_gam > 1.001 {
+                    r = math.pow_f64(r, inv_gam)
+                    g = math.pow_f64(g, inv_gam)
+                    b = math.pow_f64(b, inv_gam)
+                }
+                row = row + fmt_f6_l(r) + " " + fmt_f6_l(g) + " " + fmt_f6_l(b) + "\n"
+            }
+            chunks.push(row)
+        }
+    }
+    txt := strings.join(chunks, "")
+    << CubeGenText{text: txt, entries: total_entries}
+}
+
+pub fn run_lutgen(opts &LutGenOptions) LutGenReport {
+    t0 := now_ns()
+    if opts.output_path.len == 0 {
+        >> errors.new("xum lutgen: requires -o <output.cube>")
+    }
+    gen := generate_cube_text(opts)
+    os.write(opts.output_path + "", gen.text + "") >>>
+    $sz := opts.size
+    if sz <= 0 { sz = 33 }
+    $st := strings.to_lower(&opts.style)
+    if st.len == 0 { st = "teal-orange" }
+    << LutGenReport{
+        output_path: opts.output_path + "",
+        style: st,
+        size: sz,
+        entries: gen.entries,
+        output_bytes: gen.text.len,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

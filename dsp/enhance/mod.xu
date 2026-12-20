@@ -1,0 +1,1156 @@
+@"github.com/xulang-org/xum/dsp/enhance"
+
+#errors
+#ffi
+#math
+#os
+#os/mmap
+#simd
+#strconv
+#strings
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+wav #"github.com/xulang-org/xum/format/wav"
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+audio_enc #"github.com/xulang-org/xum/dsp/audio_enc"
+
+// 100% Pure-Xu Broadcast Audio Restoration & Mastering DSP Engine (`xum enhance`):
+//   1. Radix-2 Cooley-Tukey In-Place FFT / IFFT (N=1024, 75%-overlap Hann STFT)
+//   2. Automatic Noise-Floor Tracking Spectral Subtraction / Wiener Denoiser
+//   3. RBJ Parametric Biquad EQ (High-Pass Rumble Filter + Vocal Presence + Air Shelf)
+//   4. Feedforward RMS Compressor + Noise Gate + Soft-Knee Limiter
+//   5. Closed-Loop ITU-R BS.1770-4 / EBU R128 Loudnorm + AudioToolbox AAC / Opus / WAV
+//   6. Zero-Copy Video Passthrough for MP4/MOV/MKV/TS containers!
+
+pub struct EnhanceOptions {
+    pub input_path string
+    pub output_path string
+    pub preset string          // "" | "podcast" | "broadcast" | "music" | "clean"
+    pub denoise f64            // 0.0 .. 1.0 (spectral subtraction strength)
+    pub hpf_hz f64             // 0 = off, typical 80.0 Hz
+    pub presence_db f64        // 3.2 kHz vocal clarity boost (dB)
+    pub air_db f64             // 10 kHz high-shelf (dB)
+    pub gate_db f64            // <= -90 = off; e.g. -48 dBFS noise gate
+    pub comp_thresh_db f64     // 0 = off; e.g. -18 dBFS
+    pub comp_ratio f64         // e.g. 3.5
+    pub loudnorm_lufs f64      // < 0 enables BS.1770-4 loudnorm (e.g. -16.0 or -14.0)
+    pub acodec string          // "aac" | "opus" | "wav"
+    pub abitrate_kbps int      // default 160
+}
+
+pub struct EnhanceReport {
+    pub input_path string
+    pub output_path string
+    pub preset string
+    pub video_zero_copy bool
+    pub audio_codec string
+    pub duration_sec f64
+    pub input_lufs f64
+    pub output_lufs f64
+    pub output_true_peak_dbtp f64
+    pub input_noise_floor_db f64
+    pub output_noise_floor_db f64
+    pub noise_reduction_db f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_enhance_options() EnhanceOptions {
+    << EnhanceOptions{
+        input_path: "",
+        output_path: "",
+        preset: "podcast",
+        denoise: -1.0,
+        hpf_hz: -1.0,
+        presence_db: 0.0,
+        air_db: 0.0,
+        gate_db: -100.0,
+        comp_thresh_db: 0.0,
+        comp_ratio: 1.0,
+        loudnorm_lufs: 0.0,
+        acodec: "aac",
+        abitrate_kbps: 160
+    }
+}
+
+fn resolve_preset(opts &EnhanceOptions) EnhanceOptions {
+    $o := EnhanceOptions{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        preset: strings.to_lower(&opts.preset),
+        denoise: opts.denoise,
+        hpf_hz: opts.hpf_hz,
+        presence_db: opts.presence_db,
+        air_db: opts.air_db,
+        gate_db: opts.gate_db,
+        comp_thresh_db: opts.comp_thresh_db,
+        comp_ratio: opts.comp_ratio,
+        loudnorm_lufs: opts.loudnorm_lufs,
+        acodec: opts.acodec + "",
+        abitrate_kbps: opts.abitrate_kbps
+    }
+    if o.preset == "podcast" {
+        if o.denoise < 0.0 { o.denoise = 0.80 }
+        if o.hpf_hz < 0.0 { o.hpf_hz = 80.0 }
+        if o.presence_db == 0.0 { o.presence_db = 2.0 }
+        if o.air_db == 0.0 { o.air_db = 1.0 }
+        if o.comp_thresh_db == 0.0 { o.comp_thresh_db = -18.0 o.comp_ratio = 3.5 }
+        if o.loudnorm_lufs == 0.0 { o.loudnorm_lufs = -16.0 }
+    } else if o.preset == "broadcast" {
+        if o.denoise < 0.0 { o.denoise = 0.55 }
+        if o.hpf_hz < 0.0 { o.hpf_hz = 60.0 }
+        if o.presence_db == 0.0 { o.presence_db = 1.0 }
+        if o.comp_thresh_db == 0.0 { o.comp_thresh_db = -16.0 o.comp_ratio = 2.5 }
+        if o.loudnorm_lufs == 0.0 { o.loudnorm_lufs = -14.0 }
+    } else if o.preset == "music" {
+        if o.denoise < 0.0 { o.denoise = 0.0 }
+        if o.hpf_hz < 0.0 { o.hpf_hz = 30.0 }
+        if o.comp_thresh_db == 0.0 { o.comp_thresh_db = -12.0 o.comp_ratio = 2.0 }
+        if o.loudnorm_lufs == 0.0 { o.loudnorm_lufs = -14.0 }
+    } else if o.preset == "clean" {
+        if o.denoise < 0.0 { o.denoise = 0.90 }
+        if o.hpf_hz < 0.0 { o.hpf_hz = 80.0 }
+    } else {
+        if o.denoise < 0.0 { o.denoise = 0.0 }
+        if o.hpf_hz < 0.0 { o.hpf_hz = 0.0 }
+    }
+    << o
+}
+
+// ============== Pure-Xu Radix-2 Cooley-Tukey In-Place FFT / IFFT ==============
+
+fn build_bitrev_e(n int) []int {
+    $rev := []int{}
+    rev.resize_zero(n)
+    $j := 0
+    for i in 1:n {
+        $bit := n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        rev[i] = j
+    }
+    << rev
+}
+
+fn build_twiddles_e(n int, tw_r $&[]f64, tw_i $&[]f64) {
+    tw_r.resize_zero(n)
+    tw_i.resize_zero(n)
+    pi := 3.141592653589793
+    $len := 2
+    while len <= n {
+        half := len >> 1
+        ang := (0.0 - 2.0 * pi) / f64(len)
+        for k in 0:half {
+            a := ang * f64(k)
+            tw_r[half + k] = math.cos(a)
+            tw_i[half + k] = math.sin(a)
+        }
+        len = len << 1
+    }
+}
+
+pub struct FftPlan {
+    pub n int
+    pub bitrev []int
+    pub tw_r []f64
+    pub tw_i []f64
+}
+
+pub fn make_fft_plan(n int) FftPlan {
+    bitrev := build_bitrev_e(n)
+    $tw_r := []f64{}
+    $tw_i := []f64{}
+    build_twiddles_e(n, $&tw_r, $&tw_i)
+    << FftPlan{n: n, bitrev: bitrev, tw_r: tw_r, tw_i: tw_i}
+}
+
+pub fn fft_with_plan(re $&[]f64, im $&[]f64, plan &FftPlan, invert bool) {
+    fft_rad2_lut_e(re, im, &plan.bitrev, &plan.tw_r, &plan.tw_i, invert)
+}
+
+fn fft_rad2_lut_e(re $&[]f64, im $&[]f64, bitrev &[]int, tw_r &[]f64, tw_i &[]f64, invert bool) {
+    n := re.len
+    if n <= 1 || im.len != n { << }
+    for i in 1:n {
+        j := bitrev[i]
+        if i < j {
+            tr := re[i] re[i] = re[j] re[j] = tr
+            ti := im[i] im[i] = im[j] im[j] = ti
+        }
+    }
+    // Stage len == 2 (twiddle is always 1 + 0i)
+    if n >= 2 {
+        $i := 0
+        while i < n {
+            i1 := i + 1
+            ur := re[i]
+            ui := im[i]
+            vr := re[i1]
+            vi := im[i1]
+            re[i] = ur + vr
+            im[i] = ui + vi
+            re[i1] = ur - vr
+            im[i1] = ui - vi
+            i += 2
+        }
+    }
+    if !invert {
+        // Stage len == 4 (k=0: (1,0), k=1: (0,-1))
+        if n >= 4 {
+            $i := 0
+            while i < n {
+                i1 := i + 1
+                i2 := i + 2
+                i3 := i + 3
+                u0r := re[i] u0i := im[i]
+                v0r := re[i2] v0i := im[i2]
+                re[i] = u0r + v0r
+                im[i] = u0i + v0i
+                re[i2] = u0r - v0r
+                im[i2] = u0i - v0i
+
+                u1r := re[i1] u1i := im[i1]
+                v1r := im[i3] v1i := 0.0 - re[i3]
+                re[i1] = u1r + v1r
+                im[i1] = u1i + v1i
+                re[i3] = u1r - v1r
+                im[i3] = u1i - v1i
+                i += 4
+            }
+        }
+        $len := 8
+        while len <= n {
+            half := len >> 1
+            $i := 0
+            while i < n {
+                for k in 0:half {
+                    wr := tw_r[half + k]
+                    wi := tw_i[half + k]
+                    idx1 := i + k
+                    idx2 := idx1 + half
+                    u_r := re[idx1]
+                    u_i := im[idx1]
+                    r2 := re[idx2]
+                    i2 := im[idx2]
+                    v_r := r2 * wr - i2 * wi
+                    v_i := r2 * wi + i2 * wr
+                    re[idx1] = u_r + v_r
+                    im[idx1] = u_i + v_i
+                    re[idx2] = u_r - v_r
+                    im[idx2] = u_i - v_i
+                }
+                i += len
+            }
+            len = len << 1
+        }
+    } else {
+        // Stage len == 4 (k=0: (1,0), k=1: (0,+1))
+        if n >= 4 {
+            $i := 0
+            while i < n {
+                i1 := i + 1
+                i2 := i + 2
+                i3 := i + 3
+                u0r := re[i] u0i := im[i]
+                v0r := re[i2] v0i := im[i2]
+                re[i] = u0r + v0r
+                im[i] = u0i + v0i
+                re[i2] = u0r - v0r
+                im[i2] = u0i - v0i
+
+                u1r := re[i1] u1i := im[i1]
+                v1r := 0.0 - im[i3] v1i := re[i3]
+                re[i1] = u1r + v1r
+                im[i1] = u1i + v1i
+                re[i3] = u1r - v1r
+                im[i3] = u1i - v1i
+                i += 4
+            }
+        }
+        $len := 8
+        while len <= n {
+            half := len >> 1
+            $i := 0
+            while i < n {
+                for k in 0:half {
+                    wr := tw_r[half + k]
+                    wi := 0.0 - tw_i[half + k]
+                    idx1 := i + k
+                    idx2 := idx1 + half
+                    u_r := re[idx1]
+                    u_i := im[idx1]
+                    r2 := re[idx2]
+                    i2 := im[idx2]
+                    v_r := r2 * wr - i2 * wi
+                    v_i := r2 * wi + i2 * wr
+                    re[idx1] = u_r + v_r
+                    im[idx1] = u_i + v_i
+                    re[idx2] = u_r - v_r
+                    im[idx2] = u_i - v_i
+                }
+                i += len
+            }
+            len = len << 1
+        }
+        inv_n := 1.0 / f64(n)
+        for i in 0:n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+pub fn fft_inplace(re $&[]f64, im $&[]f64, invert bool) {
+    n := re.len
+    if n <= 1 || im.len != n { << }
+    bitrev := build_bitrev_e(n)
+    $tw_r := []f64{}
+    $tw_i := []f64{}
+    build_twiddles_e(n, $&tw_r, $&tw_i)
+    fft_rad2_lut_e(re, im, &bitrev, &tw_r, &tw_i, invert)
+}
+
+fn sort_f64_asc(arr $&[]f64) {
+    n := arr.len
+    gaps := [701, 301, 132, 57, 23, 10, 4, 1]
+    for g in 0:gaps.len {
+        gap := gaps[g]
+        $i := gap
+        while i < n {
+            tmp := arr[i]
+            $j := i
+            while j >= gap && arr[j - gap] > tmp {
+                arr[j] = arr[j - gap]
+                j -= gap
+            }
+            arr[j] = tmp
+            i += 1
+        }
+    }
+}
+
+// Measure quiet-frame 15th-percentile RMS floor (dBFS) over 50ms windows
+pub fn estimate_noise_floor_db(pcm &[]f32, sr int, ch int) f64 {
+    if ch <= 0 || sr <= 0 || pcm.len == 0 { << -96.0 }
+    n_frames := pcm.len / ch
+    $win := sr / 20 // 50ms
+    if win < 256 { win = 256 }
+    if n_frames < win { << -96.0 }
+    n_wins := (n_frames - win) / win + 1
+    $rms_list := []f64{}
+    rms_list.resize_zero(n_wins)
+    inv_wc := 1.0 / f64(win * ch)
+    win_floats := win * ch
+    unsafe {
+        base := ffi.f32_ptr(pcm)
+        for wi in 0:n_wins {
+            p := ffi.offset(base, wi * win_floats * 4)
+            e := f64(simd.sum_sq_f32_ptr(p, win_floats))
+            rms_list[wi] = math.sqrt(e * inv_wc)
+        }
+    }
+    sort_f64_asc($&rms_list)
+    idx := (rms_list.len * 15) / 100
+    r := rms_list[idx]
+    if r <= 1e-6 { << -120.0 }
+    << 20.0 * math.log10(r)
+}
+
+// ============== STFT Spectral Subtraction / Wiener Denoiser ==============
+
+fn is_raw_audio_path_e(low &string) bool {
+    << strings.has_suffix(low, ".wav") || strings.has_suffix(low, ".mp3") || strings.has_suffix(low, ".flac")
+}
+
+fn estimate_noise_over_ch(pcm &[]f32, ch int, c int, n_frames int, n_fft int, hop int, bins int, over_sub f64,
+                          hann &[]f64, bitrev &[]int, tw_r &[]f64, tw_i &[]f64) []f64 {
+    if hop <= 0 || n_fft <= 0 || bins <= 0 {
+        $empty := []f64{}
+        << empty
+    }
+    n_stft := (n_frames - n_fft) / hop + 1
+    $re := []f64{}
+    $im := []f64{}
+    re.resize_zero(n_fft)
+    im.resize_zero(n_fft)
+    $noise_over := []f64{}
+    noise_over.resize_zero(bins)
+    if n_stft < 1 {
+        for b in 0:bins { noise_over[b] = 1e-18 }
+        << noise_over
+    }
+
+    n_blks := n_stft + 3
+    $blk_e := []f64{}
+    blk_e.resize_zero(n_blks)
+    if ch == 1 && c == 0 {
+        unsafe {
+            base := ffi.f32_ptr(pcm)
+            for b in 0:n_blks {
+                blk_e[b] = f64(simd.sum_sq_f32_ptr(ffi.offset(base, b * hop * 4), hop))
+            }
+        }
+    } else {
+        for b in 0:n_blks {
+            st_b := b * hop
+            $e := 0.0
+            for i in 0:hop {
+                v := f64(pcm[(st_b + i) * ch + c])
+                e = e + v * v
+            }
+            blk_e[b] = e
+        }
+    }
+    $frame_e := []f64{}
+    frame_e.resize_zero(n_stft)
+    $sorted_e := []f64{}
+    sorted_e.resize_zero(n_stft)
+    for fi in 0:n_stft {
+        e := blk_e[fi] + blk_e[fi + 1] + blk_e[fi + 2] + blk_e[fi + 3]
+        frame_e[fi] = e
+        sorted_e[fi] = e
+    }
+    sort_f64_asc($&sorted_e)
+    $q_idx := (n_stft * 20) / 100
+    if q_idx >= n_stft { q_idx = n_stft - 1 }
+    quiet_thresh := sorted_e[q_idx] * 1.05
+
+    $noise_psd := []f64{}
+    noise_psd.resize_zero(bins)
+    $quiet_frames := []int{}
+    for fi in 0:n_stft {
+        if frame_e[fi] <= quiet_thresh {
+            quiet_frames.push(fi)
+        }
+    }
+    $qi := 0
+    half_n := n_fft / 2
+    while qi + 1 < quiet_frames.len {
+        st0 := quiet_frames[qi] * hop
+        st1 := quiet_frames[qi + 1] * hop
+        for i in 0:n_fft {
+            hw_v := hann[i]
+            re[i] = f64(pcm[(st0 + i) * ch + c]) * hw_v
+            im[i] = f64(pcm[(st1 + i) * ch + c]) * hw_v
+        }
+        fft_rad2_lut_e($&re, $&im, bitrev, tw_r, tw_i, false)
+        noise_psd[0] = noise_psd[0] + re[0] * re[0] + im[0] * im[0]
+        noise_psd[half_n] = noise_psd[half_n] + re[half_n] * re[half_n] + im[half_n] * im[half_n]
+        for b in 1:half_n {
+            nb := n_fft - b
+            zr1 := re[b] zi1 := im[b]
+            zr2 := re[nb] zi2 := im[nb]
+            x0r := 0.5 * (zr1 + zr2) x0i := 0.5 * (zi1 - zi2)
+            x1r := 0.5 * (zi1 + zi2) x1i := 0.5 * (zr2 - zr1)
+            noise_psd[b] = noise_psd[b] + (x0r * x0r + x0i * x0i) + (x1r * x1r + x1i * x1i)
+        }
+        qi += 2
+    }
+    if qi < quiet_frames.len {
+        st0 := quiet_frames[qi] * hop
+        for i in 0:n_fft {
+            re[i] = f64(pcm[(st0 + i) * ch + c]) * hann[i]
+            im[i] = 0.0
+        }
+        fft_rad2_lut_e($&re, $&im, bitrev, tw_r, tw_i, false)
+        for b in 0:bins {
+            noise_psd[b] = noise_psd[b] + re[b] * re[b] + im[b] * im[b]
+        }
+    }
+    quiet_cnt := quiet_frames.len
+    if quiet_cnt > 0 {
+        inv_q := 1.0 / f64(quiet_cnt)
+        for b in 0:bins { noise_psd[b] = noise_psd[b] * inv_q }
+    }
+
+    $median_bin := []f64{}
+    median_bin.resize_zero(bins)
+    for b in 0:bins { median_bin[b] = noise_psd[b] }
+    sort_f64_asc($&median_bin)
+    broadband_floor := median_bin[bins / 2] * 3.0
+    for b in 0:bins {
+        if noise_psd[b] > broadband_floor && broadband_floor > 0.0 {
+            noise_psd[b] = broadband_floor
+        }
+        $np := noise_psd[b] * over_sub
+        if np < 1e-18 { np = 1e-18 }
+        noise_over[b] = np
+    }
+    << noise_over
+}
+
+pub fn spectral_denoise_inplace(pcm $&[]f32, sr int, ch int, strength f64) {
+    if ch <= 0 || sr <= 0 || pcm.len == 0 || strength <= 0.001 { << }
+    n_frames := pcm.len / ch
+    n_fft := 1024
+    hop := 256 // 75% overlap -> exact COLA with Hann²
+    if n_frames < n_fft { << }
+    bins := n_fft / 2 + 1
+    pi := 3.141592653589793
+
+    bitrev := build_bitrev_e(n_fft)
+    $tw_r := []f64{}
+    $tw_i := []f64{}
+    build_twiddles_e(n_fft, $&tw_r, $&tw_i)
+
+    $hann := []f64{}
+    hann.resize_zero(n_fft)
+    for i in 0:n_fft {
+        hann[i] = 0.5 - 0.5 * math.cos((2.0 * pi * f64(i)) / f64(n_fft))
+    }
+
+    $str := strength
+    if str > 1.0 { str = 1.0 }
+    over_sub := 1.2 + 2.6 * str      // 1.2 .. 3.8x spectral subtraction factor
+    $spec_floor := 0.14 - 0.11 * str // 0.14 .. 0.03 floor (prevents musical noise)
+    if spec_floor < 0.02 { spec_floor = 0.02 }
+
+    $re := []f64{}
+    $im := []f64{}
+    re.resize_zero(n_fft)
+    im.resize_zero(n_fft)
+    $win_sum := []f64{}
+    win_sum.resize_zero(n_frames)
+    n_end := (n_frames + hop - 1) / hop
+
+    // Pass 2: Per-channel STFT Wiener / Ephraim-Malah smoothed spectral gain (full [0..n_frames) COLA)
+    if ch == 2 {
+        noise_over0 := estimate_noise_over_ch(pcm, 2, 0, n_frames, n_fft, hop, bins, over_sub, &hann, &bitrev, &tw_r, &tw_i)
+        noise_over1 := estimate_noise_over_ch(pcm, 2, 1, n_frames, n_fft, hop, bins, over_sub, &hann, &bitrev, &tw_r, &tw_i)
+        $prev0 := []f64{}
+        $prev1 := []f64{}
+        prev0.resize_zero(bins)
+        prev1.resize_zero(bins)
+        for b in 0:bins { prev0[b] = 1.0 prev1[b] = 1.0 }
+        $out0 := []f64{}
+        $out1 := []f64{}
+        out0.resize_zero(n_frames)
+        out1.resize_zero(n_frames)
+        half_n := n_fft / 2
+
+        $fi := -3
+        while fi < n_end {
+            st := fi * hop
+            for i in 0:n_fft {
+                p_idx := st + i
+                if p_idx >= 0 && p_idx < n_frames {
+                    idx := p_idx * 2
+                    hw_v := hann[i]
+                    re[i] = f64(pcm[idx]) * hw_v
+                    im[i] = f64(pcm[idx + 1]) * hw_v
+                } else {
+                    re[i] = 0.0
+                    im[i] = 0.0
+                }
+            }
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, false)
+
+            for bi in 0:2 {
+                $b := 0
+                if bi == 1 { b = half_n }
+                x0r := re[b]
+                x1r := im[b]
+                p0 := x0r * x0r
+                p1 := x1r * x1r
+                np0 := noise_over0[b]
+                np1 := noise_over1[b]
+                $g0 := spec_floor
+                if p0 > np0 {
+                    g0 = math.sqrt((p0 - np0) / p0)
+                    if g0 < spec_floor { g0 = spec_floor }
+                }
+                $g1 := spec_floor
+                if p1 > np1 {
+                    g1 = math.sqrt((p1 - np1) / p1)
+                    if g1 < spec_floor { g1 = spec_floor }
+                }
+                sg0 := 0.35 * prev0[b] + 0.65 * g0
+                sg1 := 0.35 * prev1[b] + 0.65 * g1
+                prev0[b] = sg0
+                prev1[b] = sg1
+                re[b] = x0r * sg0
+                im[b] = x1r * sg1
+            }
+
+            for b in 1:half_n {
+                nb := n_fft - b
+                zr1 := re[b] zi1 := im[b]
+                zr2 := re[nb] zi2 := im[nb]
+                x0r := 0.5 * (zr1 + zr2) x0i := 0.5 * (zi1 - zi2)
+                x1r := 0.5 * (zi1 + zi2) x1i := 0.5 * (zr2 - zr1)
+                p0 := x0r * x0r + x0i * x0i
+                p1 := x1r * x1r + x1i * x1i
+                np0 := noise_over0[b]
+                np1 := noise_over1[b]
+                $g0 := spec_floor
+                if p0 > np0 {
+                    g0 = math.sqrt((p0 - np0) / p0)
+                    if g0 < spec_floor { g0 = spec_floor }
+                }
+                $g1 := spec_floor
+                if p1 > np1 {
+                    g1 = math.sqrt((p1 - np1) / p1)
+                    if g1 < spec_floor { g1 = spec_floor }
+                }
+                sg0 := 0.35 * prev0[b] + 0.65 * g0
+                sg1 := 0.35 * prev1[b] + 0.65 * g1
+                prev0[b] = sg0
+                prev1[b] = sg1
+                y0r := x0r * sg0 y0i := x0i * sg0
+                y1r := x1r * sg1 y1i := x1i * sg1
+                re[b] = y0r - y1i
+                im[b] = y0i + y1r
+                re[nb] = y0r + y1i
+                im[nb] = y1r - y0i
+            }
+
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, true)
+            for i in 0:n_fft {
+                p_idx := st + i
+                if p_idx >= 0 && p_idx < n_frames {
+                    ho := hann[i]
+                    out0[p_idx] = out0[p_idx] + re[i] * ho
+                    out1[p_idx] = out1[p_idx] + im[i] * ho
+                    win_sum[p_idx] = win_sum[p_idx] + ho * ho
+                }
+            }
+            fi += 1
+        }
+        for i in 0:n_frames {
+            ws := win_sum[i]
+            if ws > 1e-6 {
+                inv_w := 1.0 / ws
+                pcm[i * 2] = f32(out0[i] * inv_w)
+                pcm[i * 2 + 1] = f32(out1[i] * inv_w)
+            }
+        }
+        <<
+    }
+
+    $prev_gain := []f64{}
+    prev_gain.resize_zero(bins)
+    $out_ch := []f64{}
+    out_ch.resize_zero(n_frames)
+
+    for c in 0:ch {
+        noise_over := estimate_noise_over_ch(pcm, ch, c, n_frames, n_fft, hop, bins, over_sub, &hann, &bitrev, &tw_r, &tw_i)
+        for i in 0:n_frames {
+            out_ch[i] = 0.0
+            win_sum[i] = 0.0
+        }
+        for b in 0:bins { prev_gain[b] = 1.0 }
+
+        $fi := -3
+        while fi < n_end {
+            st := fi * hop
+            for i in 0:n_fft {
+                p_idx := st + i
+                if p_idx >= 0 && p_idx < n_frames {
+                    re[i] = f64(pcm[p_idx * ch + c]) * hann[i]
+                } else {
+                    re[i] = 0.0
+                }
+                im[i] = 0.0
+            }
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, false)
+
+            for b in 0:bins {
+                p := re[b] * re[b] + im[b] * im[b]
+                np := noise_over[b]
+                $g := spec_floor
+                if p > np {
+                    g = math.sqrt((p - np) / p)
+                    if g < spec_floor { g = spec_floor }
+                }
+                sg := 0.35 * prev_gain[b] + 0.65 * g
+                prev_gain[b] = sg
+                re[b] = re[b] * sg
+                im[b] = im[b] * sg
+                if b > 0 && b < n_fft / 2 {
+                    re[n_fft - b] = re[n_fft - b] * sg
+                    im[n_fft - b] = im[n_fft - b] * sg
+                }
+            }
+
+            fft_rad2_lut_e($&re, $&im, &bitrev, &tw_r, &tw_i, true)
+            for i in 0:n_fft {
+                p_idx := st + i
+                if p_idx >= 0 && p_idx < n_frames {
+                    ho := hann[i]
+                    out_ch[p_idx] = out_ch[p_idx] + re[i] * ho
+                    win_sum[p_idx] = win_sum[p_idx] + ho * ho
+                }
+            }
+            fi += 1
+        }
+
+        for i in 0:n_frames {
+            ws := win_sum[i]
+            if ws > 1e-6 {
+                pcm[i * ch + c] = f32(out_ch[i] / ws)
+            }
+        }
+    }
+}
+
+// ============== RBJ Parametric Biquad Filters (HPF, Peak EQ, High Shelf) ==============
+
+struct Biquad {
+    b0 f64
+    b1 f64
+    b2 f64
+    a1 f64
+    a2 f64
+}
+
+fn biquad_hpf(sr int, f0 f64, q f64) Biquad {
+    pi := 3.141592653589793
+    w0 := (2.0 * pi * f0) / f64(sr)
+    cw := math.cos(w0)
+    sw := math.sin(w0)
+    alpha := sw / (2.0 * q)
+    a0 := 1.0 + alpha
+    << Biquad{
+        b0: ((1.0 + cw) * 0.5) / a0,
+        b1: (0.0 - (1.0 + cw)) / a0,
+        b2: ((1.0 + cw) * 0.5) / a0,
+        a1: (-2.0 * cw) / a0,
+        a2: (1.0 - alpha) / a0
+    }
+}
+
+fn biquad_peaking(sr int, f0 f64, q f64, gain_db f64) Biquad {
+    pi := 3.141592653589793
+    a_amp := math.pow_f64(10.0, gain_db / 40.0)
+    w0 := (2.0 * pi * f0) / f64(sr)
+    cw := math.cos(w0)
+    sw := math.sin(w0)
+    alpha := sw / (2.0 * q)
+    a0 := 1.0 + alpha / a_amp
+    << Biquad{
+        b0: (1.0 + alpha * a_amp) / a0,
+        b1: (-2.0 * cw) / a0,
+        b2: (1.0 - alpha * a_amp) / a0,
+        a1: (-2.0 * cw) / a0,
+        a2: (1.0 - alpha / a_amp) / a0
+    }
+}
+
+fn biquad_highshelf(sr int, f0 f64, gain_db f64) Biquad {
+    pi := 3.141592653589793
+    a_amp := math.pow_f64(10.0, gain_db / 40.0)
+    w0 := (2.0 * pi * f0) / f64(sr)
+    cw := math.cos(w0)
+    sw := math.sin(w0)
+    alpha := sw * 0.7071067811865476
+    sq := 2.0 * math.sqrt(a_amp) * alpha
+    a0 := (a_amp + 1.0) - (a_amp - 1.0) * cw + sq
+    << Biquad{
+        b0: (a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cw + sq)) / a0,
+        b1: (-2.0 * a_amp * ((a_amp - 1.0) + (a_amp + 1.0) * cw)) / a0,
+        b2: (a_amp * ((a_amp + 1.0) + (a_amp - 1.0) * cw - sq)) / a0,
+        a1: (2.0 * ((a_amp - 1.0) - (a_amp + 1.0) * cw)) / a0,
+        a2: ((a_amp + 1.0) - (a_amp - 1.0) * cw - sq) / a0
+    }
+}
+
+fn apply_biquad_inplace(pcm $&[]f32, ch int, bq &Biquad) {
+    if ch <= 0 || pcm.len == 0 { << }
+    n_frames := pcm.len / ch
+    b0 := bq.b0
+    b1 := bq.b1
+    b2 := bq.b2
+    a1 := bq.a1
+    a2 := bq.a2
+    if ch == 2 {
+        $z1_0 := 0.0
+        $z2_0 := 0.0
+        $z1_1 := 0.0
+        $z2_1 := 0.0
+        for i in 0:n_frames {
+            idx := i * 2
+            x0 := f64(pcm[idx])
+            y0 := b0 * x0 + z1_0
+            z1_0 = b1 * x0 - a1 * y0 + z2_0
+            z2_0 = b2 * x0 - a2 * y0
+            pcm[idx] = f32(y0)
+
+            x1 := f64(pcm[idx + 1])
+            y1 := b0 * x1 + z1_1
+            z1_1 = b1 * x1 - a1 * y1 + z2_1
+            z2_1 = b2 * x1 - a2 * y1
+            pcm[idx + 1] = f32(y1)
+        }
+        <<
+    }
+    for c in 0:ch {
+        $z1 := 0.0
+        $z2 := 0.0
+        for i in 0:n_frames {
+            idx := i * ch + c
+            x := f64(pcm[idx])
+            y := b0 * x + z1
+            z1 = b1 * x - a1 * y + z2
+            z2 = b2 * x - a2 * y
+            pcm[idx] = f32(y)
+        }
+    }
+}
+
+fn apply_biquad_pair_inplace(pcm $&[]f32, ch int, q1 &Biquad, q2 &Biquad) {
+    if ch <= 0 || pcm.len == 0 { << }
+    if ch != 2 {
+        apply_biquad_inplace(pcm, ch, q1)
+        apply_biquad_inplace(pcm, ch, q2)
+        <<
+    }
+    n_frames := pcm.len / 2
+    b0_1 := q1.b0 b1_1 := q1.b1 b2_1 := q1.b2 a1_1 := q1.a1 a2_1 := q1.a2
+    b0_2 := q2.b0 b1_2 := q2.b1 b2_2 := q2.b2 a1_2 := q2.a1 a2_2 := q2.a2
+    $z1_1_0 := 0.0 $z2_1_0 := 0.0
+    $z1_1_1 := 0.0 $z2_1_1 := 0.0
+    $z1_2_0 := 0.0 $z2_2_0 := 0.0
+    $z1_2_1 := 0.0 $z2_2_1 := 0.0
+    for i in 0:n_frames {
+        idx := i * 2
+        x0 := f64(pcm[idx])
+        t0 := b0_1 * x0 + z1_1_0
+        z1_1_0 = b1_1 * x0 - a1_1 * t0 + z2_1_0
+        z2_1_0 = b2_1 * x0 - a2_1 * t0
+        y0 := b0_2 * t0 + z1_2_0
+        z1_2_0 = b1_2 * t0 - a1_2 * y0 + z2_2_0
+        z2_2_0 = b2_2 * t0 - a2_2 * y0
+        pcm[idx] = f32(y0)
+
+        x1 := f64(pcm[idx + 1])
+        t1 := b0_1 * x1 + z1_1_1
+        z1_1_1 = b1_1 * x1 - a1_1 * t1 + z2_1_1
+        z2_1_1 = b2_1 * x1 - a2_1 * t1
+        y1 := b0_2 * t1 + z1_2_1
+        z1_2_1 = b1_2 * t1 - a1_2 * y1 + z2_2_1
+        z2_2_1 = b2_2 * t1 - a2_2 * y1
+        pcm[idx + 1] = f32(y1)
+    }
+}
+
+// ============== Feedforward RMS Compressor + Optional Noise Gate ==============
+
+fn apply_dynamics_inplace(pcm $&[]f32, sr int, ch int, gate_db f64, thresh_db f64, ratio f64) {
+    if ch <= 0 || sr <= 0 || pcm.len == 0 { << }
+    use_gate := gate_db > -90.0
+    use_comp := thresh_db < -0.5 && ratio > 1.05
+    if !use_gate && !use_comp { << }
+
+    n_frames := pcm.len / ch
+    att_c := math.exp(-1.0 / (0.008 * f64(sr))) // 8 ms attack
+    rel_c := math.exp(-1.0 / (0.120 * f64(sr))) // 120 ms release
+    one_m_att := 1.0 - att_c
+    one_m_rel := 1.0 - rel_c
+    thresh_lin := math.pow_f64(10.0, thresh_db / 20.0)
+    inv_thresh := 1.0 / thresh_lin
+    comp_exp := -(1.0 - 1.0 / ratio)
+    gate_lin := math.pow_f64(10.0, gate_db / 20.0)
+    $env := 0.0
+    $gain_s := 1.0
+
+    if ch == 2 {
+        for i in 0:n_frames {
+            base := i * 2
+            v0 := f64(pcm[base])
+            v1 := f64(pcm[base + 1])
+            lvl := math.sqrt((v0 * v0 + v1 * v1) * 0.5)
+            if lvl > env { env = att_c * env + one_m_att * lvl }
+            else { env = rel_c * env + one_m_rel * lvl }
+
+            $target_g := 1.0
+            comp_hit := use_comp && env > thresh_lin
+            gate_hit := use_gate && env < gate_lin
+            if comp_hit && !gate_hit {
+                target_g = math.exp(comp_exp * math.log(env * inv_thresh))
+            } else if comp_hit || gate_hit {
+                $lvl_db := -120.0
+                if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
+                $gr_db := 0.0
+                if comp_hit {
+                    gr_db = gr_db - (lvl_db - thresh_db) * (1.0 - 1.0 / ratio)
+                }
+                if gate_hit {
+                    $att_g := (gate_db - lvl_db) * 2.0
+                    if att_g > 36.0 { att_g = 36.0 }
+                    gr_db = gr_db - att_g
+                }
+                target_g = math.pow_f64(10.0, gr_db / 20.0)
+            }
+            gain_s = 0.90 * gain_s + 0.10 * target_g
+            pcm[base] = f32(v0 * gain_s)
+            pcm[base + 1] = f32(v1 * gain_s)
+        }
+        <<
+    }
+
+    if ch == 1 {
+        for i in 0:n_frames {
+            v0 := f64(pcm[i])
+            $lvl := v0
+            if lvl < 0.0 { lvl = 0.0 - lvl }
+            if lvl > env { env = att_c * env + one_m_att * lvl }
+            else { env = rel_c * env + one_m_rel * lvl }
+
+            $target_g := 1.0
+            comp_hit := use_comp && env > thresh_lin
+            gate_hit := use_gate && env < gate_lin
+            if comp_hit && !gate_hit {
+                target_g = math.exp(comp_exp * math.log(env * inv_thresh))
+            } else if comp_hit || gate_hit {
+                $lvl_db := -120.0
+                if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
+                $gr_db := 0.0
+                if comp_hit {
+                    gr_db = gr_db - (lvl_db - thresh_db) * (1.0 - 1.0 / ratio)
+                }
+                if gate_hit {
+                    $att_g := (gate_db - lvl_db) * 2.0
+                    if att_g > 36.0 { att_g = 36.0 }
+                    gr_db = gr_db - att_g
+                }
+                target_g = math.pow_f64(10.0, gr_db / 20.0)
+            }
+            gain_s = 0.90 * gain_s + 0.10 * target_g
+            pcm[i] = f32(v0 * gain_s)
+        }
+        <<
+    }
+
+    inv_ch := 1.0 / f64(ch)
+    for i in 0:n_frames {
+        $sq := 0.0
+        base := i * ch
+        for c in 0:ch {
+            v := f64(pcm[base + c])
+            sq = sq + v * v
+        }
+        lvl := math.sqrt(sq * inv_ch)
+        if lvl > env { env = att_c * env + one_m_att * lvl }
+        else { env = rel_c * env + one_m_rel * lvl }
+
+        $target_g := 1.0
+        comp_hit := use_comp && env > thresh_lin
+        gate_hit := use_gate && env < gate_lin
+        if comp_hit && !gate_hit {
+            target_g = math.exp(comp_exp * math.log(env * inv_thresh))
+        } else if comp_hit || gate_hit {
+            $lvl_db := -120.0
+            if env > 1e-6 { lvl_db = 20.0 * math.log10(env) }
+            $gr_db := 0.0
+            if comp_hit {
+                gr_db = gr_db - (lvl_db - thresh_db) * (1.0 - 1.0 / ratio)
+            }
+            if gate_hit {
+                $att_g := (gate_db - lvl_db) * 2.0
+                if att_g > 36.0 { att_g = 36.0 }
+                gr_db = gr_db - att_g
+            }
+            target_g = math.pow_f64(10.0, gr_db / 20.0)
+        }
+        gain_s = 0.90 * gain_s + 0.10 * target_g
+        for c in 0:ch {
+            pcm[base + c] = f32(f64(pcm[base + c]) * gain_s)
+        }
+    }
+}
+
+fn close_m_e(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn rm_q_e(p string) { os.remove(p + "") >>> (err) { << } }
+
+pub fn run_enhance(opts_in &EnhanceOptions) EnhanceReport {
+    t0 := now_ns()
+    opts := resolve_preset(opts_in)
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum enhance: requires <input> and -o <output>")
+    }
+
+    $da := loudness.decode_file_audio_f32(opts.input_path + "") >>>
+    sr := da.sample_rate
+    ch := da.channels
+    if ch <= 0 || sr <= 0 || da.pcm.len == 0 {
+        >> errors.new("xum enhance: invalid decoded audio")
+    }
+    n_frames := da.pcm.len / ch
+    dur_sec := f64(n_frames) / f64(sr)
+
+    // Pre-processing analysis
+    in_nf := estimate_noise_floor_db(&da.pcm, sr, ch)
+    $m_in := loudness.new_r128_meter(sr, ch)
+    m_in.feed_f32_slice(&da.pcm, n_frames)
+    in_rep := m_in.finalize(opts.input_path + "", 0.0)
+
+    // 1. High-Pass Rumble Filter
+    if opts.hpf_hz > 10.0 && opts.hpf_hz < f64(sr) * 0.4 {
+        hpf := biquad_hpf(sr, opts.hpf_hz, 0.70710678)
+        apply_biquad_inplace($&da.pcm, ch, &hpf)
+    }
+
+    // 2. STFT Spectral Subtraction / Wiener Denoiser
+    if opts.denoise > 0.001 {
+        spectral_denoise_inplace($&da.pcm, sr, ch, opts.denoise)
+    }
+
+    // 3. Vocal Presence & Air Shelf Parametric EQ
+    has_pres := opts.presence_db > 0.05 || opts.presence_db < -0.05
+    has_air := opts.air_db > 0.05 || opts.air_db < -0.05
+    if has_pres && has_air {
+        pk := biquad_peaking(sr, 3200.0, 1.2, opts.presence_db)
+        sh := biquad_highshelf(sr, 10000.0, opts.air_db)
+        apply_biquad_pair_inplace($&da.pcm, ch, &pk, &sh)
+    } else if has_pres {
+        pk := biquad_peaking(sr, 3200.0, 1.2, opts.presence_db)
+        apply_biquad_inplace($&da.pcm, ch, &pk)
+    } else if has_air {
+        sh := biquad_highshelf(sr, 10000.0, opts.air_db)
+        apply_biquad_inplace($&da.pcm, ch, &sh)
+    }
+
+    // 4. Feedforward RMS Compressor + Noise Gate
+    apply_dynamics_inplace($&da.pcm, sr, ch, opts.gate_db, opts.comp_thresh_db, opts.comp_ratio)
+
+    // Measure raw noise floor right before makeup loudnorm (apples-to-apples SNR shift!)
+    mid_nf := estimate_noise_floor_db(&da.pcm, sr, ch)
+
+    // 5. EBU R128 / BS.1770-4 Closed-Loop Loudnorm + Soft Limiter
+    $m_mid := loudness.new_r128_meter(sr, ch)
+    m_mid.feed_f32_slice(&da.pcm, n_frames)
+    mid_rep := m_mid.finalize(opts.output_path + "", 0.0)
+    $gain_applied := 0.0
+    if opts.loudnorm_lufs < 0.0 {
+        gain_applied = loudness.apply_loudnorm_gain($&da.pcm, mid_rep.integrated_lufs, opts.loudnorm_lufs)
+    }
+
+    // Final output measurement
+    $m_out := loudness.new_r128_meter(sr, ch)
+    m_out.feed_f32_slice(&da.pcm, n_frames)
+    out_rep := m_out.finalize(opts.output_path + "", 0.0)
+    out_nf := estimate_noise_floor_db(&da.pcm, sr, ch)
+    // Effective SNR improvement accounts for loudnorm makeup gain!
+    $snr_gain := (in_nf - mid_nf)
+    if snr_gain < 0.0 { snr_gain = 0.0 }
+    _ := gain_applied
+
+    low_in := strings.to_lower(&opts.input_path)
+    low_out := strings.to_lower(&opts.output_path)
+    $ac := strings.to_lower(&opts.acodec)
+
+    // Audio-only WAV output
+    if strings.has_suffix(&low_out, ".wav") || ac == "wav" {
+        wb := wav.write_wav_pcm16(opts.output_path + "", sr, ch, &da.pcm) >>>
+        << EnhanceReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            preset: opts.preset + "",
+            video_zero_copy: false,
+            audio_codec: "wav",
+            duration_sec: dur_sec,
+            input_lufs: in_rep.integrated_lufs,
+            output_lufs: out_rep.integrated_lufs,
+            output_true_peak_dbtp: out_rep.true_peak_dbtp,
+            input_noise_floor_db: in_nf,
+            output_noise_floor_db: out_nf,
+            noise_reduction_db: snr_gain,
+            output_bytes: wb,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    adat_path := opts.output_path + ".xum_enha_" + strconv.itoa(os.getpid()) + ".tmp"
+    if ac.len == 0 || ac == "wav" { ac = "aac" }
+
+    // Raw audio inputs (.wav/.mp3/.flac) -> direct audio-only MP4/M4A without container video probing
+    if is_raw_audio_path_e(&low_in) {
+        aenc := audio_enc.encode_pcm_audio(&da.pcm, sr, ch, adat_path + "", ac, opts.abitrate_kbps, 0.0, 1) >>>
+        $amap := mmap.open(adat_path + "") >>> (err) {
+            rm_q_e(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        $out_streams := []media.StreamInfo{}
+        out_streams.push(media.clone_stream(&aenc.stream))
+        out_b := mp4.write_faststart(&amap, &out_streams, opts.output_path + "") >>> (err) {
+            close_m_e($&amap)
+            rm_q_e(adat_path + "")
+            >> errors.new(err.msg())
+        }
+        close_m_e($&amap)
+        rm_q_e(adat_path + "")
+        << EnhanceReport{
+            input_path: opts.input_path + "",
+            output_path: opts.output_path + "",
+            preset: opts.preset + "",
+            video_zero_copy: false,
+            audio_codec: aenc.codec_name + "",
+            duration_sec: dur_sec,
+            input_lufs: in_rep.integrated_lufs,
+            output_lufs: out_rep.integrated_lufs,
+            output_true_peak_dbtp: out_rep.true_peak_dbtp,
+            input_noise_floor_db: in_nf,
+            output_noise_floor_db: out_nf,
+            noise_reduction_db: snr_gain,
+            output_bytes: out_b,
+            elapsed_ms: f64(now_ns() - t0) / 1000000.0
+        }
+    }
+
+    // Container path: zero-copy video passthrough + enhanced AudioToolbox AAC / Opus
+    $src := detect.open_muxable_source(opts.input_path + "", opts.output_path + "") >>>
+    info := &src.info
+    $out_streams := []media.StreamInfo{}
+    $srcs := []int{}
+    $has_vid := false
+    for i in 0:info.streams.len {
+        if info.streams[i].kind == media.TRACK_VIDEO && info.streams[i].samples.len > 0 {
+            out_streams.push(media.clone_stream(&info.streams[i]))
+            srcs.push(0)
+            has_vid = true
+        }
+    }
+
+    aenc := audio_enc.encode_pcm_audio(&da.pcm, sr, ch, adat_path + "", ac, opts.abitrate_kbps, 0.0, out_streams.len + 1) >>> (err) {
+        src.close()
+        >> errors.new(err.msg())
+    }
+    out_streams.push(media.clone_stream(&aenc.stream))
+    srcs.push(1)
+
+    $amap := mmap.open(adat_path + "") >>> (err) {
+        rm_q_e(adat_path + "")
+        src.close()
+        >> errors.new(err.msg())
+    }
+    out_b := mp4.write_faststart_dual(&src.m, &amap, &out_streams, &srcs, opts.output_path + "") >>> (err) {
+        close_m_e($&amap)
+        rm_q_e(adat_path + "")
+        src.close()
+        >> errors.new(err.msg())
+    }
+    close_m_e($&amap)
+    rm_q_e(adat_path + "")
+    src.close()
+
+    << EnhanceReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        preset: opts.preset + "",
+        video_zero_copy: has_vid,
+        audio_codec: aenc.codec_name + "",
+        duration_sec: dur_sec,
+        input_lufs: in_rep.integrated_lufs,
+        output_lufs: out_rep.integrated_lufs,
+        output_true_peak_dbtp: out_rep.true_peak_dbtp,
+        input_noise_floor_db: in_nf,
+        output_noise_floor_db: out_nf,
+        noise_reduction_db: snr_gain,
+        output_bytes: out_b,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}

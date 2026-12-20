@@ -1,0 +1,190 @@
+@"github.com/xulang-org/xum/graph/beatcut"
+
+#errors
+#os
+#strconv
+#strings
+detect #"github.com/xulang-org/xum/format/detect"
+mux #"github.com/xulang-org/xum/format/mux"
+beats #"github.com/xulang-org/xum/dsp/beats"
+timeline #"github.com/xulang-org/xum/graph/timeline"
+
+// Beat-Synced Music Video Auto-Editor (`xum beatcut`):
+//   1. Runs Pure-Xu BPM & beat grid detection (`xum beats`) on `--music <audio>`
+//   2. Partitions the soundtrack into beat-locked segments (`--beats-per-cut K`, default 2)
+//   3. Cycles input video clips onto exact beat drop timestamps with GPU hard cuts or micro-xfades
+//   4. Renders hardware HEVC/H.264/ProRes via `xum timeline` + zero-copy music mux via `xum mux`!
+
+pub struct BeatcutOptions {
+    pub clips []string
+    pub music_path string
+    pub output_path string
+    pub beats_per_cut int    // default 2 (1=fast cuts, 4=full 4/4 bars)
+    pub max_sec f64          // <=0 full music track (default 15.0 cap if >0)
+    pub transition string    // "cut" | "xfade" (default "cut")
+    pub trans_sec f64        // default 0.12s for xfade
+    pub width int            // default 1280
+    pub height int           // default 720
+    pub fps int              // default 30
+    pub vcodec string        // "hevc" | "h264" | "prores"
+}
+
+pub struct BeatcutReport {
+    pub output_path string
+    pub music_path string
+    pub bpm f64
+    pub beats_per_cut int
+    pub cuts_count int
+    pub frames_encoded int
+    pub duration_sec f64
+    pub output_bytes int
+    pub elapsed_ms f64
+    pub encode_fps f64
+}
+
+pub fn default_beatcut_options() BeatcutOptions {
+    << BeatcutOptions{
+        clips: []string{},
+        music_path: "",
+        output_path: "",
+        beats_per_cut: 2,
+        max_sec: 0.0,
+        transition: "cut",
+        trans_sec: 0.12,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        vcodec: "hevc"
+    }
+}
+
+fn rm_q_bc(p string) { os.remove(p + "") >>> (err) { << } }
+
+pub fn run_beatcut(opts &BeatcutOptions) BeatcutReport {
+    t0 := now_ns()
+    if opts.clips.len == 0 || opts.music_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum beatcut: requires <clip1> [clip2...] --music <audio> -o <output.mp4>")
+    }
+
+    // 1. Detect exact BPM and beat grid on soundtrack
+    $bo := beats.default_beats_options()
+    bo.input_path = opts.music_path + ""
+    brep := beats.run_beats(&bo) >>> (err) {
+        >> errors.new("xum beatcut --music: " + err.msg())
+    }
+
+    $bpc := opts.beats_per_cut
+    if bpc < 1 { bpc = 2 }
+    $dur_cap := brep.duration_sec
+    if opts.max_sec > 0.5 && opts.max_sec < dur_cap { dur_cap = opts.max_sec }
+
+    // Build beat-aligned cut boundaries [0.0, t1, t2, ..., dur_cap]
+    $cuts := []f64{}
+    cuts.push(0.0)
+    $bi := bpc
+    while bi < brep.beats.len {
+        bt := brep.beats[bi]
+        if bt >= dur_cap - 0.15 { <- }
+        if bt > cuts[cuts.len - 1] + 0.15 {
+            cuts.push(bt)
+        }
+        bi += bpc
+    }
+    if dur_cap > cuts[cuts.len - 1] + 0.15 {
+        cuts.push(dur_cap)
+    }
+    if cuts.len < 2 {
+        cuts.push(dur_cap)
+    }
+
+    // Probe each clip's duration so we advance trim windows cleanly on repeated clips
+    $clip_durs := []f64{}
+    $clip_pos := []f64{}
+    for i in 0:opts.clips.len {
+        info := detect.probe_file(opts.clips[i] + "") >>> (err) {
+            >> errors.new("xum beatcut (" + opts.clips[i] + "): " + err.msg())
+        }
+        $d := f64(info.duration_ms) / 1000.0
+        if d <= 0.1 { d = 2.0 }
+        clip_durs.push(d)
+        clip_pos.push(0.0)
+    }
+
+    // 2. Construct beat-locked TimelineOptions
+    $tlo := timeline.default_timeline_options()
+    tlo.width = opts.width
+    tlo.height = opts.height
+    tlo.fps = opts.fps
+    tlo.vcodec = opts.vcodec + ""
+    tmp_vid := opts.output_path + ".xum_bcv_" + strconv.itoa(os.getpid()) + ".tmp.mp4"
+    tlo.output_path = tmp_vid + ""
+
+    $tr_kind := strings.to_lower(&opts.transition)
+    if tr_kind != "xfade" && tr_kind != "fade" { tr_kind = "cut" }
+    $tsec := opts.trans_sec
+    if tsec < 0.05 { tsec = 0.12 }
+
+    n_segs := cuts.len - 1
+    n_clips := opts.clips.len
+    if n_clips > 0 {
+        for si in 0:n_segs {
+            seg_dur := cuts[si + 1] - cuts[si]
+            if seg_dur < 0.08 { -> }
+            ci := si % n_clips
+            cdur := clip_durs[ci]
+            $extra := 0.0
+            if si > 0 && tr_kind != "cut" { extra = tsec }
+            $need := seg_dur + extra
+            if need > cdur { need = cdur }
+            $s0 := clip_pos[ci]
+            if s0 + need > cdur { s0 = 0.0 }
+            $s1 := s0 + need
+            if s1 > cdur { s1 = cdur }
+            clip_pos[ci] = s1
+            $tr := "cut"
+            $ts_use := 0.0
+            if si > 0 && tr_kind != "cut" { tr = tr_kind + "" ts_use = tsec }
+            tlo.clips.push(timeline.TimelineClip{
+                src: opts.clips[ci] + "",
+                start_sec: s0,
+                end_sec: s1,
+                transition: tr,
+                trans_sec: ts_use
+            })
+        }
+    }
+
+    tl_rep := timeline.run_timeline(&tlo) >>> (err) {
+        rm_q_bc(tmp_vid + "")
+        >> errors.new("xum beatcut: " + err.msg())
+    }
+
+    // 3. Zero-copy mux beat-locked video with exact music soundtrack (`--shortest`)!
+    $mo := mux.default_mux_options()
+    mo.video_path = tmp_vid + ""
+    mo.audio_path = opts.music_path + ""
+    mo.output_path = opts.output_path + ""
+    mo.shortest = true
+    mrep := mux.run_mux(&mo) >>> (err) {
+        rm_q_bc(tmp_vid + "")
+        >> errors.new("xum beatcut mux: " + err.msg())
+    }
+    rm_q_bc(tmp_vid + "")
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    $efps := 0.0
+    if elapsed_ms > 0.1 { efps = f64(tl_rep.frames_encoded) / (elapsed_ms / 1000.0) }
+
+    << BeatcutReport{
+        output_path: opts.output_path + "",
+        music_path: opts.music_path + "",
+        bpm: brep.bpm,
+        beats_per_cut: bpc,
+        cuts_count: tlo.clips.len,
+        frames_encoded: tl_rep.frames_encoded,
+        duration_sec: tl_rep.duration_sec,
+        output_bytes: mrep.output_bytes,
+        elapsed_ms: elapsed_ms,
+        encode_fps: efps
+    }
+}

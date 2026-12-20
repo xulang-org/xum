@@ -1,0 +1,290 @@
+@"github.com/xulang-org/xum/core/platform"
+
+#errors
+#ffi
+#os
+#os/mmap
+#strconv
+#strings
+
+// Cross-Platform OS / Path / Dynamic-Library Abstraction for macOS (0), Linux (1), and Windows (2).
+// Eliminates all hardcoded Unix/macOS paths, library suffixes, and path separators across xum.
+
+pub const OS_MACOS = 0
+pub const OS_LINUX = 1
+pub const OS_WINDOWS = 2
+
+extern "C" {
+    fn c_posix_read_raw(fd c_int, buf c_ptr, count c_size) i64 = "read"
+    fn c_posix_write_raw(fd c_int, buf c_ptr, count c_size) i64 = "write"
+}
+
+extern "C" link "kernel32" {
+    fn c_win_get_std_handle(n_std_handle c_int) c_ptr = "GetStdHandle"
+    fn c_win_read_file_raw(h_file c_ptr, buf c_ptr, n_bytes u32, read_out c_ptr, overlapped c_ptr) c_int = "ReadFile"
+    fn c_win_write_file_raw(h_file c_ptr, buf c_ptr, n_bytes u32, written_out c_ptr, overlapped c_ptr) c_int = "WriteFile"
+}
+
+unsafe fn win_write_handle(h_file c_ptr, ptr c_ptr, count int) int {
+    wbuf := ffi.malloc(8)
+    if ffi.is_null(wbuf) { >> errors.new("platform: malloc failed") }
+    $done := 0
+    while done < count {
+        $chunk := count - done
+        if chunk > 1073741824 { chunk = 1073741824 }
+        ffi.write_u32(wbuf, 0, u32(0))
+        ok := c_win_write_file_raw(h_file, ffi.offset(ptr, done), u32(chunk), wbuf, ffi.null())
+        w := int(ffi.read_u32(wbuf, 0))
+        if int(ok) == 0 || w <= 0 {
+            ffi.free(wbuf)
+            >> errors.new("platform: WriteFile failed")
+        }
+        done += w
+    }
+    ffi.free(wbuf)
+    << done
+}
+
+pub unsafe fn write_raw_fd(fd int, ptr c_ptr, count int) int {
+    if count <= 0 { << 0 }
+    if xu_target_os() == OS_WINDOWS {
+        << win_write_handle(c_ptr(fd), ptr, count) >>>
+    }
+    $done := 0
+    while done < count {
+        n := int(c_posix_write_raw(i32(fd), ffi.offset(ptr, done), u64(count - done)))
+        if n <= 0 { >> errors.new("platform: write failed") }
+        done += n
+    }
+    << done
+}
+
+pub fn write_mmap_to_file(m &mmap.Mapping, dst &os.File, off int, n int) int {
+    if off < 0 || n < 0 || n > m.len() || off > m.len() - n {
+        >> errors.new("platform: mmap write out of bounds")
+    }
+    if n == 0 { << 0 }
+    fd := dst.descriptor() >>>
+    unsafe {
+        << write_raw_fd(fd, ffi.offset(m.raw_ptr(), off), n) >>>
+    }
+}
+
+pub unsafe fn read_stdin_raw(buf c_ptr, count int) int {
+    if count <= 0 { << 0 }
+    if xu_target_os() == OS_WINDOWS {
+        h := c_win_get_std_handle(i32(-10))
+        if ffi.is_null(h) || ffi.addr(h) == -1 { << 0 }
+        rbuf := ffi.malloc(8)
+        if ffi.is_null(rbuf) { << 0 }
+        $chunk := count
+        if chunk > 1073741824 { chunk = 1073741824 }
+        ffi.write_u32(rbuf, 0, u32(0))
+        ok := c_win_read_file_raw(h, buf, u32(chunk), rbuf, ffi.null())
+        r := int(ffi.read_u32(rbuf, 0))
+        ffi.free(rbuf)
+        if int(ok) == 0 || r <= 0 { << 0 }
+        << r
+    }
+    << int(c_posix_read_raw(i32(0), buf, u64(count)))
+}
+
+pub unsafe fn write_stdout_raw(buf c_ptr, count int) int {
+    if count <= 0 { << 0 }
+    if xu_target_os() == OS_WINDOWS {
+        h := c_win_get_std_handle(i32(-11))
+        if ffi.is_null(h) || ffi.addr(h) == -1 { << -1 }
+        << win_write_handle(h, buf, count) >>> (err) {
+            _ := err.msg()
+            << -1
+        }
+    }
+    $done := 0
+    while done < count {
+        n := int(c_posix_write_raw(i32(1), ffi.offset(buf, done), u64(count - done)))
+        if n <= 0 { << -1 }
+        done += n
+    }
+    << done
+}
+
+pub fn os_id() int {
+    << xu_target_os()
+}
+
+pub fn is_macos() bool {
+    << xu_target_os() == OS_MACOS
+}
+
+pub fn is_linux() bool {
+    << xu_target_os() == OS_LINUX
+}
+
+pub fn is_windows() bool {
+    << xu_target_os() == OS_WINDOWS
+}
+
+pub fn os_name() string {
+    id := xu_target_os()
+    if id == OS_MACOS { << "macos" }
+    if id == OS_LINUX { << "linux" }
+    if id == OS_WINDOWS { << "windows" }
+    << "unknown"
+}
+
+pub fn path_sep() string {
+    if xu_target_os() == OS_WINDOWS { << "\\" }
+    << "/"
+}
+
+pub fn path_list_sep() string {
+    if xu_target_os() == OS_WINDOWS { << ";" }
+    << ":"
+}
+
+pub fn temp_dir() string {
+    $td := os.temp_dir()
+    if td.len == 0 {
+        if xu_target_os() == OS_WINDOWS {
+            td = os.getenv("TEMP")
+            if td.len == 0 { td = os.getenv("TMP") }
+            if td.len == 0 { td = "." }
+        } else {
+            td = "/tmp"
+        }
+    }
+    while td.len > 1 {
+        last := td[td.len - 1] & 255
+        if last == 47 || last == 92 {
+            td = td[0:td.len - 1] + ""
+        } else {
+            <-
+        }
+    }
+    << td
+}
+
+pub fn join_path(a string, b string) string {
+    if a.len == 0 { << b + "" }
+    if b.len == 0 { << a + "" }
+    last := a[a.len - 1] & 255
+    if last == 47 || last == 92 {
+        << a + b
+    }
+    << a + path_sep() + b
+}
+
+pub fn dir_of(path &string) string {
+    $last := -1
+    for i in 0:path.len {
+        c := path[i] & 255
+        if c == 47 || c == 92 { last = i }
+    }
+    if last <= 0 { << "." }
+    << path[0:last] + ""
+}
+
+pub fn exe_name(base string) string {
+    if xu_target_os() == OS_WINDOWS {
+        low := strings.to_lower(&base)
+        if strings.has_suffix(&low, ".exe") { << base + "" }
+        << base + ".exe"
+    }
+    << base + ""
+}
+
+// Given stem like "xum_audio_bridge", returns:
+//   macOS:   "libxum_audio_bridge.dylib"
+//   Linux:   "libxum_audio_bridge.so"
+//   Windows: "xum_audio_bridge.dll"
+pub fn lib_filename(stem string) string {
+    id := xu_target_os()
+    if id == OS_MACOS { << "lib" + stem + ".dylib" }
+    if id == OS_WINDOWS { << stem + ".dll" }
+    << "lib" + stem + ".so"
+}
+
+// Ordered list of dynamic library candidate paths (env override -> exe dir -> cwd -> system search).
+pub fn native_lib_candidates(env_var string, stem string) []string {
+    $cands := []string{}
+    if env_var.len > 0 {
+        ep := os.getenv(env_var + "")
+        if ep.len > 0 { cands.push(ep) }
+    }
+    lib := lib_filename(stem + "")
+    args := os.args()
+    if args.len > 0 {
+        exe := args[0] + ""
+        ed := dir_of(&exe)
+        cands.push(join_path(join_path(ed + "", "native"), lib + ""))
+        cands.push(join_path(ed + "", lib + ""))
+    }
+    cwd := os.getwd()
+    if cwd.len > 0 {
+        cands.push(join_path(join_path(cwd + "", "native"), lib + ""))
+        cands.push(join_path(cwd + "", lib + ""))
+    }
+    // Also check "lib<stem>.dll" on Windows MinGW builds as a secondary alias
+    if xu_target_os() == OS_WINDOWS {
+        alt := "lib" + stem + ".dll"
+        if args.len > 0 {
+            exe := args[0] + ""
+            ed := dir_of(&exe)
+            cands.push(join_path(join_path(ed + "", "native"), alt + ""))
+            cands.push(join_path(ed + "", alt + ""))
+        }
+        if cwd.len > 0 {
+            cands.push(join_path(join_path(cwd + "", "native"), alt + ""))
+        }
+        cands.push(alt)
+    }
+    cands.push(lib)
+    << cands
+}
+
+fn try_rename_plat(old_p string, new_p string) bool {
+    _ := os.rename(old_p + "", new_p + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+fn try_remove_plat(p string) {
+    _ := os.remove(p + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn try_exists_plat(p string) bool {
+    _ := os.stat(p + "") >>> (err) {
+        _ := err.msg()
+        << false
+    }
+    << true
+}
+
+// Atomically commit a same-volume temporary file to dst_path.
+pub fn commit_temp_file(tmp_path string, dst_path string) int {
+    if !is_windows() {
+        os.rename(tmp_path + "", dst_path + "") >>>
+        << 0
+    }
+    if try_rename_plat(tmp_path + "", dst_path + "") { << 0 }
+    if !try_exists_plat(dst_path + "") {
+        os.rename(tmp_path + "", dst_path + "") >>>
+        << 0
+    }
+    bak := dst_path + ".xum_bak_" + strconv.itoa(os.getpid())
+    try_remove_plat(bak + "")
+    os.rename(dst_path + "", bak + "") >>>
+    $r_err := ""
+    _ := os.rename(tmp_path + "", dst_path + "") >>> (err) {
+        r_err = err.msg()
+        _ := try_rename_plat(bak + "", dst_path + "")
+        >> errors.new(r_err)
+    }
+    try_remove_plat(bak + "")
+    << 0
+}

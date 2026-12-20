@@ -1,0 +1,318 @@
+@"github.com/xulang-org/xum/dsp/sync"
+
+#errors
+#math
+#os
+#strconv
+#strings
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+mux #"github.com/xulang-org/xum/format/mux"
+
+// 100% Pure-Xu GCC-PHAT Audio/Video Auto-Sync & Alignment Engine (`xum sync`):
+//   Uses FFT Generalized Cross-Correlation with Phase Transform (GCC-PHAT) at 8 kHz
+//   with parabolic sub-sample peak refinement to measure exact millisecond offset
+//   between camera scratch audio and an external recorder / second camera, immune
+//   to EQ, gain, and room-reverb differences!
+//   When `-o <synced.mp4>` is provided, automatically zero-copy muxes the video
+//   with the time-aligned external audio via `xum mux`!
+
+pub struct SyncOptions {
+    pub ref_path string       // reference video/audio (Track A timeline)
+    pub target_path string    // external audio/video to measure & align (Track B)
+    pub output_path string    // optional: auto-mux aligned Faststart MP4
+    pub max_sec f64           // max analysis window in seconds (default 15.0)
+    pub shortest bool         // default true when muxing
+}
+
+pub struct SyncReport {
+    pub ref_path string
+    pub target_path string
+    pub output_path string
+    pub offset_ms f64         // target_time - ref_time (+ means target event occurs later)
+    pub apply_delay_ms int    // exact `--audio-delay` applied to target to align onto ref
+    pub psr_sigma f64         // Peak-to-Sidelobe Ratio in standard deviations (> 6.0 = strong lock)
+    pub confidence f64        // 0.0..1.0 sync lock confidence
+    pub aligned_muxed bool
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_sync_options() SyncOptions {
+    << SyncOptions{
+        ref_path: "",
+        target_path: "",
+        output_path: "",
+        max_sec: 15.0,
+        shortest: true
+    }
+}
+
+fn fft_r2_sync(re $&[]f64, im $&[]f64, inverse bool) {
+    n := re.len
+    if n <= 1 { << }
+    $j := 0
+    for i in 1:n {
+        $bit := n >> 1
+        while (j & bit) != 0 {
+            j = j ^ bit
+            bit = bit >> 1
+        }
+        j = j ^ bit
+        if i < j {
+            tr := re[i] re[i] = re[j] re[j] = tr
+            ti := im[i] im[i] = im[j] im[j] = ti
+        }
+    }
+    $sign := -1.0
+    if inverse { sign = 1.0 }
+    $len := 2
+    while len <= n {
+        half := len >> 1
+        ang := sign * 2.0 * 3.141592653589793 / f64(len)
+        wlr := math.cos(ang)
+        wli := math.sin(ang)
+        $i := 0
+        while i < n {
+            $wr := 1.0
+            $wi := 0.0
+            for k in 0:half {
+                u := i + k
+                v := i + k + half
+                ur := re[u]
+                ui := im[u]
+                vr := re[v] * wr - im[v] * wi
+                vi := re[v] * wi + im[v] * wr
+                re[u] = ur + vr
+                im[u] = ui + vi
+                re[v] = ur - vr
+                im[v] = ui - vi
+                nwr := wr * wlr - wi * wli
+                wi = wr * wli + wi * wlr
+                wr = nwr
+            }
+            i += len
+        }
+        len = len << 1
+    }
+    if inverse {
+        inv_n := 1.0 / f64(n)
+        for i in 0:n {
+            re[i] = re[i] * inv_n
+            im[i] = im[i] * inv_n
+        }
+    }
+}
+
+// Downsample interleaved PCM to `dst_sr` mono with simple box-average anti-aliasing
+fn downsample_mono(pcm &[]f32, sr int, ch int, dst_sr int, max_sec f64) []f64 {
+    if sr <= 0 || ch <= 0 || dst_sr <= 0 || pcm.len == 0 { << []f64{} }
+    $n_in := pcm.len / ch
+    if max_sec > 0.5 {
+        cap_in := int(max_sec * f64(sr))
+        if n_in > cap_in { n_in = cap_in }
+    }
+    n_out := int((f64(n_in) * f64(dst_sr)) / f64(sr))
+    if n_out <= 0 { << []f64{} }
+    $out := []f64{}
+    out.reserve(n_out)
+    step := f64(sr) / f64(dst_sr)
+    $mean := 0.0
+    for oi in 0:n_out {
+        s0 := int(f64(oi) * step)
+        $s1 := int(f64(oi + 1) * step)
+        if s1 <= s0 { s1 = s0 + 1 }
+        if s1 > n_in { s1 = n_in }
+        $acc := 0.0
+        $cnt := 0
+        for si in s0:s1 {
+            $v := f64(pcm[si * ch])
+            if ch >= 2 { v = (v + f64(pcm[si * ch + 1])) * 0.5 }
+            acc = acc + v
+            cnt += 1
+        }
+        $avg := 0.0
+        if cnt > 0 { avg = acc / f64(cnt) }
+        out.push(avg)
+        mean = mean + avg
+    }
+    // Remove DC offset & normalize RMS
+    mean = mean / f64(n_out)
+    $sq := 0.0
+    for i in 0:n_out {
+        v := out[i] - mean
+        out[i] = v
+        sq = sq + v * v
+    }
+    rms := math.sqrt(sq / f64(n_out))
+    if rms > 1e-9 {
+        inv := 1.0 / rms
+        for i in 0:n_out { out[i] = out[i] * inv }
+    }
+    << out
+}
+
+pub fn estimate_offset_pcm(pcm_a &[]f32, sr_a int, ch_a int,
+                           pcm_b &[]f32, sr_b int, ch_b int,
+                           max_sec f64, ref_path string, target_path string) SyncReport {
+    t0 := now_ns()
+    work_sr := 8000
+    a := downsample_mono(pcm_a, sr_a, ch_a, work_sr, max_sec)
+    b := downsample_mono(pcm_b, sr_b, ch_b, work_sr, max_sec)
+    if a.len < 64 || b.len < 64 {
+        >> errors.new("xum sync: audio too short for correlation")
+    }
+
+    need := a.len + b.len
+    $nfft := 256
+    while nfft < need && nfft < 262144 {
+        nfft = nfft << 1
+    }
+
+    $ar := []f64{} $ai := []f64{}
+    $br := []f64{} $bi := []f64{}
+    ar.reserve(nfft) ai.reserve(nfft) br.reserve(nfft) bi.reserve(nfft)
+    for i in 0:nfft {
+        if i < a.len { ar.push(a[i]) } else { ar.push(0.0) }
+        ai.push(0.0)
+        if i < b.len { br.push(b[i]) } else { br.push(0.0) }
+        bi.push(0.0)
+    }
+
+    fft_r2_sync($&ar, $&ai, false)
+    fft_r2_sync($&br, $&bi, false)
+
+    // GCC-PHAT cross-power spectrum: conj(A[k]) * B[k] / (|conj(A[k]) * B[k]| + eps)
+    // Band-limit gently to [60..3800 Hz] to reject DC rumble & Nyquist aliasing
+    $rr := []f64{} $ri := []f64{}
+    rr.reserve(nfft) ri.reserve(nfft)
+    k_lo := (60 * nfft) / work_sr
+    k_hi := (3800 * nfft) / work_sr
+    half := nfft / 2
+    for k in 0:nfft {
+        $fk := k
+        if fk > half { fk = nfft - fk }
+        if fk >= k_lo && fk <= k_hi {
+            // conj(A) * B = (ar - i*ai)(br + i*bi) = (ar*br + ai*bi) + i*(ar*bi - ai*br)
+            cr := ar[k] * br[k] + ai[k] * bi[k]
+            ci := ar[k] * bi[k] - ai[k] * br[k]
+            mag := math.sqrt(cr * cr + ci * ci)
+            // Regularized PHAT denominator avoids amplifying silent bins
+            den := mag + 1e-3
+            rr.push(cr / den)
+            ri.push(ci / den)
+        } else {
+            rr.push(0.0)
+            ri.push(0.0)
+        }
+    }
+
+    fft_r2_sync($&rr, $&ri, true)
+
+    // Search for global peak correlation lag (circular: [0..half) = positive lag, [half..nfft) = negative lag)
+    $best_idx := 0
+    $best_val := rr[0]
+    $sum := 0.0
+    $sum2 := 0.0
+    for i in 0:nfft {
+        v := rr[i]
+        sum = sum + v
+        sum2 = sum2 + v * v
+        if v > best_val {
+            best_val = v
+            best_idx = i
+        }
+    }
+
+    // Sub-sample 3-point parabolic interpolation around peak
+    $prev_i := best_idx - 1
+    if prev_i < 0 { prev_i = nfft - 1 }
+    $next_i := best_idx + 1
+    if next_i >= nfft { next_i = 0 }
+    y_l := rr[prev_i]
+    y_c := rr[best_idx]
+    y_r := rr[next_i]
+    denom := y_l - 2.0 * y_c + y_r
+    $frac := 0.0
+    if denom < -1e-12 || denom > 1e-12 {
+        frac = 0.5 * (y_l - y_r) / denom
+        if frac < -0.5 { frac = -0.5 }
+        if frac > 0.5 { frac = 0.5 }
+    }
+
+    $signed_lag := f64(best_idx) + frac
+    if best_idx >= half {
+        signed_lag = f64(best_idx - nfft) + frac
+    }
+    offset_ms := (signed_lag * 1000.0) / f64(work_sr)
+
+    // Compute Peak-to-Sidelobe Ratio (PSR in sigmas)
+    mean_r := sum / f64(nfft)
+    $var_r := (sum2 / f64(nfft)) - mean_r * mean_r
+    if var_r < 1e-12 { var_r = 1e-12 }
+    std_r := math.sqrt(var_r)
+    psr := (best_val - mean_r) / std_r
+    $conf := (psr - 3.0) / 15.0
+    if conf < 0.0 { conf = 0.0 }
+    if conf > 1.0 { conf = 1.0 }
+
+    $apply_delay := 0
+    if offset_ms >= 0.0 { apply_delay = 0 - int(offset_ms + 0.5) }
+    else { apply_delay = int((0.0 - offset_ms) + 0.5) }
+
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+    << SyncReport{
+        ref_path: ref_path + "",
+        target_path: target_path + "",
+        output_path: "",
+        offset_ms: offset_ms,
+        apply_delay_ms: apply_delay,
+        psr_sigma: psr,
+        confidence: conf,
+        aligned_muxed: false,
+        output_bytes: 0,
+        elapsed_ms: elapsed_ms
+    }
+}
+
+pub fn run_sync(opts &SyncOptions) SyncReport {
+    t0 := now_ns()
+    if opts.ref_path.len == 0 || opts.target_path.len == 0 {
+        >> errors.new("xum sync: requires <ref_video_or_audio> <target_audio_or_video> [-o synced.mp4]")
+    }
+    $m_sec := opts.max_sec
+    if m_sec <= 0.5 { m_sec = 15.0 }
+
+    da := loudness.decode_file_audio_f32(opts.ref_path + "") >>> (err) {
+        >> errors.new("xum sync (ref): " + err.msg())
+    }
+    db := loudness.decode_file_audio_f32(opts.target_path + "") >>> (err) {
+        >> errors.new("xum sync (target): " + err.msg())
+    }
+
+    $rep := estimate_offset_pcm(&da.pcm, da.sample_rate, da.channels,
+                                &db.pcm, db.sample_rate, db.channels,
+                                m_sec, opts.ref_path + "", opts.target_path + "") >>>
+
+    if opts.output_path.len > 0 {
+        $mo := mux.default_mux_options()
+        mo.video_path = opts.ref_path + ""
+        mo.audio_path = opts.target_path + ""
+        mo.output_path = opts.output_path + ""
+        // Pre-compensate AudioToolbox AAC-LC encoder priming (2112 samples ~= 44 ms @ 48 kHz)
+        // when encoding an unprimed WAV onto a container timeline so residual sync error < 1 ms!
+        $mux_delay := rep.apply_delay_ms
+        tlow := strings.to_lower(&opts.target_path)
+        if strings.has_suffix(&tlow, ".wav") {
+            mux_delay -= 44
+        }
+        mo.audio_delay_ms = mux_delay
+        mo.shortest = opts.shortest
+        mrep := mux.run_mux(&mo) >>>
+        rep.output_path = mrep.output_path + ""
+        rep.aligned_muxed = true
+        rep.output_bytes = mrep.output_bytes
+    }
+
+    rep.elapsed_ms = f64(now_ns() - t0) / 1000000.0
+    << rep
+}

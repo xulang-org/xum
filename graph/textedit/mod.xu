@@ -1,0 +1,698 @@
+@"github.com/xulang-org/xum/graph/textedit"
+
+#errors
+#strings
+detect #"github.com/xulang-org/xum/format/detect"
+trim #"github.com/xulang-org/xum/format/trim"
+transcribe #"github.com/xulang-org/xum/dsp/transcribe"
+
+// Descript-Style Text-Based Video Editor (`xum text-edit`):
+//   Edits video & audio directly by words, phrases, or spoken fillers using
+//   word-level Whisper/SRT transcripts, then executes precision cuts via
+//   `trim.run_trim_spans` (frame-accurate VideoToolbox+Metal GPU + 10ms
+//   equal-power audio crossfade by default, or zero-copy keyframe-snapped).
+
+pub struct TextSpan {
+    pub start_sec f64
+    pub end_sec f64
+    pub reason string
+}
+
+pub struct TextEditOptions {
+    pub input_path string
+    pub output_path string
+    pub transcript_path string  // optional JSON/SRT; if empty, calls transcribe.run_transcribe
+    pub model string            // default "tiny"
+    pub language string         // "" or "en"/"zh"
+    pub remove_words string     // comma-separated words/phrases to remove
+    pub keep_words string       // comma-separated topic words/phrases to keep (segment-level or window)
+    pub remove_fillers bool     // cut words where word.is_filler == true
+    pub pad_sec f64             // breathing pad around cuts (default 0.06)
+    pub accurate bool           // default true (frame-accurate GPU + 10ms equal-power audio crossfade)
+    pub acodec string           // default "aac"
+}
+
+pub struct TextEditReport {
+    pub input_path string
+    pub output_path string
+    pub mode string
+    pub input_duration_sec f64
+    pub output_duration_sec f64
+    pub saved_sec f64
+    pub saved_pct f64
+    pub removed_words_count int
+    pub removed_spans []TextSpan
+    pub kept_spans []trim.KeepSpan
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_text_edit_options() TextEditOptions {
+    << TextEditOptions{
+        input_path: "",
+        output_path: "",
+        transcript_path: "",
+        model: "tiny",
+        language: "",
+        remove_words: "",
+        keep_words: "",
+        remove_fillers: false,
+        pad_sec: 0.06,
+        accurate: true,
+        acodec: "aac"
+    }
+}
+
+struct TargetSpec {
+    raw string
+    norm_spaced string
+    norm_compact string
+    tokens []string
+    has_non_ascii bool
+}
+
+fn is_ascii_ws(c int) bool {
+    << c == 32 || c == 9 || c == 10 || c == 13
+}
+
+// ASCII punctuation: . , ! ? ; : ' " ( ) -
+fn is_ascii_punct(c int) bool {
+    << c == 46 || c == 44 || c == 33 || c == 63 || c == 59 || c == 58 ||
+       c == 39 || c == 34 || c == 40 || c == 41 || c == 45
+}
+
+// 3-byte UTF-8 punctuation: — – ‘ ’ “ ” … \u3000 、 。 ！ （ ） ， ： ； ？
+fn is_utf8_3b_punct(b0 int, b1 int, b2 int) bool {
+    if b0 == 226 && b1 == 128 {
+        << b2 == 147 || b2 == 148 || b2 == 152 || b2 == 153 || b2 == 156 || b2 == 157 || b2 == 166
+    }
+    if b0 == 227 && b1 == 128 {
+        << b2 == 128 || b2 == 129 || b2 == 130
+    }
+    if b0 == 239 && b1 == 188 {
+        << b2 == 129 || b2 == 136 || b2 == 137 || b2 == 140 || b2 == 154 || b2 == 155 || b2 == 159
+    }
+    << false
+}
+
+fn str_has_non_ascii(s &string) bool {
+    for i in 0:s.len {
+        if (s[i] & 255) >= 128 { << true }
+    }
+    << false
+}
+
+// True if a raw Whisper token is a compound/hyphenated token (e.g. "u-m-m", "uh-huh")
+// or contains non-ASCII/CJK characters where substring matching is appropriate.
+fn is_compound_or_cjk(raw &string) bool {
+    $i := 0
+    while i < raw.len {
+        c := raw[i] & 255
+        if c >= 128 { << true }
+        if c == 45 || c == 47 || c == 95 || is_ascii_ws(c) { << true }
+        i += 1
+    }
+    << false
+}
+
+// Normalize a single token: trim spaces, lowercase ASCII, strip punctuation (.,!?;:'"()-—。，！？、；：“”‘’).
+fn normalize_token(raw &string) string {
+    $out := []int{}
+    out.reserve(raw.len)
+    $i := 0
+    while i < raw.len {
+        c := raw[i] & 255
+        if is_ascii_ws(c) || is_ascii_punct(c) {
+            i += 1
+            ->
+        }
+        if i + 2 < raw.len && is_utf8_3b_punct(c, raw[i + 1] & 255, raw[i + 2] & 255) {
+            i += 3
+            ->
+        }
+        if c >= 65 && c <= 90 {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    << string_from_bytes(out)
+}
+
+// Normalize free-form text for segment/phrase search: lowercase ASCII, collapse
+// whitespace & punctuation separators into single ASCII spaces.
+fn normalize_text_spaced(raw &string) string {
+    $out := []int{}
+    out.reserve(raw.len)
+    $prev_sp := true
+    $i := 0
+    while i < raw.len {
+        c := raw[i] & 255
+        if is_ascii_ws(c) || is_ascii_punct(c) {
+            if !prev_sp {
+                out.push(32)
+                prev_sp = true
+            }
+            i += 1
+            ->
+        }
+        if i + 2 < raw.len && is_utf8_3b_punct(c, raw[i + 1] & 255, raw[i + 2] & 255) {
+            if !prev_sp {
+                out.push(32)
+                prev_sp = true
+            }
+            i += 3
+            ->
+        }
+        if c >= 65 && c <= 90 {
+            out.push(c + 32)
+        } else {
+            out.push(c)
+        }
+        prev_sp = false
+        i += 1
+    }
+    if out.len > 0 && out[out.len - 1] == 32 {
+        $trimmed := []int{}
+        trimmed.reserve(out.len - 1)
+        for k in 0:(out.len - 1) { trimmed.push(out[k]) }
+        << string_from_bytes(trimmed)
+    }
+    << string_from_bytes(out)
+}
+
+// Split a comma-separated list (supports ASCII ',' and fullwidth '，') into TargetSpecs.
+fn parse_targets(spec &string) []TargetSpec {
+    $out := []TargetSpec{}
+    if spec.len == 0 { << out }
+    norm_commas := strings.replace_all(spec, "，", ",")
+    parts := strings.split(&norm_commas, ",")
+    for pi in 0:parts.len {
+        raw := strings.trim_space(&parts[pi])
+        if raw.len == 0 { -> }
+        fields := strings.fields(&raw)
+        $toks := []string{}
+        $spaced := ""
+        $compact := ""
+        for fi in 0:fields.len {
+            nt := normalize_token(&fields[fi])
+            if nt.len == 0 { -> }
+            if spaced.len > 0 { spaced = spaced + " " + nt } else { spaced = nt + "" }
+            compact = compact + nt
+            toks.push(nt)
+        }
+        if toks.len == 0 { -> }
+        non_ascii := str_has_non_ascii(&compact)
+        out.push(TargetSpec{
+            raw: raw + "",
+            norm_spaced: spaced,
+            norm_compact: compact,
+            tokens: toks,
+            has_non_ascii: non_ascii
+        })
+    }
+    << out
+}
+
+// Check if a free-form text matches a keep-word target (supports words, phrases, compound tokens, CJK).
+fn segment_matches_keep(seg_text &string, seg_words &[]transcribe.TranscriptWord, target &TargetSpec) bool {
+    $src_text := *seg_text + ""
+    if src_text.len == 0 && seg_words.len > 0 {
+        for wi in 0:seg_words.len {
+            if src_text.len > 0 { src_text = src_text + " " }
+            src_text = src_text + seg_words[wi].word
+        }
+    }
+    spaced := normalize_text_spaced(&src_text)
+    compact := normalize_token(&src_text)
+    if target.has_non_ascii {
+        if strings.contains(&compact, target.norm_compact + "") { << true }
+        if strings.contains(&spaced, target.norm_spaced + "") { << true }
+    } else {
+        if strings.contains(&spaced, target.norm_spaced + "") { << true }
+        if strings.contains(&compact, target.norm_compact + "") && target.tokens.len == 1 {
+            // Also verify word-level match for hyphenated/compound tokens like "u-m-m"
+            for wi in 0:seg_words.len {
+                wn := normalize_token(&seg_words[wi].word)
+                if wn == target.norm_compact { << true }
+                if is_compound_or_cjk(&seg_words[wi].word) && strings.contains(&wn, target.norm_compact + "") {
+                    << true
+                }
+            }
+        }
+    }
+    << false
+}
+
+// Segment-level removal fallback when a transcript segment has no word-level array (e.g. raw SRT).
+fn segment_matches_remove(seg_text &string, target &TargetSpec) bool {
+    if target.has_non_ascii {
+        compact := normalize_token(seg_text)
+        << strings.contains(&compact, target.norm_compact + "")
+    }
+    fields := strings.fields(seg_text)
+    $wnorms := []string{}
+    $wcomp := []bool{}
+    for fi in 0:fields.len {
+        nt := normalize_token(&fields[fi])
+        if nt.len == 0 { -> }
+        wnorms.push(nt)
+        wcomp.push(is_compound_or_cjk(&fields[fi]))
+    }
+    plen := target.tokens.len
+    if plen == 0 || wnorms.len < plen { << false }
+    if plen >= 2 {
+        limit := wnorms.len - plen + 1
+        for i in 0:limit {
+            $ok := true
+            for k in 0:plen {
+                idx := i + k
+                if wnorms[idx] != target.tokens[k] {
+                    ok = false
+                    <-
+                }
+            }
+            if ok { << true }
+        }
+        << false
+    }
+    tk := &target.tokens[0]
+    for i in 0:wnorms.len {
+        if wnorms[i] == *tk { << true }
+        if wcomp[i] && strings.contains(&wnorms[i], *tk + "") { << true }
+    }
+    << false
+}
+
+fn obtain_transcript(opts &TextEditOptions) transcribe.TranscribeReport {
+    if opts.transcript_path.len > 0 {
+        << transcribe.load_transcript_file(opts.transcript_path + "") >>>
+    }
+    $topts := transcribe.default_transcribe_options()
+    topts.input_path = opts.input_path + ""
+    if opts.model.len > 0 {
+        topts.model = opts.model + ""
+    } else {
+        topts.model = "tiny"
+    }
+    topts.language = opts.language + ""
+    << transcribe.run_transcribe(&topts) >>>
+}
+
+fn sort_and_merge_cuts(raw &[]TextSpan, dur_sec f64) []TextSpan {
+    $clamped := []TextSpan{}
+    clamped.reserve(raw.len)
+    for i in 0:raw.len {
+        $s := raw[i].start_sec
+        $e := raw[i].end_sec
+        if s < 0.0 { s = 0.0 }
+        if e > dur_sec { e = dur_sec }
+        if e <= s { -> }
+        clamped.push(TextSpan{start_sec: s, end_sec: e, reason: raw[i].reason + ""})
+    }
+    // Insertion sort by start_sec ascending (ties by end_sec)
+    for i in 1:clamped.len {
+        key := TextSpan{
+            start_sec: clamped[i].start_sec,
+            end_sec: clamped[i].end_sec,
+            reason: clamped[i].reason + ""
+        }
+        $j := i - 1
+        while j >= 0 && (clamped[j].start_sec > key.start_sec ||
+                         (clamped[j].start_sec == key.start_sec && clamped[j].end_sec > key.end_sec)) {
+            clamped[j + 1] = TextSpan{
+                start_sec: clamped[j].start_sec,
+                end_sec: clamped[j].end_sec,
+                reason: clamped[j].reason + ""
+            }
+            j -= 1
+        }
+        clamped[j + 1] = key
+    }
+
+    $merged := []TextSpan{}
+    for i in 0:clamped.len {
+        cur := &clamped[i]
+        if merged.len > 0 {
+            li := merged.len - 1
+            if cur.start_sec <= merged[li].end_sec + 0.005 {
+                if cur.end_sec > merged[li].end_sec {
+                    merged[li].end_sec = cur.end_sec
+                }
+                if cur.reason.len > 0 && !strings.contains(&merged[li].reason, cur.reason + "") && merged[li].reason.len < 96 {
+                    merged[li].reason = merged[li].reason + "+" + cur.reason
+                }
+                ->
+            }
+        }
+        merged.push(TextSpan{start_sec: cur.start_sec, end_sec: cur.end_sec, reason: cur.reason + ""})
+    }
+    << merged
+}
+
+fn sort_and_merge_keeps(raw &[]trim.KeepSpan, dur_sec f64) []trim.KeepSpan {
+    $clamped := []trim.KeepSpan{}
+    clamped.reserve(raw.len)
+    for i in 0:raw.len {
+        $s := raw[i].start_sec
+        $e := raw[i].end_sec
+        if s < 0.0 { s = 0.0 }
+        if e > dur_sec { e = dur_sec }
+        if e <= s { -> }
+        clamped.push(trim.KeepSpan{start_sec: s, end_sec: e})
+    }
+    for i in 1:clamped.len {
+        key := clamped[i]
+        $j := i - 1
+        while j >= 0 && clamped[j].start_sec > key.start_sec {
+            clamped[j + 1] = clamped[j]
+            j -= 1
+        }
+        clamped[j + 1] = key
+    }
+    $merged := []trim.KeepSpan{}
+    for i in 0:clamped.len {
+        cur := clamped[i]
+        if merged.len > 0 {
+            li := merged.len - 1
+            if cur.start_sec <= merged[li].end_sec + 0.02 {
+                if cur.end_sec > merged[li].end_sec {
+                    merged[li].end_sec = cur.end_sec
+                }
+                ->
+            }
+        }
+        merged.push(cur)
+    }
+    << merged
+}
+
+fn subtract_cuts_from_keeps(base_keeps &[]trim.KeepSpan, cuts &[]TextSpan) []trim.KeepSpan {
+    $out := []trim.KeepSpan{}
+    for bi in 0:base_keeps.len {
+        $cur_s := base_keeps[bi].start_sec
+        cur_e := base_keeps[bi].end_sec
+        for ci in 0:cuts.len {
+            cs := cuts[ci].start_sec
+            ce := cuts[ci].end_sec
+            if ce <= cur_s { -> }
+            if cs >= cur_e { <- }
+            if cs > cur_s && (cs - cur_s) > 0.05 {
+                out.push(trim.KeepSpan{start_sec: cur_s, end_sec: cs})
+            }
+            if ce > cur_s { cur_s = ce }
+            if cur_s >= cur_e { <- }
+        }
+        if (cur_e - cur_s) > 0.05 {
+            out.push(trim.KeepSpan{start_sec: cur_s, end_sec: cur_e})
+        }
+    }
+    << out
+}
+
+fn determine_mode(has_keep bool, has_rem_words bool, has_fillers bool) string {
+    if has_keep && (has_rem_words || has_fillers) {
+        if has_rem_words && has_fillers { << "keep+remove+fillers" }
+        if has_fillers { << "keep+fillers" }
+        << "keep+remove"
+    }
+    if has_keep { << "keep-words" }
+    if has_rem_words && has_fillers { << "remove-fillers+words" }
+    if has_fillers { << "remove-fillers" }
+    << "remove-words"
+}
+
+pub fn run_text_edit(opts &TextEditOptions) TextEditReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum text-edit: requires <input> and -o <output.mp4>")
+    }
+
+    rem_targets := parse_targets(&opts.remove_words)
+    keep_targets := parse_targets(&opts.keep_words)
+    if rem_targets.len == 0 && keep_targets.len == 0 && !opts.remove_fillers {
+        >> errors.new("xum text-edit: specify --remove-words, --keep-words, and/or --remove-fillers")
+    }
+
+    // 1. Probe exact input duration
+    info := detect.probe_file(opts.input_path + "") >>>
+    $dur_sec := f64(info.duration_ms) / 1000.0
+    if dur_sec <= 0.0 {
+        for i in 0:info.streams.len {
+            sd := f64(info.streams[i].duration_ms) / 1000.0
+            if sd > dur_sec { dur_sec = sd }
+        }
+    }
+
+    // 2. Load existing transcript (JSON/SRT) or run Whisper/ANE transcription
+    trep := obtain_transcript(opts) >>>
+    if dur_sec <= 0.0 && trep.duration_sec > 0.0 {
+        dur_sec = trep.duration_sec
+    }
+    if dur_sec <= 0.0 {
+        >> errors.new("xum text-edit: unable to determine input duration")
+    }
+
+    $pad := opts.pad_sec
+    if pad < 0.0 { pad = 0.0 }
+
+    // 3. Collect removal cut spans (fillers + remove_words single/compound/CJK/phrase matches)
+    $raw_cuts := []TextSpan{}
+    $removed_words_count := 0
+
+    if opts.remove_fillers || rem_targets.len > 0 {
+        for si in 0:trep.segments.len {
+            seg := &trep.segments[si]
+            if seg.words.len > 0 {
+                nw := seg.words.len
+                $wnorms := []string{}
+                $wcomp := []bool{}
+                $used := []bool{}
+                $active := []int{}
+                wnorms.reserve(nw)
+                wcomp.reserve(nw)
+                used.reserve(nw)
+                for wi in 0:nw {
+                    w := &seg.words[wi]
+                    nt := normalize_token(&w.word)
+                    wnorms.push(nt + "")
+                    wcomp.push(is_compound_or_cjk(&w.word))
+                    used.push(false)
+                    if nt.len > 0 { active.push(wi) }
+                }
+
+                // 3a. Filler removal
+                if opts.remove_fillers {
+                    for wi in 0:nw {
+                        w := &seg.words[wi]
+                        if w.is_filler && !used[wi] {
+                            used[wi] = true
+                            removed_words_count += 1
+                            lbl := strings.trim_space(&w.word)
+                            raw_cuts.push(TextSpan{
+                                start_sec: w.start_sec - pad,
+                                end_sec: w.end_sec + pad,
+                                reason: "filler:" + lbl
+                            })
+                        }
+                    }
+                }
+
+                // 3b. Multi-word consecutive phrase matching across active words in seg.words
+                for ti in 0:rem_targets.len {
+                    tgt := &rem_targets[ti]
+                    plen := tgt.tokens.len
+                    if plen < 2 || active.len < plen { -> }
+                    $ai := 0
+                    while ai + plen <= active.len {
+                        $ok := true
+                        for k in 0:plen {
+                            wi := active[ai + k]
+                            if wnorms[wi] != tgt.tokens[k] {
+                                ok = false
+                                <-
+                            }
+                        }
+                        if ok {
+                            $any_new := false
+                            for k in 0:plen {
+                                wi := active[ai + k]
+                                if !used[wi] { any_new = true }
+                                used[wi] = true
+                            }
+                            if any_new { removed_words_count += 1 }
+                            w0 := active[ai]
+                            w1 := active[ai + plen - 1]
+                            raw_cuts.push(TextSpan{
+                                start_sec: seg.words[w0].start_sec - pad,
+                                end_sec: seg.words[w1].end_sec + pad,
+                                reason: "remove:" + tgt.raw
+                            })
+                            ai += plen
+                        } else {
+                            ai += 1
+                        }
+                    }
+                }
+
+                // 3c. Single-word / compound / CJK matching (including consecutive CJK char spans)
+                for ti in 0:rem_targets.len {
+                    tgt := &rem_targets[ti]
+                    if tgt.tokens.len != 1 { -> }
+                    tk := &tgt.tokens[0]
+                    $ai := 0
+                    while ai < active.len {
+                        wi := active[ai]
+                        if used[wi] {
+                            ai += 1
+                            ->
+                        }
+                        wn := &wnorms[wi]
+                        $hit := false
+                        if *wn == *tk {
+                            hit = true
+                        } else if (tgt.has_non_ascii || wcomp[wi]) && strings.contains(wn, *tk + "") {
+                            hit = true
+                        }
+                        if hit {
+                            used[wi] = true
+                            removed_words_count += 1
+                            raw_cuts.push(TextSpan{
+                                start_sec: seg.words[wi].start_sec - pad,
+                                end_sec: seg.words[wi].end_sec + pad,
+                                reason: "remove:" + tgt.raw
+                            })
+                            ai += 1
+                            ->
+                        }
+                        // Consecutive multi-token CJK concatenation match (e.g. ["那", "么"] -> "那么")
+                        if tgt.has_non_ascii && tk.len > wn.len && strings.has_prefix(tk, *wn + "") {
+                            $cat := *wn + ""
+                            $end_ai := ai
+                            $steps := 1
+                            while end_ai + 1 < active.len && cat.len < tk.len && steps < 12 {
+                                next_ai := end_ai + 1
+                                nwi := active[next_ai]
+                                if used[nwi] { <- }
+                                cat = cat + wnorms[nwi]
+                                end_ai = next_ai
+                                steps += 1
+                                if cat == *tk {
+                                    for m in ai:(end_ai + 1) {
+                                        mwi := active[m]
+                                        used[mwi] = true
+                                    }
+                                    removed_words_count += 1
+                                    w_end := active[end_ai]
+                                    raw_cuts.push(TextSpan{
+                                        start_sec: seg.words[wi].start_sec - pad,
+                                        end_sec: seg.words[w_end].end_sec + pad,
+                                        reason: "remove:" + tgt.raw
+                                    })
+                                    ai = end_ai + 1
+                                    hit = true
+                                    <-
+                                }
+                                if !strings.has_prefix(tk, cat + "") { <- }
+                            }
+                            if hit { -> }
+                        }
+                        ai += 1
+                    }
+                }
+            } else if rem_targets.len > 0 && seg.text.len > 0 {
+                // Segment-level fallback when transcript has no word-level timestamps
+                for ti in 0:rem_targets.len {
+                    tgt := &rem_targets[ti]
+                    if segment_matches_remove(&seg.text, tgt) {
+                        removed_words_count += 1
+                        raw_cuts.push(TextSpan{
+                            start_sec: seg.start_sec - pad,
+                            end_sec: seg.end_sec + pad,
+                            reason: "remove:" + tgt.raw
+                        })
+                        <-
+                    }
+                }
+            }
+        }
+    }
+
+    removed_spans := sort_and_merge_cuts(&raw_cuts, dur_sec)
+
+    // 4. Build base keep spans (keep-words filter or full media duration) and subtract cuts
+    $base_keeps := []trim.KeepSpan{}
+    if keep_targets.len > 0 {
+        $raw_keeps := []trim.KeepSpan{}
+        for si in 0:trep.segments.len {
+            seg := &trep.segments[si]
+            $keep_seg := false
+            for ki in 0:keep_targets.len {
+                if segment_matches_keep(&seg.text, &seg.words, &keep_targets[ki]) {
+                    keep_seg = true
+                    <-
+                }
+            }
+            if keep_seg {
+                raw_keeps.push(trim.KeepSpan{
+                    start_sec: seg.start_sec - pad,
+                    end_sec: seg.end_sec + pad
+                })
+            }
+        }
+        base_keeps = sort_and_merge_keeps(&raw_keeps, dur_sec)
+    } else {
+        base_keeps.push(trim.KeepSpan{start_sec: 0.0, end_sec: dur_sec})
+    }
+
+    kept_spans := subtract_cuts_from_keeps(&base_keeps, &removed_spans)
+    if kept_spans.len == 0 {
+        >> errors.new("xum text-edit: edit removed 100% of video; nothing left to export")
+    }
+
+    // 5. Execute video+audio cut via trim.run_trim_spans
+    $topts := trim.default_trim_options()
+    topts.input_path = opts.input_path + ""
+    topts.output_path = opts.output_path + ""
+    topts.accurate = opts.accurate
+    if opts.acodec.len > 0 {
+        topts.acodec = opts.acodec + ""
+    } else {
+        topts.acodec = "aac"
+    }
+    trim_rep := trim.run_trim_spans(&topts, &kept_spans) >>>
+
+    $in_dur := dur_sec
+    if trim_rep.input_duration_sec > 0.0 { in_dur = trim_rep.input_duration_sec }
+    out_dur := trim_rep.kept_duration_sec
+    $saved_sec := in_dur - out_dur
+    if saved_sec < 0.0 { saved_sec = 0.0 }
+    $denom := in_dur
+    if denom < 0.001 { denom = 0.001 }
+    saved_pct := (saved_sec * 100.0) / denom
+
+    $out_kept := []trim.KeepSpan{}
+    out_kept.reserve(trim_rep.kept.len)
+    for i in 0:trim_rep.kept.len {
+        out_kept.push(trim_rep.kept[i])
+    }
+
+    base_mode := determine_mode(keep_targets.len > 0, rem_targets.len > 0, opts.remove_fillers)
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << TextEditReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        mode: base_mode + "/" + trim_rep.mode,
+        input_duration_sec: in_dur,
+        output_duration_sec: out_dur,
+        saved_sec: saved_sec,
+        saved_pct: saved_pct,
+        removed_words_count: removed_words_count,
+        removed_spans: removed_spans,
+        kept_spans: out_kept,
+        output_bytes: trim_rep.output_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

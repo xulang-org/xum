@@ -1,0 +1,323 @@
+@"github.com/xulang-org/xum/metrics"
+
+#errors
+#os
+#strconv
+#strings
+#sync/pool
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+
+// M:N Parallel Media Library Deep Auditor & Studio HTML Dashboard (`xum audit`):
+//   Scans a media directory across native M:N CPU workers via zero-copy `#os/mmap`,
+//   validating faststart, CICP color tagging, VFR, empty tracks, audio presence, and
+//   codec/bitrate compliance — emitting structured JSON and an optional self-contained
+//   dark-studio HTML dashboard (`--html report.html`)!
+
+pub struct AuditFileItem {
+    pub path string
+    pub filename string
+    pub status string          // "PASS" | "WARN" | "FAIL"
+    pub format string
+    pub file_bytes int
+    pub duration_sec f64
+    pub vcodec string
+    pub acodec string
+    pub width int
+    pub height int
+    pub fps f64
+    pub bitrate_kbps f64
+    pub faststart bool
+    pub hdr_label string
+    pub issues []string
+}
+
+pub struct AuditReport {
+    pub dir_path string
+    pub html_path string
+    pub files_scanned int
+    pub pass_count int
+    pub warn_count int
+    pub fail_count int
+    pub total_bytes int
+    pub total_duration_sec f64
+    pub items []AuditFileItem
+    pub html_bytes int
+    pub elapsed_ms f64
+}
+
+fn is_media_ext(name &string) bool {
+    low := strings.to_lower(name)
+    << strings.has_suffix(&low, ".mp4") || strings.has_suffix(&low, ".mov") ||
+       strings.has_suffix(&low, ".m4v") || strings.has_suffix(&low, ".mkv") ||
+       strings.has_suffix(&low, ".webm") || strings.has_suffix(&low, ".ts") ||
+       strings.has_suffix(&low, ".m4a")
+}
+
+fn audit_one_file(path string, filename string) AuditFileItem {
+    info := detect.probe_file(path + "") >>> (err) {
+        $iss := []string{}
+        iss.push("PROBE_ERROR: " + err.msg())
+        << AuditFileItem{
+            path: path + "",
+            filename: filename + "",
+            status: "FAIL",
+            format: "unknown",
+            file_bytes: 0,
+            duration_sec: 0.0,
+            vcodec: "none",
+            acodec: "none",
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            bitrate_kbps: 0.0,
+            faststart: false,
+            hdr_label: "n/a",
+            issues: iss
+        }
+    }
+
+    $iss := []string{}
+    $vcodec := "none"
+    $acodec := "none"
+    $w := 0 $h := 0
+    $fps := 0.0
+    $hdr := "SDR"
+    $has_v := false
+    $has_a := false
+
+    if (info.format_name == "mp4" || info.format_name == "mov") && !info.is_faststart {
+        iss.push("NON_FASTSTART")
+    }
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if s.samples.len == 0 {
+            iss.push("EMPTY_TRACK_" + strconv.itoa(s.id))
+            ->
+        }
+        if s.kind == media.TRACK_VIDEO && !has_v {
+            has_v = true
+            vcodec = media.codec_name(s.codec)
+            w = s.width
+            h = s.height
+            fps = s.fps.to_f64()
+            hdr = s.color.hdr_label()
+            if !s.color.explicit { iss.push("UNSPECIFIED_COLOR_CICP") }
+            if s.is_vfr { iss.push("VARIABLE_FRAMERATE") }
+        } else if s.kind == media.TRACK_AUDIO && !has_a {
+            has_a = true
+            acodec = media.codec_name(s.codec)
+        }
+    }
+    if has_v && !has_a { iss.push("NO_AUDIO_TRACK") }
+    if !has_v && !has_a { iss.push("NO_PLAYABLE_STREAMS") }
+
+    $status := "PASS"
+    if !has_v && !has_a { status = "FAIL" }
+    else if iss.len > 0 { status = "WARN" }
+
+    dur := f64(info.duration_ms) / 1000.0
+    br_kbps := f64(info.bitrate_bps) / 1000.0
+    << AuditFileItem{
+        path: path + "",
+        filename: filename + "",
+        status: status,
+        format: info.format_name + "",
+        file_bytes: info.file_size,
+        duration_sec: dur,
+        vcodec: vcodec,
+        acodec: acodec,
+        width: w,
+        height: h,
+        fps: fps,
+        bitrate_kbps: br_kbps,
+        faststart: info.is_faststart,
+        hdr_label: hdr,
+        issues: iss
+    }
+}
+
+struct AuditJobOut {
+    idx int
+    item AuditFileItem
+}
+
+fn clone_audit_item(it &AuditFileItem) AuditFileItem {
+    $iss := []string{}
+    for i in 0:it.issues.len { iss.push(it.issues[i] + "") }
+    << AuditFileItem{
+        path: it.path + "",
+        filename: it.filename + "",
+        status: it.status + "",
+        format: it.format + "",
+        file_bytes: it.file_bytes,
+        duration_sec: it.duration_sec,
+        vcodec: it.vcodec + "",
+        acodec: it.acodec + "",
+        width: it.width,
+        height: it.height,
+        fps: it.fps,
+        bitrate_kbps: it.bitrate_kbps,
+        faststart: it.faststart,
+        hdr_label: it.hdr_label + "",
+        issues: iss
+    }
+}
+
+fn audit_worker(idx int, path string, fname string, done chan AuditJobOut) {
+    it := audit_one_file(path + "", fname + "")
+    done <- AuditJobOut{idx: idx, item: it}
+}
+
+fn fmt_f1_a(v f64) string {
+    scaled := int(v * 10.0 + 0.5)
+    << strconv.itoa(scaled / 10) + "." + strconv.itoa(scaled % 10)
+}
+
+fn html_esc(s &string) string {
+    $out := ""
+    for i in 0:s.len {
+        c := s[i] & 255
+        if c == 60 { out = out + "&lt;" }
+        else if c == 62 { out = out + "&gt;" }
+        else if c == 38 { out = out + "&amp;" }
+        else if c == 34 { out = out + "&quot;" }
+        else { out = out + string_from_byte(c) }
+    }
+    << out
+}
+
+fn build_audit_html(rep &AuditReport) string {
+    $h := "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>xum Media Library Audit</title><style>"
+    h = h + "body{margin:0;padding:28px;background:#090E1A;color:#E2E8F0;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,sans-serif;}"
+    h = h + "h1{margin:0 0 6px;font-size:24px;color:#38BDF8;} .sub{color:#94A3B8;font-size:13px;margin-bottom:22px;}"
+    h = h + ".cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:24px;}"
+    h = h + ".card{background:#111827;border:1px solid #1E293B;border-radius:10px;padding:16px;}"
+    h = h + ".card .k{font-size:12px;color:#94A3B8;text-transform:uppercase;} .card .v{font-size:26px;font-weight:700;margin-top:4px;}"
+    h = h + ".pass{color:#34D399;} .warn{color:#FBBF24;} .fail{color:#F87171;}"
+    h = h + "table{width:100%;border-collapse:collapse;background:#0F172A;border-radius:10px;overflow:hidden;border:1px solid #1E293B;font-size:13px;}"
+    h = h + "th,td{padding:10px 12px;text-align:left;border-bottom:1px solid #1E293B;} th{background:#1E293B;color:#94A3B8;font-weight:600;}"
+    h = h + ".badge{padding:3px 8px;border-radius:999px;font-weight:700;font-size:11px;}"
+    h = h + ".b-PASS{background:#064E3B;color:#34D399;} .b-WARN{background:#78350F;color:#FBBF24;} .b-FAIL{background:#7F1D1D;color:#F87171;}"
+    h = h + "</style></head><body>"
+    h = h + "<h1>xum Media Library Audit Dashboard</h1>"
+    h = h + "<div class=\"sub\">Directory: " + html_esc(&rep.dir_path) + " &middot; Scanned in " + fmt_f1_a(rep.elapsed_ms) + " ms</div>"
+    h = h + "<div class=\"cards\">"
+    h = h + "<div class=\"card\"><div class=\"k\">Files Scanned</div><div class=\"v\">" + strconv.itoa(rep.files_scanned) + "</div></div>"
+    h = h + "<div class=\"card\"><div class=\"k\">PASS / WARN / FAIL</div><div class=\"v\"><span class=\"pass\">" + strconv.itoa(rep.pass_count) + "</span> / <span class=\"warn\">" + strconv.itoa(rep.warn_count) + "</span> / <span class=\"fail\">" + strconv.itoa(rep.fail_count) + "</span></div></div>"
+    mb := f64(rep.total_bytes) / 1048576.0
+    h = h + "<div class=\"card\"><div class=\"k\">Total Fleet Size</div><div class=\"v\">" + fmt_f1_a(mb) + " MiB</div></div>"
+    h = h + "<div class=\"card\"><div class=\"k\">Total Duration</div><div class=\"v\">" + fmt_f1_a(rep.total_duration_sec) + " s</div></div>"
+    h = h + "</div>"
+    h = h + "<table><thead><tr><th>File</th><th>Status</th><th>Format</th><th>Video</th><th>Audio</th><th>Duration</th><th>Bitrate</th><th>Faststart</th><th>Findings</th></tr></thead><tbody>"
+    for i in 0:rep.items.len {
+        it := &rep.items[i]
+        res_s := strconv.itoa(it.width) + "x" + strconv.itoa(it.height) + " " + it.vcodec + " (" + it.hdr_label + ")"
+        $fs_s := "No"
+        if it.faststart { fs_s = "Yes" }
+        $iss_s := "Clean"
+        if it.issues.len > 0 {
+            $tmp_i := []string{}
+            for k in 0:it.issues.len { tmp_i.push(it.issues[k] + "") }
+            iss_s = strings.join(tmp_i, ", ")
+        }
+        h = h + "<tr><td>" + html_esc(&it.filename) + "</td>"
+        h = h + "<td><span class=\"badge b-" + it.status + "\">" + it.status + "</span></td>"
+        h = h + "<td>" + html_esc(&it.format) + "</td>"
+        h = h + "<td>" + html_esc(&res_s) + "</td>"
+        h = h + "<td>" + html_esc(&it.acodec) + "</td>"
+        h = h + "<td>" + fmt_f1_a(it.duration_sec) + " s</td>"
+        h = h + "<td>" + fmt_f1_a(it.bitrate_kbps) + " kbps</td>"
+        h = h + "<td>" + fs_s + "</td>"
+        h = h + "<td>" + html_esc(&iss_s) + "</td></tr>"
+    }
+    h = h + "</tbody></table></body></html>\n"
+    << h
+}
+
+pub fn audit_directory(dir_path string, html_out string) AuditReport {
+    t0 := now_ns()
+    if dir_path.len == 0 {
+        >> errors.new("xum audit: requires <dir>")
+    }
+    listing := os.read_dir(dir_path + "") >>>
+    lines := strings.split(&listing, "\n")
+    $paths := []string{}
+    $fnames := []string{}
+    for i in 0:lines.len {
+        nm := strings.trim_space(&lines[i])
+        if nm.len > 0 && is_media_ext(&nm) {
+            fnames.push(nm + "")
+            paths.push(dir_path + "/" + nm)
+        }
+    }
+    if paths.len == 0 {
+        >> errors.new("xum audit: no media files found in " + dir_path)
+    }
+
+    // Parallel M:N probe across all CPU cores!
+    $items := []AuditFileItem{}
+    for i in 0:paths.len {
+        items.push(AuditFileItem{
+            path: "", filename: "", status: "FAIL", format: "", file_bytes: 0,
+            duration_sec: 0.0, vcodec: "", acodec: "", width: 0, height: 0,
+            fps: 0.0, bitrate_kbps: 0.0, faststart: false, hdr_label: "", issues: []string{}
+        })
+    }
+
+    if paths.len <= 2 {
+        for i in 0:paths.len {
+            items[i] = audit_one_file(paths[i] + "", fnames[i] + "")
+        }
+    } else {
+        $procs := pool.cpu_count()
+        if procs > paths.len { procs = paths.len }
+        if procs < 2 { procs = 2 }
+        actual := pool.set_max_procs(procs)
+        done := chan AuditJobOut{cap: paths.len}
+        for i in 0:paths.len {
+            xu audit_worker(i, paths[i] + "", fnames[i] + "", done)
+        }
+        for i in 0:paths.len {
+            r := <-done
+            ri := r.idx
+            items[ri] = clone_audit_item(&r.item)
+        }
+        if actual > 1 { pool.stop_scheduler() }
+    }
+
+    $pass_c := 0
+    $warn_c := 0
+    $fail_c := 0
+    $tot_b := 0
+    $tot_d := 0.0
+    for i in 0:items.len {
+        it := &items[i]
+        if it.status == "PASS" { pass_c += 1 }
+        else if it.status == "WARN" { warn_c += 1 }
+        else { fail_c += 1 }
+        tot_b += it.file_bytes
+        tot_d = tot_d + it.duration_sec
+    }
+
+    $rep := AuditReport{
+        dir_path: dir_path + "",
+        html_path: html_out + "",
+        files_scanned: items.len,
+        pass_count: pass_c,
+        warn_count: warn_c,
+        fail_count: fail_c,
+        total_bytes: tot_b,
+        total_duration_sec: tot_d,
+        items: items,
+        html_bytes: 0,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+    if html_out.len > 0 {
+        html_txt := build_audit_html(&rep)
+        os.write(html_out + "", html_txt + "") >>>
+        rep.html_bytes = html_txt.len
+        rep.elapsed_ms = f64(now_ns() - t0) / 1000000.0
+    }
+    << rep
+}

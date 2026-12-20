@@ -1,0 +1,285 @@
+@"github.com/xulang-org/xum/preview/visual"
+
+#errors
+#ffi
+#image
+imgcol #image/color
+#image/png
+#math
+#os
+#strconv
+loudness #"github.com/xulang-org/xum/dsp/loudness"
+hw #"github.com/xulang-org/xum/codec/hw"
+
+// 100% Pure-Xu Broadcast Audio Stereo Waveform + BS.1770-4 Loudness Visualizer (`xum waveform`).
+// Replaces FFmpeg's slow & stark `showwavespic` with a high-DPI dark-slate broadcast studio
+// dual-channel Peak + RMS envelope PNG with dB gridlines and time ticks.
+
+pub struct WaveformReport {
+    pub input_path string
+    pub output_path string
+    pub width int
+    pub height int
+    pub duration_sec f64
+    pub integrated_lufs f64
+    pub true_peak_dbtp f64
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+fn clamp_i(v int, lo int, hi int) int {
+    if v < lo { << lo }
+    if v > hi { << hi }
+    << v
+}
+
+fn abs_wf(x f64) f64 {
+    if x < 0.0 { << 0.0 - x }
+    << x
+}
+
+pub fn generate_waveform_png(input_path string, out_png string, width int, height int) WaveformReport {
+    t0 := now_ns()
+    $w := width
+    $h := height
+    if w <= 0 { w = 1280 }
+    if h <= 0 { h = 360 }
+    if w < 120 { w = 120 }
+    if h < 80 { h = 80 }
+
+    da := loudness.decode_file_audio_f32(input_path + "") >>>
+    ch := da.channels
+    sr := da.sample_rate
+    if ch <= 0 || sr <= 0 { >> errors.new("xum waveform: invalid audio stream") }
+    n_frames := da.pcm.len / ch
+    if n_frames == 0 { >> errors.new("xum waveform: decoded 0 audio frames") }
+
+    // Measure exact BS.1770-4 loudness simultaneously
+    $meter := loudness.new_r128_meter(sr, ch)
+    meter.feed_f32_slice(&da.pcm, n_frames)
+    lrep := meter.finalize(input_path + "", 0.0)
+
+    $img := image.new_rgba8(image.rect(0, 0, w, h))
+    stride := img.stride
+    // Deep studio slate gradient background (#090E1A -> #0F172A) directly in img.pix
+    $prev_t := -1
+    unsafe {
+        pix_base := ffi.bytes_mut_ptr($&img.pix)
+        for y in 0:h {
+            t := (y * 12) / h
+            row_off := y * stride
+            if t == prev_t && y > 0 {
+                ffi.memcpy(ffi.offset(pix_base, row_off), ffi.offset(pix_base, (y - 1) * stride), stride)
+            } else {
+                r := u8(9 + t / 2)
+                g := u8(14 + t)
+                b := u8(26 + t * 2)
+                $p := row_off
+                for x in 0:w {
+                    img.pix[p] = r
+                    img.pix[p + 1] = g
+                    img.pix[p + 2] = b
+                    img.pix[p + 3] = u8(255)
+                    p += 4
+                }
+                prev_t = t
+            }
+        }
+    }
+
+    pad_x := 20
+    pad_y := 18
+    $plot_w := w - pad_x * 2
+    if plot_w < 16 { plot_w = 16 }
+    plot_h := h - pad_y * 2
+    mid_l := pad_y + plot_h / 4
+    mid_r := pad_y + (plot_h * 3) / 4
+    half_amp := (plot_h / 4) - 8
+    sep_y := pad_y + plot_h / 2
+
+    // Subtle horizontal gridlines (centerlines, -6dB, separator)
+    grid_c := imgcol.rgba8(30, 41, 59, 255)
+    axis_c := imgcol.rgba8(51, 65, 85, 255)
+    for x in pad_x:(w - pad_x) {
+        img.set_rgba(x, sep_y, axis_c)
+        img.set_rgba(x, mid_l, grid_c)
+        img.set_rgba(x, mid_r, grid_c)
+        q := half_amp / 2
+        if mid_l - q >= pad_y { img.set_rgba(x, mid_l - q, grid_c) }
+        if mid_l + q < sep_y { img.set_rgba(x, mid_l + q, grid_c) }
+        if mid_r - q > sep_y { img.set_rgba(x, mid_r - q, grid_c) }
+        if mid_r + q < h - pad_y { img.set_rgba(x, mid_r + q, grid_c) }
+    }
+
+    // Vertical 1-second time grid ticks
+    dur_sec := f64(n_frames) / f64(sr)
+    if dur_sec > 0.5 {
+        $sec_step := 1
+        if dur_sec > 30.0 { sec_step = 5 }
+        if dur_sec > 120.0 { sec_step = 15 }
+        $s_cur := sec_step
+        while f64(s_cur) < dur_sec {
+            tx := pad_x + int((f64(s_cur) / dur_sec) * f64(plot_w))
+            if tx > pad_x && tx < w - pad_x {
+                for y in pad_y:(h - pad_y) {
+                    if (y & 3) == 0 { img.set_rgba(tx, y, grid_c) }
+                }
+            }
+            s_cur += sec_step
+        }
+    }
+
+    // Compute per-column Peak & RMS for Left (ch 0) and Right (ch 1 or ch 0 if mono)
+    zero_f := f32(0.0)
+    for col in 0:plot_w {
+        f0 := (col * n_frames) / plot_w
+        $f1 := ((col + 1) * n_frames) / plot_w
+        if f1 <= f0 { f1 = f0 + 1 }
+        if f1 > n_frames { f1 = n_frames }
+        cnt := f1 - f0
+
+        $pk_l := zero_f
+        $pk_r := zero_f
+        $sq_l := zero_f
+        $sq_r := zero_f
+        if ch == 2 {
+            for fi in f0:f1 {
+                idx := fi * 2
+                s0 := da.pcm[idx]
+                s1 := da.pcm[idx + 1]
+                $lv := s0
+                if lv < zero_f { lv = zero_f - lv }
+                $rv := s1
+                if rv < zero_f { rv = zero_f - rv }
+                if lv > pk_l { pk_l = lv }
+                if rv > pk_r { pk_r = rv }
+                sq_l = sq_l + s0 * s0
+                sq_r = sq_r + s1 * s1
+            }
+        } else if ch == 1 {
+            for fi in f0:f1 {
+                s0 := da.pcm[fi]
+                $lv := s0
+                if lv < zero_f { lv = zero_f - lv }
+                if lv > pk_l { pk_l = lv }
+                sq_l = sq_l + s0 * s0
+            }
+            pk_r = pk_l
+            sq_r = sq_l
+        } else {
+            for fi in f0:f1 {
+                s0 := da.pcm[fi * ch]
+                s1 := da.pcm[fi * ch + 1]
+                $lv := s0
+                if lv < zero_f { lv = zero_f - lv }
+                $rv := s1
+                if rv < zero_f { rv = zero_f - rv }
+                if lv > pk_l { pk_l = lv }
+                if rv > pk_r { pk_r = rv }
+                sq_l = sq_l + s0 * s0
+                sq_r = sq_r + s1 * s1
+            }
+        }
+        $pk_l64 := f64(pk_l)
+        $pk_r64 := f64(pk_r)
+        $rms_l := math.sqrt(f64(sq_l) / f64(cnt))
+        $rms_r := math.sqrt(f64(sq_r) / f64(cnt))
+        if pk_l64 > 1.0 { pk_l64 = 1.0 }
+        if pk_r64 > 1.0 { pk_r64 = 1.0 }
+        if rms_l > 1.0 { rms_l = 1.0 }
+        if rms_r > 1.0 { rms_r = 1.0 }
+
+        x := pad_x + col
+        x_off := x * 4
+        // Left channel (Cyan #06B6D4 outer peak + Bright Sky #38BDF8 RMS core)
+        h_pk_l := int(pk_l64 * f64(half_amp) + 0.5)
+        h_rm_l := int(rms_l * f64(half_amp) + 0.5)
+        y_l0 := clamp_i(mid_l - h_pk_l, pad_y, sep_y - 1)
+        y_l1 := clamp_i(mid_l + h_pk_l, pad_y, sep_y - 1)
+        ry_l0 := clamp_i(mid_l - h_rm_l, y_l0, y_l1 + 1)
+        ry_l1 := clamp_i(mid_l + h_rm_l, y_l0 - 1, y_l1)
+        $poff := y_l0 * stride + x_off
+        for _ in y_l0:ry_l0 {
+            img.pix[poff] = u8(14)
+            img.pix[poff + 1] = u8(116)
+            img.pix[poff + 2] = u8(144)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in ry_l0:(ry_l1 + 1) {
+            img.pix[poff] = u8(56)
+            img.pix[poff + 1] = u8(189)
+            img.pix[poff + 2] = u8(248)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in (ry_l1 + 1):(y_l1 + 1) {
+            img.pix[poff] = u8(14)
+            img.pix[poff + 1] = u8(116)
+            img.pix[poff + 2] = u8(144)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+
+        // Right channel (Emerald #10B981 outer peak + Mint #34D399 RMS core)
+        h_pk_r := int(pk_r64 * f64(half_amp) + 0.5)
+        h_rm_r := int(rms_r * f64(half_amp) + 0.5)
+        y_r0 := clamp_i(mid_r - h_pk_r, sep_y + 1, h - pad_y - 1)
+        y_r1 := clamp_i(mid_r + h_pk_r, sep_y + 1, h - pad_y - 1)
+        ry_r0 := clamp_i(mid_r - h_rm_r, y_r0, y_r1 + 1)
+        ry_r1 := clamp_i(mid_r + h_rm_r, y_r0 - 1, y_r1)
+        poff = y_r0 * stride + x_off
+        for _ in y_r0:ry_r0 {
+            img.pix[poff] = u8(4)
+            img.pix[poff + 1] = u8(120)
+            img.pix[poff + 2] = u8(87)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in ry_r0:(ry_r1 + 1) {
+            img.pix[poff] = u8(52)
+            img.pix[poff + 1] = u8(211)
+            img.pix[poff + 2] = u8(153)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+        for _ in (ry_r1 + 1):(y_r1 + 1) {
+            img.pix[poff] = u8(4)
+            img.pix[poff + 1] = u8(120)
+            img.pix[poff + 2] = u8(87)
+            img.pix[poff + 3] = u8(255)
+            poff += stride
+        }
+    }
+
+    // Crisp outer studio border
+    bdr := imgcol.rgba8(51, 65, 85, 255)
+    for x in pad_x:(w - pad_x) {
+        img.set_rgba(x, pad_y, bdr)
+        img.set_rgba(x, h - pad_y - 1, bdr)
+    }
+    for y in pad_y:(h - pad_y) {
+        img.set_rgba(pad_x, y, bdr)
+        img.set_rgba(w - pad_x - 1, y, bdr)
+    }
+
+    $out_bytes := hw.portable_img_save_rgba8(out_png + "", &img.pix, img.rect.dx(), img.rect.dy())
+    if out_bytes <= 0 {
+        encoded := png.encode_rgba8_string(&img) >>>
+        os.write(out_png + "", encoded + "") >>>
+        out_bytes = encoded.len
+    }
+    elapsed_ms := f64(now_ns() - t0) / 1000000.0
+
+    << WaveformReport{
+        input_path: input_path + "",
+        output_path: out_png + "",
+        width: w,
+        height: h,
+        duration_sec: dur_sec,
+        integrated_lufs: lrep.integrated_lufs,
+        true_peak_dbtp: lrep.true_peak_dbtp,
+        output_bytes: out_bytes,
+        elapsed_ms: elapsed_ms
+    }
+}

@@ -1,0 +1,762 @@
+@"github.com/xulang-org/xum/format/cmaf"
+
+#errors
+#ffi
+#os
+#os/mmap
+media #"github.com/xulang-org/xum/core/media"
+platform #"github.com/xulang-org/xum/core/platform"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+
+// 100% Pure-Xu Zero-Copy ISO/IEC 23000-19 CMAF (fMP4) Packager.
+// Emits:
+//   - Initialization Segment (`init.mp4`): ftyp + moov(mvhd, trak/stsd, mvex/trex)
+//   - Media Segments (`seg_XXXX.m4s`): styp + moof(mfhd, traf/tfhd/tfdt/trun) + mdat
+// Media payloads are streamed directly from source #os/mmap via kernel `write_to_file` (0 copies).
+
+struct BoxBuf {
+    buf []u8
+}
+
+fn new_bb(cap int) BoxBuf {
+    $b := []u8{}
+    b.reserve(cap)
+    << BoxBuf{buf: b}
+}
+
+fn (w $&BoxBuf) put_u8(v int) { w.buf.push(u8(v & 255)) }
+fn (w $&BoxBuf) put_u16(v int) {
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+fn (w $&BoxBuf) put_u24(v int) {
+    w.buf.push(u8((v >> 16) & 255))
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+fn (w $&BoxBuf) put_u32(v int) {
+    w.buf.push(u8((v >> 24) & 255))
+    w.buf.push(u8((v >> 16) & 255))
+    w.buf.push(u8((v >> 8) & 255))
+    w.buf.push(u8(v & 255))
+}
+fn (w $&BoxBuf) put_u64(v int) {
+    w.put_u32((v >> 32) & 0xffffffff)
+    w.put_u32(v & 0xffffffff)
+}
+fn (w $&BoxBuf) put_fourcc(s string) {
+    for i in 0:4 {
+        if i < s.len { w.buf.push(u8(s[i] & 255)) } else { w.buf.push(u8(32)) }
+    }
+}
+fn (w $&BoxBuf) put_zeros(n int) {
+    for i in 0:n { w.buf.push(u8(0)) }
+}
+fn (w $&BoxBuf) put_bytes(src &[]u8) {
+    for i in 0:src.len { w.buf.push(src[i]) }
+}
+
+fn wrap_box(typ string, body &[]u8) []u8 {
+    sz := 8 + body.len
+    $out := []u8{}
+    out.reserve(sz)
+    out.push(u8((sz >> 24) & 255))
+    out.push(u8((sz >> 16) & 255))
+    out.push(u8((sz >> 8) & 255))
+    out.push(u8(sz & 255))
+    for i in 0:4 { out.push(u8(typ[i] & 255)) }
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn wrap_fullbox(typ string, ver int, flags int, body &[]u8) []u8 {
+    sz := 12 + body.len
+    $out := []u8{}
+    out.reserve(sz)
+    out.push(u8((sz >> 24) & 255))
+    out.push(u8((sz >> 16) & 255))
+    out.push(u8((sz >> 8) & 255))
+    out.push(u8(sz & 255))
+    for i in 0:4 { out.push(u8(typ[i] & 255)) }
+    out.push(u8(ver & 255))
+    out.push(u8((flags >> 16) & 255))
+    out.push(u8((flags >> 8) & 255))
+    out.push(u8(flags & 255))
+    for i in 0:body.len { out.push(body[i]) }
+    << out
+}
+
+fn write_all_u8(f $&os.File, data &[]u8) int {
+    if data.len == 0 { << 0 }
+    $s := make_string(data.len)
+    for i in 0:data.len { s[i] = int(data[i]) }
+    _ := f.write(s) >>>
+    << data.len
+}
+
+fn build_stsd(s &media.StreamInfo) []u8 {
+    << mp4.build_stsd_box(s)
+}
+
+fn empty_fullbox_u32_zero(typ string) []u8 {
+    $b := new_bb(4)
+    b.put_u32(0)
+    << wrap_fullbox(typ, 0, 0, &b.buf)
+}
+
+fn build_cmaf_trak_box(s &media.StreamInfo, track_id int) []u8 {
+    $ts := 1000
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den > 0 { ts = s.timebase.den }
+
+    $tkhd := new_bb(80)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0)
+    tkhd.put_u32(track_id)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0)
+    tkhd.put_zeros(8)
+    tkhd.put_u16(0)
+    tkhd.put_u16(0)
+    if s.kind == media.TRACK_AUDIO { tkhd.put_u16(0x0100) } else { tkhd.put_u16(0) }
+    tkhd.put_u16(0)
+    tkhd.put_u32(0x00010000)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0x00010000)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0)
+    tkhd.put_u32(0x40000000)
+    if s.kind == media.TRACK_VIDEO {
+        tkhd.put_u32(s.width << 16)
+        tkhd.put_u32(s.height << 16)
+    } else {
+        tkhd.put_u32(0)
+        tkhd.put_u32(0)
+    }
+    tkhd_box := wrap_fullbox("tkhd", 0, 3, &tkhd.buf)
+
+    $mdhd := new_bb(20)
+    mdhd.put_u32(0)
+    mdhd.put_u32(0)
+    mdhd.put_u32(ts)
+    mdhd.put_u32(0)
+    mdhd.put_u16(0x55c4)
+    mdhd.put_u16(0)
+    mdhd_box := wrap_fullbox("mdhd", 0, 0, &mdhd.buf)
+
+    $hdlr := new_bb(32)
+    hdlr.put_u32(0)
+    if s.kind == media.TRACK_VIDEO { hdlr.put_fourcc("vide") } else { hdlr.put_fourcc("soun") }
+    hdlr.put_zeros(12)
+    hdlr.put_u8(0)
+    hdlr_box := wrap_fullbox("hdlr", 0, 0, &hdlr.buf)
+
+    $xmhd_box := []u8{}
+    if s.kind == media.TRACK_VIDEO {
+        $v := new_bb(8)
+        v.put_zeros(8)
+        xmhd_box = wrap_fullbox("vmhd", 0, 1, &v.buf)
+    } else {
+        $sm := new_bb(4)
+        sm.put_zeros(4)
+        xmhd_box = wrap_fullbox("smhd", 0, 0, &sm.buf)
+    }
+
+    $url_empty := []u8{}
+    url_box := wrap_fullbox("url ", 0, 1, &url_empty)
+    $dref := new_bb(4 + url_box.len)
+    dref.put_u32(1)
+    dref.put_bytes(&url_box)
+    dref_box := wrap_fullbox("dref", 0, 0, &dref.buf)
+    dinf_box := wrap_box("dinf", &dref_box)
+
+    stsd_box := build_stsd(s)
+    stts_box := empty_fullbox_u32_zero("stts")
+    stsc_box := empty_fullbox_u32_zero("stsc")
+    $stsz_b := new_bb(8)
+    stsz_b.put_u32(0)
+    stsz_b.put_u32(0)
+    stsz_box := wrap_fullbox("stsz", 0, 0, &stsz_b.buf)
+    stco_box := empty_fullbox_u32_zero("stco")
+
+    $stbl := new_bb(stsd_box.len + 128)
+    stbl.put_bytes(&stsd_box)
+    stbl.put_bytes(&stts_box)
+    stbl.put_bytes(&stsc_box)
+    stbl.put_bytes(&stsz_box)
+    stbl.put_bytes(&stco_box)
+    stbl_box := wrap_box("stbl", &stbl.buf)
+
+    $minf := new_bb(xmhd_box.len + dinf_box.len + stbl_box.len)
+    minf.put_bytes(&xmhd_box)
+    minf.put_bytes(&dinf_box)
+    minf.put_bytes(&stbl_box)
+    minf_box := wrap_box("minf", &minf.buf)
+
+    $mdia := new_bb(mdhd_box.len + hdlr_box.len + minf_box.len)
+    mdia.put_bytes(&mdhd_box)
+    mdia.put_bytes(&hdlr_box)
+    mdia.put_bytes(&minf_box)
+    mdia_box := wrap_box("mdia", &mdia.buf)
+
+    $trak := new_bb(tkhd_box.len + mdia_box.len)
+    trak.put_bytes(&tkhd_box)
+    trak.put_bytes(&mdia_box)
+    << wrap_box("trak", &trak.buf)
+}
+
+fn build_cmaf_trex_box(track_id int) []u8 {
+    $trex := new_bb(20)
+    trex.put_u32(track_id)
+    trex.put_u32(1)
+    trex.put_u32(0)
+    trex.put_u32(0)
+    trex.put_u32(0)
+    << wrap_fullbox("trex", 0, 0, &trex.buf)
+}
+
+// Build CMAF Initialization Segment (`ftyp + moov`) bytes in memory.
+pub fn build_cmaf_init_av_bytes(v &media.StreamInfo, a &media.StreamInfo, has_audio bool) []u8 {
+    $ts := 1000
+    if v.timebase.is_valid() && v.timebase.num == 1 && v.timebase.den > 0 { ts = v.timebase.den }
+
+    $ftyp := new_bb(24)
+    ftyp.put_fourcc("isom")
+    ftyp.put_u32(512)
+    ftyp.put_fourcc("isom")
+    ftyp.put_fourcc("iso6")
+    ftyp.put_fourcc("cmfc")
+    ftyp.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp.buf)
+
+    $next_tid := 2
+    if has_audio { next_tid = 3 }
+    $mvhd := new_bb(96)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(ts)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u16(0x0100)
+    mvhd.put_zeros(10)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x40000000)
+    mvhd.put_zeros(24)
+    mvhd.put_u32(next_tid)
+    mvhd_box := wrap_fullbox("mvhd", 0, 0, &mvhd.buf)
+
+    v_trak := build_cmaf_trak_box(v, 1)
+    v_trex := build_cmaf_trex_box(1)
+    $a_trak := []u8{}
+    $a_trex := []u8{}
+    if has_audio {
+        a_trak = build_cmaf_trak_box(a, 2)
+        a_trex = build_cmaf_trex_box(2)
+    }
+
+    $mvex := new_bb(v_trex.len + a_trex.len)
+    mvex.put_bytes(&v_trex)
+    if a_trex.len > 0 { mvex.put_bytes(&a_trex) }
+    mvex_box := wrap_box("mvex", &mvex.buf)
+
+    $moov := new_bb(mvhd_box.len + v_trak.len + a_trak.len + mvex_box.len)
+    moov.put_bytes(&mvhd_box)
+    moov.put_bytes(&v_trak)
+    if a_trak.len > 0 { moov.put_bytes(&a_trak) }
+    moov.put_bytes(&mvex_box)
+    moov_box := wrap_box("moov", &moov.buf)
+
+    $res := []u8{}
+    res.reserve(ftyp_box.len + moov_box.len)
+    for i in 0:ftyp_box.len { res.push(ftyp_box[i]) }
+    for i in 0:moov_box.len { res.push(moov_box[i]) }
+    << res
+}
+
+// Write CMAF Initialization Segment (`init.mp4`): ftyp + moov(mvhd, trak..., mvex/trex...)
+pub fn write_cmaf_init_av(v &media.StreamInfo, a &media.StreamInfo, has_audio bool, path string) int {
+    init_bytes := build_cmaf_init_av_bytes(v, a, has_audio)
+    $f := os.create(path + "") >>>
+    written := cmaf_write_file_u8($&f, &init_bytes) >>> (err) {
+        _ := f.close()
+        >> errors.new(err.msg())
+    }
+    f.close() >>>
+    << written
+}
+
+// Write single-track CMAF Initialization Segment (`init.mp4`): ftyp + moov(mvhd, trak, mvex/trex)
+pub fn write_cmaf_init(s &media.StreamInfo, track_id int, path string) int {
+    $ts := 1000
+    if s.timebase.is_valid() && s.timebase.num == 1 && s.timebase.den > 0 { ts = s.timebase.den }
+
+    $ftyp := new_bb(24)
+    ftyp.put_fourcc("isom")
+    ftyp.put_u32(512)
+    ftyp.put_fourcc("isom")
+    ftyp.put_fourcc("iso6")
+    ftyp.put_fourcc("cmfc")
+    ftyp.put_fourcc("mp41")
+    ftyp_box := wrap_box("ftyp", &ftyp.buf)
+
+    $mvhd := new_bb(96)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(ts)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u16(0x0100)
+    mvhd.put_zeros(10)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x00010000)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0)
+    mvhd.put_u32(0x40000000)
+    mvhd.put_zeros(24)
+    mvhd.put_u32(track_id + 1)
+    mvhd_box := wrap_fullbox("mvhd", 0, 0, &mvhd.buf)
+
+    trak_box := build_cmaf_trak_box(s, track_id)
+    trex_box := build_cmaf_trex_box(track_id)
+    mvex_box := wrap_box("mvex", &trex_box)
+
+    $moov := new_bb(mvhd_box.len + trak_box.len + mvex_box.len)
+    moov.put_bytes(&mvhd_box)
+    moov.put_bytes(&trak_box)
+    moov.put_bytes(&mvex_box)
+    moov_box := wrap_box("moov", &moov.buf)
+
+    $f := os.create(path + "") >>>
+    $written := 0
+    written += write_all_u8($&f, &ftyp_box) >>>
+    written += write_all_u8($&f, &moov_box) >>>
+    f.close() >>>
+    << written
+}
+
+// Write one CMAF Media Segment (`seg_XXXX.m4s`): styp + moof(mfhd, traf/tfhd/tfdt/trun) + mdat (zero-copy!)
+pub fn write_cmaf_segment(src_map &mmap.Mapping, samples &[]media.SampleEntry,
+                          start_idx int, end_idx int, track_id int, seq_num int,
+                          base_decode_time int, path string) int {
+    cnt := end_idx - start_idx
+    if cnt <= 0 { >> errors.new("cmaf: empty segment") }
+
+    $styp := new_bb(20)
+    styp.put_fourcc("msdh")
+    styp.put_u32(0)
+    styp.put_fourcc("msdh")
+    styp.put_fourcc("msix")
+    styp.put_fourcc("cmfc")
+    styp_box := wrap_box("styp", &styp.buf)
+
+    // mfhd
+    $mfhd := new_bb(4)
+    mfhd.put_u32(seq_num)
+    mfhd_box := wrap_fullbox("mfhd", 0, 0, &mfhd.buf)
+
+    // tfhd (flags = 0x020000: default-base-is-moof)
+    $tfhd := new_bb(4)
+    tfhd.put_u32(track_id)
+    tfhd_box := wrap_fullbox("tfhd", 0, 0x020000, &tfhd.buf)
+
+    // tfdt (version 1, 64-bit baseMediaDecodeTime)
+    $tfdt := new_bb(8)
+    tfdt.put_u64(base_decode_time)
+    tfdt_box := wrap_fullbox("tfdt", 1, 0, &tfdt.buf)
+
+    // Compute exact moof size so trun data_offset points straight to mdat payload!
+    // trun: 12(fullbox) + 4(sample_count) + 4(data_offset) + cnt * 16(dur, sz, flags, cts)
+    trun_total := 12 + 8 + cnt * 16
+    traf_total := 8 + tfhd_box.len + tfdt_box.len + trun_total
+    moof_total := 8 + mfhd_box.len + traf_total
+    data_offset := moof_total + 8
+
+    // trun (version 1 signed cts, flags = 0x000F01)
+    $trun := new_bb(8 + cnt * 16)
+    trun.put_u32(cnt)
+    trun.put_u32(data_offset)
+    $mdat_payload := 0
+    for i in start_idx:end_idx {
+        e := samples[i]
+        $dur := e.duration
+        if dur <= 0 { dur = 1 }
+        $fl := 0x01010000 // non-sync, depends on other
+        if e.is_key { fl = 0x02000000 } // sync sample (IDR)
+        cts := e.pts - e.dts
+        trun.put_u32(dur)
+        trun.put_u32(e.size)
+        trun.put_u32(fl)
+        trun.put_u32(cts)
+        mdat_payload += e.size
+    }
+    trun_box := wrap_fullbox("trun", 1, 0x000F01, &trun.buf)
+
+    $traf := new_bb(traf_total)
+    traf.put_bytes(&tfhd_box)
+    traf.put_bytes(&tfdt_box)
+    traf.put_bytes(&trun_box)
+    traf_box := wrap_box("traf", &traf.buf)
+
+    $moof := new_bb(moof_total)
+    moof.put_bytes(&mfhd_box)
+    moof.put_bytes(&traf_box)
+    moof_box := wrap_box("moof", &moof.buf)
+
+    // mdat header (8 bytes)
+    $mdat_hdr := new_bb(8)
+    mdat_hdr.put_u32(8 + mdat_payload)
+    mdat_hdr.put_fourcc("mdat")
+
+    $hdr_all := new_bb(styp_box.len + moof_box.len + 8)
+    hdr_all.put_bytes(&styp_box)
+    hdr_all.put_bytes(&moof_box)
+    hdr_all.put_bytes(&mdat_hdr.buf)
+
+    $f := os.create(path + "") >>>
+    fd := f.descriptor() >>> (err) {
+        _ := f.close()
+        >> errors.new(err.msg())
+    }
+    $written := 0
+    unsafe {
+        written += cmaf_write_raw_fd(fd, ffi.bytes_ptr(&hdr_all.buf), hdr_all.buf.len) >>> (err) {
+            _ := f.close()
+            >> errors.new(err.msg())
+        }
+        base_p := src_map.raw_ptr()
+        $run_off := -1
+        $run_len := 0
+        for i in start_idx:end_idx {
+            e := samples[i]
+            if e.size > 0 {
+                if run_off >= 0 && run_off + run_len == e.offset {
+                    run_len += e.size
+                } else {
+                    if run_len > 0 {
+                        written += cmaf_write_raw_fd(fd, ffi.offset(base_p, run_off), run_len) >>> (err) {
+                            _ := f.close()
+                            >> errors.new(err.msg())
+                        }
+                    }
+                    run_off = e.offset
+                    run_len = e.size
+                }
+            }
+        }
+        if run_len > 0 {
+            written += cmaf_write_raw_fd(fd, ffi.offset(base_p, run_off), run_len) >>> (err) {
+                _ := f.close()
+                >> errors.new(err.msg())
+            }
+        }
+    }
+    f.close() >>>
+    << written
+}
+
+fn build_cmaf_frag_inner(payloads &[][]u8, samples &[]media.SampleEntry,
+                         track_id int, seq_num int, base_decode_time int,
+                         include_styp bool) []u8 {
+    cnt := samples.len
+    if cnt <= 0 || payloads.len != cnt { >> errors.new("cmaf: invalid in-memory segment") }
+
+    $styp_box := []u8{}
+    if include_styp {
+        $styp := new_bb(20)
+        styp.put_fourcc("msdh")
+        styp.put_u32(0)
+        styp.put_fourcc("msdh")
+        styp.put_fourcc("msix")
+        styp.put_fourcc("cmfc")
+        styp_box = wrap_box("styp", &styp.buf)
+    }
+
+    $mfhd := new_bb(4)
+    mfhd.put_u32(seq_num)
+    mfhd_box := wrap_fullbox("mfhd", 0, 0, &mfhd.buf)
+
+    $tfhd := new_bb(4)
+    tfhd.put_u32(track_id)
+    tfhd_box := wrap_fullbox("tfhd", 0, 0x020000, &tfhd.buf)
+
+    $tfdt := new_bb(8)
+    tfdt.put_u64(base_decode_time)
+    tfdt_box := wrap_fullbox("tfdt", 1, 0, &tfdt.buf)
+
+    trun_total := 12 + 8 + cnt * 16
+    traf_total := 8 + tfhd_box.len + tfdt_box.len + trun_total
+    moof_total := 8 + mfhd_box.len + traf_total
+    data_offset := moof_total + 8
+
+    $trun := new_bb(8 + cnt * 16)
+    trun.put_u32(cnt)
+    trun.put_u32(data_offset)
+    $mdat_payload := 0
+    for i in 0:cnt {
+        e := samples[i]
+        psz := payloads[i].len
+        $dur := e.duration
+        if dur <= 0 { dur = 1 }
+        $fl := 0x01010000
+        if e.is_key { fl = 0x02000000 }
+        cts := e.pts - e.dts
+        trun.put_u32(dur)
+        trun.put_u32(psz)
+        trun.put_u32(fl)
+        trun.put_u32(cts)
+        mdat_payload += psz
+    }
+    trun_box := wrap_fullbox("trun", 1, 0x000F01, &trun.buf)
+
+    $traf := new_bb(traf_total)
+    traf.put_bytes(&tfhd_box)
+    traf.put_bytes(&tfdt_box)
+    traf.put_bytes(&trun_box)
+    traf_box := wrap_box("traf", &traf.buf)
+
+    $moof := new_bb(moof_total)
+    moof.put_bytes(&mfhd_box)
+    moof.put_bytes(&traf_box)
+    moof_box := wrap_box("moof", &moof.buf)
+
+    $mdat_hdr := new_bb(8)
+    mdat_hdr.put_u32(8 + mdat_payload)
+    mdat_hdr.put_fourcc("mdat")
+
+    $all := []u8{}
+    all.reserve(styp_box.len + moof_box.len + 8 + mdat_payload)
+    for i in 0:styp_box.len { all.push(styp_box[i]) }
+    for i in 0:moof_box.len { all.push(moof_box[i]) }
+    for i in 0:mdat_hdr.buf.len { all.push(mdat_hdr.buf[i]) }
+    for i in 0:cnt {
+        for j in 0:payloads[i].len {
+            all.push(payloads[i][j])
+        }
+    }
+    << all
+}
+
+// Build one CMAF Media Segment (`styp + moof + mdat`) in memory from GOP packets.
+pub fn build_cmaf_segment_bytes(payloads &[][]u8, samples &[]media.SampleEntry,
+                                  track_id int, seq_num int, base_decode_time int) []u8 {
+    << build_cmaf_frag_inner(payloads, samples, track_id, seq_num, base_decode_time, true) >>>
+}
+
+// Build one fragmented MP4 fragment (`moof + mdat`) in memory for progressive recording.
+pub fn build_cmaf_fragment_bytes(payloads &[][]u8, samples &[]media.SampleEntry,
+                                   track_id int, seq_num int, base_decode_time int) []u8 {
+    << build_cmaf_frag_inner(payloads, samples, track_id, seq_num, base_decode_time, false) >>>
+}
+
+fn build_traf_with_offset(track_id int, base_dts int, payloads &[][]u8, samples &[]media.SampleEntry,
+                          data_offset int, is_video bool) []u8 {
+    cnt := samples.len
+    $tfhd := new_bb(4)
+    tfhd.put_u32(track_id)
+    tfhd_box := wrap_fullbox("tfhd", 0, 0x020000, &tfhd.buf)
+
+    $tfdt := new_bb(8)
+    tfdt.put_u64(base_dts)
+    tfdt_box := wrap_fullbox("tfdt", 1, 0, &tfdt.buf)
+
+    $trun := new_bb(8 + cnt * 16)
+    trun.put_u32(cnt)
+    trun.put_u32(data_offset)
+    for i in 0:cnt {
+        e := samples[i]
+        psz := payloads[i].len
+        $dur := e.duration
+        if dur <= 0 { dur = 1 }
+        $fl := 0x02000000
+        $cts := 0
+        if is_video {
+            if !e.is_key { fl = 0x01010000 }
+            cts = e.pts - e.dts
+        }
+        trun.put_u32(dur)
+        trun.put_u32(psz)
+        trun.put_u32(fl)
+        trun.put_u32(cts)
+    }
+    trun_box := wrap_fullbox("trun", 1, 0x000F01, &trun.buf)
+
+    $traf := new_bb(tfhd_box.len + tfdt_box.len + trun_box.len)
+    traf.put_bytes(&tfhd_box)
+    traf.put_bytes(&tfdt_box)
+    traf.put_bytes(&trun_box)
+    << wrap_box("traf", &traf.buf)
+}
+
+fn build_cmaf_av_frag_inner(v_payloads &[][]u8, v_samples &[]media.SampleEntry, v_base_dts int,
+                             a_payloads &[][]u8, a_samples &[]media.SampleEntry, a_base_dts int,
+                             has_audio bool, seq_num int, include_styp bool) []u8 {
+    vcnt := v_samples.len
+    if vcnt <= 0 || v_payloads.len != vcnt { >> errors.new("cmaf: invalid in-memory AV segment") }
+
+    $styp_box := []u8{}
+    if include_styp {
+        $styp := new_bb(20)
+        styp.put_fourcc("msdh")
+        styp.put_u32(0)
+        styp.put_fourcc("msdh")
+        styp.put_fourcc("msix")
+        styp.put_fourcc("cmfc")
+        styp_box = wrap_box("styp", &styp.buf)
+    }
+
+    $mfhd := new_bb(4)
+    mfhd.put_u32(seq_num)
+    mfhd_box := wrap_fullbox("mfhd", 0, 0, &mfhd.buf)
+
+    acnt := a_samples.len
+    use_audio := has_audio && acnt > 0 && a_payloads.len == acnt
+
+    // Exact traf size: 8 (traf hdr) + 16 (tfhd) + 20 (tfdt) + 20 (trun hdr) + cnt * 16
+    v_traf_total := 64 + vcnt * 16
+    $a_traf_total := 0
+    if use_audio { a_traf_total = 64 + acnt * 16 }
+    moof_total := 8 + mfhd_box.len + v_traf_total + a_traf_total
+
+    $v_mdat_bytes := 0
+    for i in 0:vcnt { v_mdat_bytes += v_payloads[i].len }
+    $a_mdat_bytes := 0
+    if use_audio {
+        for i in 0:acnt { a_mdat_bytes += a_payloads[i].len }
+    }
+
+    v_traf_box := build_traf_with_offset(1, v_base_dts, v_payloads, v_samples, moof_total + 8, true)
+    $a_traf_box := []u8{}
+    if use_audio {
+        a_traf_box = build_traf_with_offset(2, a_base_dts, a_payloads, a_samples, moof_total + 8 + v_mdat_bytes, false)
+    }
+
+    $moof := new_bb(mfhd_box.len + v_traf_box.len + a_traf_box.len)
+    moof.put_bytes(&mfhd_box)
+    moof.put_bytes(&v_traf_box)
+    if a_traf_box.len > 0 { moof.put_bytes(&a_traf_box) }
+    moof_box := wrap_box("moof", &moof.buf)
+
+    mdat_payload := v_mdat_bytes + a_mdat_bytes
+    $mdat_hdr := new_bb(8)
+    mdat_hdr.put_u32(8 + mdat_payload)
+    mdat_hdr.put_fourcc("mdat")
+
+    $all := []u8{}
+    all.reserve(styp_box.len + moof_box.len + 8 + mdat_payload)
+    for i in 0:styp_box.len { all.push(styp_box[i]) }
+    for i in 0:moof_box.len { all.push(moof_box[i]) }
+    for i in 0:mdat_hdr.buf.len { all.push(mdat_hdr.buf[i]) }
+    for i in 0:vcnt {
+        for j in 0:v_payloads[i].len { all.push(v_payloads[i][j]) }
+    }
+    if use_audio {
+        for i in 0:acnt {
+            for j in 0:a_payloads[i].len { all.push(a_payloads[i][j]) }
+        }
+    }
+    << all
+}
+
+// Build dual-track A/V CMAF Media Segment (`styp + moof + mdat`).
+pub fn build_cmaf_segment_av_bytes(v_payloads &[][]u8, v_samples &[]media.SampleEntry, v_base_dts int,
+                                     a_payloads &[][]u8, a_samples &[]media.SampleEntry, a_base_dts int,
+                                     has_audio bool, seq_num int) []u8 {
+    << build_cmaf_av_frag_inner(v_payloads, v_samples, v_base_dts, a_payloads, a_samples, a_base_dts, has_audio, seq_num, true) >>>
+}
+
+// Build dual-track A/V fragmented MP4 fragment (`moof + mdat`).
+pub fn build_cmaf_fragment_av_bytes(v_payloads &[][]u8, v_samples &[]media.SampleEntry, v_base_dts int,
+                                      a_payloads &[][]u8, a_samples &[]media.SampleEntry, a_base_dts int,
+                                      has_audio bool, seq_num int) []u8 {
+    << build_cmaf_av_frag_inner(v_payloads, v_samples, v_base_dts, a_payloads, a_samples, a_base_dts, has_audio, seq_num, false) >>>
+}
+
+fn cmaf_write_file_u8(f $&os.File, buf &[]u8) int {
+    if buf.len == 0 { << 0 }
+    fd := f.descriptor() >>>
+    $written := 0
+    unsafe {
+        written = cmaf_write_raw_fd(fd, ffi.bytes_ptr(buf), buf.len) >>>
+    }
+    << written
+}
+
+fn write_cmaf_atomic_bytes(data &[]u8, path string) int {
+    tmp_path := path + ".tmp"
+    $f := os.create(tmp_path + "") >>>
+    w := cmaf_write_file_u8($&f, data) >>> (err) {
+        _ := f.close()
+        >> errors.new(err.msg())
+    }
+    f.close() >>>
+    _ := os.rename(tmp_path + "", path + "") >>> (err) {
+        _ := err.msg()
+        $f2 := os.create(path + "") >>>
+        w2 := cmaf_write_file_u8($&f2, data) >>> (e2) {
+            _ := f2.close()
+            >> errors.new(e2.msg())
+        }
+        f2.close() >>>
+        << w2
+    }
+    << w
+}
+
+// Atomically write an in-memory CMAF segment (`seg_XXXX.m4s`) via `.tmp` + rename.
+pub fn write_cmaf_segment_mem(payloads &[][]u8, samples &[]media.SampleEntry,
+                                track_id int, seq_num int, base_decode_time int, path string) int {
+    data := build_cmaf_segment_bytes(payloads, samples, track_id, seq_num, base_decode_time) >>>
+    << write_cmaf_atomic_bytes(&data, path + "") >>>
+}
+
+// Atomically write an in-memory dual-track A/V CMAF segment (`seg_XXXX.m4s`) via `.tmp` + rename.
+pub fn write_cmaf_segment_av_mem(v_payloads &[][]u8, v_samples &[]media.SampleEntry, v_base_dts int,
+                                   a_payloads &[][]u8, a_samples &[]media.SampleEntry, a_base_dts int,
+                                   has_audio bool, seq_num int, path string) int {
+    data := build_cmaf_segment_av_bytes(v_payloads, v_samples, v_base_dts, a_payloads, a_samples, a_base_dts, has_audio, seq_num) >>>
+    << write_cmaf_atomic_bytes(&data, path + "") >>>
+}
+
+// Append one `moof + mdat` fragment to a crash-safe progressive fMP4 recording file.
+pub fn append_cmaf_fragment(path string, payloads &[][]u8, samples &[]media.SampleEntry,
+                              track_id int, seq_num int, base_decode_time int) int {
+    data := build_cmaf_fragment_bytes(payloads, samples, track_id, seq_num, base_decode_time) >>>
+    $f := os.open_append(path + "") >>>
+    w := cmaf_write_file_u8($&f, &data) >>> (err) {
+        _ := f.close()
+        >> errors.new(err.msg())
+    }
+    f.close() >>>
+    << w
+}
+
+// Append one dual-track A/V `moof + mdat` fragment to a crash-safe progressive fMP4 file.
+pub fn append_cmaf_fragment_av(path string, v_payloads &[][]u8, v_samples &[]media.SampleEntry, v_base_dts int,
+                                 a_payloads &[][]u8, a_samples &[]media.SampleEntry, a_base_dts int,
+                                 has_audio bool, seq_num int) int {
+    data := build_cmaf_fragment_av_bytes(v_payloads, v_samples, v_base_dts, a_payloads, a_samples, a_base_dts, has_audio, seq_num) >>>
+    $f := os.open_append(path + "") >>>
+    w := cmaf_write_file_u8($&f, &data) >>> (err) {
+        _ := f.close()
+        >> errors.new(err.msg())
+    }
+    f.close() >>>
+    << w
+}
+
+unsafe fn cmaf_write_raw_fd(fd int, ptr c_ptr, count int) int {
+    << platform.write_raw_fd(fd, ptr, count) >>>
+}

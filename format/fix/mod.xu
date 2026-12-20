@@ -1,0 +1,314 @@
+@"github.com/xulang-org/xum/format/fix"
+
+#errors
+#os
+#os/mmap
+#strconv
+#strings
+rational #"github.com/xulang-org/xum/core/rational"
+color #"github.com/xulang-org/xum/core/color"
+media #"github.com/xulang-org/xum/core/media"
+detect #"github.com/xulang-org/xum/format/detect"
+mp4 #"github.com/xulang-org/xum/format/mp4"
+
+// 100% Pure-Xu Zero-Copy Container Deep Validator & Repair Engine (`xum fix`):
+//   Streams media bytes directly from `#os/mmap` with ZERO re-encoding to repair:
+//     1. Non-faststart `moov`-at-end MP4/MOV layout -> relocated to front (`+faststart`)
+//     2. Non-zero start DTS/PTS offsets or negative leading DTS -> zero-based monotonic timeline
+//     3. Corrupted 0-byte or out-of-bounds samples -> safely pruned
+//     4. Zero-duration trailing/broken samples -> patched with stream median/average frame duration
+//     5. Empty/dead tracks (0 valid samples) -> pruned
+//     6. Unspecified HD/SD CICP color metadata -> stamped explicit BT.709/BT.601 (`--tag-bt709`)
+
+pub struct FixOptions {
+    pub input_path string
+    pub output_path string
+    pub tag_bt709 bool      // explicitly stamp BT.709 limited CICP if unspecified
+    pub strip_sub bool      // drop subtitle tracks
+}
+
+pub struct FixReport {
+    pub input_path string
+    pub output_path string
+    pub input_format string
+    pub was_faststart bool
+    pub streams_kept int
+    pub samples_repaired int
+    pub samples_dropped int
+    pub fixes_applied []string
+    pub output_bytes int
+    pub elapsed_ms f64
+}
+
+pub fn default_fix_options() FixOptions {
+    << FixOptions{
+        input_path: "",
+        output_path: "",
+        tag_bt709: true,
+        strip_sub: false
+    }
+}
+
+fn close_m_fx(m $&mmap.Mapping) { m.close() >>> (err) { << } }
+fn remove_tmp_fx(path string) {
+    if path.len == 0 { << }
+    os.remove(path + "") >>> (err) {
+        _ := err.msg()
+        <<
+    }
+}
+
+fn try_read_cover_fx(m &mmap.Mapping, off int, sz int) []u8 {
+    if off < 0 || sz <= 0 || off + sz > m.len() { << []u8{} }
+    raw := m.read_bytes(off, sz) >>> (err) {
+        _ := err.msg()
+        << []u8{}
+    }
+    << raw
+}
+
+fn mul_div_fx(a int, b int, c int, fallback int) int {
+    v := rational.mul_div(a, b, c) >>> (err) {
+        _ := err.msg()
+        << fallback
+    }
+    << v
+}
+
+struct StreamFixRes {
+    stream media.StreamInfo
+    repaired int
+    dropped int
+}
+
+fn fix_single_stream(src &media.StreamInfo, file_size int, tag_bt709 bool, have_global_start bool, global_start_ms int, fixes $&[]string) StreamFixRes {
+    $st := media.clone_stream(src)
+    st.edts_raw = []u8{}
+    st.start_offset_ms = 0
+    $repaired := 0
+    $dropped := 0
+
+    // 1. Prune 0-byte or out-of-bounds corrupted samples & estimate typical duration
+    $valid := []media.SampleEntry{}
+    valid.reserve(st.samples.len)
+    $dur_sum := 0
+    $dur_cnt := 0
+    for i in 0:st.samples.len {
+        sm := st.samples[i]
+        if sm.size <= 0 || sm.offset < 0 || sm.offset + sm.size > file_size {
+            dropped += 1
+            ->
+        }
+        if sm.duration > 0 {
+            dur_sum += sm.duration
+            dur_cnt += 1
+        }
+        valid.push(sm)
+    }
+    if dropped > 0 {
+        fixes.push("pruned " + strconv.itoa(dropped) + " corrupted/0-byte sample(s) in track " + strconv.itoa(st.id))
+    }
+    if valid.len == 0 {
+        st.samples = valid
+        << StreamFixRes{stream: st, repaired: repaired, dropped: dropped}
+    }
+
+    $avg_dur := 1000
+    if dur_cnt > 0 { avg_dur = dur_sum / dur_cnt }
+    if avg_dur <= 0 { avg_dur = 1000 }
+
+    // 2. Shift leading DTS offset using shared global_start_ms & repair 0-duration or non-monotonic DTS
+    first_dts := valid[0].dts
+    $shift_ticks := first_dts
+    if have_global_start && st.timebase.num > 0 && st.timebase.den > 0 {
+        g_ticks := mul_div_fx(global_start_ms, st.timebase.den, st.timebase.num * 1000, first_dts)
+        if g_ticks <= first_dts {
+            shift_ticks = g_ticks
+        }
+    }
+    if shift_ticks != 0 {
+        fixes.push("normalized track " + strconv.itoa(st.id) + " timeline offset (shift=" + strconv.itoa(shift_ticks) + ")")
+    }
+    $prev_dts := -1
+    for i in 0:valid.len {
+        cts := valid[i].pts - valid[i].dts
+        $ndts := valid[i].dts - shift_ticks
+        if prev_dts >= 0 && ndts <= prev_dts {
+            ndts = prev_dts + avg_dur
+            $prev_dur := ndts - valid[i - 1].dts
+            if prev_dur < 1 {
+                prev_dur = 1
+                ndts = valid[i - 1].dts + 1
+            }
+            valid[i - 1].duration = prev_dur
+            repaired += 1
+        }
+        $ndur := valid[i].duration
+        if ndur <= 0 {
+            ndur = avg_dur
+            repaired += 1
+        }
+        valid[i].dts = ndts
+        valid[i].pts = ndts + cts
+        valid[i].duration = ndur
+        prev_dts = ndts
+    }
+    if repaired > 0 {
+        fixes.push("repaired " + strconv.itoa(repaired) + " timestamp/duration anomaly(s) in track " + strconv.itoa(st.id))
+    }
+
+    // 3. Stamp explicit CICP color metadata on video streams missing it
+    if st.kind == media.TRACK_VIDEO && tag_bt709 && !st.color.explicit {
+        if st.height >= 720 {
+            st.color.primaries = color.PRI_BT709
+            st.color.transfer = color.TRC_BT709
+            st.color.matrix = color.MAT_BT709
+            st.color.explicit = true
+            fixes.push("stamped explicit BT.709 CICP color tags on HD video track " + strconv.itoa(st.id))
+        } else {
+            st.color.primaries = color.PRI_SMPTE170M
+            st.color.transfer = color.TRC_SMPTE170M
+            st.color.matrix = color.MAT_SMPTE170M
+            st.color.explicit = true
+            fixes.push("stamped explicit BT.601 CICP color tags on SD video track " + strconv.itoa(st.id))
+        }
+    }
+
+    st.samples = valid
+    st.duration_ticks = 0
+    st.duration_ms = 0
+    media.analyze_stream_stats($&st)
+    << StreamFixRes{stream: st, repaired: repaired, dropped: dropped}
+}
+
+pub fn run_fix(opts &FixOptions) FixReport {
+    t0 := now_ns()
+    if opts.input_path.len == 0 || opts.output_path.len == 0 {
+        >> errors.new("xum fix: requires <input> and -o <output.mp4>")
+    }
+
+    $m := mmap.open(opts.input_path + "") >>>
+    prep := detect.prepare_muxable_source(&m, opts.input_path + "", opts.output_path + "") >>> (err) {
+        close_m_fx($&m)
+        >> errors.new(err.msg())
+    }
+    info := &prep.info
+    tmp_es_path := prep.tmp_es_path + ""
+
+    cover_bytes := try_read_cover_fx(&m, info.cover_offset, info.cover_size)
+    $cover_type := 0
+    if cover_bytes.len > 0 {
+        cfmt := strings.to_lower(&info.cover_format)
+        if cfmt == "png" || (cover_bytes.len >= 4 && cover_bytes[0] == u8(0x89) && cover_bytes[1] == u8(0x50)) {
+            cover_type = 14
+        } else {
+            cover_type = 13
+        }
+    }
+
+    if tmp_es_path.len > 0 {
+        close_m_fx($&m)
+        m = mmap.open(tmp_es_path + "") >>> (err) {
+            remove_tmp_fx(tmp_es_path + "")
+            >> errors.new(err.msg())
+        }
+    }
+    eff_file_size := m.len()
+
+    $fixes := []string{}
+    if !info.is_faststart {
+        fixes.push("relocated moov atom to front (+faststart)")
+    }
+    if info.format_name != "mp4" {
+        fixes.push("repackaged " + info.format_name + " -> clean ISO-BMFF Faststart MP4 (0-copy)")
+    }
+
+    // Compute global earliest start timestamp across kept streams to preserve A/V sync.
+    $have_global_start := false
+    $min_start_ms := 0
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if opts.strip_sub && s.kind == media.TRACK_SUBTITLE { -> }
+        if s.samples.len == 0 { -> }
+        for j in 0:s.samples.len {
+            sm := s.samples[j]
+            if sm.size <= 0 || sm.offset < 0 || sm.offset + sm.size > eff_file_size { -> }
+            st_ms := rational.to_ms(sm.dts, s.timebase)
+            if !have_global_start || st_ms < min_start_ms {
+                min_start_ms = st_ms
+                have_global_start = true
+            }
+            <-
+        }
+    }
+
+    $out_streams := []media.StreamInfo{}
+    $tot_repaired := 0
+    $tot_dropped := 0
+    $next_id := 1
+    for i in 0:info.streams.len {
+        s := &info.streams[i]
+        if opts.strip_sub && s.kind == media.TRACK_SUBTITLE {
+            fixes.push("stripped subtitle track " + strconv.itoa(s.id))
+            ->
+        }
+        if s.samples.len == 0 {
+            fixes.push("pruned empty track " + strconv.itoa(s.id))
+            ->
+        }
+        res := fix_single_stream(s, eff_file_size, opts.tag_bt709, have_global_start, min_start_ms, $&fixes)
+        tot_repaired += res.repaired
+        tot_dropped += res.dropped
+        if res.stream.samples.len > 0 {
+            $st_out := media.clone_stream(&res.stream)
+            st_out.id = next_id
+            next_id += 1
+            out_streams.push(st_out)
+        }
+    }
+    if out_streams.len == 0 {
+        close_m_fx($&m)
+        remove_tmp_fx(tmp_es_path + "")
+        >> errors.new("xum fix: no valid media streams remain to write")
+    }
+    if fixes.len == 0 {
+        fixes.push("verified clean container; rebuilt canonical Faststart MP4 with 64-bit co64")
+    }
+
+    $sidx := []int{}
+    for _ in 0:out_streams.len { sidx.push(0) }
+    $t_cp := []media.TagEntry{}
+    for ti in 0:info.tags.len {
+        t_cp.push(media.TagEntry{key: info.tags[ti].key + "", value: info.tags[ti].value + ""})
+    }
+    $c_cp := []media.ChapterEntry{}
+    for ci in 0:info.chapters.len {
+        c_cp.push(media.ChapterEntry{start_ms: info.chapters[ci].start_ms, title: info.chapters[ci].title + ""})
+    }
+    extra := mp4.Mp4ExtraMeta{
+        tags: t_cp,
+        chapters: c_cp,
+        cover_bytes: cover_bytes,
+        cover_type: cover_type
+    }
+    out_bytes := mp4.write_faststart_tagged(&m, &m, false, &out_streams, &sidx, &extra, opts.output_path + "") >>> (err) {
+        close_m_fx($&m)
+        remove_tmp_fx(tmp_es_path + "")
+        >> errors.new(err.msg())
+    }
+    close_m_fx($&m)
+    remove_tmp_fx(tmp_es_path + "")
+
+    << FixReport{
+        input_path: opts.input_path + "",
+        output_path: opts.output_path + "",
+        input_format: info.format_name + "",
+        was_faststart: info.is_faststart,
+        streams_kept: out_streams.len,
+        samples_repaired: tot_repaired,
+        samples_dropped: tot_dropped,
+        fixes_applied: fixes,
+        output_bytes: out_bytes,
+        elapsed_ms: f64(now_ns() - t0) / 1000000.0
+    }
+}
