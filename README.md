@@ -138,4 +138,4 @@ XuMedia's audio DSP, color science, GPU/CPU video filtering, perceptual quality 
 
 ## License
 
-[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (prohibits Anthropic/Claude use, viewing, reading, and inspection).
+[Xu Commercial License 1.0](LICENSE) (free for personal, non-commercial, and evaluation use; commercial, production, and AI/ML training uses require a separate written commercial license — see [xulang.org](https://xulang.org)).
