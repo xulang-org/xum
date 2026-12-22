@@ -1,11 +1,13 @@
 @"github.com/xulang-org/xum/protocol/avatar"
 
+#encoding/json
 #errors
 #os
 #os/exec
 #strconv
 #strings
 platform #"github.com/xulang-org/xum/core/platform"
+ver #"github.com/xulang-org/xum/core/version"
 hw #"github.com/xulang-org/xum/codec/hw"
 wav #"github.com/xulang-org/xum/format/wav"
 
@@ -138,6 +140,11 @@ pub struct AvatarSession {
     track_w int
     track_h int
     track_rgba []u8
+    params_path string
+    params_mod_ns int
+    params_size int
+    pub ctl_version int
+    pub bg_spec string
     pub last_telemetry AvatarFrameTelemetry
 }
 
@@ -151,8 +158,19 @@ pub fn empty_avatar_session() AvatarSession {
         model: model,
         wav_audio: wav.WavAudio{sample_rate: 48000, channels: 0, bits_per_sample: 16, audio_format: 1, samples_f32: []f32{}},
         use_track: false, track_fmt: "", track_dev: "0", track_disp: 0, track_w: 160, track_h: 90, track_rgba: []u8{},
+        params_path: "", params_mod_ns: 0, params_size: 0, ctl_version: 0, bg_spec: "studio",
         last_telemetry: AvatarFrameTelemetry{foreground_pixels: 0, mean_luma: 0.0, jaw_open: 0.0, smile: 0.0, head_yaw_deg: 0.0, head_pitch_deg: 0.0}
     }
+}
+
+fn stat_mod_and_size(path &string, mod_out $&int, sz_out $&int) bool {
+    st := os.stat_ex(*path + "") >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    *mod_out = st.mod_time_ns
+    *sz_out = st.size
+    << true
 }
 
 pub fn open_avatar_session(cfg &AvatarLiveConfig, wa &wav.WavAudio, w int, h int, fps int) AvatarSession {
@@ -171,9 +189,12 @@ pub fn open_avatar_session(cfg &AvatarLiveConfig, wa &wav.WavAudio, w int, h int
         cfg.audio_freq_hz
     )
     pp := strings.trim_space(&cfg.params_path)
+    $p_mod := 0
+    $p_sz := 0
     if pp.len > 0 {
         frames := load_params_track_file(pp + "") >>>
         driver.set_params_track(frames)
+        _ := stat_mod_and_size(&pp, $&p_mod, $&p_sz)
     }
     renderer := new_avatar_renderer(&model, w, h, &cfg.bg_spec)
     $tfmt := ""
@@ -195,11 +216,84 @@ pub fn open_avatar_session(cfg &AvatarLiveConfig, wa &wav.WavAudio, w int, h int
         track_w: tw,
         track_h: th,
         track_rgba: trk_buf,
+        params_path: pp + "",
+        params_mod_ns: p_mod,
+        params_size: p_sz,
+        ctl_version: 0,
+        bg_spec: cfg.bg_spec + "",
         last_telemetry: AvatarFrameTelemetry{foreground_pixels: 0, mean_luma: 0.0, jaw_open: 0.0, smile: 0.0, head_yaw_deg: 0.0, head_pitch_deg: 0.0}
     }
 }
 
+fn try_hot_reload_params(s $&AvatarSession) {
+    if s.params_path.len == 0 { << }
+    $new_mod := 0
+    $new_sz := 0
+    if !stat_mod_and_size(&s.params_path, $&new_mod, $&new_sz) { << }
+    if new_mod == s.params_mod_ns && new_sz == s.params_size { << }
+    frames := load_params_track_file(s.params_path + "") >>> (e) {
+        _ := e.msg()
+        <<
+    }
+    s.driver.set_params_track(frames)
+    s.params_mod_ns = new_mod
+    s.params_size = new_sz
+}
+
+fn av_doc_int(doc &json.ArenaDoc, root int, key string, def int) int {
+    k := key + ""
+    if !doc.has(root, &k) { << def }
+    << doc.as_int(doc.get(root, &k)) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+fn av_doc_f64(doc &json.ArenaDoc, root int, key string, def f64) f64 {
+    k := key + ""
+    if !doc.has(root, &k) { << def }
+    << doc.as_f64(doc.get(root, &k)) >>> (e) {
+        _ := e.msg()
+        << def
+    }
+}
+
+fn av_doc_str(doc &json.ArenaDoc, root int, key string) string {
+    k := key + ""
+    if !doc.has(root, &k) { << "" }
+    << doc.as_string(doc.get(root, &k)) >>> (e) {
+        _ := e.msg()
+        << ""
+    }
+}
+
+pub fn (s $&AvatarSession) apply_ctl_state_json(raw &string) bool {
+    if raw.len < 2 || raw.len > 65536 { << false }
+    doc := json.parse_arena_max(raw, 65536)
+    if !doc.ok() || !doc.is_dict(doc.root()) { << false }
+    root := doc.root()
+    ver_n := av_doc_int(&doc, root, "version", 0)
+    if ver_n <= s.ctl_version { << false }
+    emo := av_doc_str(&doc, root, "emotion")
+    if emo.len > 0 { s.driver.set_emotion_name(&emo) }
+    bg := av_doc_str(&doc, root, "bg")
+    if bg.len > 0 {
+        s.renderer.set_bg_spec(&bg)
+        s.bg_spec = bg + ""
+    }
+    yaw := av_doc_f64(&doc, root, "yaw_deg", 0.0)
+    pitch := av_doc_f64(&doc, root, "pitch_deg", 0.0)
+    jaw := av_doc_int(&doc, root, "jaw_pct", -1)
+    smile := av_doc_int(&doc, root, "smile_pct", -1)
+    s.driver.set_pose_override(yaw, pitch, jaw, smile)
+    s.ctl_version = ver_n
+    << true
+}
+
 pub fn (s $&AvatarSession) render_frame_rgba(rgba $&[]u8, fi int, pts_ms int) AvatarFrameTelemetry {
+    if s.params_path.len > 0 && (fi % 3) == 0 {
+        try_hot_reload_params(s)
+    }
     if s.use_track {
         $rc := -1
         if s.track_fmt == "avfoundation" && platform.is_macos() {
@@ -246,7 +340,7 @@ pub fn call_nexus_mcp_xuhead_export(nexus_mcp_bin string, xuhead_path string, pa
         args_j = args_j + ",\"params_json_path\":" + av_jesc(&params_json_path)
     }
     args_j = args_j + "}"
-    payload := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"xum\",\"version\":\"0.3.5\"}}}\n" +
+    payload := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"xum\",\"version\":\"" + ver.XUM_VERSION + "\"}}}\n" +
         "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"xuhead.studio\",\"arguments\":" + args_j + "}}\n"
     tmp_dir := os.mkdir_temp(platform.temp_dir(), "xum_nxmcp_*") >>>
     req_path := platform.join_path(tmp_dir + "", "req.jsonl")

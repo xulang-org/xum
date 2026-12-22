@@ -5,7 +5,8 @@ Phase 3 End-to-End Cross-Repo Digital Human (`XuHead`) Live Broadcast Verificati
   [2/5] `xum live` Avatar -> local MP4 (H.264 + AAC) + visual non-flat & animation delta check
   [3/5] Live broadcast `xum live` (Avatar, green chroma-key) -> `xum serve` (RTMP + SRT + LL-HLS)
   [4/5] Multi-rendition ABR LL-HLS ladder (`--abr`) with `master.m3u8` + init/m4s segments
-  [5/5] MCP 2.0 `xum_live` stdio JSON-RPC + strict tool count parity (`full == 173`)
+  [5/6] MCP 2.0 `xum_live` stdio JSON-RPC + strict tool count parity (`full == 173`)
+  [6/6] Phase 4 Interactive Live Studio: high-detail studio `.xuhead` + mid-stream `xum live ctl avatar` & params hot-reload
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XUM = os.path.join(ROOT, "xum")
 WORKSPACE = os.path.dirname(ROOT)
 NEXUS_XUHEAD = os.path.join(WORKSPACE, "nexus", "build", "xuhead_native_template.xuhead")
+NEXUS_STUDIO_XUHEAD = os.path.join(WORKSPACE, "nexus", "build", "xuhead_studio_template.xuhead")
 PACKAGES_DIR = os.path.join(WORKSPACE, "packages")
 PACKAGES_SUITE = os.path.join(PACKAGES_DIR, "tests", "v164_avatar_drive_suite.xu")
 XU_LATEST = os.path.join(WORKSPACE, "xu", "bin", "xu")
@@ -306,7 +308,93 @@ def main():
         assert "h264" in mcp_codecs and "aac" in mcp_codecs
         print(f"  PASS MCP tools={len(tools)} xum_live ({dt_mcp:.1f} ms) v={payload['video_pkts']} a={payload['audio_pkts']}")
 
-        print("ALL 5/5 Phase 3 Avatar Live Broadcast checks PASSED!")
+        # [6/6] Phase 4 Interactive Live Studio: studio .xuhead + mid-stream avatar_ctrl & hot-reload
+        print("[6/6] Phase 4 Interactive Live Studio (mid-stream bg/emotion switch + params hot-reload)...")
+        studio_src = NEXUS_STUDIO_XUHEAD if os.path.isfile(NEXUS_STUDIO_XUHEAD) else xuhead_src
+        hot_params = os.path.join(tmp, "hot_params.json")
+        if has_params:
+            shutil.copyfile(params_json, hot_params)
+        else:
+            with open(hot_params, "w", encoding="utf-8") as f:
+                json.dump({"format": "nexus.xuhead_params", "version": 1, "identity": [0.1] * 7, "openxr_weights": [0.0] * 68}, f)
+
+        p4_rtmp = free_tcp_port()
+        p4_http = free_tcp_port()
+        p4_dir = os.path.join(tmp, "p4_live_out")
+        os.makedirs(p4_dir, exist_ok=True)
+        p4_mp4 = os.path.join(tmp, "p4_live_ctrl.mp4")
+        srv4 = subprocess.Popen(
+            [XUM, "serve", "--rtmp", f"127.0.0.1:{p4_rtmp}", "--http-flv", f"127.0.0.1:{p4_http}", "--ll-hls", "--out-dir", p4_dir],
+            cwd=ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            wait_tcp_ready("127.0.0.1", p4_rtmp, 5.0)
+            wait_tcp_ready("127.0.0.1", p4_http, 5.0)
+            live_proc = subprocess.Popen(
+                [
+                    XUM, "live",
+                    "--in", f"avatar:{studio_src}",
+                    "--avatar-params", hot_params,
+                    "--avatar-bg", "studio",
+                    "--avatar-emotion", "neutral",
+                    "--avatar-ctl", f"127.0.0.1:{p4_http}",
+                    "--avatar-ctl-key", "studio1",
+                    "--audio-file", speech_wav,
+                    "--size", "640x360",
+                    "--fps", "15",
+                    "--duration", "3.0",
+                    "--realtime",
+                    "--out", f"rtmp://127.0.0.1:{p4_rtmp}/live/studio1",
+                    "--out", p4_mp4,
+                ],
+                cwd=ROOT,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            time.sleep(0.75)
+            run_cmd(
+                [XUM, "live", "ctl", "--server", f"127.0.0.1:{p4_http}", "avatar", "studio1", "surprised", "green", "22", "-8", "65", "40"],
+                label="xum live ctl avatar mid-stream",
+            )
+            p_st, _ = run_cmd(
+                [XUM, "live", "ctl", "--server", f"127.0.0.1:{p4_http}", "avatar-state", "studio1"],
+                label="xum live ctl avatar-state",
+            )
+            st_doc = json.loads(p_st.stdout.strip())
+            assert st_doc.get("version") == 1 and st_doc.get("emotion") == "surprised" and st_doc.get("bg") == "green", st_doc
+            # Atomic mid-stream params hot-reload
+            hot_tmp = hot_params + ".tmp"
+            oxr_upd = [0.0] * 68
+            oxr_upd[24] = 0.85
+            oxr_upd[30] = 0.70
+            oxr_upd[31] = 0.70
+            with open(hot_tmp, "w", encoding="utf-8") as f:
+                json.dump({"format": "nexus.xuhead_params", "version": 1, "identity": [0.25] + [0.0] * 6, "openxr_weights": oxr_upd}, f)
+            os.replace(hot_tmp, hot_params)
+
+            live_out, live_err = live_proc.communicate(timeout=30)
+            assert live_proc.returncode == 0, f"p4 live failed rc={live_proc.returncode}\n{live_out}\n{live_err}"
+            run_cmd([FFMPEG, "-v", "error", "-i", p4_mp4, "-f", "null", "-"], label="p4 ffmpeg decode")
+            early = extract_rgb_frame(p4_mp4, 0.15, 640, 360)
+            late = extract_rgb_frame(p4_mp4, 2.20, 640, 360)
+            er, eg, eb = early[0], early[1], early[2]
+            lr, lg, lb = late[0], late[1], late[2]
+            assert eg < 60, f"Expected dark studio bg at t=0.15s, got RGB=({er},{eg},{eb})"
+            assert lg > 130 and lg > lr + 60, f"Expected chroma-key green bg at t=2.20s after live ctl, got RGB=({lr},{lg},{lb})"
+            print(f"  PASS studio={os.path.basename(studio_src)} | t=0.15s RGB=({er},{eg},{eb}) -> t=2.20s RGB=({lr},{lg},{lb}) (live switch!)")
+        finally:
+            srv4.terminate()
+            try:
+                srv4.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                srv4.kill()
+                srv4.wait(timeout=5)
+
+        print("ALL 6/6 Phase 3 & Phase 4 Avatar Live Broadcast checks PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
