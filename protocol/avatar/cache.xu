@@ -1,0 +1,290 @@
+@"github.com/xulang-org/xum/protocol/avatar"
+
+#math
+
+pub struct AvatarEvalCache {
+    pub id_valid bool
+    pub cached_id []f64
+    pub base_pos []f64
+    pub base_jrest []f64
+    pub expr_v_min []int
+    pub expr_v_max []int
+    wm []f64
+    sm []f64
+    tmp []f64
+    tmp2 []f64
+}
+
+pub fn init_avatar_eval_cache(model &XuHeadModel) AvatarEvalCache {
+    nv := model.header.vertex_count
+    jc := model.header.joint_count
+    d_ex := model.header.expression_dim
+    n3 := nv * 3
+    $base_pos := []f64{}
+    base_pos.resize_zero(n3)
+    $base_jrest := []f64{}
+    base_jrest.resize_zero(jc * 3)
+    $wm := []f64{}
+    wm.resize_zero(jc * 16)
+    $sm := []f64{}
+    sm.resize_zero(jc * 16)
+    $tmp := []f64{}
+    tmp.resize_zero(16)
+    $tmp2 := []f64{}
+    tmp2.resize_zero(16)
+
+    $emin := []int{}
+    $emax := []int{}
+    emin.reserve(d_ex)
+    emax.reserve(d_ex)
+    for e in 0:d_ex {
+        base := e * n3
+        $lo := nv
+        $hi := -1
+        for vi in 0:nv {
+            k := base + vi * 3
+            if math.abs(f64(model.expression_basis[k])) > 1e-6 ||
+                math.abs(f64(model.expression_basis[k + 1])) > 1e-6 ||
+                math.abs(f64(model.expression_basis[k + 2])) > 1e-6 {
+                if vi < lo { lo = vi }
+                hi = vi
+            }
+        }
+        emin.push(lo)
+        emax.push(hi)
+    }
+
+    << AvatarEvalCache{
+        id_valid: false,
+        cached_id: []f64{},
+        base_pos: base_pos,
+        base_jrest: base_jrest,
+        expr_v_min: emin,
+        expr_v_max: emax,
+        wm: wm,
+        sm: sm,
+        tmp: tmp,
+        tmp2: tmp2
+    }
+}
+
+fn identity_matches(cached &[]f64, incoming &[]f64, max_dim int) bool {
+    $n := incoming.len
+    if n > max_dim { n = max_dim }
+    if cached.len != n { << false }
+    for i in 0:n {
+        if math.abs(cached[i] - incoming[i]) > 1e-9 { << false }
+    }
+    << true
+}
+
+fn rebuild_identity_cache(model &XuHeadModel, cache $&AvatarEvalCache, id &[]f64) {
+    nv := model.header.vertex_count
+    jc := model.header.joint_count
+    n3 := nv * 3
+    $id_n := id.len
+    if id_n > model.header.identity_dim { id_n = model.header.identity_dim }
+
+    $cid := []f64{}
+    cid.reserve(id_n)
+    for i in 0:id_n { cid.push(id[i]) }
+    cache.cached_id = cid
+
+    for k in 0:n3 { cache.base_pos[k] = f64(model.template_pos[k]) }
+    for i in 0:id_n {
+        w := id[i]
+        if math.abs(w) > 1e-9 {
+            base := i * n3
+            for k in 0:n3 {
+                cache.base_pos[k] = cache.base_pos[k] + w * f64(model.identity_basis[base + k])
+            }
+        }
+    }
+
+    j3 := jc * 3
+    for k in 0:j3 { cache.base_jrest[k] = f64(model.joint_rest_pos[k]) }
+    if model.joint_id_deltas.len > 0 {
+        for i in 0:id_n {
+            w := id[i]
+            if math.abs(w) > 1e-9 {
+                base := i * j3
+                for k in 0:j3 {
+                    cache.base_jrest[k] = cache.base_jrest[k] + w * f64(model.joint_id_deltas[base + k])
+                }
+            }
+        }
+    }
+    cache.id_valid = true
+}
+
+fn reset_avatar_eval_cache(model &XuHeadModel, cache $&AvatarEvalCache) {
+    nv := model.header.vertex_count
+    jc := model.header.joint_count
+    d_ex := model.header.expression_dim
+    n3 := nv * 3
+    cache.id_valid = false
+    cache.cached_id = []f64{}
+    cache.base_pos.resize_zero(n3)
+    cache.base_jrest.resize_zero(jc * 3)
+    cache.wm.resize_zero(jc * 16)
+    cache.sm.resize_zero(jc * 16)
+    cache.tmp.resize_zero(16)
+    cache.tmp2.resize_zero(16)
+    $emin := []int{}
+    $emax := []int{}
+    emin.reserve(d_ex)
+    emax.reserve(d_ex)
+    for e in 0:d_ex {
+        base := e * n3
+        $lo := nv
+        $hi := -1
+        for vi in 0:nv {
+            k := base + vi * 3
+            if math.abs(f64(model.expression_basis[k])) > 1e-6 ||
+                math.abs(f64(model.expression_basis[k + 1])) > 1e-6 ||
+                math.abs(f64(model.expression_basis[k + 2])) > 1e-6 {
+                if vi < lo { lo = vi }
+                hi = vi
+            }
+        }
+        emin.push(lo)
+        emax.push(hi)
+    }
+    cache.expr_v_min = emin
+    cache.expr_v_max = emax
+}
+
+pub fn evaluate_xuhead_pose_cached(
+    model &XuHeadModel,
+    cache $&AvatarEvalCache,
+    params &XuHeadParams,
+    out_pos $&[]f64,
+    out_norm $&[]f64,
+    out_bmin $&Vec3f,
+    out_bmax $&Vec3f
+) int {
+    nv := model.header.vertex_count
+    nt := model.header.triangle_count
+    jc := model.header.joint_count
+    n3 := nv * 3
+    if out_pos.len < n3 { out_pos.resize_zero(n3) }
+    if out_norm.len < n3 { out_norm.resize_zero(n3) }
+    if cache.base_pos.len != n3 || cache.expr_v_min.len != model.header.expression_dim {
+        reset_avatar_eval_cache(model, cache)
+    }
+    if !cache.id_valid || !identity_matches(&cache.cached_id, &params.identity, model.header.identity_dim) {
+        rebuild_identity_cache(model, cache, &params.identity)
+    }
+
+    for k in 0:n3 {
+        out_pos[k] = cache.base_pos[k]
+        out_norm[k] = 0.0
+    }
+
+    $ex_n := params.expression.len
+    if ex_n > model.header.expression_dim { ex_n = model.header.expression_dim }
+    for i in 0:ex_n {
+        w := params.expression[i]
+        if math.abs(w) > 1e-6 {
+            v0 := cache.expr_v_min[i]
+            v1 := cache.expr_v_max[i]
+            if v1 >= v0 {
+                base := i * n3
+                k_lo := v0 * 3
+                k_hi := (v1 + 1) * 3
+                for k in k_lo:k_hi {
+                    out_pos[k] = out_pos[k] + w * f64(model.expression_basis[base + k])
+                }
+            }
+        }
+    }
+
+    for j in 0:jc {
+        $aa := vec3f(0.0, 0.0, 0.0)
+        if j < params.joint_rotations.len { aa = params.joint_rotations[j] }
+        p := model.joint_parents[j]
+        jx := cache.base_jrest[j * 3]
+        jy := cache.base_jrest[j * 3 + 1]
+        jz := cache.base_jrest[j * 3 + 2]
+        if p < 0 {
+            mat4_from_trs(jx, jy, jz, aa, $&cache.wm, j * 16)
+        } else {
+            mat4_from_trs(jx - cache.base_jrest[p * 3], jy - cache.base_jrest[p * 3 + 1], jz - cache.base_jrest[p * 3 + 2], aa, $&cache.tmp, 0)
+            mat4_mul(&cache.wm, p * 16, &cache.tmp, 0, $&cache.tmp2, 0)
+            j16 := j * 16
+            for mi in 0:16 { cache.wm[j16 + mi] = cache.tmp2[mi] }
+        }
+        wo := j * 16
+        for r in 0:4 {
+            r4 := r * 4
+            cache.sm[wo + r4 + 0] = cache.wm[wo + r4 + 0]
+            cache.sm[wo + r4 + 1] = cache.wm[wo + r4 + 1]
+            cache.sm[wo + r4 + 2] = cache.wm[wo + r4 + 2]
+            cache.sm[wo + r4 + 3] = cache.wm[wo + r4 + 3] - cache.wm[wo + r4 + 0] * jx - cache.wm[wo + r4 + 1] * jy - cache.wm[wo + r4 + 2] * jz
+        }
+    }
+
+    $minx := 1e30 $miny := 1e30 $minz := 1e30
+    $maxx := -1e30 $maxy := -1e30 $maxz := -1e30
+    tx := params.translation.x
+    ty := params.translation.y
+    tz := params.translation.z
+    for vi in 0:nv {
+        p3 := vi * 3
+        bx := out_pos[p3]
+        by := out_pos[p3 + 1]
+        bz := out_pos[p3 + 2]
+        sb := vi * 4
+        $ox := 0.0 $oy := 0.0 $oz := 0.0
+        for k in 0:4 {
+            wk := f64(model.skin_weights4[sb + k])
+            if wk > 0.0 {
+                mo := model.skin_joints4[sb + k] * 16
+                ox += wk * (cache.sm[mo + 0] * bx + cache.sm[mo + 1] * by + cache.sm[mo + 2] * bz + cache.sm[mo + 3])
+                oy += wk * (cache.sm[mo + 4] * bx + cache.sm[mo + 5] * by + cache.sm[mo + 6] * bz + cache.sm[mo + 7])
+                oz += wk * (cache.sm[mo + 8] * bx + cache.sm[mo + 9] * by + cache.sm[mo + 10] * bz + cache.sm[mo + 11])
+            }
+        }
+        ox += tx oy += ty oz += tz
+        out_pos[p3] = ox out_pos[p3 + 1] = oy out_pos[p3 + 2] = oz
+        if ox < minx { minx = ox }
+        if oy < miny { miny = oy }
+        if oz < minz { minz = oz }
+        if ox > maxx { maxx = ox }
+        if oy > maxy { maxy = oy }
+        if oz > maxz { maxz = oz }
+    }
+    out_bmin.x = minx out_bmin.y = miny out_bmin.z = minz
+    out_bmax.x = maxx out_bmax.y = maxy out_bmax.z = maxz
+
+    for ti in 0:nt {
+        tb := ti * 3
+        ia := model.triangles[tb] * 3
+        ib := model.triangles[tb + 1] * 3
+        ic := model.triangles[tb + 2] * 3
+        ex := out_pos[ib] - out_pos[ia]
+        ey := out_pos[ib + 1] - out_pos[ia + 1]
+        ez := out_pos[ib + 2] - out_pos[ia + 2]
+        fx := out_pos[ic] - out_pos[ia]
+        fy := out_pos[ic + 1] - out_pos[ia + 1]
+        fz := out_pos[ic + 2] - out_pos[ia + 2]
+        nx := ey * fz - ez * fy
+        ny := ez * fx - ex * fz
+        nz := ex * fy - ey * fx
+        out_norm[ia] = out_norm[ia] + nx out_norm[ia + 1] = out_norm[ia + 1] + ny out_norm[ia + 2] = out_norm[ia + 2] + nz
+        out_norm[ib] = out_norm[ib] + nx out_norm[ib + 1] = out_norm[ib + 1] + ny out_norm[ib + 2] = out_norm[ib + 2] + nz
+        out_norm[ic] = out_norm[ic] + nx out_norm[ic + 1] = out_norm[ic + 1] + ny out_norm[ic + 2] = out_norm[ic + 2] + nz
+    }
+    for vi in 0:nv {
+        p3 := vi * 3
+        nx := out_norm[p3] ny := out_norm[p3 + 1] nz := out_norm[p3 + 2]
+        lsq := nx * nx + ny * ny + nz * nz
+        if lsq <= 1e-24 {
+            out_norm[p3] = 0.0 out_norm[p3 + 1] = 0.0 out_norm[p3 + 2] = 1.0
+        } else {
+            inv := 1.0 / math.sqrt(lsq)
+            out_norm[p3] = nx * inv out_norm[p3 + 1] = ny * inv out_norm[p3 + 2] = nz * inv
+        }
+    }
+    << 0
+}
