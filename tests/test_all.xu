@@ -106,6 +106,7 @@ live #"github.com/xulang-org/xum/protocol/live"
 rtmp #"github.com/xulang-org/xum/protocol/rtmp"
 httpflv #"github.com/xulang-org/xum/protocol/httpflv"
 relay #"github.com/xulang-org/xum/protocol/relay"
+avatar #"github.com/xulang-org/xum/protocol/avatar"
 
 fn test_rational() {
     r := rational.make(60000, 2002)
@@ -6416,6 +6417,133 @@ fn test_dsp_tts() {
     assert(cat.len == trimmed.len * 2 - 64)
 }
 
+fn try_decode_xuhead_ok(raw &[]u8) bool {
+    _ := avatar.decode_xuhead_bytes(raw) >>> (e) {
+        _ := e.msg()
+        << false
+    }
+    << true
+}
+
+fn test_phase3_avatar_live_engine() int {
+    // 1. Native .xuhead template validation + corrupted/truncated decode rejection
+    model := avatar.build_native_xuhead_template()
+    model.validate() >>>
+    assert(model.header.vertex_count == 565)
+    assert(model.header.triangle_count == 936)
+    assert(model.header.joint_count == 4)
+    assert(model.header.identity_dim == 7)
+    assert(model.header.expression_dim == 10)
+
+    bad_magic := [u8(65), u8(66), u8(67), u8(68)]
+    assert(!try_decode_xuhead_ok(&bad_magic))
+
+    $bad_hdr := []u8{}
+    bad_hdr.resize_zero(64)
+    bad_hdr[0] = u8(0)
+    assert(!try_decode_xuhead_ok(&bad_hdr))
+
+    // 2. Source URL / query parsing
+    s1 := "avatar:native?emotion=happy&bg=green"
+    assert(avatar.is_avatar_source(&s1))
+    s2 := "lavfi:testsrc2"
+    assert(!avatar.is_avatar_source(&s2))
+    $av_cfg := avatar.default_avatar_live_config()
+    avatar.parse_avatar_source(&s1, $&av_cfg)
+    assert(av_cfg.model_path == "" && av_cfg.emotion == "happy" && av_cfg.bg_spec == "green")
+
+    // 3. nexus.xuhead_params v1 JSON decoding + OpenXR 68 -> expression projection
+    $oxr_j := "["
+    for i in 0:68 {
+        if i > 0 { oxr_j = oxr_j + "," }
+        if i == avatar.OXR_JAW_DROP { oxr_j = oxr_j + "0.75" }
+        else if i == avatar.OXR_LIP_CORNER_PULLER_L || i == avatar.OXR_LIP_CORNER_PULLER_R { oxr_j = oxr_j + "0.6" }
+        else if i == avatar.OXR_EYES_CLOSED_L { oxr_j = oxr_j + "0.9" }
+        else { oxr_j = oxr_j + "0.0" }
+    }
+    oxr_j = oxr_j + "]"
+    pjson := "{\"format\":\"nexus.xuhead_params\",\"version\":1,\"identity\":[0.2,0.0,0.0,0.0,0.0,0.0,0.0],\"openxr_weights\":" + oxr_j + ",\"joint_rotations\":[[0,0,0],[0,0.2,0],[0,0,0],[0,0,0]]}"
+    parsed := avatar.decode_xuhead_params_json(&pjson) >>>
+    assert(parsed.expression.len == 10)
+    assert(math.abs(parsed.expression[avatar.XUHEAD_EXPR_JAW_DROP] - 0.75) < 1e-4)
+    assert(math.abs(parsed.expression[avatar.XUHEAD_EXPR_SMILE_PULL] - 0.6) < 1e-4)
+    assert(math.abs(parsed.expression[avatar.XUHEAD_EXPR_BLINK_L] - 0.9) < 1e-4)
+
+    // 4. Audio-viseme speech response + One-Euro smoothing + anatomical joint clamping
+    emo_n := "neutral"
+    $drv := avatar.new_avatar_live_driver(7, 10, 4, 15, &emo_n, true, 440.0)
+    $silence := []f32{}
+    silence.resize_zero(512)
+    $p_sil := drv.step_audio_pcm(&silence, 16000, 0, 0) >>>
+    $speech := []f32{}
+    speech.reserve(512)
+    for k in 0:512 {
+        t := f64(k) / 16000.0
+        speech.push(f32(0.75 * math.sin(2.0 * avatar.AV_PI * 450.0 * t)))
+    }
+    $p_sp := drv.step_audio_pcm(&speech, 16000, 1, 66) >>>
+    $p_sp2 := drv.step_audio_pcm(&speech, 16000, 2, 132) >>>
+    assert(p_sp2.openxr_weights[avatar.OXR_JAW_DROP] > p_sil.openxr_weights[avatar.OXR_JAW_DROP] + 0.05)
+
+    // Extreme joint clamping & One-Euro step attenuation
+    $flt := avatar.new_one_euro_state(1.0, 0.0, 1.0)
+    $base_p := avatar.new_xuhead_params(7, 10, 4)
+    _ := flt.filter_params(&base_p, 1.0 / 30.0)
+    $ext_p := avatar.new_xuhead_params(7, 10, 4)
+    ext_p.openxr_weights[avatar.OXR_JAW_DROP] = 1.0
+    ext_p.joint_rotations[avatar.XUHEAD_JOINT_HEAD] = avatar.vec3f(10.0, -10.0, 10.0)
+    clamped_p := flt.filter_params(&ext_p, 1.0 / 30.0)
+    assert(clamped_p.openxr_weights[avatar.OXR_JAW_DROP] > 0.05 && clamped_p.openxr_weights[avatar.OXR_JAW_DROP] < 0.95)
+    assert(math.abs(clamped_p.joint_rotations[avatar.XUHEAD_JOINT_HEAD].y) <= 1.25)
+
+    // Synthetic skin-toned tracking RGBA moves tracked yaw off-center
+    $trk_rgba := []u8{}
+    trk_rgba.resize_zero(64 * 36 * 4)
+    for y in 6:28 {
+        for x in 42:60 {
+            o := (y * 64 + x) * 4
+            trk_rgba[o] = u8(210)
+            trk_rgba[o + 1] = u8(140)
+            trk_rgba[o + 2] = u8(100)
+            trk_rgba[o + 3] = u8(255)
+        }
+    }
+    $drv_trk := avatar.new_avatar_live_driver(7, 10, 4, 15, &emo_n, false, 440.0)
+    drv_trk.apply_tracking_rgba(&trk_rgba, 64, 36)
+    p_trk := drv_trk.step_audio_pcm(&silence, 16000, 0, 0) >>>
+    assert(p_trk.joint_rotations[avatar.XUHEAD_JOINT_HEAD].y > 0.05)
+
+    // 5. Pure-Xu 3D software rasterizer: studio & green chroma-key + pose pixel delta
+    bg_studio := "studio"
+    bg_green := "green"
+    $ren_s := avatar.new_avatar_renderer(&model, 320, 180, &bg_studio)
+    $ren_g := avatar.new_avatar_renderer(&model, 320, 180, &bg_green)
+    $rgba_0 := []u8{} rgba_0.resize_zero(320 * 180 * 4)
+    $rgba_1 := []u8{} rgba_1.resize_zero(320 * 180 * 4)
+    $rgba_g := []u8{} rgba_g.resize_zero(320 * 180 * 4)
+
+    neutral_p := avatar.new_xuhead_params(7, 10, 4)
+    tel0 := ren_s.render_rgba(&model, &neutral_p, $&rgba_0)
+    assert(tel0.foreground_pixels > 1500)
+    assert(tel0.mean_luma > 0.05)
+
+    tel1 := ren_s.render_rgba(&model, &parsed, $&rgba_1)
+    assert(tel1.foreground_pixels > 1500)
+    $diff_sum := 0
+    for pi in 0:(320 * 180) {
+        o := pi * 4
+        $dr := int(rgba_1[o]) - int(rgba_0[o])
+        if dr < 0 { dr = -dr }
+        diff_sum += dr
+    }
+    assert(diff_sum > 2000)
+
+    tel_g := ren_g.render_rgba(&model, &parsed, $&rgba_g)
+    assert(tel_g.foreground_pixels > 1500)
+    assert(int(rgba_g[0]) == 0 && int(rgba_g[1]) == 177 && int(rgba_g[2]) == 64)
+    << 0
+}
+
 fn main() int {
     test_rational()
     test_color()
@@ -6501,6 +6629,11 @@ fn main() int {
     test_wave29_phase_al_protocols_security()
     test_wave30_phase_am_cli_agent_mcp_security()
     test_dsp_tts()
+    _ := test_phase3_avatar_live_engine() >>> (err) {
+        println("test_phase3_avatar_live_engine failed: " + err.msg())
+        assert(false)
+        << 1
+    }
     println("xum v" + cfmt.XUM_VERSION + " unit + fuzz + M2..M47 + Waves 9..30 + MCP/Catalog parity suite passed!")
     << 0
 }

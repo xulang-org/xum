@@ -1,0 +1,385 @@
+@"github.com/xulang-org/xum/protocol/avatar"
+
+#errors
+#math
+wav #"github.com/xulang-org/xum/format/wav"
+
+const BLINK_CYCLE_S = 3.4
+const BLINK_DURATION_S = 0.16
+
+pub struct OneEuroState {
+    pub min_cutoff f64
+    pub beta f64
+    pub d_cutoff f64
+    pub has_identity_lock bool
+    pub locked_identity []f64
+    pub initialized bool
+    prev_oxr []f64
+    prev_oxr_dx []f64
+    prev_expr []f64
+    prev_expr_dx []f64
+    prev_joints []Vec3f
+    prev_joints_dx []Vec3f
+    prev_tr Vec3f
+    prev_tr_dx Vec3f
+}
+
+fn one_euro_alpha(cutoff f64, dt f64) f64 {
+    if cutoff <= 1e-6 || dt <= 1e-6 { << 1.0 }
+    tau := 1.0 / (2.0 * AV_PI * cutoff)
+    denom := tau + dt
+    if denom <= 0.0 { << 1.0 }
+    << clamp_f64(dt / denom, 0.0, 1.0)
+}
+
+fn one_euro_step(x f64, prev_x f64, prev_dx f64, dt f64, min_cut f64, beta f64, d_cut f64, out_dx $&f64) f64 {
+    $safe_dt := dt
+    if safe_dt <= 1e-6 { safe_dt = 1e-6 }
+    raw_dx := (x - prev_x) / safe_dt
+    a_d := one_euro_alpha(d_cut, safe_dt)
+    dx_hat := a_d * raw_dx + (1.0 - a_d) * prev_dx
+    *out_dx = dx_hat
+    cutoff := min_cut + beta * math.abs(dx_hat)
+    a := one_euro_alpha(cutoff, safe_dt)
+    << a * x + (1.0 - a) * prev_x
+}
+
+pub fn clamp_joint_angles(joint_idx int, r Vec3f) Vec3f {
+    d2r := AV_PI / 180.0
+    if joint_idx == XUHEAD_JOINT_NECK {
+        << vec3f(clamp_f64(r.x, -30.0 * d2r, 30.0 * d2r), clamp_f64(r.y, -45.0 * d2r, 45.0 * d2r), clamp_f64(r.z, -25.0 * d2r, 25.0 * d2r))
+    }
+    if joint_idx == XUHEAD_JOINT_HEAD {
+        << vec3f(clamp_f64(r.x, -45.0 * d2r, 45.0 * d2r), clamp_f64(r.y, -70.0 * d2r, 70.0 * d2r), clamp_f64(r.z, -35.0 * d2r, 35.0 * d2r))
+    }
+    if joint_idx == XUHEAD_JOINT_EYE_L || joint_idx == XUHEAD_JOINT_EYE_R {
+        << vec3f(clamp_f64(r.x, -25.0 * d2r, 25.0 * d2r), clamp_f64(r.y, -35.0 * d2r, 35.0 * d2r), clamp_f64(r.z, -5.0 * d2r, 5.0 * d2r))
+    }
+    << r
+}
+
+pub fn new_one_euro_state(min_cutoff f64, beta f64, d_cutoff f64) OneEuroState {
+    << OneEuroState{
+        min_cutoff: min_cutoff, beta: beta, d_cutoff: d_cutoff,
+        has_identity_lock: false, locked_identity: []f64{}, initialized: false,
+        prev_oxr: []f64{}, prev_oxr_dx: []f64{},
+        prev_expr: []f64{}, prev_expr_dx: []f64{},
+        prev_joints: []Vec3f{}, prev_joints_dx: []Vec3f{},
+        prev_tr: vec3f(0.0, 0.0, 0.0), prev_tr_dx: vec3f(0.0, 0.0, 0.0)
+    }
+}
+
+pub fn (s $&OneEuroState) lock_identity(id &[]f64) {
+    $cp := []f64{}
+    cp.reserve(id.len)
+    for i in 0:id.len { cp.push(id[i]) }
+    s.locked_identity = cp
+    s.has_identity_lock = true
+}
+
+pub fn (s $&OneEuroState) filter_params(raw &XuHeadParams, dt_sec f64) XuHeadParams {
+    $dt := dt_sec
+    if !is_finite_f64(dt) || dt <= 1e-6 { dt = 1.0 / 30.0 }
+    if dt > 2.0 { dt = 2.0 }
+    $out := clone_xuhead_params(raw)
+    if s.has_identity_lock {
+        $lid := []f64{}
+        lid.reserve(s.locked_identity.len)
+        for i in 0:s.locked_identity.len { lid.push(s.locked_identity[i]) }
+        out.identity = lid
+    }
+    for i in 0:out.openxr_weights.len {
+        out.openxr_weights[i] = clamp_f64(out.openxr_weights[i], 0.0, 1.0)
+    }
+    for i in 0:out.expression.len {
+        out.expression[i] = clamp_f64(out.expression[i], -1.5, 1.5)
+    }
+    for j in 0:out.joint_rotations.len {
+        out.joint_rotations[j] = clamp_joint_angles(j, out.joint_rotations[j])
+    }
+    if !s.initialized || s.prev_oxr.len != out.openxr_weights.len ||
+        s.prev_expr.len != out.expression.len || s.prev_joints.len != out.joint_rotations.len {
+        s.prev_oxr = []f64{} s.prev_oxr_dx = []f64{}
+        for i in 0:out.openxr_weights.len { s.prev_oxr.push(out.openxr_weights[i]) s.prev_oxr_dx.push(0.0) }
+        s.prev_expr = []f64{} s.prev_expr_dx = []f64{}
+        for i in 0:out.expression.len { s.prev_expr.push(out.expression[i]) s.prev_expr_dx.push(0.0) }
+        s.prev_joints = []Vec3f{} s.prev_joints_dx = []Vec3f{}
+        for j in 0:out.joint_rotations.len { s.prev_joints.push(out.joint_rotations[j]) s.prev_joints_dx.push(vec3f(0.0, 0.0, 0.0)) }
+        s.prev_tr = out.translation
+        s.prev_tr_dx = vec3f(0.0, 0.0, 0.0)
+        s.initialized = true
+        << out
+    }
+    for i in 0:out.openxr_weights.len {
+        $dx := 0.0
+        v := one_euro_step(out.openxr_weights[i], s.prev_oxr[i], s.prev_oxr_dx[i], dt, s.min_cutoff, s.beta, s.d_cutoff, $&dx)
+        out.openxr_weights[i] = clamp_f64(v, 0.0, 1.0)
+        s.prev_oxr[i] = out.openxr_weights[i]
+        s.prev_oxr_dx[i] = dx
+    }
+    for i in 0:out.expression.len {
+        $dx := 0.0
+        v := one_euro_step(out.expression[i], s.prev_expr[i], s.prev_expr_dx[i], dt, s.min_cutoff, s.beta, s.d_cutoff, $&dx)
+        out.expression[i] = clamp_f64(v, -1.5, 1.5)
+        s.prev_expr[i] = out.expression[i]
+        s.prev_expr_dx[i] = dx
+    }
+    for j in 0:out.joint_rotations.len {
+        cur := out.joint_rotations[j]
+        prv := s.prev_joints[j]
+        pdx := s.prev_joints_dx[j]
+        $dx := 0.0 $dy := 0.0 $dz := 0.0
+        nx := one_euro_step(cur.x, prv.x, pdx.x, dt, s.min_cutoff, s.beta, s.d_cutoff, $&dx)
+        ny := one_euro_step(cur.y, prv.y, pdx.y, dt, s.min_cutoff, s.beta, s.d_cutoff, $&dy)
+        nz := one_euro_step(cur.z, prv.z, pdx.z, dt, s.min_cutoff, s.beta, s.d_cutoff, $&dz)
+        clamped := clamp_joint_angles(j, vec3f(nx, ny, nz))
+        out.joint_rotations[j] = clamped
+        s.prev_joints[j] = clamped
+        s.prev_joints_dx[j] = vec3f(dx, dy, dz)
+    }
+    $tdx := 0.0 $tdy := 0.0 $tdz := 0.0
+    ntx := one_euro_step(out.translation.x, s.prev_tr.x, s.prev_tr_dx.x, dt, s.min_cutoff, s.beta, s.d_cutoff, $&tdx)
+    nty := one_euro_step(out.translation.y, s.prev_tr.y, s.prev_tr_dx.y, dt, s.min_cutoff, s.beta, s.d_cutoff, $&tdy)
+    ntz := one_euro_step(out.translation.z, s.prev_tr.z, s.prev_tr_dx.z, dt, s.min_cutoff, s.beta, s.d_cutoff, $&tdz)
+    out.translation = vec3f(ntx, nty, ntz)
+    s.prev_tr = out.translation
+    s.prev_tr_dx = vec3f(tdx, tdy, tdz)
+    << out
+}
+
+pub struct AvatarLiveDriver {
+    pub fps f64
+    pub audio_enabled bool
+    pub audio_freq_hz f64
+    pub emotion EmotionPreset
+    env_rms f64
+    noise_floor f64
+    blink_phase_s f64
+    time_s f64
+    prev_track_luma []f64
+    has_prev_track bool
+    track_yaw f64
+    track_pitch f64
+    track_jaw f64
+    track_brow f64
+    pub filter OneEuroState
+    track_frames []XuHeadParams
+    base_id_dim int
+    base_expr_dim int
+    base_joint_cnt int
+}
+
+pub fn new_avatar_live_driver(id_dim int, expr_dim int, joint_cnt int, fps int, emotion_name &string, audio_enabled bool, audio_freq_hz f64) AvatarLiveDriver {
+    $efps := f64(fps)
+    if efps < 1.0 { efps = 15.0 }
+    $af := audio_freq_hz
+    if af < 20.0 { af = 440.0 }
+    << AvatarLiveDriver{
+        fps: efps, audio_enabled: audio_enabled, audio_freq_hz: af,
+        emotion: resolve_emotion_preset(emotion_name),
+        env_rms: 0.0, noise_floor: 0.004, blink_phase_s: 0.0, time_s: 0.0,
+        prev_track_luma: []f64{}, has_prev_track: false,
+        track_yaw: 0.0, track_pitch: 0.0, track_jaw: 0.0, track_brow: 0.0,
+        filter: new_one_euro_state(1.6, 0.35, 1.0),
+        track_frames: []XuHeadParams{},
+        base_id_dim: id_dim, base_expr_dim: expr_dim, base_joint_cnt: joint_cnt
+    }
+}
+
+pub fn (d $&AvatarLiveDriver) set_params_track(frames []XuHeadParams) {
+    if frames.len > 0 && frames[0].identity.len > 0 {
+        d.filter.lock_identity(&frames[0].identity)
+    }
+    d.track_frames = frames
+}
+
+fn goertzel_energy(samples &[]f32, n int, sr f64, freq_hz f64) f64 {
+    if n <= 0 || sr <= 0.0 || freq_hz <= 0.0 || freq_hz >= sr * 0.49 { << 0.0 }
+    w := 2.0 * AV_PI * freq_hz / sr
+    coeff := 2.0 * math.cos(w)
+    $q0 := 0.0 $q1 := 0.0 $q2 := 0.0
+    for i in 0:n {
+        q0 = coeff * q1 - q2 + f64(samples[i])
+        q2 = q1
+        q1 = q0
+    }
+    pwr := q1 * q1 + q2 * q2 - q1 * q2 * coeff
+    if pwr <= 0.0 { << 0.0 }
+    << math.sqrt(pwr / (f64(n) * f64(n)))
+}
+
+pub fn (d $&AvatarLiveDriver) apply_tracking_rgba(rgba &[]u8, tw int, th int) {
+    if tw <= 4 || th <= 4 || rgba.len < tw * th * 4 { << }
+    $wx := 0.0 $wy := 0.0 $wsum := 0.0
+    $motion_top := 0.0 $motion_bot := 0.0
+    $luma_now := []f64{}
+    n_px := tw * th
+    luma_now.reserve(n_px)
+    mid_y := th / 2
+    for y in 0:th {
+        row := y * tw * 4
+        for x in 0:tw {
+            o := row + x * 4
+            r := int(rgba[o]) g := int(rgba[o + 1]) b := int(rgba[o + 2])
+            lm := 0.2126 * f64(r) + 0.7152 * f64(g) + 0.0722 * f64(b)
+            luma_now.push(lm)
+            if d.has_prev_track && d.prev_track_luma.len == n_px {
+                diff := math.abs(lm - d.prev_track_luma[y * tw + x]) / 255.0
+                if y < mid_y { motion_top += diff } else { motion_bot += diff }
+            }
+            if r > 95 && g > 40 && b > 20 && r > g && r > b && (r - g) > 15 {
+                wx += f64(x) / f64(tw)
+                wy += f64(y) / f64(th)
+                wsum += 1.0
+            }
+        }
+    }
+    d.prev_track_luma = luma_now
+    d.has_prev_track = true
+    if wsum > f64(n_px) * 0.015 {
+        cx := wx / wsum
+        cy := wy / wsum
+        d.track_yaw = clamp_f64((cx - 0.5) * 0.85, -0.45, 0.45)
+        d.track_pitch = clamp_f64((cy - 0.45) * 0.65, -0.35, 0.35)
+    }
+    half_n := math.max(1.0, f64(n_px) * 0.5)
+    d.track_brow = clamp_f64((motion_top / half_n) * 3.0, 0.0, 0.65)
+    d.track_jaw = clamp_f64((motion_bot / half_n) * 3.5, 0.0, 0.65)
+}
+
+pub fn (d $&AvatarLiveDriver) step_audio_pcm(pcm &[]f32, sample_rate int, fi int, pts_ms int) XuHeadParams {
+    dt := 1.0 / d.fps
+    $rms := 0.0 $zcr := 0.0 $low_e := 0.0 $mid_e := 0.0 $high_e := 0.0
+    n := pcm.len
+    if n > 0 && sample_rate > 0 {
+        $sq := 0.0 $zc := 0 $prev_s := f64(pcm[0])
+        for i in 0:n {
+            s := f64(pcm[i])
+            sq += s * s
+            if i > 0 && ((prev_s >= 0.0 && s < 0.0) || (prev_s < 0.0 && s >= 0.0)) { zc += 1 }
+            prev_s = s
+        }
+        rms = math.sqrt(sq / f64(n))
+        if n > 1 { zcr = f64(zc) / f64(n - 1) }
+        sr_f := f64(sample_rate)
+        low_e = 0.5 * (goertzel_energy(pcm, n, sr_f, 350.0) + goertzel_energy(pcm, n, sr_f, 550.0))
+        mid_e = 0.5 * (goertzel_energy(pcm, n, sr_f, 1000.0) + goertzel_energy(pcm, n, sr_f, 1600.0))
+        high_e = 0.5 * (goertzel_energy(pcm, n, sr_f, 3200.0) + goertzel_energy(pcm, n, sr_f, 4800.0))
+    }
+    if rms < d.noise_floor * 1.8 { d.noise_floor = d.noise_floor * 0.95 + rms * 0.05 }
+    if rms > d.env_rms { d.env_rms = d.env_rms * 0.35 + rms * 0.65 }
+    else { d.env_rms = d.env_rms * 0.78 + rms * 0.22 }
+
+    speech := clamp_f64(math.max(0.0, d.env_rms - d.noise_floor) * 3.8, 0.0, 1.0)
+    bsum := low_e + mid_e + high_e + 1e-6
+    low_r := clamp_f64(low_e / bsum, 0.0, 1.0)
+    mid_r := clamp_f64(mid_e / bsum, 0.0, 1.0)
+    high_r := clamp_f64(high_e / bsum, 0.0, 1.0)
+
+    t_sec := f64(pts_ms) / 1000.0
+    d.time_s = t_sec
+    d.blink_phase_s += dt
+    while d.blink_phase_s >= BLINK_CYCLE_S { d.blink_phase_s -= BLINK_CYCLE_S }
+    $blink := 0.0
+    if d.blink_phase_s < BLINK_DURATION_S {
+        blink = math.sin((d.blink_phase_s / BLINK_DURATION_S) * AV_PI)
+    }
+
+    $raw := new_xuhead_params(d.base_id_dim, d.base_expr_dim, d.base_joint_cnt)
+    tf_len := d.track_frames.len
+    if tf_len > 0 {
+        tf_idx := fi % tf_len
+        base_f := &d.track_frames[tf_idx]
+        $ni := base_f.identity.len
+        if ni > raw.identity.len { ni = raw.identity.len }
+        for i in 0:ni { raw.identity[i] = base_f.identity[i] }
+        $no := base_f.openxr_weights.len
+        if no > raw.openxr_weights.len { no = raw.openxr_weights.len }
+        for i in 0:no { raw.openxr_weights[i] = base_f.openxr_weights[i] }
+        $nj := base_f.joint_rotations.len
+        if nj > raw.joint_rotations.len { nj = raw.joint_rotations.len }
+        for j in 0:nj { raw.joint_rotations[j] = base_f.joint_rotations[j] }
+        raw.translation = base_f.translation
+    }
+
+    jaw := clamp_f64(raw.openxr_weights[OXR_JAW_DROP] + d.emotion.jaw_bias + speech * (0.45 + 0.55 * low_r) + d.track_jaw, 0.0, 1.0)
+    funnel := clamp_f64(raw.openxr_weights[OXR_LIP_FUNNELER_LT] + speech * mid_r * 0.60, 0.0, 1.0)
+    pucker := clamp_f64(raw.openxr_weights[OXR_LIP_PUCKER_L] + speech * high_r * (0.35 + zcr * 0.4), 0.0, 1.0)
+    smile := clamp_f64(raw.openxr_weights[OXR_LIP_CORNER_PULLER_L] + d.emotion.smile_bias + speech * 0.14 * mid_r, 0.0, 1.0)
+    brow_u := clamp_f64(raw.openxr_weights[OXR_INNER_BROW_RAISER_L] + d.emotion.brow_raise + speech * 0.18 + d.track_brow, 0.0, 1.0)
+    brow_d := clamp_f64(raw.openxr_weights[OXR_BROW_LOWERER_L] + d.emotion.brow_furrow, 0.0, 1.0)
+    cl_l := clamp_f64(math.max(raw.openxr_weights[OXR_EYES_CLOSED_L], blink), 0.0, 1.0)
+    cl_r := clamp_f64(math.max(raw.openxr_weights[OXR_EYES_CLOSED_R], blink), 0.0, 1.0)
+
+    raw.openxr_weights[OXR_JAW_DROP] = jaw
+    raw.openxr_weights[OXR_LIP_FUNNELER_LB] = funnel raw.openxr_weights[OXR_LIP_FUNNELER_LT] = funnel
+    raw.openxr_weights[OXR_LIP_FUNNELER_RB] = funnel raw.openxr_weights[OXR_LIP_FUNNELER_RT] = funnel
+    raw.openxr_weights[OXR_LIP_PUCKER_L] = pucker raw.openxr_weights[OXR_LIP_PUCKER_R] = pucker
+    raw.openxr_weights[OXR_LIP_STRETCHER_L] = clamp_f64(smile * 0.5, 0.0, 1.0)
+    raw.openxr_weights[OXR_LIP_STRETCHER_R] = clamp_f64(smile * 0.5, 0.0, 1.0)
+    raw.openxr_weights[OXR_LIP_CORNER_PULLER_L] = smile raw.openxr_weights[OXR_LIP_CORNER_PULLER_R] = smile
+    raw.openxr_weights[OXR_INNER_BROW_RAISER_L] = brow_u raw.openxr_weights[OXR_INNER_BROW_RAISER_R] = brow_u
+    raw.openxr_weights[OXR_OUTER_BROW_RAISER_L] = clamp_f64(brow_u * 0.85, 0.0, 1.0)
+    raw.openxr_weights[OXR_OUTER_BROW_RAISER_R] = clamp_f64(brow_u * 0.85, 0.0, 1.0)
+    raw.openxr_weights[OXR_BROW_LOWERER_L] = brow_d raw.openxr_weights[OXR_BROW_LOWERER_R] = brow_d
+    raw.openxr_weights[OXR_EYES_CLOSED_L] = cl_l raw.openxr_weights[OXR_EYES_CLOSED_R] = cl_r
+
+    if raw.joint_rotations.len > XUHEAD_JOINT_HEAD {
+        yaw := 0.14 * math.sin(t_sec * 0.72) + d.track_yaw
+        pitch := d.emotion.head_nod_amp * math.sin(t_sec * 1.45) + speech * 0.04 * math.sin(t_sec * 4.2) + d.track_pitch
+        roll := 0.03 * math.sin(t_sec * 0.51)
+        prev_h := raw.joint_rotations[XUHEAD_JOINT_HEAD]
+        raw.joint_rotations[XUHEAD_JOINT_HEAD] = vec3f(prev_h.x + pitch, prev_h.y + yaw, prev_h.z + roll)
+    }
+    if raw.joint_rotations.len > XUHEAD_JOINT_EYE_R {
+        ey := -0.08 * math.sin(t_sec * 0.95) - d.track_yaw * 0.35
+        ep := 0.03 * math.cos(t_sec * 1.15)
+        raw.joint_rotations[XUHEAD_JOINT_EYE_L] = vec3f(ep, ey, 0.0)
+        raw.joint_rotations[XUHEAD_JOINT_EYE_R] = vec3f(ep, ey, 0.0)
+    }
+    raw.expression = openxr68_to_xuhead_expression(d.base_expr_dim, &raw.openxr_weights) >>>
+    << d.filter.filter_params(&raw, dt) >>>
+}
+
+pub fn (d $&AvatarLiveDriver) step_from_wav(wa &wav.WavAudio, fi int, pts_ms int) XuHeadParams {
+    $efps := d.fps
+    if efps < 1.0 { efps = 15.0 }
+    $win_n := int(math.round(48000.0 / efps))
+    if win_n < 128 { win_n = 128 }
+    if win_n > 4096 { win_n = 4096 }
+    wch := wa.channels
+    wsr := wa.sample_rate
+    if wch > 0 && wsr > 0 && wa.samples_f32.len >= wch {
+        wframes := wa.samples_f32.len / wch
+        if wframes > 0 {
+            start_f := ((pts_ms * wsr) / 1000) % wframes
+            $n_s := int(math.round(f64(wsr) / efps))
+            if n_s < 128 { n_s = 128 }
+            if n_s > 4096 { n_s = 4096 }
+            $pcm := []f32{}
+            pcm.reserve(n_s)
+            for k in 0:n_s {
+                idx := (start_f + k) % wframes
+                $s := f64(wa.samples_f32[idx * wch])
+                if wch > 1 { s = 0.5 * (s + f64(wa.samples_f32[idx * wch + 1])) }
+                pcm.push(f32(s))
+            }
+            << d.step_audio_pcm(&pcm, wsr, fi, pts_ms) >>>
+        }
+    }
+    if d.audio_enabled {
+        // Synthesize syllabic speech-like formant envelope for live `--audio` without WAV file
+        t0 := f64(pts_ms) / 1000.0
+        env := 0.55 * math.max(0.0, 0.35 + 0.65 * math.sin(2.0 * AV_PI * 1.8 * t0)) * (0.6 + 0.4 * math.sin(2.0 * AV_PI * 4.3 * t0))
+        $pcm := []f32{}
+        pcm.reserve(512)
+        for k in 0:512 {
+            ts := t0 + f64(k) / 16000.0
+            s := env * (0.55 * math.sin(2.0 * AV_PI * 420.0 * ts) + 0.30 * math.sin(2.0 * AV_PI * 1250.0 * ts) + 0.15 * math.sin(2.0 * AV_PI * d.audio_freq_hz * ts))
+            pcm.push(f32(s))
+        }
+        << d.step_audio_pcm(&pcm, 16000, fi, pts_ms) >>>
+    }
+    empty := []f32{}
+    << d.step_audio_pcm(&empty, 16000, fi, pts_ms) >>>
+}

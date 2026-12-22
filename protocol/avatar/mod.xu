@@ -1,0 +1,271 @@
+@"github.com/xulang-org/xum/protocol/avatar"
+
+#errors
+#os
+#os/exec
+#strconv
+#strings
+platform #"github.com/xulang-org/xum/core/platform"
+hw #"github.com/xulang-org/xum/codec/hw"
+wav #"github.com/xulang-org/xum/format/wav"
+
+pub struct AvatarLiveConfig {
+    pub model_path string
+    pub params_path string
+    pub emotion string
+    pub bg_spec string
+    pub track_source string
+    pub audio_enabled bool
+    pub audio_freq_hz f64
+}
+
+pub fn default_avatar_live_config() AvatarLiveConfig {
+    << AvatarLiveConfig{
+        model_path: "",
+        params_path: "",
+        emotion: "neutral",
+        bg_spec: "studio",
+        track_source: "",
+        audio_enabled: false,
+        audio_freq_hz: 440.0
+    }
+}
+
+pub fn is_avatar_source(src &string) bool {
+    low := strings.to_lower(&strings.trim_space(src))
+    << low == "avatar" || low == "xuhead" ||
+        strings.has_prefix(&low, "avatar:") || strings.has_prefix(&low, "xuhead:")
+}
+
+pub fn parse_avatar_source(src &string, cfg $&AvatarLiveConfig) {
+    trimmed := strings.trim_space(src)
+    low := strings.to_lower(&trimmed)
+    $tail := ""
+    if strings.has_prefix(&low, "avatar:") && trimmed.len > 7 {
+        tail = trimmed[7:trimmed.len] + ""
+    } else if strings.has_prefix(&low, "xuhead:") && trimmed.len > 7 {
+        tail = trimmed[7:trimmed.len] + ""
+    }
+    if tail.len == 0 { << }
+
+    qidx := strings.index_of(&tail, "?")
+    $path_part := tail + ""
+    $query := ""
+    if qidx >= 0 {
+        path_part = tail[0:qidx] + ""
+        if qidx + 1 < tail.len { query = tail[(qidx + 1):tail.len] + "" }
+    }
+    pt := strings.trim_space(&path_part)
+    if pt.len > 0 && strings.to_lower(&pt) != "native" {
+        cfg.model_path = pt + ""
+    }
+    if query.len > 0 {
+        pairs := strings.split(&query, "&")
+        for i in 0:pairs.len {
+            p := strings.trim_space(&pairs[i])
+            eq := strings.index_of(&p, "=")
+            if eq <= 0 || eq + 1 >= p.len { -> }
+            k := strings.to_lower(&strings.trim_space(&(p[0:eq] + "")))
+            v := strings.trim_space(&(p[(eq + 1):p.len] + ""))
+            if k == "emotion" { cfg.emotion = v + "" }
+            else if k == "bg" { cfg.bg_spec = v + "" }
+            else if k == "params" { cfg.params_path = v + "" }
+            else if k == "track" { cfg.track_source = v + "" }
+            else if k == "model" && strings.to_lower(&v) != "native" { cfg.model_path = v + "" }
+        }
+    }
+}
+
+fn clone_wav_audio(src &wav.WavAudio) wav.WavAudio {
+    $samps := []f32{}
+    samps.reserve(src.samples_f32.len)
+    for i in 0:src.samples_f32.len { samps.push(src.samples_f32[i]) }
+    << wav.WavAudio{
+        sample_rate: src.sample_rate,
+        channels: src.channels,
+        bits_per_sample: src.bits_per_sample,
+        audio_format: src.audio_format,
+        samples_f32: samps
+    }
+}
+
+fn av_atoi_or_zero(s string) int {
+    << strconv.atoi(s) >>> (e) {
+        _ := e.msg()
+        << 0
+    }
+}
+
+fn parse_track_source(src &string, fmt_out $&string, dev_out $&string, disp_out $&int) bool {
+    tr := strings.trim_space(src)
+    if tr.len == 0 { << false }
+    low := strings.to_lower(&tr)
+    $fmt_s := ""
+    $dev_s := tr + ""
+    col := strings.index_of(&tr, ":")
+    if col > 0 {
+        pfx := strings.to_lower(&(tr[0:col] + ""))
+        if pfx == "capture" || pfx == "avfoundation" || pfx == "x11grab" || pfx == "gdigrab" {
+            if pfx != "capture" { fmt_s = pfx + "" }
+            if col + 1 < tr.len { dev_s = tr[(col + 1):tr.len] + "" } else { dev_s = "0" }
+        }
+    }
+    if fmt_s.len == 0 {
+        if platform.is_macos() { fmt_s = "avfoundation" }
+        else if platform.is_windows() { fmt_s = "gdigrab" }
+        else { fmt_s = "x11grab" }
+    }
+    $didx := 0
+    dv := av_atoi_or_zero(dev_s + "")
+    if dv >= 0 { didx = dv }
+    *fmt_out = fmt_s
+    *dev_out = dev_s
+    *disp_out = didx
+    << strings.has_prefix(&low, "capture:") || strings.has_prefix(&low, "avfoundation:") ||
+       strings.has_prefix(&low, "x11grab:") || strings.has_prefix(&low, "gdigrab:") ||
+       low == "0" || low == "1"
+}
+
+pub struct AvatarSession {
+    pub model XuHeadModel
+    pub driver AvatarLiveDriver
+    pub renderer AvatarRenderer
+    wav_audio wav.WavAudio
+    use_track bool
+    track_fmt string
+    track_dev string
+    track_disp int
+    track_w int
+    track_h int
+    track_rgba []u8
+    pub last_telemetry AvatarFrameTelemetry
+}
+
+pub fn empty_avatar_session() AvatarSession {
+    model := build_native_xuhead_template()
+    emo := "neutral"
+    bg := "studio"
+    << AvatarSession{
+        driver: new_avatar_live_driver(model.header.identity_dim, model.header.expression_dim, model.header.joint_count, 15, &emo, false, 440.0),
+        renderer: new_avatar_renderer(&model, 32, 32, &bg),
+        model: model,
+        wav_audio: wav.WavAudio{sample_rate: 48000, channels: 0, bits_per_sample: 16, audio_format: 1, samples_f32: []f32{}},
+        use_track: false, track_fmt: "", track_dev: "0", track_disp: 0, track_w: 160, track_h: 90, track_rgba: []u8{},
+        last_telemetry: AvatarFrameTelemetry{foreground_pixels: 0, mean_luma: 0.0, jaw_open: 0.0, smile: 0.0, head_yaw_deg: 0.0, head_pitch_deg: 0.0}
+    }
+}
+
+pub fn open_avatar_session(cfg &AvatarLiveConfig, wa &wav.WavAudio, w int, h int, fps int) AvatarSession {
+    $model := build_native_xuhead_template()
+    mp := strings.trim_space(&cfg.model_path)
+    if mp.len > 0 && strings.to_lower(&mp) != "native" {
+        model = load_xuhead_file(mp + "") >>>
+    }
+    $driver := new_avatar_live_driver(
+        model.header.identity_dim,
+        model.header.expression_dim,
+        model.header.joint_count,
+        fps,
+        &cfg.emotion,
+        cfg.audio_enabled,
+        cfg.audio_freq_hz
+    )
+    pp := strings.trim_space(&cfg.params_path)
+    if pp.len > 0 {
+        frames := load_params_track_file(pp + "") >>>
+        driver.set_params_track(frames)
+    }
+    renderer := new_avatar_renderer(&model, w, h, &cfg.bg_spec)
+    $tfmt := ""
+    $tdev := "0"
+    $tdisp := 0
+    use_trk := parse_track_source(&cfg.track_source, $&tfmt, $&tdev, $&tdisp)
+    $trk_buf := []u8{}
+    tw := 160 th := 90
+    if use_trk { trk_buf.resize_zero(tw * th * 4) }
+    << AvatarSession{
+        model: model,
+        driver: driver,
+        renderer: renderer,
+        wav_audio: clone_wav_audio(wa),
+        use_track: use_trk,
+        track_fmt: tfmt,
+        track_dev: tdev,
+        track_disp: tdisp,
+        track_w: tw,
+        track_h: th,
+        track_rgba: trk_buf,
+        last_telemetry: AvatarFrameTelemetry{foreground_pixels: 0, mean_luma: 0.0, jaw_open: 0.0, smile: 0.0, head_yaw_deg: 0.0, head_pitch_deg: 0.0}
+    }
+}
+
+pub fn (s $&AvatarSession) render_frame_rgba(rgba $&[]u8, fi int, pts_ms int) AvatarFrameTelemetry {
+    if s.use_track {
+        $rc := -1
+        if s.track_fmt == "avfoundation" && platform.is_macos() {
+            rc = hw.apple_capture_screen_rgba(s.track_disp, 0, 0, 0, 0, $&s.track_rgba, s.track_w, s.track_h)
+        } else {
+            rc = hw.portable_capture_frame_rgba(s.track_fmt + "", s.track_dev + "", 0, 0, 0, 0, $&s.track_rgba, s.track_w, s.track_h)
+        }
+        if rc == 0 {
+            s.driver.apply_tracking_rgba(&s.track_rgba, s.track_w, s.track_h)
+        }
+    }
+    params := s.driver.step_from_wav(&s.wav_audio, fi, pts_ms)
+    tel := s.renderer.render_rgba(&s.model, &params, rgba)
+    s.last_telemetry = tel
+    << tel
+}
+
+fn av_jesc(s &string) string {
+    $out := "\""
+    for i in 0:s.len {
+        c := int(s[i]) & 255
+        if c == 34 { out = out + "\\\"" }
+        else if c == 92 { out = out + "\\\\" }
+        else if c == 10 { out = out + "\\n" }
+        else if c == 13 { out = out + "\\r" }
+        else if c == 9 { out = out + "\\t" }
+        else if c >= 32 { out.push_byte(c) }
+    }
+    << out + "\""
+}
+
+pub fn call_nexus_mcp_xuhead_export(nexus_mcp_bin string, xuhead_path string, params_json_path string, out_dir string, panel_size int) string {
+    if nexus_mcp_bin.len == 0 || out_dir.len == 0 {
+        >> errors.new("avatar nexus-mcp: nexus_mcp_bin and out_dir are required")
+    }
+    $ps := panel_size
+    if ps < 256 { ps = 256 }
+    $xp := "native"
+    if xuhead_path.len > 0 { xp = xuhead_path + "" }
+    $args_j := "{\"action\":\"export\",\"xuhead_path\":" + av_jesc(&xp) +
+        ",\"out_dir\":" + av_jesc(&out_dir) +
+        ",\"panel_size\":" + strconv.itoa(ps)
+    if params_json_path.len > 0 {
+        args_j = args_j + ",\"params_json_path\":" + av_jesc(&params_json_path)
+    }
+    args_j = args_j + "}"
+    payload := "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"xum\",\"version\":\"0.3.5\"}}}\n" +
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"xuhead.studio\",\"arguments\":" + args_j + "}}\n"
+    tmp_dir := os.mkdir_temp(platform.temp_dir(), "xum_nxmcp_*") >>>
+    req_path := platform.join_path(tmp_dir + "", "req.jsonl")
+    os.write(req_path + "", payload) >>> (err) {
+        _ := os.remove_all(tmp_dir + "")
+        >> err
+    }
+    $in_f := os.open(req_path + "") >>> (err) {
+        _ := os.remove_all(tmp_dir + "")
+        >> err
+    }
+    $cmd := exec.command(nexus_mcp_bin + "")
+    cmd.set_stdin_file(&in_f)
+    out := cmd.output() >>> (err) {
+        _ := in_f.close()
+        _ := os.remove_all(tmp_dir + "")
+        >> errors.new("avatar nexus-mcp: invocation failed: " + err.msg())
+    }
+    _ := in_f.close()
+    _ := os.remove_all(tmp_dir + "")
+    << out
+}

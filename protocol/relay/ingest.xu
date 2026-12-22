@@ -18,6 +18,7 @@ hw #"github.com/xulang-org/xum/codec/hw"
 audio #"github.com/xulang-org/xum/codec/audio"
 hls #"github.com/xulang-org/xum/protocol/hls"
 live #"github.com/xulang-org/xum/protocol/live"
+avatar #"github.com/xulang-org/xum/protocol/avatar"
 
 pub struct LiveIngestConfig {
     pub source string
@@ -40,6 +41,11 @@ pub struct LiveIngestConfig {
     pub logo_path string
     pub logo_pos string
     pub logo_opacity f64
+    pub avatar_model string
+    pub avatar_params string
+    pub avatar_emotion string
+    pub avatar_bg string
+    pub avatar_track string
     pub sinks []LiveSinkSpec
     pub timeout_ms int
     pub verbose bool
@@ -78,6 +84,11 @@ pub struct LiveAbrConfig {
     pub logo_path string
     pub logo_pos string
     pub logo_opacity f64
+    pub avatar_model string
+    pub avatar_params string
+    pub avatar_emotion string
+    pub avatar_bg string
+    pub avatar_track string
     pub renditions []LiveAbrRendition
     pub verbose bool
 }
@@ -839,6 +850,26 @@ pub fn run_live_ingest_cancelable(cfg &LiveIngestConfig, stop_ch chan int, has_s
         >> errors.new("ingest: no live hardware/portable video encoder available")
     }
 
+    $has_avatar := false
+    $av_sess := avatar.empty_avatar_session()
+    if avatar.is_avatar_source(&cfg.source) {
+        $av_cfg := avatar.default_avatar_live_config()
+        avatar.parse_avatar_source(&cfg.source, $&av_cfg)
+        if cfg.avatar_model.len > 0 { av_cfg.model_path = cfg.avatar_model + "" }
+        if cfg.avatar_params.len > 0 { av_cfg.params_path = cfg.avatar_params + "" }
+        if cfg.avatar_emotion.len > 0 { av_cfg.emotion = cfg.avatar_emotion + "" }
+        if cfg.avatar_bg.len > 0 { av_cfg.bg_spec = cfg.avatar_bg + "" }
+        if cfg.avatar_track.len > 0 { av_cfg.track_source = cfg.avatar_track + "" }
+        av_cfg.audio_enabled = cfg.audio_enabled || cfg.audio_file.len > 0
+        av_cfg.audio_freq_hz = cfg.audio_freq_hz
+        av_wa := load_wav_or_empty(cfg.audio_file + "")
+        av_sess = avatar.open_avatar_session(&av_cfg, &av_wa, w, h, eff_fps) >>> (err) {
+            close_sink_bundle($&bundle)
+            >> err
+        }
+        has_avatar = true
+    }
+
     $stats := live.empty_stats()
     $aud_active := false
     areq_ch := chan int{cap: 4}
@@ -882,7 +913,10 @@ pub fn run_live_ingest_cancelable(cfg &LiveIngestConfig, stop_ch chan int, has_s
         $fi := 0
         while nframes < 0 || fi < nframes {
             if poll_stop_ch(stop_ch, has_stop) { <- }
-            if use_capture {
+            pts_ms := (fi * 1000) / eff_fps
+            if has_avatar {
+                _ := av_sess.render_frame_rgba($&rgba, fi, pts_ms)
+            } else if use_capture {
                 $rc := -3
                 if eff_cap_fmt == "avfoundation" && platform.is_macos() {
                     rc = hw.apple_capture_screen_rgba(disp_idx, 0, 0, 0, 0, $&rgba, w, h)
@@ -898,7 +932,6 @@ pub fn run_live_ingest_cancelable(cfg &LiveIngestConfig, stop_ch chan int, has_s
             } else {
                 fill_lavfi_rgba($&rgba, w, h, fi, lavfi_mode)
             }
-            pts_ms := (fi * 1000) / eff_fps
             if logo.w > 0 && logo.h > 0 {
                 blend_logo_rgba($&rgba, w, h, &logo, &cfg.logo_pos, cfg.logo_opacity)
             }
@@ -977,7 +1010,10 @@ pub fn run_live_ingest_cancelable(cfg &LiveIngestConfig, stop_ch chan int, has_s
         $fi := 0
         while nframes < 0 || fi < nframes {
             if poll_stop_ch(stop_ch, has_stop) { <- }
-            if use_capture {
+            pts_ms := (fi * 1000) / eff_fps
+            if has_avatar {
+                _ := av_sess.render_frame_rgba($&rgba, fi, pts_ms)
+            } else if use_capture {
                 $rc := hw.portable_capture_frame_rgba(eff_cap_fmt + "", dev_str + "", 0, 0, 0, 0, $&rgba, w, h)
                 if rc != 0 {
                     if aud_active { areq_ch <- -1 }
@@ -988,7 +1024,6 @@ pub fn run_live_ingest_cancelable(cfg &LiveIngestConfig, stop_ch chan int, has_s
             } else {
                 fill_lavfi_rgba($&rgba, w, h, fi, lavfi_mode)
             }
-            pts_ms := (fi * 1000) / eff_fps
             if logo.w > 0 && logo.h > 0 {
                 blend_logo_rgba($&rgba, w, h, &logo, &cfg.logo_pos, cfg.logo_opacity)
             }
@@ -1284,6 +1319,23 @@ pub fn run_live_abr_ingest(cfg &LiveAbrConfig) live.LiveStats {
         _ := hw.portable_available()
     }
 
+    $has_avatar := false
+    $av_sess := avatar.empty_avatar_session()
+    if avatar.is_avatar_source(&cfg.source) {
+        $av_cfg := avatar.default_avatar_live_config()
+        avatar.parse_avatar_source(&cfg.source, $&av_cfg)
+        if cfg.avatar_model.len > 0 { av_cfg.model_path = cfg.avatar_model + "" }
+        if cfg.avatar_params.len > 0 { av_cfg.params_path = cfg.avatar_params + "" }
+        if cfg.avatar_emotion.len > 0 { av_cfg.emotion = cfg.avatar_emotion + "" }
+        if cfg.avatar_bg.len > 0 { av_cfg.bg_spec = cfg.avatar_bg + "" }
+        if cfg.avatar_track.len > 0 { av_cfg.track_source = cfg.avatar_track + "" }
+        av_cfg.audio_enabled = cfg.audio_enabled || cfg.audio_file.len > 0
+        av_cfg.audio_freq_hz = cfg.audio_freq_hz
+        av_wa := load_wav_or_empty(cfg.audio_file + "")
+        av_sess = avatar.open_avatar_session(&av_cfg, &av_wa, w, h, eff_fps) >>>
+        has_avatar = true
+    }
+
     $msg_chs := []chan AbrWorkMsg{}
     done_ch := chan live.LiveStats{cap: 16}
     for ri in 0:rends.len {
@@ -1356,7 +1408,10 @@ pub fn run_live_abr_ingest(cfg &LiveAbrConfig) live.LiveStats {
     frame_ns := 1000000000 / eff_fps
 
     for fi in 0:nframes {
-        if use_capture {
+        pts_ms := (fi * 1000) / eff_fps
+        if has_avatar {
+            _ := av_sess.render_frame_rgba($&rgba, fi, pts_ms)
+        } else if use_capture {
             $rc := -3
             if eff_cap_fmt == "avfoundation" && platform.is_macos() {
                 rc = hw.apple_capture_screen_rgba(disp_idx, 0, 0, 0, 0, $&rgba, w, h)
@@ -1374,7 +1429,6 @@ pub fn run_live_abr_ingest(cfg &LiveAbrConfig) live.LiveStats {
         } else {
             fill_lavfi_rgba($&rgba, w, h, fi, lavfi_mode)
         }
-        pts_ms := (fi * 1000) / eff_fps
         if logo.w > 0 && logo.h > 0 {
             blend_logo_rgba($&rgba, w, h, &logo, &cfg.logo_pos, cfg.logo_opacity)
         }

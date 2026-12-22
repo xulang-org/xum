@@ -1,0 +1,320 @@
+@"github.com/xulang-org/xum/protocol/avatar"
+
+#math
+#strconv
+#strings
+
+pub struct AvatarFrameTelemetry {
+    pub foreground_pixels int
+    pub mean_luma f64
+    pub jaw_open f64
+    pub smile f64
+    pub head_yaw_deg f64
+    pub head_pitch_deg f64
+}
+
+pub struct AvatarRenderer {
+    pub width int
+    pub height int
+    pub bg_mode int
+    pub bg_r u8
+    pub bg_g u8
+    pub bg_b u8
+    cam_cx f64
+    cam_cy f64
+    cam_cz f64
+    cam_ez f64
+    fov_x f64
+    fov_y f64
+    zbuf []f32
+    pos_buf []f64
+    norm_buf []f64
+    sx []f64
+    sy []f64
+    sz []f64
+    vr []f64
+    vg []f64
+    vb []f64
+    srgb_lut []u8
+    bg_rgba []u8
+}
+
+fn hex_nib(c int) int {
+    if c >= 48 && c <= 57 { << c - 48 }
+    if c >= 65 && c <= 70 { << c - 55 }
+    if c >= 97 && c <= 102 { << c - 87 }
+    << -1
+}
+
+pub fn parse_bg_spec(spec &string, bg_mode $&int, r $&u8, g $&u8, b $&u8) {
+    low := strings.to_lower(&strings.trim_space(spec))
+    if low == "green" || low == "chroma" {
+        *bg_mode = 1
+        *r = u8(0)
+        *g = u8(177)
+        *b = u8(64)
+        <<
+    }
+    if low == "blue" {
+        *bg_mode = 1
+        *r = u8(0)
+        *g = u8(71)
+        *b = u8(187)
+        <<
+    }
+    if low.len == 7 && int(low[0]) == 35 {
+        r0 := hex_nib(int(low[1])) r1 := hex_nib(int(low[2]))
+        g0 := hex_nib(int(low[3])) g1 := hex_nib(int(low[4]))
+        b0 := hex_nib(int(low[5])) b1 := hex_nib(int(low[6]))
+        if r0 >= 0 && r1 >= 0 && g0 >= 0 && g1 >= 0 && b0 >= 0 && b1 >= 0 {
+            *bg_mode = 1
+            *r = u8(r0 * 16 + r1)
+            *g = u8(g0 * 16 + g1)
+            *b = u8(b0 * 16 + b1)
+            <<
+        }
+    }
+    *bg_mode = 0
+    *r = u8(11)
+    *g = u8(17)
+    *b = u8(32)
+}
+
+fn build_aces_srgb_lut() []u8 {
+    $lut := []u8{}
+    lut.reserve(1024)
+    for i in 0:1024 {
+        x := (f64(i) / 1023.0) * 2.2
+        // ACES filmic approximation (Narkowicz 2016)
+        num := x * (2.51 * x + 0.03)
+        den := x * (2.43 * x + 0.59) + 0.14
+        lin := clamp_f64(num / den, 0.0, 1.0)
+        srgb := math.pow_f64(lin, 1.0 / 2.2)
+        iv := int(math.round(clamp_f64(srgb, 0.0, 1.0) * 255.0))
+        lut.push(u8(iv))
+    }
+    << lut
+}
+
+fn build_backdrop(w int, h int, bg_mode int, br u8, bg u8, bb u8) []u8 {
+    $buf := []u8{}
+    buf.resize_zero(w * h * 4)
+    for y in 0:h {
+        ny := (f64(y) / math.max(1.0, f64(h - 1))) - 0.45
+        row := y * w * 4
+        for x in 0:w {
+            o := row + x * 4
+            if bg_mode == 1 {
+                buf[o] = br buf[o + 1] = bg buf[o + 2] = bb buf[o + 3] = u8(255)
+            } else {
+                nx := (f64(x) / math.max(1.0, f64(w - 1))) - 0.5
+                d := math.sqrt(nx * nx * 1.4 + ny * ny * 1.9)
+                t := clamp_f64(1.0 - d * 1.15, 0.0, 1.0)
+                buf[o] = u8(int(11.0 + t * 22.0))
+                buf[o + 1] = u8(int(17.0 + t * 34.0))
+                buf[o + 2] = u8(int(32.0 + t * 52.0))
+                buf[o + 3] = u8(255)
+            }
+        }
+    }
+    << buf
+}
+
+pub fn new_avatar_renderer(model &XuHeadModel, w int, h int, bg_spec &string) AvatarRenderer {
+    $ew := w $eh := h
+    if ew < 16 { ew = 16 }
+    if eh < 16 { eh = 16 }
+    $bgm := 0 $br := u8(11) $bg := u8(17) $bb := u8(32)
+    parse_bg_spec(bg_spec, $&bgm, $&br, $&bg, $&bb)
+    nv := model.header.vertex_count
+    $pos := []f64{} pos.resize_zero(nv * 3)
+    $norm := []f64{} norm.resize_zero(nv * 3)
+    $bmin := vec3f(0.0, 0.0, 0.0)
+    $bmax := vec3f(0.0, 0.0, 0.0)
+    neutral := new_xuhead_params(model.header.identity_dim, model.header.expression_dim, model.header.joint_count)
+    _ := evaluate_xuhead_pose(model, &neutral, $&pos, $&norm, $&bmin, $&bmax)
+    cx := 0.5 * (bmin.x + bmax.x)
+    cy := 0.5 * (bmin.y + bmax.y)
+    cz := 0.5 * (bmin.z + bmax.z)
+    ex := bmax.x - bmin.x ey := bmax.y - bmin.y ez := bmax.z - bmin.z
+    max_ext := math.max(math.max(ex, ey), math.max(ez, 0.05))
+    ez_pos := cz + max_ext * 2.25
+    fy := f64(eh) / (2.0 * math.tan(0.5 * 0.62))
+    $zbuf := []f32{} zbuf.resize_zero(ew * eh)
+    $sx := []f64{} sx.resize_zero(nv)
+    $sy := []f64{} sy.resize_zero(nv)
+    $sz := []f64{} sz.resize_zero(nv)
+    $vr := []f64{} vr.resize_zero(nv)
+    $vg := []f64{} vg.resize_zero(nv)
+    $vb := []f64{} vb.resize_zero(nv)
+    << AvatarRenderer{
+        width: ew, height: eh, bg_mode: bgm, bg_r: br, bg_g: bg, bg_b: bb,
+        cam_cx: cx, cam_cy: cy, cam_cz: cz, cam_ez: ez_pos, fov_x: fy, fov_y: fy,
+        zbuf: zbuf, pos_buf: pos, norm_buf: norm, sx: sx, sy: sy, sz: sz,
+        vr: vr, vg: vg, vb: vb,
+        srgb_lut: build_aces_srgb_lut(),
+        bg_rgba: build_backdrop(ew, eh, bgm, br, bg, bb)
+    }
+}
+
+fn lut_u8(lut &[]u8, linear f64) u8 {
+    idx := int(math.round(clamp_f64(linear / 2.2, 0.0, 1.0) * 1023.0))
+    << lut[idx]
+}
+
+fn edge_fn(ax f64, ay f64, bx f64, by f64, px f64, py f64) f64 {
+    << (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+pub fn (ren $&AvatarRenderer) render_rgba(model &XuHeadModel, params &XuHeadParams, rgba $&[]u8) AvatarFrameTelemetry {
+    w := ren.width h := ren.height
+    n_px := w * h
+    if rgba.len < n_px * 4 { rgba.resize_zero(n_px * 4) }
+    for i in 0:(n_px * 4) { rgba[i] = ren.bg_rgba[i] }
+    for i in 0:n_px { ren.zbuf[i] = f32(1e9) }
+
+    $bmin := vec3f(0.0, 0.0, 0.0)
+    $bmax := vec3f(0.0, 0.0, 0.0)
+    _ := evaluate_xuhead_pose(model, params, $&ren.pos_buf, $&ren.norm_buf, $&bmin, $&bmax)
+
+    nv := model.header.vertex_count
+    nt := model.header.triangle_count
+    has_reg := model.vertex_region.len == nv
+    hw_f := 0.5 * f64(w)
+    hh_f := 0.5 * f64(h)
+
+    // Pre-normalized 3-point studio light directions
+    klx := 0.450 kly := 0.500 klz := 0.742
+    flx := -0.684 fly := 0.249 flz := 0.684
+    rlx := 0.000 rly := 0.455 rlz := -0.890
+
+    for vi in 0:nv {
+        p3 := vi * 3
+        px := ren.pos_buf[p3] py := ren.pos_buf[p3 + 1] pz := ren.pos_buf[p3 + 2]
+        dx := px - ren.cam_cx
+        dy := py - ren.cam_cy
+        dz := ren.cam_ez - pz
+        $inv_z := 1.0
+        if dz > 0.01 { inv_z = 1.0 / dz } else { inv_z = 100.0 }
+        ren.sx[vi] = hw_f + dx * ren.fov_x * inv_z
+        ren.sy[vi] = hh_f - dy * ren.fov_y * inv_z
+        ren.sz[vi] = dz
+
+        nx := ren.norm_buf[p3] ny := ren.norm_buf[p3 + 1] nz := ren.norm_buf[p3 + 2]
+        $reg := XUHEAD_REGION_SKIN
+        if has_reg { reg = int(model.vertex_region[vi]) }
+
+        $ar := 0.74 $ag := 0.50 $ab := 0.37
+        $spec_pow := 18.0 $spec_amt := 0.14
+        if reg == XUHEAD_REGION_EYE_L || reg == XUHEAD_REGION_EYE_R {
+            spec_pow = 64.0 spec_amt = 0.65
+            if nz > 0.94 { ar = 0.04 ag = 0.05 ab = 0.07 }
+            else if nz > 0.80 { ar = 0.18 ag = 0.34 ab = 0.52 }
+            else { ar = 0.92 ag = 0.94 ab = 0.96 }
+        } else if reg == XUHEAD_REGION_TEETH_UPPER || reg == XUHEAD_REGION_TEETH_LOWER {
+            ar = 0.92 ag = 0.88 ab = 0.80 spec_pow = 36.0 spec_amt = 0.30
+        } else if reg == XUHEAD_REGION_TONGUE {
+            ar = 0.78 ag = 0.34 ab = 0.38 spec_pow = 28.0 spec_amt = 0.22
+        }
+
+        // Half-Lambert wrap diffuse for soft subsurface skin response + cool fill + rim
+        nd_k := clamp_f64((nx * klx + ny * kly + nz * klz) * 0.55 + 0.45, 0.0, 1.0)
+        nd_f := clamp_f64(nx * flx + ny * fly + nz * flz, 0.0, 1.0)
+        nd_v := clamp_f64(nz, 0.0, 1.0)
+        rim := math.pow_f64(1.0 - nd_v, 2.5) * clamp_f64(0.35 + (nx * rlx + ny * rly + nz * rlz) * -0.5, 0.0, 1.0)
+        // Blinn-Phong specular with view=(0,0,1)
+        hx := klx hy := kly hz := klz + 1.0
+        hlen := math.sqrt(hx * hx + hy * hy + hz * hz)
+        nd_h := clamp_f64((nx * hx + ny * hy + nz * hz) / math.max(1e-6, hlen), 0.0, 1.0)
+        spec := spec_amt * math.pow_f64(nd_h, spec_pow)
+
+        ren.vr[vi] = ar * (0.14 + nd_k * 1.12 + nd_f * 0.26) + rim * 0.42 + spec * 1.05
+        ren.vg[vi] = ag * (0.14 + nd_k * 1.05 + nd_f * 0.32) + rim * 0.54 + spec * 0.98
+        ren.vb[vi] = ab * (0.16 + nd_k * 0.98 + nd_f * 0.44) + rim * 0.78 + spec * 0.92
+    }
+
+    $fg_px := 0
+    $luma_sum := 0.0
+    max_x := w - 1
+    max_y := h - 1
+    for ti in 0:nt {
+        tb := ti * 3
+        $i0 := model.triangles[tb]
+        $i1 := model.triangles[tb + 1]
+        $i2 := model.triangles[tb + 2]
+        x0 := ren.sx[i0] y0 := ren.sy[i0] z0 := ren.sz[i0]
+        $x1 := ren.sx[i1] $y1 := ren.sy[i1] $z1 := ren.sz[i1]
+        $x2 := ren.sx[i2] $y2 := ren.sy[i2] $z2 := ren.sz[i2]
+        if z0 <= 0.02 || z1 <= 0.02 || z2 <= 0.02 { -> }
+
+        // Ensure positive edge-function orientation regardless of triangle winding
+        $area := edge_fn(x0, y0, x1, y1, x2, y2)
+        if math.abs(area) < 0.05 { -> }
+        if area < 0.0 {
+            t_i := i1 i1 = i2 i2 = t_i
+            tx := x1 x1 = x2 x2 = tx
+            ty := y1 y1 = y2 y2 = ty
+            tz := z1 z1 = z2 z2 = tz
+            area = -area
+        }
+        inv_area := 1.0 / area
+        $bx0 := int(math.floor(math.min(x0, math.min(x1, x2))))
+        $bx1 := int(math.ceil(math.max(x0, math.max(x1, x2))))
+        $by0 := int(math.floor(math.min(y0, math.min(y1, y2))))
+        $by1 := int(math.ceil(math.max(y0, math.max(y1, y2))))
+        if bx1 < 0 || by1 < 0 || bx0 > max_x || by0 > max_y { -> }
+        if bx0 < 0 { bx0 = 0 } if by0 < 0 { by0 = 0 }
+        if bx1 > max_x { bx1 = max_x } if by1 > max_y { by1 = max_y }
+
+        r0 := ren.vr[i0] g0 := ren.vg[i0] b0 := ren.vb[i0]
+        r1 := ren.vr[i1] g1 := ren.vg[i1] b1 := ren.vb[i1]
+        r2 := ren.vr[i2] g2 := ren.vg[i2] b2 := ren.vb[i2]
+
+        for py in by0:(by1 + 1) {
+            py_f := f64(py) + 0.5
+            row_idx := py * w
+            for px in bx0:(bx1 + 1) {
+                px_f := f64(px) + 0.5
+                w0 := edge_fn(x1, y1, x2, y2, px_f, py_f) * inv_area
+                if w0 < -1e-4 { -> }
+                w1 := edge_fn(x2, y2, x0, y0, px_f, py_f) * inv_area
+                if w1 < -1e-4 { -> }
+                w2 := 1.0 - w0 - w1
+                if w2 < -1e-4 { -> }
+                zc := w0 * z0 + w1 * z1 + w2 * z2
+                zi := row_idx + px
+                if zc < f64(ren.zbuf[zi]) {
+                    po := zi * 4
+                    if f64(ren.zbuf[zi]) > 1e8 {
+                        fg_px += 1
+                    } else {
+                        luma_sum -= (0.2126 * f64(int(rgba[po])) + 0.7152 * f64(int(rgba[po + 1])) + 0.0722 * f64(int(rgba[po + 2]))) / 255.0
+                    }
+                    ren.zbuf[zi] = f32(zc)
+                    rr := lut_u8(&ren.srgb_lut, w0 * r0 + w1 * r1 + w2 * r2)
+                    gg := lut_u8(&ren.srgb_lut, w0 * g0 + w1 * g1 + w2 * g2)
+                    bb := lut_u8(&ren.srgb_lut, w0 * b0 + w1 * b1 + w2 * b2)
+                    rgba[po] = rr rgba[po + 1] = gg rgba[po + 2] = bb rgba[po + 3] = u8(255)
+                    luma_sum += (0.2126 * f64(int(rr)) + 0.7152 * f64(int(gg)) + 0.0722 * f64(int(bb))) / 255.0
+                }
+            }
+        }
+    }
+
+    $mean_l := 0.0
+    if fg_px > 0 { mean_l = luma_sum / f64(fg_px) }
+    $jaw := 0.0 $smile := 0.0
+    if params.openxr_weights.len > OXR_LIP_CORNER_PULLER_R {
+        jaw = params.openxr_weights[OXR_JAW_DROP]
+        smile = 0.5 * (params.openxr_weights[OXR_LIP_CORNER_PULLER_L] + params.openxr_weights[OXR_LIP_CORNER_PULLER_R])
+    }
+    $yaw_deg := 0.0 $pitch_deg := 0.0
+    if params.joint_rotations.len > XUHEAD_JOINT_HEAD {
+        yaw_deg = params.joint_rotations[XUHEAD_JOINT_HEAD].y * (180.0 / AV_PI)
+        pitch_deg = params.joint_rotations[XUHEAD_JOINT_HEAD].x * (180.0 / AV_PI)
+    }
+    << AvatarFrameTelemetry{
+        foreground_pixels: fg_px, mean_luma: mean_l, jaw_open: jaw,
+        smile: smile, head_yaw_deg: yaw_deg, head_pitch_deg: pitch_deg
+    }
+}
